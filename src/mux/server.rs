@@ -493,7 +493,7 @@ impl Server {
     /// own: how many is said with the layout (`more`), and the window
     /// opens them.
     fn welcome(&mut self, c: u64) {
-        let (quake, mut left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.left).into_iter().partition(|(w, _)| *w == super::QUAKE_WINDOW);
+        let (quake, mut left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.left).into_iter().partition(|(w, _)| super::is_quake(*w));
         let mine = (!left.is_empty()).then(|| left.remove(0));
         // A window that shares workspaces has every one the session shares,
         // and their terminals, whatever other windows show them: they wait
@@ -503,10 +503,10 @@ impl Server {
         let waiting: Vec<u64> = left.iter().flat_map(|(_, l)| layout_ids(l)).filter(|id| !shared_panes.contains(id)).collect();
         self.left = quake;
         self.left.extend(left);
-        let more = self.left.iter().filter(|(w, _)| *w != super::QUAKE_WINDOW).count() as u32;
+        let more = self.left.iter().filter(|(w, _)| !super::is_quake(*w)).count() as u32;
         // The quake window's panes and workspaces wait for the next one, and
         // the other windows' for theirs.
-        let free = |id: &u64, p: &Pane| shared_panes.contains(id) || p.viewers.is_empty() && !p.windows.contains(&super::QUAKE_WINDOW) && !waiting.contains(id);
+        let free = |id: &u64, p: &Pane| shared_panes.contains(id) || p.viewers.is_empty() && !p.windows.iter().any(|w| super::is_quake(*w)) && !waiting.contains(id);
         let mut held: Vec<Held> = self.panes.iter().filter(|(id, p)| free(id, p)).map(|(id, p)| p.held(*id)).collect();
         held.sort_by_key(|h| h.pane);
         let name = self.names.get(&c).copied().unwrap_or(0);
@@ -702,7 +702,7 @@ impl Server {
         // The quake window's workspace is its own: another window is never
         // offered it to open, open or not (its terminals are listed, and any
         // can be taken into a workspace of another's).
-        let quake = |w: u64| w == super::QUAKE_WINDOW;
+        let quake = |w: u64| super::is_quake(w);
         let asker_quake = self.names.get(&c).is_some_and(|w| quake(*w));
         let asker_shares = self.sharing.contains(&c);
         let from_windows = self.layouts.iter().filter(|(w, _)| **w != c).map(|(w, l)| (l, true, self.names.get(w).is_some_and(|n| quake(*n))));
@@ -874,7 +874,7 @@ impl Server {
         let mut s = with_shared(s);
         // And each window on its own, to be opened as it was: the first with
         // the shared ones, which every other gets from the session.
-        let mut groups: Vec<(u64, Session)> = all.iter().filter(|(w, _)| *w != super::QUAKE_WINDOW).filter(|(_, s)| !s.workspaces.is_empty() || !s.popouts.is_empty() || s.current_id.is_some() || s.window.is_some()).cloned().collect();
+        let mut groups: Vec<(u64, Session)> = all.iter().filter(|(w, _)| !super::is_quake(*w)).filter(|(_, s)| !s.workspaces.is_empty() || !s.popouts.is_empty() || s.current_id.is_some() || s.window.is_some()).cloned().collect();
         groups.sort_by_key(|(w, _)| *w);
         if groups.len() > 1 {
             let first = groups.remove(0).1;

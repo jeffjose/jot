@@ -938,3 +938,30 @@ fn a_command_queued_behind_one_that_fails_waits() {
     a.queues(t, &["echo QUEUED''RAN"]);
     assert!(!a.prints(t, "QUEUEDRAN", Duration::from_secs(3)), "a failure holds the queue");
 }
+
+/// This machine's quake window, and another machine's as it names itself
+/// here (QUAKE_WINDOW's top half, its own bottom: see quake_window_of).
+const QUAKE_WINDOW: u64 = 0x6a6f_7444_726f_7001;
+const QUAKE_AFAR: u64 = 0x6a6f_7444_1234_5679;
+
+#[test]
+fn another_machines_quake_window_does_not_put_this_ones_out() {
+    let s = Session::start();
+    let mut here = Window::hello(&s.socket(), QUAKE_WINDOW, true, 0);
+    let mine = here.spawn();
+    // Another machine's quake window reaches the session, and again (its
+    // link dropped): this one's is still there, and keeps its terminal.
+    let mut afar = Window::hello(&s.socket(), QUAKE_AFAR, true, FROM_AFAR);
+    assert!(!afar.given.contains(&mine), "another machine's quake window took this one's terminal");
+    let theirs = afar.spawn();
+    drop(afar);
+    let afar = Window::hello(&s.socket(), QUAKE_AFAR, true, FROM_AFAR);
+    assert_eq!(afar.given, vec![theirs]);
+    let _ = here.spawn();
+    // And it is a quake window still: a window come is not given its
+    // terminal once it goes.
+    drop(afar);
+    std::thread::sleep(A_WHILE);
+    let plain = s.window(9, false);
+    assert!(!plain.given.contains(&theirs), "a new window took another machine's quake window's terminal");
+}

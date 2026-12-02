@@ -1131,7 +1131,7 @@ fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
         let s = said.lock().map(|s| s.trim().to_string()).unwrap_or_default();
         io::Error::new(e.kind(), if s.is_empty() { format!("{host}: {e}") } else { format!("{host}: {s}") })
     };
-    let hello = w.write_all(&ToServer::Hello { proto: PROTO, window: window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode()).and_then(|_| read_frame(&mut r));
+    let hello = w.write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode()).and_then(|_| read_frame(&mut r));
     let f = match hello {
         Ok(f) => f,
         Err(e) => {
@@ -1348,6 +1348,34 @@ pub fn bridge() -> i32 {
 /// window's is).
 pub const QUAKE_WINDOW: u64 = 0x6a6f_7444_726f_7001;
 
+/// The quake window of machine `host`, to another machine's session: a
+/// name of its own there, so that it and that machine's own quake window
+/// (QUAKE_WINDOW) do not each put the other out on reaching the session,
+/// which ends that machine's quake window as soon as it is shown. Its top
+/// half is QUAKE_WINDOW's, so the session still knows it for a quake
+/// window (is_quake).
+pub fn quake_window_of(host: &str) -> u64 {
+    // FNV-1a: the same for a machine whatever jot was built with.
+    let h = host.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) | 1;
+    let h = if h == QUAKE_WINDOW as u32 { h ^ 2 } else { h };
+    (QUAKE_WINDOW & !0xffff_ffff) | h as u64
+}
+
+/// Whether window `w` is a quake window: this machine's, or another's.
+pub fn is_quake(w: u64) -> bool {
+    w >> 32 == QUAKE_WINDOW >> 32
+}
+
+/// This window's name to another machine's session: its own name (as to
+/// this machine's), but the quake window's is its machine's.
+fn afar_window_id() -> u64 {
+    if crate::quake_mode() {
+        quake_window_of(&hostname())
+    } else {
+        window_id()
+    }
+}
+
 /// This window's name to the session, the same while it is open: what it
 /// had is given back to it on reconnecting, even from a connection the
 /// session has not yet seen drop.
@@ -1412,8 +1440,11 @@ pub fn view_id(base: u64, v: u64) -> u64 {
 /// What the window says it is, for jot status: which jot, on which
 /// machine, and whether it is the quake window.
 fn about() -> String {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
-    format!("{} · {host}{}", crate::version(), if crate::quake_mode() { " · quake" } else { "" })
+    format!("{} · {}{}", crate::version(), hostname(), if crate::quake_mode() { " · quake" } else { "" })
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default()
 }
 
 /// A window that shares workspaces with the other windows of a session
@@ -1447,5 +1478,20 @@ fn caps() -> u32 {
         CAN_NUMBER | CAN_PROJECT
     } else {
         CAN_SHARE | CAN_NUMBER | CAN_REOPEN | CAN_PROJECT
+    }
+}
+
+#[cfg(test)]
+mod quake_tests {
+    use super::*;
+
+    #[test]
+    fn each_machines_quake_window_is_its_own_and_a_quake_window() {
+        let (a, b) = (quake_window_of("skyfall"), quake_window_of("woodwind"));
+        assert!(a != b && a != QUAKE_WINDOW && b != QUAKE_WINDOW);
+        assert_eq!(a, quake_window_of("skyfall"));
+        assert!(is_quake(a) && is_quake(b) && is_quake(QUAKE_WINDOW));
+        assert!(a & 1 == 1 && b & 1 == 1);
+        assert!(!is_quake(0x1234_5678_9abc_def1));
     }
 }
