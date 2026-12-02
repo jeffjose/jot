@@ -461,7 +461,13 @@ impl App {
             }
             Hit::ProjColor(i) => {
                 if let Some(name) = self.shown_project() {
-                    super::projects::change(|b| b.looks.entry(name).or_default().color = super::projects::COLORS.get(i).map(|c| c.0));
+                    // The one it has, clicked again: none again (gray, the
+                    // workspace having the color).
+                    let pick = super::projects::COLORS.get(i).map(|c| c.0);
+                    super::projects::change(|b| {
+                        let l = b.looks.entry(name).or_default();
+                        l.color = if l.color == pick { None } else { pick };
+                    });
                 }
             }
             Hit::ProjThemeOpen => {
@@ -1397,8 +1403,9 @@ impl App {
         y += sh_ + px(16.0);
         // A project's mark as its badge has it: on a wash of its color.
         let mark = |canvas: &mut Canvas, r: Rect, p: &super::projects::Project| {
-            canvas.round_fill(r, r.w * 28 / 100, p.color, if dark { 64 } else { 44 });
-            let ink = if dark { mix(p.color, 0xFFFFFF, 77) } else { mix(p.color, 0x000000, 40) };
+            let col = if p.colored { p.color } else { c.dim };
+            canvas.round_fill(r, r.w * 28 / 100, col, if dark { 64 } else { 44 });
+            let ink = if !p.colored { c.text } else if dark { mix(col, 0xFFFFFF, 77) } else { mix(col, 0x000000, 40) };
             canvas.icon_in(p.icon, r, r.w * 64 / 100, ink);
         };
         let shown = st.project.clone().or_else(|| project_rows.first().map(|r| r.project.name.clone()));
@@ -1490,11 +1497,11 @@ impl App {
                     let r = Rect { x: body.x + (i as i32 % per) * (cell + gap), y: y + (i as i32 / per) * (cell + gap), w: cell, h: cell };
                     let picked = *glyph == row.project.icon;
                     if picked {
-                        canvas.round_fill(r, px(7.0), row.project.color, if dark { 64 } else { 44 });
+                        canvas.round_fill(r, px(7.0), if row.project.colored { row.project.color } else { c.dim }, if dark { 64 } else { 44 });
                     } else if hover == Some(Hit::ProjIcon(i)) {
                         canvas.round_fill(r, px(7.0), c.hover, 255);
                     }
-                    let ink = if picked { if dark { mix(row.project.color, 0xFFFFFF, 77) } else { mix(row.project.color, 0x000000, 40) } } else { c.dim };
+                    let ink = if picked && !row.project.colored { c.text } else if picked { if dark { mix(row.project.color, 0xFFFFFF, 77) } else { mix(row.project.color, 0x000000, 40) } } else { c.dim };
                     canvas.icon_in(*glyph, r, px(16.0), ink);
                     page.push((r, Hit::ProjIcon(i)));
                 }
@@ -1503,7 +1510,7 @@ impl App {
                 for (i, (color, _)) in super::projects::COLORS.iter().enumerate() {
                     let r = Rect { x: body.x + i as i32 * (sd + px(10.0)), y, w: sd, h: sd };
                     canvas.round_fill(r, sd / 2, *color, 255);
-                    if *color == row.project.color {
+                    if row.project.colored && *color == row.project.color {
                         canvas.ring(Rect { x: r.x - px(3.0), y: r.y - px(3.0), w: r.w + px(6.0), h: r.h + px(6.0) }, sd / 2 + px(3.0), px(2.0), c.text);
                     } else if hover == Some(Hit::ProjColor(i)) {
                         canvas.ring(Rect { x: r.x - px(2.0), y: r.y - px(2.0), w: r.w + px(4.0), h: r.h + px(4.0) }, sd / 2 + px(2.0), 1, c.dim);

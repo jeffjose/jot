@@ -244,7 +244,7 @@ impl App {
                 let mut x = head.x + px(4.0);
                 let (name, folder) = match &project {
                     Some(p) => {
-                        let tone = if self.cur_theme.dark { mix(p.color, 0xFFFFFF, 64) } else { mix(p.color, 0x000000, 30) };
+                        let tone = if !p.colored { c.dim } else if self.cur_theme.dark { mix(p.color, 0xFFFFFF, 64) } else { mix(p.color, 0x000000, 30) };
                         self.canvas.icon_in(p.icon, Rect { x, y: head.y + (head.h - ih) / 2, w: ih, h: ih }, ih, tone);
                         let folder = rows.iter().find(|r| r.project.name == p.name).and_then(|r| r.configured.first().or(r.folders.first()).cloned()).unwrap_or_default();
                         (p.name.clone(), folder)
@@ -689,7 +689,7 @@ impl App {
         let dim = crate::canvas::mix(theme.bg, theme.fg, 140);
         if let Some(b) = &badge {
             let ih = self.px(12.0);
-            self.canvas.icon_in(b.icon, Rect { x: hx, y: r.y + (head - ih) / 2, w: ih, h: ih }, ih, b.color);
+            self.canvas.icon_in(b.icon, Rect { x: hx, y: r.y + (head - ih) / 2, w: ih, h: ih }, ih, self.project_ink(&b));
             hx += ih + self.px(6.0);
             hx = self.canvas.text(&mut self.fonts.small, &b.name, hx as f32, ty, theme.fg, r) + self.px(5.0);
         }
@@ -852,7 +852,7 @@ impl App {
         // In a project: its mark, in its color, where the dot would be.
         if let Some(pr) = &t.project {
             let ih = px(13.0);
-            let tone = if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
+            let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
             self.canvas.icon_in(pr.icon, Rect { x: x - px(3.0), y: y + (h - ih) / 2, w: ih, h: ih }, ih, tone);
             x += ih - px(3.0) + px(8.0);
         } else {

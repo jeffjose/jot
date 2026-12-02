@@ -23,6 +23,9 @@ time, and the reader always knows what it means.
 - **The workspace's color is the one hue that identifies.** It lives on
   its square, its dot, the foot bar; nowhere else. jot itself has
   one too, its red (`#E54D2E`), for the quake window's square.
+  A project is gray: its badge, its mark in the sidebar, its mark and
+  name only, so one thing never wears two colors. It wears a color only
+  when given one by hand (Settings › Projects, or a pane's badge menu).
 - **No status colors.** No green for done, red for failed, blue for
   running, amber for news. They read as another workspace's color, and
   most of the time say "fine". State, when it has to be shown, is a word

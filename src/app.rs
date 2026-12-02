@@ -3386,9 +3386,17 @@ impl App {
             }
             let lit = self.multi_lit == Some((id, watch::Tag::Project));
             if let Some((pr, _)) = &project {
-                parts.push((blk, mix(pr.color, black, 97), Part::Mark(pr.icon), mix(pr.color, white, 140), true));
-                let solid = if lit { mix(pr.color, white, 36) } else { pr.color };
-                parts.push((p6 + self.fonts.ui.width(&pr.name) + p7, solid, Part::Name(pr.name.clone()), mix(pr.color, black, 215), true));
+                if pr.colored {
+                    parts.push((blk, mix(pr.color, black, 97), Part::Mark(pr.icon), mix(pr.color, white, 140), true));
+                    let solid = if lit { mix(pr.color, white, 36) } else { pr.color };
+                    parts.push((p6 + self.fonts.ui.width(&pr.name) + p7, solid, Part::Name(pr.name.clone()), mix(pr.color, black, 215), true));
+                } else {
+                    // No color of its own (the workspace has the color): the
+                    // same two steps in gray, off the caption.
+                    let name_fill = mix(bg, lift, if lit { 52 } else { 34 });
+                    parts.push((blk, mix(bg, lift, 18), Part::Mark(pr.icon), dim, true));
+                    parts.push((p6 + self.fonts.ui.width(&pr.name) + p7, name_fill, Part::Name(pr.name.clone()), fg, true));
+                }
             }
             let total: i32 = parts.iter().map(|p| p.0).sum();
             let badge = Rect { x, y: bar.y + (h - bh) / 2, w: total.min((right - x) / 2).max(0), h: bh };
@@ -3434,7 +3442,7 @@ impl App {
             if differs {
                 let (d, end) = (self.px(5.0), x - self.px(6.0));
                 let top = bar.y + (h - (h - self.px(10.0))) / 2;
-                self.canvas.disc((end + self.px(1.0)) as f32 - d as f32 / 2.0, (top + self.px(1.0)) as f32, d as f32 / 2.0 + 0.5, mix(pr.color, white, 150));
+                self.canvas.disc((end + self.px(1.0)) as f32 - d as f32 / 2.0, (top + self.px(1.0)) as f32, d as f32 / 2.0 + 0.5, if pr.colored { mix(pr.color, white, 150) } else { fg });
             }
             // A name that is only the project's says nothing more.
             let rest = projects::without_project(&caption, &pr.name).to_string();

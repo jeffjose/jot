@@ -16,6 +16,11 @@ pub struct Project {
     pub icon: char,
     /// Its color as the theme's accents have it.
     pub color: u32,
+    /// Whether it wears that color: only when one was given by hand (to
+    /// the project, or to the pane). Else it is gray, mark and name only:
+    /// color is the workspace's (O2 on the "jot: workspace and project
+    /// color" canvas, Dec 1), so one thing is not two colors at once.
+    pub colored: bool,
 }
 
 thread_local! {
@@ -54,7 +59,7 @@ pub fn project_named(name: &str) -> Project {
     // Of the theme's accents, eight far enough apart to tell at a glance
     // (red, ruby and crimson side by side would not be).
     let accents = [0x3E63DD, 0x00A2C7, 0x12A594, 0x46A758, 0xFFC53D, 0xF76B15, 0xD6409F, 0x8E4EC6];
-    Project { name: name.to_string(), icon: icons[(h % icons.len() as u64) as usize], color: accents[((h >> 16) % accents.len() as u64) as usize] }
+    Project { name: name.to_string(), icon: icons[(h % icons.len() as u64) as usize], color: accents[((h >> 16) % accents.len() as u64) as usize], colored: false }
 }
 
 /// `name` without its project's name in front ("jot > displaybug", as
@@ -228,6 +233,7 @@ pub fn project_look(name: &str) -> Project {
         if let Some(l) = b.looks.get(name) {
             p.icon = l.icon.unwrap_or(p.icon);
             p.color = l.color.unwrap_or(p.color);
+            p.colored = l.color.is_some();
         }
     });
     p
@@ -399,7 +405,18 @@ impl App {
         };
         p.icon = own.icon.unwrap_or(p.icon);
         p.color = own.color.unwrap_or(p.color);
+        p.colored |= own.color.is_some();
         Some((p, !own.is_empty()))
+    }
+
+    /// A project's color as drawn: its own when given by hand, else the
+    /// theme's quiet gray.
+    pub(super) fn project_ink(&self, p: &Project) -> u32 {
+        if p.colored {
+            p.color
+        } else {
+            self.cur_theme.chrome().dim
+        }
     }
 
     /// The projects this machine knows of by itself: its panes' repositories,
@@ -490,7 +507,7 @@ impl App {
         for p in self.known_projects() {
             let here = current.as_ref() == Some(&p.name);
             items.push(Some(crate::palette::Item { label: p.name.clone(), hint: if here { crate::canvas::icons::CHECK.to_string() } else { String::new() }, action: crate::palette::Action::SetProject(Some(p.name.clone())) }));
-            icons.push(Some((p.icon, p.color)));
+            icons.push(Some((p.icon, self.project_ink(&p))));
             cogs.push(Some(crate::palette::Action::ProjectSettings(p.name.clone())));
         }
         if !items.is_empty() {
@@ -605,10 +622,11 @@ impl App {
         let tick = crate::canvas::icons::CHECK.to_string();
         let base = self.project_of(id);
         let mut items = vec![Some(Item { label: "As its project".into(), hint: if own.is_none() { tick.clone() } else { String::new() }, action: Action::PaneIcon(None) }), None];
-        let mut icons = vec![base.as_ref().map(|p| (p.icon, badge.color)), None];
+        let ink = self.project_ink(&badge);
+        let mut icons = vec![base.as_ref().map(|p| (p.icon, ink)), None];
         for (glyph, name) in crate::canvas::icons::PROJECT.iter().zip(MARK_NAMES) {
             items.push(Some(Item { label: name.into(), hint: if own == Some(*glyph) { tick.clone() } else { String::new() }, action: Action::PaneIcon(Some(*glyph)) }));
-            icons.push(Some((*glyph, badge.color)));
+            icons.push(Some((*glyph, ink)));
         }
         let at = self.menu_at;
         self.menu = Some(super::overlay::Menu { items, at, hover: None, children: Vec::new(), open: None, icons, cogs: Vec::new() });
@@ -625,7 +643,7 @@ impl App {
         let tick = crate::canvas::icons::CHECK.to_string();
         let base = self.project_of(id);
         let mut items = vec![Some(Item { label: "As its project".into(), hint: if own.is_none() { tick.clone() } else { String::new() }, action: Action::PaneColor(None) }), None];
-        let mut icons = vec![base.as_ref().map(|p| (badge.icon, p.color)), None];
+        let mut icons = vec![base.as_ref().map(|p| (badge.icon, self.project_ink(p))), None];
         for (color, name) in COLORS {
             items.push(Some(Item { label: name.into(), hint: if own == Some(color) { tick.clone() } else { String::new() }, action: Action::PaneColor(Some(color)) }));
             icons.push(Some((badge.icon, color)));
@@ -883,6 +901,8 @@ impl Told {
             let mut p = project_named(n);
             p.icon = hex(1).and_then(char::from_u32).unwrap_or(p.icon);
             p.color = hex(2).unwrap_or(p.color);
+            // Colored as it is there: given one by hand there.
+            p.colored = hex(4).is_some();
             p
         });
         Told { project, look: look(3), own: look(7), name: Some(get(11).to_string()).filter(|n| !n.is_empty()) }
@@ -969,6 +989,8 @@ mod told_tests {
         let mut p = project_named("calendula");
         p.icon = '\u{e010}';
         p.color = 0x12A594;
+        // Given its color by hand there (its look has one): it wears it.
+        p.colored = true;
         let t = Told {
             project: Some(p),
             look: Look { icon: None, color: Some(0x12A594), theme: Some("Nord".into()), tint: Some(30) },
@@ -979,5 +1001,14 @@ mod told_tests {
         assert_eq!(Told::decode(&Told::default().encode()), Told::default());
         // From an older session, before names: none.
         assert_eq!(Told::decode("jot\te010\t3e63dd").name, None);
+    }
+
+    // Color is the workspace's: a project wears one only when given it by
+    // hand, there or here.
+    #[test]
+    fn a_project_is_gray_unless_given_a_color() {
+        assert!(!project_named("jot").colored);
+        let t = Told { project: Some(project_named("jot")), ..Default::default() };
+        assert!(!Told::decode(&t.encode()).project.unwrap().colored);
     }
 }
