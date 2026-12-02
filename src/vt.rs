@@ -254,11 +254,16 @@ impl Terminal {
             ghostty_key_event_set_action(self.event, action);
             ghostty_key_event_set_key(self.event, key);
             ghostty_key_event_set_mods(self.event, mods);
-            ghostty_key_event_set_consumed_mods(self.event, 0);
             ghostty_key_event_set_unshifted_codepoint(self.event, unshifted);
             // Control characters are left out: the encoder works them out
             // from the key and the modifiers.
             let text = if text.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) { "" } else { text };
+            // Shift that made the key's text is spent on it: with the kitty
+            // keyboard protocol on, Shift ; goes as ":", not CSI 59;2u
+            // (nvim, which turns the protocol on, took that for <S-;>, and
+            // :wq never began). Ctrl and Alt are never spent.
+            let consumed = if text.is_empty() { 0 } else { mods & GHOSTTY_MODS_SHIFT as u16 };
+            ghostty_key_event_set_consumed_mods(self.event, consumed);
             ghostty_key_event_set_utf8(self.event, GhosttyString { ptr: text.as_ptr(), len: text.len() });
             let mut buf = [0u8; 128];
             let mut n = 0usize;
@@ -973,5 +978,44 @@ impl Terminal {
                 row.push(cell);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term() -> Terminal {
+        Terminal::new(80, 24, 100, Theme::by_name("dark"), Box::new(|_| {}))
+    }
+
+    fn key(t: &mut Terminal, key: GhosttyKey, mods: u32, text: &str, unshifted: char) -> Vec<u8> {
+        t.encode_key(key, mods as u16, GHOSTTY_KEY_ACTION_PRESS, text, unshifted as u32)
+    }
+
+    /// With the kitty keyboard protocol on (nvim turns it on), a key that
+    /// Shift makes text of goes as that text: `:` is `:`, not Shift ;
+    /// (CSI 59;2u), which nvim took for <S-;> and :wq never began.
+    #[test]
+    fn kitty_shifted_text_is_text() {
+        let mut t = term();
+        t.write(b"\x1b[>1u");
+        assert_eq!(key(&mut t, GHOSTTY_KEY_SEMICOLON, GHOSTTY_MODS_SHIFT, ":", ';'), b":");
+        assert_eq!(key(&mut t, GHOSTTY_KEY_A, GHOSTTY_MODS_SHIFT, "A", 'a'), b"A");
+        assert_eq!(key(&mut t, GHOSTTY_KEY_DIGIT_1, GHOSTTY_MODS_SHIFT, "!", '1'), b"!");
+        assert_eq!(key(&mut t, GHOSTTY_KEY_Q, 0, "q", 'q'), b"q");
+        // Ctrl is still told: Ctrl Shift a is a key, not text.
+        assert_eq!(key(&mut t, GHOSTTY_KEY_A, GHOSTTY_MODS_CTRL | GHOSTTY_MODS_SHIFT, "", 'a'), b"\x1b[97;6u");
+        // Shift with a key that makes no text stays Shift.
+        assert_eq!(key(&mut t, GHOSTTY_KEY_TAB, GHOSTTY_MODS_SHIFT, "", '\0'), b"\x1b[9;2u");
+    }
+
+    /// Without it, as before.
+    #[test]
+    fn legacy_keys_unchanged() {
+        let mut t = term();
+        assert_eq!(key(&mut t, GHOSTTY_KEY_SEMICOLON, GHOSTTY_MODS_SHIFT, ":", ';'), b":");
+        assert_eq!(key(&mut t, GHOSTTY_KEY_ENTER, 0, "\r", '\0'), b"\r");
+        assert_eq!(key(&mut t, GHOSTTY_KEY_TAB, GHOSTTY_MODS_SHIFT, "", '\0'), b"\x1b[Z");
     }
 }
