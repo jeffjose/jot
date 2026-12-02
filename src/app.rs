@@ -447,6 +447,10 @@ pub struct App {
     side_toggle: Option<Rect>,
     /// The machine heading under the pointer, its + shown.
     side_heading: Option<usize>,
+    /// How far the sidebar's terminals are scrolled, in pixels, and how far
+    /// they can be (the list taller than its room by that much).
+    side_scroll: i32,
+    side_scroll_max: i32,
     /// The machines whose terminals the sidebar folds away, by how they
     /// are reached ("" for this one).
     side_folded: std::collections::HashSet<String>,
@@ -756,6 +760,8 @@ impl App {
             side_lit: None,
             side_toggle: None,
             side_heading: None,
+            side_scroll: 0,
+            side_scroll_max: 0,
             side_folded: persist::load_folded(),
             sent: HashMap::new(),
             want_current: None,
@@ -3817,7 +3823,7 @@ impl ApplicationHandler<()> for App {
                     }
                     MouseScrollDelta::PixelDelta(p) => -(p.y / self.fonts.cell_h as f64) as isize,
                 };
-                if lines != 0 && !self.settings_scroll(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
+                if lines != 0 && !self.settings_scroll(lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
                     self.scroll(lines);
                 }
             }

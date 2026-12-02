@@ -213,7 +213,11 @@ impl App {
         self.canvas.text(&mut self.fonts.side_small, "Ctrl ,", (foot.x + foot.w - px(8.0) - kw) as f32, foot.y + (row_h - dh) / 2, c.faint, clip);
         self.side_hits.push((foot, SideHit::Settings));
         let bottom = foot.y - px(10.0);
-        let mut y = top + b + px(10.0);
+        // The terminals scroll, between the List | Projects row and the
+        // foot: a row is drawn only when it is wholly in there.
+        let list_top = top + b + px(10.0);
+        let mut y = list_top - self.side_scroll;
+        let shows = |y: i32, h: i32| y >= list_top && y + h <= bottom;
         // Machine by machine, every terminal on it, in one flat list in the
         // order they were made: those a pane here shows (with its number
         // when it is in the workspace you are in) and those none does.
@@ -235,10 +239,8 @@ impl App {
             groups.sort_by_key(|(p, _)| p.as_ref().map_or((1, String::new()), |p| (0, p.name.to_lowercase())));
             let rows = self.project_rows();
             for (project, ts) in groups {
-                if y > bottom - row_h {
-                    break;
-                }
                 let head = Rect { x: pad, y, w: inner_w, h: row_h - px(4.0) };
+                if shows(head.y, head.h) {
                 let mut x = head.x + px(4.0);
                 let (name, folder) = match &project {
                     Some(p) => {
@@ -257,10 +259,12 @@ impl App {
                 if !folder.is_empty() {
                     self.canvas.text_fit(&mut self.fonts.side_small, &folder, x, head.y + (head.h - dh) / 2, (head.x + head.w - x).max(0), c.faint, clip);
                 }
+                }
                 y += head.h;
                 for t in ts {
-                    if y > bottom - srow {
-                        break;
+                    if !shows(y, srow) {
+                        y += srow;
+                        continue;
                     }
                     // Under its project's heading, by its own name: no mark,
                     // the project's name not said again.
@@ -273,6 +277,7 @@ impl App {
                 }
                 y += px(8.0);
             }
+            self.side_scrolled_to(y, bottom);
             self.damage.push(area);
             return;
         }
@@ -282,15 +287,14 @@ impl App {
             if k > 0 && !self.machines[k].added && mine.is_empty() {
                 continue;
             }
-            if y > bottom - row_h {
-                break;
-            }
             if k > 0 {
                 y += px(10.0);
             }
             // Its heading: its icon, its name, how it is, and + for a new
             // terminal on it.
             let head = Rect { x: pad, y, w: inner_w, h: row_h - px(4.0) };
+            let folded = self.side_folded.contains(&self.fold_key(k));
+            if shows(head.y, head.h) {
             let (icon, name, note, dot) = if k == 0 && self.machines[0].host.is_none() {
                 (icons::MONITOR, hostname(), "this machine".to_string(), None)
             } else {
@@ -302,7 +306,6 @@ impl App {
             // Folded, a chevron in its icon's place, and how many terminals
             // it holds after its name; open, the chevron while the pointer
             // is on it, saying a click folds it.
-            let folded = self.side_folded.contains(&self.fold_key(k));
             let icon = if folded {
                 icons::CHEVRON_RIGHT
             } else if self.side_heading == Some(k) {
@@ -327,19 +330,53 @@ impl App {
             let plus = Rect { x: head.x + head.w - px(26.0), y: head.y + (head.h - px(24.0)) / 2, w: px(24.0), h: px(24.0) };
             let near = self.side_heading == Some(k);
             button(self, plus, SideHit::NewTerminal(k), icons::PLUS, near);
+            }
             y += head.h;
             if folded {
                 continue;
             }
             for t in mine {
-                if y > bottom - srow {
-                    break;
+                if !shows(y, srow) {
+                    y += srow;
+                    continue;
                 }
                 let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
                 y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
             }
         }
+        self.side_scrolled_to(y, bottom);
         self.damage.push(area);
+    }
+
+    /// The terminals drawn, ending at `end` (scrolled): how far they can
+    /// scroll now, the list taller than its room down to `bottom`; scrolled
+    /// back that far if the list got shorter.
+    fn side_scrolled_to(&mut self, end: i32, bottom: i32) {
+        self.side_scroll_max = (end + self.side_scroll - bottom).max(0);
+        if self.side_scroll > self.side_scroll_max {
+            self.side_scroll = self.side_scroll_max;
+            self.side_dirty = true;
+            self.redraw();
+        }
+    }
+
+    /// The wheel over the sidebar's terminals: scrolled, `lines` rows at a
+    /// time. True when the pointer is on the sidebar.
+    pub(super) fn sidebar_wheel(&mut self, lines: isize) -> bool {
+        if !self.sidebar_open || self.pointer.0 >= self.sidebar_w() || self.pointer.1 < self.title_h() {
+            return false;
+        }
+        let row = self.fonts.side.height + self.px(10.0);
+        let to = (self.side_scroll + lines as i32 * row).clamp(0, self.side_scroll_max);
+        if to != self.side_scroll {
+            self.side_scroll = to;
+            self.side_dirty = true;
+            self.redraw();
+            // What is under the pointer now.
+            let (x, y) = self.pointer;
+            self.sidebar_hover(x, y);
+        }
+        true
     }
 
     /// What is under the pointer: the narrower first, a + over
