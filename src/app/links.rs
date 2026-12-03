@@ -100,9 +100,36 @@ fn joined_line(rows: &[Vec<char>], cols: usize, y: usize, x: usize) -> Option<(V
     let blank = |c: &char| c.is_whitespace() || *c == '\0';
     let first = |y: usize| row(y).iter().position(|c| !blank(c));
     let end = |y: usize| row(y).iter().rposition(|c| !blank(c)).map(|i| i + 1).unwrap_or(0);
+    // A program wraps its text at a width of its own, an indent in and some
+    // columns short of the edge (agy's sign-in URL): the width the rows of
+    // a run at one indent (no blank row between) reach at most.
+    let width_of_run = |y: usize| {
+        let Some(indent) = first(y) else { return 0 };
+        let same = |r: usize| first(r) == Some(indent);
+        let (mut a, mut b) = (y, y);
+        while a > 0 && same(a - 1) {
+            a -= 1;
+        }
+        while b + 1 < rows.len() && same(b + 1) {
+            b += 1;
+        }
+        (a..=b).map(end).max().unwrap_or(0)
+    };
     let goes_on = |y: usize| {
         let (Some(from), Some(next)) = (first(y), first(y + 1)) else { return false };
-        end(y) + 2 >= cols && (next == from || next == 0)
+        if next != from && next != 0 {
+            return false;
+        }
+        // Wrapped by the terminal, at its edge.
+        if end(y) + 2 >= cols {
+            return true;
+        }
+        // Wrapped by the program: the row as wide as its run is, the run wide,
+        // and the next row not a link of its own (a list of URLs stays apart).
+        let next_text: String = row(y + 1)[next..].iter().take(8).collect();
+        let wide = width_of_run(y);
+        let new_link = ["http:", "https:", "file:", "ftp:"].iter().any(|s| next_text.starts_with(s));
+        end(y) >= wide && wide * 10 >= cols * 6 && !new_link
     };
     let mut top = y;
     while top > 0 && goes_on(top - 1) {
@@ -272,6 +299,40 @@ mod tests {
             assert_eq!(found, vec![format!("{}{}{}", AGY[0], AGY[1], AGY[2])], "from row {y}");
             assert_eq!(cells[text.len() - 1].0, 2, "the link ends on the third row");
         }
+    }
+
+    #[test]
+    fn a_url_a_program_wrapped_an_indent_in_and_short_of_the_edge_is_one_link() {
+        // agy's sign-in, as it came: one column in, its rows 131 wide on a
+        // screen 140 wide, a blank row and a rule after.
+        let lines = [
+            " Your browser should open automatically. If not:",
+            "",
+            " https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleu",
+            " sercontent.com&code_challenge=Wsku3vH2b8hWI2K57nYexUfrrk4fzIySQQhQn2cD7KE&code_challenge_method=S256&prompt=consent&redirect_uri=ht",
+            " tps%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform+h",
+            " auth%2Faicode+openid&state=QIhBRUB8xh3S9zLKFA_G7Q",
+            "",
+            " Copy and paste the URL or click on the link below:",
+        ];
+        let rows = screen(&lines, 140);
+        let whole: String = lines[2..6].iter().map(|l| l.trim()).collect();
+        for (y, x) in [(2, 10), (4, 60), (5, 5)] {
+            let (text, at, _) = joined_line(&rows, 140, y, x).unwrap();
+            let found: Vec<String> = urls(&text).into_iter().filter(|(s, e)| at >= *s && at < *e).map(|(s, e)| text[s..e].iter().collect()).collect();
+            assert_eq!(found, vec![whole.clone()], "from row {y}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_urls_stays_apart() {
+        let lines = [
+            " https://example.com/a-very-long-path/that/goes/on/and/on/for/a/while/here/and/there/some/more",
+            " https://example.com/b",
+        ];
+        let rows = screen(&lines, 140);
+        let (text, _, _) = joined_line(&rows, 140, 0, 5).unwrap();
+        assert!(!text.iter().collect::<String>().contains("/morehttps"), "{}", text.iter().collect::<String>());
     }
 
     #[test]
