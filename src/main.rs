@@ -110,6 +110,7 @@ Keys:
   Alt Shift o          move pane to a new window, and back
   Alt arrows, Alt =    resize pane, equalize pane sizes
   Alt 1-9              go to workspace
+  Alt PgUp / PgDn      the workspace before / after
   Alt , / Alt .        the terminal before / after in this pane (those no pane shows)
   Alt '                show another terminal in this pane
   Ctrl n, Alt Shift n  new workspace, in this pane's folder

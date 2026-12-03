@@ -1801,6 +1801,9 @@ impl App {
                     let n = code as usize - KeyCode::Digit1 as usize;
                     self.go_nth(n);
                 }
+                // The workspace before or after, as the sidebar lists them.
+                (KeyCode::PageUp, false) => self.go_step(-1),
+                (KeyCode::PageDown, false) => self.go_step(1),
                 // As screen's Ctrl a p and Ctrl a n: the pane given the terminal
                 // before, or after, of those no pane shows.
                 (KeyCode::Comma, _) => self.step_terminal(-1),

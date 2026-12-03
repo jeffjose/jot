@@ -117,6 +117,23 @@ impl App {
         }
     }
 
+    /// The workspace after the one you are in (`by` 1) or before it (-1),
+    /// down the sidebar's list, round the end (Alt Page Down, Alt Page Up).
+    pub(super) fn go_step(&mut self, by: i32) {
+        let n = if crate::quake_mode() { self.foot_machines().len() } else { self.machine_set(self.foot_machine()).len() };
+        if n < 2 {
+            return;
+        }
+        let at = if crate::quake_mode() {
+            let k = self.foot_machine();
+            self.foot_machines().iter().position(|m| *m == k)
+        } else {
+            self.machine_set(self.foot_machine()).iter().position(|(d, ..)| *d == FootDot::Here(self.current))
+        };
+        let to = at.map_or(0, |i| (i as i32 + by).rem_euclid(n as i32) as usize);
+        self.go_nth(to);
+    }
+
     /// One of machine `k`'s workspaces opened here as it was there: its
     /// panes asked for, the workspace made when they come.
     pub(super) fn open_listed(&mut self, k: usize, i: usize) {

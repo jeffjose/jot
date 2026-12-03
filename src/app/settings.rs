@@ -170,6 +170,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Alt N", "New terminal in this pane; the one it showed runs on"),
     ("Alt ,  Alt .", "Previous / next terminal in this pane"),
     ("Alt 1–9", "Go to a workspace"),
+    ("Alt PgUp  Alt PgDn", "The workspace before / after, as the sidebar lists them"),
     ("Ctrl N  Alt Shift N", "New workspace, in this pane's folder"),
     ("Ctrl Shift S", "Keep the panes shown for a look (splits and closes are saved as you make them)"),
     ("Ctrl Shift Z", "Undo the last layout change in this workspace"),
