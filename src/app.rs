@@ -458,6 +458,9 @@ pub struct App {
     /// they can be (the list taller than its room by that much).
     side_scroll: i32,
     side_scroll_max: i32,
+    /// Where each of its headings and rows begins, from its top: the only
+    /// places it is scrolled to.
+    side_stops: Vec<i32>,
     /// The same for its workspaces, which scroll on their own above.
     side_ws_scroll: i32,
     side_ws_scroll_max: i32,
@@ -811,6 +814,7 @@ impl App {
             side_heading: None,
             side_scroll: 0,
             side_scroll_max: 0,
+            side_stops: Vec::new(),
             side_ws_scroll: 0,
             side_ws_scroll_max: 0,
             side_ws_frac: persist::load_sidebar().2,
