@@ -59,6 +59,7 @@ mod shared;
 mod terminals;
 mod tooltip;
 mod space;
+mod card;
 mod draft;
 mod recent;
 mod toast;
@@ -377,6 +378,17 @@ pub struct App {
     link: Option<links::Link>,
     /// The cell the link under the pointer was last looked for at.
     link_cell: Option<(PaneId, (u16, u16))>,
+    /// The card of the link lit (card.rs), when it is due, and whether
+    /// cards open folded; their pictures and what jog says of files, as
+    /// they come from the threads that make them.
+    card: Option<card::Card>,
+    card_due: Option<Instant>,
+    card_folded: bool,
+    card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
+    card_infos: HashMap<std::path::PathBuf, String>,
+    card_info_asked: std::collections::HashSet<std::path::PathBuf>,
+    card_tx: std::sync::mpsc::Sender<card::Made>,
+    card_rx: Receiver<card::Made>,
     /// A picture of the pane being dragged, carried under the pointer.
     ghost: Option<(Vec<u32>, i32, i32)>,
     /// What the parts of a pane carried cover, put back at the start of the
@@ -600,6 +612,7 @@ fn folder_name(p: &std::path::Path) -> String {
 impl App {
     pub fn new(proxy: EventLoopProxy<()>, config: Config, session: Option<Session>, host: Option<String>) -> App {
         let (tx, rx) = channel();
+        let (card_tx, card_rx) = channel();
         // The `jot` command's requests, each waking the window.
         let (req_tx, requests) = channel();
         let (wake, woke) = (proxy.clone(), Arc::new(AtomicBool::new(false)));
@@ -767,6 +780,14 @@ impl App {
             find: None,
             link: None,
             link_cell: None,
+            card: None,
+            card_due: None,
+            card_folded: std::fs::read_to_string(persist::state_dir().join("card")).is_ok_and(|t| t.trim() == "folded"),
+            card_thumbs: HashMap::new(),
+            card_infos: HashMap::new(),
+            card_info_asked: Default::default(),
+            card_tx,
+            card_rx,
             ghost: None,
             carry_under: Vec::new(),
             carry_drawn: Vec::new(),
@@ -2092,6 +2113,10 @@ impl App {
         // its own program would have it.
         if event.state == ElementState::Pressed {
             self.note_typing(id);
+            // Typing: a link's card goes.
+            if self.card.is_some() || self.card_due.is_some() {
+                self.close_card();
+            }
             // Typed into, a pane shown for a look is kept (draft.rs): text,
             // or Enter; not a key that only moves about or scrolls.
             if !text.is_empty() || matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
@@ -2165,6 +2190,10 @@ impl App {
             } else {
                 self.close_switcher();
             }
+            return;
+        }
+        // A link's card, over all else: a click on it is its (card.rs).
+        if button == MouseButton::Left && self.card_click() {
             return;
         }
         self.tip_quiet_at = None;
@@ -2513,6 +2542,10 @@ impl App {
                 }
             }
             None => {
+                // On the card of a link: its buttons, the card kept (card.rs).
+                if self.card_hover(x, y) {
+                    return;
+                }
                 if self.quake_bar_hover(x, y) || self.mini_hover(x, y) || self.pin_hover(x, y) || self.editor_drag(x, y) || self.edge_hover(x, y) || self.title_hover(x, y) || self.editor_run_hover(x, y) || self.editor_hover(x, y) || self.bar_field_drag(x, y) || self.bar_field_hover(x, y) || self.bar_hover(x, y) || self.multi_hover(x, y) || self.handle_hover(x, y) {
                     return;
                 }
@@ -3115,6 +3148,7 @@ impl App {
         // Last, over all else: the toasts, then the tooltip (see floats_off).
         self.draw_toasts();
         self.draw_side_preview();
+        self.draw_card();
         self.draw_switcher();
         self.draw_tooltip();
         let drawn = t0.elapsed();
@@ -4099,6 +4133,12 @@ impl ApplicationHandler<()> for App {
         let soon = bars.map_or(soon, |b| b.min(soon));
         // A sidebar row's card, due once the pointer has rested on it: drawn
         // then, the window woken for it.
+        // A card due once the pointer has rested on a link, or a "Copied" to
+        // let go: the window woken then (card.rs).
+        let soon = match self.card_tick() {
+            Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
+            None => soon,
+        };
         let soon = match self.side_preview_due {
             Some(at) if at > Instant::now() => {
                 self.side_preview_drawn = false;

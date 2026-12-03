@@ -29,6 +29,7 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 pub struct Link {
     pub pane: PaneId,
     pub spans: Vec<Span>,
@@ -68,6 +69,24 @@ pub fn urls(line: &[char]) -> Vec<(usize, usize)> {
     }
     let _ = text;
     out
+}
+
+/// The folder a listing command (`ls media`, `eza -l src`, `ll ~/x`)
+/// lists, when it names one: the names it prints are in it.
+pub fn listing_dir(command: &str, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut words = command.split_whitespace();
+    let program = words.next()?.rsplit('/').next()?;
+    if !["ls", "ll", "la", "l", "lsd", "exa", "eza", "dir", "tree"].contains(&program) {
+        return None;
+    }
+    let dir = words.filter(|w| !w.starts_with('-')).last()?;
+    let dir = dir.trim_matches(|c| c == '"' || c == '\'');
+    let path = match dir.strip_prefix("~/") {
+        Some(rest) => crate::pty::home().join(rest),
+        None if dir == "~" => crate::pty::home(),
+        None => cwd.join(dir),
+    };
+    path.is_dir().then_some(path)
 }
 
 /// The line of text a cell (`x`, `y`) is in, its rows joined: those of a
@@ -133,7 +152,12 @@ impl App {
             Some((s, e)) => (s, e, Target::Url(joined[s..e].iter().collect())),
             None => {
                 let cwd = p.pty.cwd()?;
-                path_at(&joined, at, &cwd)?
+                // A name in what `ls media` printed is in media: looked for
+                // there first, then in the pane's folder.
+                let (_, offset, _) = p.term.scrollbar();
+                let row = offset + y as u64;
+                let listed = p.shell.blocks.iter().rev().find(|b| b.row < row && row <= b.end).and_then(|b| listing_dir(&b.command, &cwd));
+                listed.and_then(|dir| path_at(&joined, at, &dir)).or_else(|| path_at(&joined, at, &cwd))?
             }
         };
         // Its cells, row by row: an underline a row.
@@ -156,7 +180,12 @@ impl App {
     /// pointer is on it, a tooltip saying how to open it (tooltip.rs);
     /// with Ctrl held, the hand, and a click opens it.
     pub(super) fn update_link(&mut self) {
-        let free = self.palette.is_none() && self.settings.is_none() && self.menu.is_none() && self.drag.is_none() && self.mouse_held.is_none();
+        // On the link's card (card.rs): the link is that one still, whatever
+        // asks again (a modifier said changed as the window takes a click).
+        if self.card.as_ref().is_some_and(|c| c.rect.contains(self.pointer.0, self.pointer.1)) {
+            return;
+        }
+        let free =self.palette.is_none() && self.settings.is_none() && self.menu.is_none() && self.drag.is_none() && self.mouse_held.is_none();
         let found = if free { self.link_at_point(self.pointer) } else { None };
         let before = self.link.as_ref().map(|l| (l.pane, l.spans.clone()));
         let after = found.as_ref().map(|l| (l.pane, l.spans.clone()));
@@ -166,6 +195,12 @@ impl App {
                     p.full = true;
                 }
             }
+            // Another link (or none): its card, if one was open, goes; the
+            // new one's opens once the pointer rests on it (card.rs).
+            if self.card.is_some() {
+                self.close_card();
+            }
+            self.card_due = found.as_ref().map(|_| Instant::now() + super::card::CARD_AFTER);
             self.link = found;
             self.redraw();
         }
@@ -182,8 +217,16 @@ impl App {
                 let _ = std::process::Command::new("xdg-open").arg(&url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
             }
             // A file opens in your editor in a pane to the right, at its line.
+            // A picture or a video opens in jog (the desktop's viewer without it).
+            Target::File(path, _) if super::card::media_of(&path).is_some() => {
+                if super::card::jog() {
+                    super::card::open_in_jog(&path);
+                } else {
+                    let _ = std::process::Command::new("xdg-open").arg(&path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                }
+            }
             Target::File(path, line) => {
-                let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "vi".into());
+                let editor =std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "vi".into());
                 let at = line.map(|n| format!(" +{n}")).unwrap_or_default();
                 let cwd = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(pty::home);
                 let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
@@ -273,7 +316,9 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
         end -= 1;
     }
     let word: String = line[start..end].iter().collect();
-    if !word.contains('/') && !word.contains('.') {
+    // A bare word (ls's `src`, `Makefile`) only when it is a file or
+    // folder in the pane's own folder; one with a slash or a dot anywhere.
+    if !word.contains('/') && !word.contains('.') && (word.chars().count() < 2 || !cwd.join(&word).exists()) {
         return None;
     }
     // `path:line:col`, the numbers taken off.
@@ -292,4 +337,30 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
     let meta = std::fs::metadata(&path).ok()?;
     let target = if meta.is_dir() { Target::Folder(path) } else { Target::File(path, numbers.first().copied()) };
     Some((start, end, target))
+}
+
+#[cfg(test)]
+mod bare_tests {
+    use super::{path_at, Target};
+
+    #[test]
+    fn a_bare_name_in_the_folder_is_a_path() {
+        let dir = std::env::temp_dir().join(format!("jot-bare-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        let line: Vec<char> = "media  notes.txt  src".chars().collect();
+        let got = path_at(&line, 19, &dir);
+        assert!(matches!(got, Some((18, 21, Target::Folder(_)))), "{got:?}");
+        assert!(path_at(&line, 1, &dir).is_none(), "media is not there");
+        // What `ls media` prints is in media.
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(dir.join("media/red.png"), "x").unwrap();
+        let media = super::listing_dir("ls --color=auto media", &dir).unwrap();
+        assert_eq!(media, dir.join("media"));
+        assert!(super::listing_dir("ls", &dir).is_none());
+        assert!(super::listing_dir("cat media", &dir).is_none());
+        let line: Vec<char> = "green.mp4  red.png  shots".chars().collect();
+        assert!(matches!(path_at(&line, 12, &media), Some((11, 18, Target::File(..)))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

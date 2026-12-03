@@ -38,6 +38,8 @@ PICKS = {
     "LAYERS": "layers-minimalistic", "CHEVRON_UP": "alt-arrow-up",
     "WIN_MAX": "stop", "WIN_RESTORE": "copy",
     "CHECK": "check", "INFO": "info-circle", "DANGER": "danger-circle", "PENCIL": "pen-2",
+    # A path's card (app::card): what the path is.
+    "FILE": "file-text", "FOLDER": "folder", "PICTURE": "gallery", "VIDEO": "video-frame-play-horizontal", "GLOBE": "global",
     # Projects' marks, in Solar's bold (its line reads badly at 14):
     # one picked by its name, as its color is.
     "PROJ_PEN": "pen-bold", "PROJ_MOON": "moon-bold", "PROJ_SERVER": "server-bold", "PROJ_CODE": "code-bold",
