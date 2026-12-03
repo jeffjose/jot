@@ -154,6 +154,8 @@ pub struct ByHand {
     pub pane_looks: HashMap<u64, Look>,
     /// The sidebar by project, not as a list.
     pub by_project: bool,
+    /// The sidebar's terminals by when you were last in each.
+    pub by_recent: bool,
 }
 
 impl ByHand {
@@ -165,6 +167,7 @@ impl ByHand {
                 match w.as_slice() {
                     ["look", name, key, value] => b.looks.entry(name.to_string()).or_default().set(key, value),
                     ["view", "projects"] => b.by_project = true,
+                    ["view", "recent"] => b.by_recent = true,
                     ["folder", name, path] => {
                         let f = b.folders.entry(name.to_string()).or_default();
                         if !f.iter().any(|p| p == path) {
@@ -216,6 +219,8 @@ impl ByHand {
         }
         if self.by_project {
             out += "view\tprojects\n";
+        } else if self.by_recent {
+            out += "view\trecent\n";
         }
         let mut sids: Vec<&u64> = self.pane_looks.keys().collect();
         sids.sort();
@@ -837,9 +842,18 @@ mod workspace_marks_tests {
     }
 }
 
-/// Whether the sidebar shows its terminals by project.
-pub fn sidebar_by_project() -> bool {
-    with_by_hand(|b| b.by_project)
+/// How the sidebar shows its terminals: 0 as a list, machine by machine;
+/// 1 by when you were last in each; 2 by project.
+pub fn sidebar_view() -> u8 {
+    with_by_hand(|b| if b.by_project { 2 } else if b.by_recent { 1 } else { 0 })
+}
+
+/// The sidebar's terminals shown as `view` says (see sidebar_view).
+pub fn set_sidebar_view(view: u8) {
+    change(|b| {
+        b.by_project = view == 2;
+        b.by_recent = view == 1;
+    });
 }
 
 /// On another machine, the project a folder is in: the nearest folder on

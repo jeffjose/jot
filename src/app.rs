@@ -463,6 +463,16 @@ pub struct App {
     /// where the workspaces' rows begin and how tall the room is.
     side_split: Option<(Rect, i32, i32)>,
     side_split_lit: bool,
+    /// When the card of the terminal row under the pointer is due, and
+    /// whether it was drawn since (see draw_side_preview).
+    side_preview_due: Option<Instant>,
+    side_preview_drawn: bool,
+    /// Whether the pointer is over the sidebar: its scrollbars show.
+    side_hovered: bool,
+    /// When you last went into each terminal (machine, name), and the one
+    /// you are in: the sidebar's Recent.
+    term_used: HashMap<(usize, u64), Instant>,
+    term_last: Option<(usize, u64)>,
     /// The workspace last shown there, so that one gone to is scrolled to.
     side_ws_seen: Option<usize>,
     /// Panes shown for a look (draft.rs): each with the terminal its
@@ -798,6 +808,11 @@ impl App {
             side_ws_frac: persist::load_sidebar().2,
             side_split: None,
             side_split_lit: false,
+            side_preview_due: None,
+            side_preview_drawn: false,
+            side_hovered: false,
+            term_used: HashMap::new(),
+            term_last: None,
             side_ws_seen: None,
             peeks: HashMap::new(),
             layout_undo: HashMap::new(),
@@ -4049,6 +4064,21 @@ impl ApplicationHandler<()> for App {
         let bars = self.scrollbars_tick().map(|at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
         let soon = if !due.is_empty() || printing { Duration::from_millis(50) } else if self.unsaved { SAVE_AFTER } else { Duration::from_secs(1) };
         let soon = bars.map_or(soon, |b| b.min(soon));
+        // A sidebar row's card, due once the pointer has rested on it: drawn
+        // then, the window woken for it.
+        let soon = match self.side_preview_due {
+            Some(at) if at > Instant::now() => {
+                self.side_preview_drawn = false;
+                soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(10))
+            }
+            Some(_) if !self.side_preview_drawn => {
+                self.side_preview_drawn = true;
+                self.full = true;
+                self.redraw();
+                soon
+            }
+            _ => soon,
+        };
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + soon));
         // The window has kept its size: its programs told it, each drawing
         // itself again once. Only told: the panes are laid out and drawn

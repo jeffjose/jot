@@ -26,8 +26,8 @@ pub enum SideHit {
     Pane(PaneId),
     /// A terminal no pane here shows, by machine and its name there.
     Free(usize, u64),
-    /// The list as it is (false), or by project (true).
-    View(bool),
+    /// How the terminals are shown: 0 the list, 1 recent first, 2 by project.
+    View(u8),
     Settings,
     /// A workspace's row in the list at the top (its menu on a right
     /// click); its draft's Save and Revert; + for a new one.
@@ -42,6 +42,8 @@ pub const WIDTH: f32 = 260.0;
 /// Narrowest it is drawn; dragged narrower than `CLOSE` it tucks away.
 const NARROWEST: f32 = 180.0;
 const CLOSE: f32 = 110.0;
+/// How long the pointer rests on a terminal's row before its card shows.
+pub(super) const PREVIEW_AFTER: Duration = Duration::from_millis(700);
 
 /// This machine's name, as the sidebar heads its workspaces with.
 fn hostname() -> String {
@@ -125,6 +127,13 @@ impl App {
 
     pub(super) fn draw_sidebar(&mut self) {
         self.side_hits.clear();
+        // When you went into the terminal you are in, for Recent.
+        if let Some(t) = self.focused().map(|f| crate::mux::split_id(crate::mux::base_id(f))) {
+            if self.term_last != Some(t) {
+                self.term_last = Some(t);
+                self.term_used.insert(t, Instant::now());
+            }
+        }
         if !self.sidebar_open {
             // No caption held the button (captions off, or empty space or a
             // minimized row at the top left): it floats over that corner.
@@ -182,16 +191,18 @@ impl App {
             button(self, Rect { x: pad - px(2.0), y: top, w: b, h: b }, SideHit::Toggle, icons::SIDEBAR, true);
             pad - px(2.0) + b + px(8.0)
         };
-        // List | Projects: the terminals machine by machine, or by project.
-        let by_project = super::projects::sidebar_by_project();
+        // List | Recent | Projects: the terminals machine by machine, by
+        // when you were last in each, or by project.
+        let view = super::projects::sidebar_view();
+        let by_project = view == 2;
         {
             let seg_h = dh + px(10.0);
             let sy = top + (b - seg_h) / 2;
             let mut sx = mx - px(4.0);
-            for (word, on) in [("List", false), ("Projects", true)] {
+            for (word, on) in [("List", 0u8), ("Recent", 1), ("Projects", 2)] {
                 let sw = self.fonts.side_small.width(word) + px(16.0);
                 let r = Rect { x: sx, y: sy, w: sw, h: seg_h };
-                let picked = by_project == on;
+                let picked = view == on;
                 if picked {
                     self.canvas.round_fill(r, px(6.0), focus_fill, 255);
                 } else if lit == Some(SideHit::View(on)) {
@@ -279,6 +290,31 @@ impl App {
                 y += px(8.0);
             }
             self.side_scrolled_to(y, bottom);
+            self.side_scrollbar(list_top, bottom - list_top, self.side_scroll, self.side_scroll_max, w);
+            self.damage.push(area);
+            return;
+        }
+        // Recent: every terminal on every machine in one list, the one you
+        // were in last first, then by when you were last in each; those
+        // you have not been in since jot started after, by number.
+        if view == 1 {
+            let numbers = &self.term_numbers;
+            let used = &self.term_used;
+            let mut order: Vec<&SideTerm> = terms.iter().collect();
+            order.sort_by_key(|t| {
+                let at = used.get(&(t.k, t.sid)).copied();
+                (std::cmp::Reverse(at), numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid)
+            });
+            for t in order {
+                if !shows(y, srow) {
+                    y += srow;
+                    continue;
+                }
+                let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
+                y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
+            }
+            self.side_scrolled_to(y, bottom);
+            self.side_scrollbar(list_top, bottom - list_top, self.side_scroll, self.side_scroll_max, w);
             self.damage.push(area);
             return;
         }
@@ -346,6 +382,7 @@ impl App {
             }
         }
         self.side_scrolled_to(y, bottom);
+        self.side_scrollbar(list_top, bottom - list_top, self.side_scroll, self.side_scroll_max, w);
         self.damage.push(area);
     }
 
@@ -412,7 +449,7 @@ impl App {
             Some(hit @ (SideHit::Free(..) | SideHit::Pane(_))) => self.drag = Some(Drag::Side(SideCarry { hit, from: (x, y), moving: false, over: None, slot: None })),
             Some(SideHit::Settings) => self.open_settings(),
             Some(SideHit::View(by)) => {
-                super::projects::change(|b| b.by_project = by);
+                super::projects::set_sidebar_view(by);
                 self.side_dirty = true;
                 self.redraw();
             }
@@ -467,9 +504,27 @@ impl App {
         let on_toggle = self.side_toggle.is_some_and(|r| r.contains(x, y));
         // Below jot's title bar: above the sidebar is the title bar's.
         let inside = (x < self.sidebar_w() && y >= self.title_h()) || on_toggle;
+        // Its scrollbars show while the pointer is over it.
+        if inside != self.side_hovered {
+            self.side_hovered = inside;
+            self.side_dirty = true;
+            self.redraw();
+        }
         let at = if on_toggle { Some(SideHit::Toggle) } else if inside { self.side_hit_at(x, y) } else { None };
         let heading = if inside { self.heading_under(y) } else { None };
         if at != self.side_lit || heading != self.side_heading {
+            // A terminal's card shows only once the pointer rests on its row,
+            // not as it passes over (draw_side_preview).
+            if at != self.side_lit {
+                let was = self.side_preview_due.take();
+                if matches!(at, Some(SideHit::Pane(_))) {
+                    self.side_preview_due = Some(Instant::now() + PREVIEW_AFTER);
+                }
+                // A card shown goes with the row: the panes it was over drawn again.
+                if was.is_some_and(|d| d <= Instant::now()) {
+                    self.full = true;
+                }
+            }
             self.side_lit = at;
             self.side_heading = heading;
             // Only the sidebar drawn again; when it is tucked away its
@@ -649,7 +704,25 @@ impl App {
         let lit = held || self.side_split_lit;
         self.canvas.fill(Rect { x: pad + px(6.0), y, w: inner_w - px(12.0), h: 1 }, if lit { c.dim } else { c.edge });
         self.side_split = Some((Rect { x: 0, y: y - px(4.0), w: w - 1, h: px(9.0) }, rows_top, room));
+        self.side_scrollbar(rows_top, rows_h, self.side_ws_scroll, max, w);
         y + px(6.0)
+    }
+
+    /// A part of the sidebar that scrolls (from `top`, `h` tall, scrolled
+    /// `scroll` of `max`): while the pointer is over the sidebar, a thin
+    /// rounded thumb at its right edge saying where in it you are and how
+    /// much of it shows. Nothing when it all fits.
+    fn side_scrollbar(&mut self, top: i32, h: i32, scroll: i32, max: i32, w: i32) {
+        if max <= 0 || h <= 0 || !self.side_hovered {
+            return;
+        }
+        let c = self.cur_theme.chrome();
+        let bw = self.px(4.0);
+        let thumb = ((h as i64 * h as i64) / (h + max) as i64) as i32;
+        let thumb = thumb.max(self.px(24.0)).min(h);
+        let y = top + ((h - thumb) as i64 * scroll as i64 / max as i64) as i32;
+        let r = Rect { x: w - 1 - bw - self.px(3.0), y, w: bw, h: thumb };
+        self.canvas.round_fill(r, bw / 2, mix(c.side, c.text, 60), 255);
     }
 
     /// Between the workspaces' room and the terminals': the line, and the
@@ -758,6 +831,10 @@ impl App {
             return;
         }
         let Some(SideHit::Pane(id)) = self.side_lit else { return };
+        // Not yet: the pointer has to rest on the row a moment.
+        if self.side_preview_due.is_none_or(|d| d > Instant::now()) {
+            return;
+        }
         let Some(row) = self.side_hits.iter().find(|(_, h)| *h == SideHit::Pane(id)).map(|(r, _)| *r) else { return };
         // A pane in the workspace you are in is in view already.
         let mut shown = Vec::new();

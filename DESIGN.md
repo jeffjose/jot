@@ -72,7 +72,11 @@ time, and the reader always knows what it means.
   the terminals machine by machine, each its project's mark and name, the
   rest of its name dim, its number at the right. The two scroll each on
   its own; the workspaces take what they need up to two fifths, and the
-  line between is dragged to give them more or less.
+  line between is dragged to give them more or less; with the pointer over
+  the sidebar each shows a thin rounded scrollbar at its right edge. The
+  terminals as List (machine by machine), Recent (the one you were last
+  in first) or Projects. A terminal's card shows beside its row only once
+  the pointer rests there, not as it passes.
 - **Workspaces are saved as you build them; a look is not.** A split, a
   pane closed, Alt N, a terminal dragged onto a pane: saved at once. A
   terminal put in a pane to look at it (a sidebar click, Alt , and Alt .,
