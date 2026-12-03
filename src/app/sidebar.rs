@@ -227,13 +227,9 @@ impl App {
         self.canvas.text(&mut self.fonts.side_small, "Ctrl ,", (foot.x + foot.w - px(8.0) - kw) as f32, foot.y + (row_h - dh) / 2, c.faint, clip);
         self.side_hits.push((foot, SideHit::Settings));
         // The terminals scroll, between the List | Projects row and the
-        // foot: a row is drawn only when it is wholly in there.
+        // foot, by the pixel: a row cut at either edge is drawn cut.
         let list_top = top + b + px(10.0);
         let mut y = list_top - self.side_scroll;
-        // Where each heading and row begins, from the list's top: the only
-        // places it is scrolled to, so that none is left half out of view.
-        let base = y;
-        let mut stops: Vec<i32> = Vec::new();
         // A heading or row at least partly between them is drawn, cut at the
         // edge (side_clip_begin).
         let shows = |y: i32, h: i32| y + h > list_top && y < bottom;
@@ -259,7 +255,7 @@ impl App {
             groups.sort_by_key(|(p, _)| p.as_ref().map_or((1, String::new()), |p| (0, p.name.to_lowercase())));
             let rows = self.project_rows();
             for (project, ts) in groups {
-                stops.push(y - base);
+
                 let head = Rect { x: pad, y, w: inner_w, h: row_h - px(4.0) };
                 if shows(head.y, head.h) {
                 let mut x = head.x + px(4.0);
@@ -283,7 +279,7 @@ impl App {
                 }
                 y += head.h;
                 for t in ts {
-                    stops.push(y - base);
+
                     if !shows(y, srow) {
                         y += srow;
                         continue;
@@ -300,7 +296,7 @@ impl App {
                 y += px(8.0);
             }
             self.side_clip_end(clip_rows);
-            self.side_scrolled_to(y, bottom, list_top, stops);
+            self.side_scrolled_to(y, bottom);
             self.side_scrollbar(false, list_top, bottom - list_top, w);
             self.damage.push(area);
             return;
@@ -315,7 +311,7 @@ impl App {
             let mut order: Vec<&SideTerm> = terms.iter().collect();
             order.sort_by_key(|t| (std::cmp::Reverse(at[&(t.k, t.sid)]), numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid));
             for t in order {
-                stops.push(y - base);
+
                 if !shows(y, srow) {
                     y += srow;
                     continue;
@@ -324,7 +320,7 @@ impl App {
                 y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
             }
             self.side_clip_end(clip_rows);
-            self.side_scrolled_to(y, bottom, list_top, stops);
+            self.side_scrolled_to(y, bottom);
             self.side_scrollbar(false, list_top, bottom - list_top, w);
             self.damage.push(area);
             return;
@@ -340,7 +336,7 @@ impl App {
             }
             // Its heading: its icon, its name, how it is, and + for a new
             // terminal on it.
-            stops.push(y - base);
+
             let head = Rect { x: pad, y, w: inner_w, h: row_h - px(4.0) };
             let folded = self.side_folded.contains(&self.fold_key(k));
             if shows(head.y, head.h) {
@@ -385,7 +381,7 @@ impl App {
                 continue;
             }
             for t in mine {
-                stops.push(y - base);
+
                 if !shows(y, srow) {
                     y += srow;
                     continue;
@@ -395,7 +391,7 @@ impl App {
             }
         }
         self.side_clip_end(clip_rows);
-        self.side_scrolled_to(y, bottom, list_top, stops);
+        self.side_scrolled_to(y, bottom);
         self.side_scrollbar(false, list_top, bottom - list_top, w);
         self.damage.push(area);
     }
@@ -403,18 +399,10 @@ impl App {
     /// The terminals drawn, ending at `end` (scrolled): how far they can
     /// scroll now, the list taller than its room down to `bottom`; scrolled
     /// back that far if the list got shorter.
-    ///
-    /// Only ever scrolled to where a heading or row begins (`stops`, from
-    /// the list's top at `top`): the furthest is the first from which the
-    /// rest fits, and a scroll between two is taken back to the one above,
-    /// so the top row is always whole and the list ends on its last.
-    fn side_scrolled_to(&mut self, end: i32, bottom: i32, top: i32, stops: Vec<i32>) {
-        let content = end + self.side_scroll - top;
-        self.side_scroll_max = scroll_max(&stops, content, bottom - top);
-        let to = snap(&stops, self.side_scroll.min(self.side_scroll_max));
-        self.side_stops = stops;
-        if to != self.side_scroll {
-            self.side_scroll = to;
+    fn side_scrolled_to(&mut self, end: i32, bottom: i32) {
+        self.side_scroll_max = (end + self.side_scroll - bottom).max(0);
+        if self.side_scroll > self.side_scroll_max {
+            self.side_scroll = self.side_scroll_max;
             self.side_dirty = true;
             self.redraw();
         }
@@ -430,8 +418,8 @@ impl App {
         // terminals. Each scrolls on its own.
         let over_ws = self.side_split.is_some_and(|(r, _, _)| self.pointer.1 < r.y + r.h / 2);
         let ws_row = self.ws_row_step();
-        // The terminals a heading or row at a notch, whatever its height.
-        let to = if over_ws { (self.side_ws_scroll + lines as i32 * ws_row).clamp(0, self.side_ws_scroll_max) } else { step_stops(&self.side_stops, self.side_scroll, lines as i32, self.side_scroll_max) };
+        let term_row = self.fonts.side.height + self.px(10.0);
+        let to = if over_ws { (self.side_ws_scroll + lines as i32 * ws_row).clamp(0, self.side_ws_scroll_max) } else { (self.side_scroll + lines as i32 * term_row).clamp(0, self.side_scroll_max) };
         let scroll = if over_ws { &mut self.side_ws_scroll } else { &mut self.side_scroll };
         if to != *scroll {
             *scroll = to;
@@ -651,13 +639,13 @@ impl App {
             if at < self.side_ws_scroll {
                 self.side_ws_scroll = at;
             } else if at + row_h > self.side_ws_scroll + rows_h {
-                // Its row whole at the bottom: whole rows scrolled, rounded up.
-                self.side_ws_scroll = (at + row_h - rows_h + step - 1) / step * step;
+                // Its row whole at the bottom of the view.
+                self.side_ws_scroll = at + row_h - rows_h;
             }
         }
         self.side_ws_seen = here_at;
-        // Whole rows: the top one never half out of view.
-        self.side_ws_scroll = snap_rows(self.side_ws_scroll, step, max);
+        // As far as it can go, no further.
+        self.side_ws_scroll = self.side_ws_scroll.clamp(0, max);
         let clip_rows = self.side_clip_begin(Rect { x: 0, y: rows_top, w: w - 1, h: rows_h });
         for (i, (d, name, color)) in set.iter().enumerate() {
             let y = rows_top - self.side_ws_scroll + i as i32 * step;
@@ -801,9 +789,6 @@ impl App {
         let room = (bar.track.h - bar.thumb.h).max(1);
         let max = if ws { self.side_ws_scroll_max } else { self.side_scroll_max };
         let to = ((y - grab - bar.track.y).clamp(0, room) as i64 * max as i64 / room as i64) as i32;
-        // The terminals to the nearest heading or row, none left half shown.
-        // To the nearest row, in either list: none left half shown.
-        let to = if ws { snap_rows(to, self.ws_row_step(), max) } else { nearest(&self.side_stops, to, max) };
         let scroll = if ws { &mut self.side_ws_scroll } else { &mut self.side_scroll };
         if *scroll != to {
             *scroll = to;
@@ -879,95 +864,9 @@ fn side_ws_room(need: i32, room: i32, step: i32, term_row: i32, frac: Option<f32
     let share = (room as f32 * frac.unwrap_or(0.4)) as i32;
     let most = (room - 3 * term_row).max(step);
     let h = need.min(share.clamp(step, most)).max(0);
-    // Scrolled a whole row at a time, the top row whole: as far as the
-    // first row from which the rest fits (a row cut at the bottom until
-    // then, drawn so).
-    let max = if h < need { (need - h + step - 1) / step * step } else { 0 };
+    // Scrolled by the pixel, as any list; a row cut at either edge is drawn so.
+    let max = (need - h).max(0);
     (h, max)
-}
-
-/// `scroll` to the nearest whole row of `step`, no further than `max`.
-fn snap_rows(scroll: i32, step: i32, max: i32) -> i32 {
-    if step <= 0 {
-        return scroll.clamp(0, max.max(0));
-    }
-    let rows = (scroll.clamp(0, max.max(0)) + step / 2) / step;
-    (rows * step).min(max.max(0) / step * step)
-}
-
-/// The furthest a list `content` tall scrolls in `room`, where its headings
-/// and rows begin (`stops`): the first stop from which the rest fits.
-fn scroll_max(stops: &[i32], content: i32, room: i32) -> i32 {
-    if content <= room {
-        return 0;
-    }
-    stops.iter().copied().find(|s| content - s <= room).unwrap_or_else(|| stops.last().copied().unwrap_or(0))
-}
-
-/// `scroll` taken back to where the heading or row it is in begins.
-fn snap(stops: &[i32], scroll: i32) -> i32 {
-    stops.iter().copied().filter(|s| *s <= scroll).max().unwrap_or(0)
-}
-
-/// From `scroll`, `by` headings or rows on (or back), no further than `max`.
-fn step_stops(stops: &[i32], scroll: i32, by: i32, max: i32) -> i32 {
-    let usable: Vec<i32> = stops.iter().copied().filter(|s| *s <= max).collect();
-    if usable.is_empty() {
-        return 0;
-    }
-    let at = usable.iter().rposition(|s| *s <= scroll).unwrap_or(0) as i32;
-    usable[(at + by).clamp(0, usable.len() as i32 - 1) as usize]
-}
-
-/// The stop nearest `to`, no further than `max`.
-fn nearest(stops: &[i32], to: i32, max: i32) -> i32 {
-    stops.iter().copied().filter(|s| *s <= max).min_by_key(|s| (s - to).abs()).unwrap_or(0)
-}
-
-#[cfg(test)]
-mod stop_tests {
-    use super::*;
-
-    // A heading 26 tall, then rows 29 tall: 0, 26, 55, 84, 113, 142; the
-    // list 171 tall in a room 100 tall.
-    const STOPS: [i32; 6] = [0, 26, 55, 84, 113, 142];
-
-    #[test]
-    fn the_list_ends_on_its_last_row_with_none_half_shown_at_the_top() {
-        // 171 - 84 = 87 fits; 171 - 55 = 116 does not: 84, not 71.
-        assert_eq!(scroll_max(&STOPS, 171, 100), 84);
-        assert_eq!(scroll_max(&STOPS, 90, 100), 0);
-    }
-
-    #[test]
-    fn a_scroll_between_rows_goes_back_to_the_row_it_is_in() {
-        assert_eq!(snap(&STOPS, 71), 55);
-        assert_eq!(snap(&STOPS, 84), 84);
-    }
-
-    #[test]
-    fn the_wheel_moves_a_heading_or_row_at_a_notch() {
-        assert_eq!(step_stops(&STOPS, 0, 1, 84), 26);
-        assert_eq!(step_stops(&STOPS, 26, 2, 84), 84);
-        assert_eq!(step_stops(&STOPS, 84, 1, 84), 84);
-        assert_eq!(step_stops(&STOPS, 55, -3, 84), 0);
-    }
-
-    #[test]
-    fn the_workspaces_snap_to_whole_rows() {
-        // Rows 33 apart, scrolling at most 6 rows (198).
-        assert_eq!(snap_rows(31, 33, 198), 33);
-        assert_eq!(snap_rows(14, 33, 198), 0);
-        assert_eq!(snap_rows(500, 33, 198), 198);
-        assert_eq!(snap_rows(-5, 33, 198), 0);
-    }
-
-    #[test]
-    fn a_dragged_thumb_lands_on_the_nearest_row() {
-        assert_eq!(nearest(&STOPS, 66, 84), 55);
-        assert_eq!(nearest(&STOPS, 72, 84), 84);
-        assert_eq!(nearest(&STOPS, 200, 84), 84);
-    }
 }
 
 #[cfg(test)]
@@ -987,7 +886,7 @@ mod split_tests {
         // Dragged to a tenth: 60.
         assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.1)), (60, 540));
         // A share between rows: all of it, a row cut at the bottom.
-        assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.12)), (72, 540));
+        assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.12)), (72, 528));
     }
 
     #[test]
