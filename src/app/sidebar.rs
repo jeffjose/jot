@@ -425,7 +425,7 @@ impl App {
         // Above the line, the workspaces, a row at a notch; below it, the
         // terminals. Each scrolls on its own.
         let over_ws = self.side_split.is_some_and(|(r, _, _)| self.pointer.1 < r.y + r.h / 2);
-        let ws_row = self.fonts.side.height + self.px(14.0);
+        let ws_row = self.ws_row_step();
         // The terminals a heading or row at a notch, whatever its height.
         let to = if over_ws { (self.side_ws_scroll + lines as i32 * ws_row).clamp(0, self.side_ws_scroll_max) } else { step_stops(&self.side_stops, self.side_scroll, lines as i32, self.side_scroll_max) };
         let scroll = if over_ws { &mut self.side_ws_scroll } else { &mut self.side_scroll };
@@ -647,11 +647,13 @@ impl App {
             if at < self.side_ws_scroll {
                 self.side_ws_scroll = at;
             } else if at + row_h > self.side_ws_scroll + rows_h {
-                self.side_ws_scroll = at + row_h - rows_h;
+                // Its row the last whole one in view.
+                self.side_ws_scroll = at + step - rows_h;
             }
         }
         self.side_ws_seen = here_at;
-        self.side_ws_scroll = self.side_ws_scroll.clamp(0, max);
+        // Whole rows: the top one never half out of view.
+        self.side_ws_scroll = snap_rows(self.side_ws_scroll, step, max);
         for (i, (d, name, color)) in set.iter().enumerate() {
             let y = rows_top - self.side_ws_scroll + i as i32 * step;
             // A row is drawn only when it is wholly in their room.
@@ -794,13 +796,19 @@ impl App {
         let max = if ws { self.side_ws_scroll_max } else { self.side_scroll_max };
         let to = ((y - grab - bar.track.y).clamp(0, room) as i64 * max as i64 / room as i64) as i32;
         // The terminals to the nearest heading or row, none left half shown.
-        let to = if ws { to } else { nearest(&self.side_stops, to, max) };
+        // To the nearest row, in either list: none left half shown.
+        let to = if ws { snap_rows(to, self.ws_row_step(), max) } else { nearest(&self.side_stops, to, max) };
         let scroll = if ws { &mut self.side_ws_scroll } else { &mut self.side_scroll };
         if *scroll != to {
             *scroll = to;
         }
         self.side_dirty = true;
         self.redraw();
+    }
+
+    /// A workspace row and the gap under it, as draw_side_workspaces has it.
+    fn ws_row_step(&self) -> i32 {
+        self.fonts.side.height + self.px(12.0) + self.px(2.0)
     }
 
     /// Between the workspaces' room and the terminals': the line, and the
@@ -838,6 +846,15 @@ fn side_ws_room(need: i32, room: i32, step: i32, term_row: i32, frac: Option<f32
     // Scrolled, whole rows: a notch moves one, none left half shown.
     let h = if h < need { (h / step).max(1) * step } else { h };
     (h, (need - h).max(0))
+}
+
+/// `scroll` to the nearest whole row of `step`, no further than `max`.
+fn snap_rows(scroll: i32, step: i32, max: i32) -> i32 {
+    if step <= 0 {
+        return scroll.clamp(0, max.max(0));
+    }
+    let rows = (scroll.clamp(0, max.max(0)) + step / 2) / step;
+    (rows * step).min(max.max(0) / step * step)
 }
 
 /// The furthest a list `content` tall scrolls in `room`, where its headings
@@ -896,6 +913,15 @@ mod stop_tests {
         assert_eq!(step_stops(&STOPS, 26, 2, 84), 84);
         assert_eq!(step_stops(&STOPS, 84, 1, 84), 84);
         assert_eq!(step_stops(&STOPS, 55, -3, 84), 0);
+    }
+
+    #[test]
+    fn the_workspaces_snap_to_whole_rows() {
+        // Rows 33 apart, scrolling at most 6 rows (198).
+        assert_eq!(snap_rows(31, 33, 198), 33);
+        assert_eq!(snap_rows(14, 33, 198), 0);
+        assert_eq!(snap_rows(500, 33, 198), 198);
+        assert_eq!(snap_rows(-5, 33, 198), 0);
     }
 
     #[test]
