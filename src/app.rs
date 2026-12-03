@@ -471,6 +471,12 @@ pub struct App {
     /// Each workspace's layouts saved before, most recent last, by its
     /// id: what Undo layout change goes back to.
     layout_undo: HashMap<u64, Vec<Node>>,
+    /// Each pane made by a split, with the pane it was split from: closed,
+    /// its room and the focus go back there.
+    split_from: HashMap<PaneId, PaneId>,
+    /// The workspaces gone from, most recent last, by id: one closed, the
+    /// one you were in before it is gone back to.
+    ws_visited: Vec<u64>,
     /// The machines whose terminals the sidebar folds away, by how they
     /// are reached ("" for this one).
     side_folded: std::collections::HashSet<String>,
@@ -792,6 +798,8 @@ impl App {
             side_ws_seen: None,
             peeks: HashMap::new(),
             layout_undo: HashMap::new(),
+            split_from: HashMap::new(),
+            ws_visited: Vec::new(),
             side_folded: persist::load_folded(),
             sent: HashMap::new(),
             want_current: None,
@@ -1379,6 +1387,9 @@ impl App {
         let ws = self.ws_mut();
         ws.zoom = None;
         ws.root.split_beside(at, id, dir, before);
+        // Closed again, its room goes back to `at`, and so does focus.
+        self.split_from.insert(id, at);
+        let ws = self.ws_mut();
         ws.focus = id;
         self.changed();
     }
@@ -1494,27 +1505,39 @@ impl App {
             return;
         }
         let Some(wi) = self.workspaces.iter().position(|w| w.root.contains(id)) else { return };
+        // The pane it was split from, if it is there still: given its room
+        // back and the focus, as before the split.
+        let heir = self.split_from.remove(&id).filter(|h| *h != id && self.workspaces[wi].root.contains(*h));
+        let panes = &self.panes;
+        self.split_from.retain(|k, _| panes.contains_key(k));
         let ws = &mut self.workspaces[wi];
         let beside = ws.root.place_of(id).map(|(near, _, _)| near);
-        if ws.root.remove(id) {
+        if ws.root.remove_to(id, heir) {
             if ws.zoom == Some(id) {
                 ws.zoom = None;
             }
-            // The pane beside the one closed is the one you are in now.
+            // The pane it was split from, else the one beside it, is the one
+            // you are in now.
             if ws.focus == id {
                 let mut ids = Vec::new();
                 ws.root.panes(&mut ids);
-                ws.focus = beside.filter(|b| ids.contains(b)).unwrap_or(ids[0]);
+                ws.focus = heir.or(beside).filter(|b| ids.contains(b)).unwrap_or(ids[0]);
             }
         } else {
-            self.workspaces.remove(wi);
+            let gone = self.workspaces.remove(wi).id;
             if self.workspaces.is_empty() {
                 self.save_scrollback();
                 self.save();
                 event_loop.exit();
                 return;
             }
-            if self.current >= wi && self.current > 0 {
+            if wi == self.current {
+                // The workspace you were in before it (Ctrl N, then that
+                // closed: back where you were), else the one above it.
+                self.ws_visited.retain(|v| *v != gone);
+                let back = std::iter::from_fn(|| self.ws_visited.pop()).find_map(|v| self.workspaces.iter().position(|w| w.id == v));
+                self.current = back.unwrap_or(wi.saturating_sub(1).min(self.workspaces.len() - 1));
+            } else if self.current > wi {
                 self.current -= 1;
             }
         }
@@ -1554,6 +1577,13 @@ impl App {
         if i < self.workspaces.len() && i != self.current {
             // Gone from as it is: a pane shown for a look stays one, there
             // when you come back, until a restart (draft.rs).
+            // Remembered, to come back to when the one gone to closes.
+            let was = self.workspaces[self.current].id;
+            self.ws_visited.retain(|v| *v != was);
+            self.ws_visited.push(was);
+            if self.ws_visited.len() > 32 {
+                self.ws_visited.remove(0);
+            }
             self.current = i;
             self.run_hook(i, false);
             self.roam_shown = false;
@@ -4527,6 +4557,7 @@ impl App {
                     self.peeked(old, new, peek);
                 }
                 (terminals::Place::Split(_, dir, before), Some((wi, near))) => {
+                    self.split_from.insert(new, near);
                     let ws = &mut self.workspaces[wi];
                     ws.zoom = None;
                     ws.root.split_beside(near, new, dir, before);
@@ -4534,8 +4565,9 @@ impl App {
                 }
                 // Beside the pane you are in (or where that pane was gone).
                 _ => {
+                    let at = self.ws().focus;
+                    self.split_from.insert(new, at);
                     let ws = self.ws_mut();
-                    let at = ws.focus;
                     ws.zoom = None;
                     ws.root.split(at, new, Dir::Across);
                     ws.focus = new;
@@ -4572,6 +4604,11 @@ impl App {
             under.push(was);
         }
         self.under.insert(new, under);
+        // The same pane still, as a split remembers it.
+        if let Some(from) = self.split_from.remove(&old) {
+            self.split_from.insert(new, from);
+        }
+        self.split_from.values_mut().filter(|v| **v == old).for_each(|v| *v = new);
         let ws = &mut self.workspaces[wi];
         ws.root.replace(old, new);
         if ws.focus == old {

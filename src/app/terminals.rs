@@ -276,6 +276,7 @@ impl App {
         let cwd = if k > 0 { PathBuf::from("~") } else { self.panes.get(&at).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home) };
         self.target = k;
         let id = self.spawn(Start { cmd: String::new(), cwd, pane: None, host: None, key: None });
+        self.split_from.insert(id, at);
         let ws = self.ws_mut();
         ws.zoom = None;
         ws.root.split_beside(at, id, Dir::Across, false);

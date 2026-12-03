@@ -137,13 +137,25 @@ impl Node {
     /// left with one child becomes that child. False when `id` is the
     /// whole tree.
     pub fn remove(&mut self, id: PaneId) -> bool {
+        self.remove_to(id, None)
+    }
+
+    /// As remove, its whole share going to `heir` when that is beside it
+    /// (the pane it was split from: a split closed again puts the layout
+    /// back as it was), else to its neighbours.
+    pub fn remove_to(&mut self, id: PaneId, heir: Option<PaneId>) -> bool {
         let Node::Split { children, sizes, .. } = self else { return false };
         if let Some(i) = children.iter().position(|c| matches!(c, Node::Pane(p) if *p == id)) {
             let share = sizes.remove(i);
             children.remove(i);
-            let n = sizes.len() as f32;
-            sizes.iter_mut().for_each(|s| *s += share / n);
-        } else if !children.iter_mut().any(|c| c.remove(id)) {
+            match heir.and_then(|h| children.iter().position(|c| matches!(c, Node::Pane(p) if *p == h))) {
+                Some(h) => sizes[h] += share,
+                None => {
+                    let n = sizes.len() as f32;
+                    sizes.iter_mut().for_each(|s| *s += share / n);
+                }
+            }
+        } else if !children.iter_mut().any(|c| c.remove_to(id, heir)) {
             return false;
         }
         if children.len() == 1 {
@@ -270,6 +282,23 @@ mod tests {
         let mut v = Vec::new();
         n.panes(&mut v);
         v
+    }
+
+    #[test]
+    fn a_split_closed_again_gives_its_room_back_to_the_pane_it_came_from() {
+        // A|B|C in thirds; A split, the new pane D closed again: A|B|C in
+        // thirds, not A shrunk.
+        let mut n = Node::Split { dir: Dir::Across, children: vec![Node::Pane(1), Node::Pane(2), Node::Pane(3)], sizes: vec![1.0 / 3.0; 3] };
+        n.split(1, 4, Dir::Across);
+        n.remove_to(4, Some(1));
+        let Node::Split { sizes, .. } = &n else { panic!() };
+        assert_eq!(ids(&n), vec![1, 2, 3]);
+        assert!(sizes.iter().all(|s| (s - 1.0 / 3.0).abs() < 1e-5), "{sizes:?}");
+        // Without an heir, shared out as before.
+        n.split(1, 4, Dir::Across);
+        n.remove(4);
+        let Node::Split { sizes, .. } = &n else { panic!() };
+        assert!((sizes[0] - 2.0 / 9.0).abs() < 1e-5, "{sizes:?}");
     }
 
     #[test]
