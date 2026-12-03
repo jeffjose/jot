@@ -375,6 +375,8 @@ pub struct App {
     find: Option<find::Find>,
     /// The link lit under the pointer, with Ctrl held.
     link: Option<links::Link>,
+    /// The cell the link under the pointer was last looked for at.
+    link_cell: Option<(PaneId, (u16, u16))>,
     /// A picture of the pane being dragged, carried under the pointer.
     ghost: Option<(Vec<u32>, i32, i32)>,
     /// What the parts of a pane carried cover, put back at the start of the
@@ -764,6 +766,7 @@ impl App {
             settings: None,
             find: None,
             link: None,
+            link_cell: None,
             ghost: None,
             carry_under: Vec::new(),
             carry_drawn: Vec::new(),
@@ -2513,8 +2516,16 @@ impl App {
                 if self.quake_bar_hover(x, y) || self.mini_hover(x, y) || self.pin_hover(x, y) || self.editor_drag(x, y) || self.edge_hover(x, y) || self.title_hover(x, y) || self.editor_run_hover(x, y) || self.editor_hover(x, y) || self.bar_field_drag(x, y) || self.bar_field_hover(x, y) || self.bar_hover(x, y) || self.multi_hover(x, y) || self.handle_hover(x, y) {
                     return;
                 }
-                self.update_link();
-                if self.link.is_some() {
+                // The link under the pointer looked for again only as the
+                // pointer goes to another cell (a path is looked for on disk).
+                let cell = self.pane_at(x, y).map(|(id, c)| (id, c));
+                if cell != self.link_cell {
+                    self.link_cell = cell;
+                    self.update_link();
+                }
+                // With Ctrl held, a link's: a program following the mouse is
+                // not told of it.
+                if self.link.is_some() && self.mods.control_key() {
                     return;
                 }
                 // A program that follows every move of the mouse is told of it.

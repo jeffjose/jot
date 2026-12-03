@@ -115,6 +115,9 @@ pub enum Action {
     PopOut,
     CopyOutput,
     CopyCommand,
+    /// The link or path under the right click: opened, or copied.
+    OpenLinkAt,
+    CopyLinkAt,
     /// The command under the menu: again, or into the editor first.
     Rerun,
     /// The command under the menu pinned to its pane; a pin run, edited

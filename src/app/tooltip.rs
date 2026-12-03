@@ -13,6 +13,21 @@ impl App {
             return None;
         }
         let (x, y) = self.pointer;
+        // A link or path under the pointer (links.rs): how to open it, under it.
+        if let Some(l) = &self.link {
+            if let Some(p) = self.panes.get(&l.pane) {
+                let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+                let on = l.spans.iter().map(|s| Rect { x: p.content.x + s.x0 as i32 * cw, y: p.content.y + s.y as i32 * ch, w: (s.x1 - s.x0 + 1) as i32 * cw, h: ch }).find(|r| r.contains(x, y));
+                if let Some(r) = on {
+                    let what = match l.target {
+                        super::links::Target::Url(_) => "Open link",
+                        super::links::Target::File(..) => "Open in your editor",
+                        super::links::Target::Folder(_) => "Open a pane in it",
+                    };
+                    return Some((r, format!("{what}  ·  Ctrl click  ·  right click to copy")));
+                }
+            }
+        }
         // A pane's caption: its buttons and its tags.
         if let Some((r, id, kind)) = self.multi_tags.iter().find(|(r, _, _)| r.contains(x, y)) {
             let zoomed = self.ws().zoom.is_some();

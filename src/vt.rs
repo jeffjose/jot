@@ -413,6 +413,25 @@ impl Terminal {
         }
     }
 
+    /// The hyperlink a program put on a cell of the view (OSC 8: "Click here",
+    /// its URL hidden), if it has one.
+    pub fn hyperlink(&self, x: u16, y: u16) -> Option<String> {
+        let r = self.grid_ref(x, y)?;
+        unsafe {
+            let mut len = 0usize;
+            let rc = ghostty_grid_ref_hyperlink_uri(&r, std::ptr::null_mut(), 0, &mut len);
+            if len == 0 || (rc != GHOSTTY_OUT_OF_SPACE && rc != GHOSTTY_SUCCESS) {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
+            if ghostty_grid_ref_hyperlink_uri(&r, buf.as_mut_ptr(), len, &mut len) != GHOSTTY_SUCCESS {
+                return None;
+            }
+            buf.truncate(len);
+            String::from_utf8(buf).ok().filter(|s| !s.is_empty())
+        }
+    }
+
     /// Selects from one cell of the view to another, both included.
     pub fn select(&mut self, from: (u16, u16), to: (u16, u16)) {
         let (Some(start), Some(end)) = (self.grid_ref(from.0, from.1), self.grid_ref(to.0, to.1)) else { return };

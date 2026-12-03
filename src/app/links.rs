@@ -18,6 +18,17 @@ pub enum Target {
     Folder(PathBuf),
 }
 
+impl Target {
+    /// As copied: the URL, or the path (a file's line after it).
+    pub fn text(&self) -> String {
+        match self {
+            Target::Url(u) => u.clone(),
+            Target::File(p, Some(n)) => format!("{}:{n}", p.display()),
+            Target::File(p, None) | Target::Folder(p) => p.display().to_string(),
+        }
+    }
+}
+
 pub struct Link {
     pub pane: PaneId,
     pub spans: Vec<Span>,
@@ -59,31 +70,65 @@ pub fn urls(line: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
+/// The line of text a cell (`x`, `y`) is in, its rows joined: those of a
+/// line the terminal wrapped, and those a program wrapped itself (agy's
+/// sign-in URL, broken a column or two short of the edge). A row goes on
+/// in the next when its text reaches within two columns of the edge and
+/// the next one's begins where its own does, or at the left edge. The
+/// text, where the cell is in it, and each character's (row, column).
+fn joined_line(rows: &[Vec<char>], cols: usize, y: usize, x: usize) -> Option<(Vec<char>, usize, Vec<(usize, usize)>)> {
+    let row = |y: usize| rows.get(y).map(|r| r.as_slice()).unwrap_or(&[]);
+    let blank = |c: &char| c.is_whitespace() || *c == '\0';
+    let first = |y: usize| row(y).iter().position(|c| !blank(c));
+    let end = |y: usize| row(y).iter().rposition(|c| !blank(c)).map(|i| i + 1).unwrap_or(0);
+    let goes_on = |y: usize| {
+        let (Some(from), Some(next)) = (first(y), first(y + 1)) else { return false };
+        end(y) + 2 >= cols && (next == from || next == 0)
+    };
+    let mut top = y;
+    while top > 0 && goes_on(top - 1) {
+        top -= 1;
+    }
+    let mut bottom = y;
+    while bottom + 1 < rows.len() && goes_on(bottom) {
+        bottom += 1;
+    }
+    let (mut text, mut cells, mut at) = (Vec::new(), Vec::new(), None);
+    for r in top..=bottom {
+        // A row the line goes on from: its text up to where it ends (the
+        // columns after are not the line's); the next from where it begins.
+        let from = if r == top { 0 } else { first(r).unwrap_or(0) };
+        let to = if r == bottom { row(r).len().max(x + 1) } else { end(r) };
+        for c in from..to {
+            if r == y && c == x {
+                at = Some(text.len());
+            }
+            text.push(row(r).get(c).copied().filter(|c| *c != '\0').unwrap_or(' '));
+            cells.push((r, c));
+        }
+    }
+    Some((text, at?, cells))
+}
+
 impl App {
     /// The link under a cell of a pane, if there is one.
     pub(super) fn link_at(&self, id: PaneId, x: u16, y: u16) -> Option<Link> {
         let p = self.panes.get(&id)?;
-        let lines = &p.lines;
-        let row = |y: usize| lines.get(y).map(|r| r.as_slice()).unwrap_or(&[]);
-        // A row that runs to its last column goes on in the next: the
-        // rows of one line, wrapped.
-        let full = |y: usize| row(y).last().is_some_and(|c| !c.is_whitespace());
-        let mut top = y as usize;
-        while top > 0 && full(top - 1) {
-            top -= 1;
+        // A link the program put on its text (OSC 8: "Click here", the URL
+        // hidden): all the cells of the row that have it, underlined.
+        if let Some(uri) = p.term.hyperlink(x, y) {
+            let same = |c: u16| p.term.hyperlink(c, y).as_deref() == Some(uri.as_str());
+            let (mut x0, mut x1) = (x, x);
+            while x0 > 0 && same(x0 - 1) {
+                x0 -= 1;
+            }
+            while x1 + 1 < p.cols && same(x1 + 1) {
+                x1 += 1;
+            }
+            return Some(Link { pane: id, spans: vec![Span { y, x0, x1 }], target: Target::Url(uri) });
         }
-        let mut bottom = y as usize;
-        while bottom + 1 < lines.len() && full(bottom) {
-            bottom += 1;
-        }
-        let cols = p.cols as usize;
-        let mut joined: Vec<char> = Vec::new();
-        for r in top..=bottom {
-            let mut chars = row(r).to_vec();
-            chars.resize(cols, ' ');
-            joined.extend(chars);
-        }
-        let at = (y as usize - top) * cols + x as usize;
+        let rows: Vec<Vec<char>> = p.lines.iter().map(|r| r.iter().take(p.cols as usize).copied().collect()).collect();
+        let (joined, at, cells) = joined_line(&rows, p.cols as usize, y as usize, x as usize)?;
         let (start, end, target) = match urls(&joined).into_iter().find(|(s, e)| at >= *s && at < *e) {
             Some((s, e)) => (s, e, Target::Url(joined[s..e].iter().collect())),
             None => {
@@ -91,25 +136,28 @@ impl App {
                 path_at(&joined, at, &cwd)?
             }
         };
-        let mut spans = Vec::new();
-        let mut i = start;
-        while i < end {
-            let (ry, rx) = (i / cols, i % cols);
-            let stop = ((ry + 1) * cols).min(end);
-            spans.push(Span { y: (top + ry) as u16, x0: rx as u16, x1: (rx + stop - i - 1) as u16 });
-            i = stop;
+        // Its cells, row by row: an underline a row.
+        let mut spans: Vec<Span> = Vec::new();
+        for &(ry, rx) in &cells[start..end] {
+            match spans.last_mut() {
+                Some(s) if s.y as usize == ry && s.x1 as usize + 1 == rx => s.x1 = rx as u16,
+                _ => spans.push(Span { y: ry as u16, x0: rx as u16, x1: rx as u16 }),
+            }
         }
         Some(Link { pane: id, spans, target })
     }
 
-    /// With Ctrl held, the link under the pointer is the one lit.
+    /// The link or path at a point of the window, if any.
+    pub(super) fn link_at_point(&self, (x, y): (i32, i32)) -> Option<Link> {
+        self.pane_at(x, y).and_then(|(id, (cx, cy))| self.link_at(id, cx, cy))
+    }
+
+    /// The link under the pointer is the one lit: underlined as the
+    /// pointer is on it, a tooltip saying how to open it (tooltip.rs);
+    /// with Ctrl held, the hand, and a click opens it.
     pub(super) fn update_link(&mut self) {
-        let (x, y) = self.pointer;
-        let found = if self.mods.control_key() && self.palette.is_none() && self.settings.is_none() && self.menu.is_none() {
-            self.pane_at(x, y).and_then(|(id, (cx, cy))| self.link_at(id, cx, cy))
-        } else {
-            None
-        };
+        let free = self.palette.is_none() && self.settings.is_none() && self.menu.is_none() && self.drag.is_none() && self.mouse_held.is_none();
+        let found = if free { self.link_at_point(self.pointer) } else { None };
         let before = self.link.as_ref().map(|l| (l.pane, l.spans.clone()));
         let after = found.as_ref().map(|l| (l.pane, l.spans.clone()));
         if before != after {
@@ -121,7 +169,7 @@ impl App {
             self.link = found;
             self.redraw();
         }
-        if let (Some(w), Some(_)) = (&self.window, &self.link) {
+        if let (Some(w), Some(_), true) = (&self.window, &self.link, self.mods.control_key()) {
             w.set_cursor(CursorIcon::Pointer);
         }
     }
@@ -157,7 +205,38 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::urls;
+    use super::{joined_line, urls};
+
+    /// Rows as a screen 237 wide has them, each `cols` wide.
+    fn screen(lines: &[&str], cols: usize) -> Vec<Vec<char>> {
+        lines.iter().map(|l| { let mut c: Vec<char> = l.chars().collect(); c.resize(cols, ' '); c }).collect()
+    }
+
+    const AGY: [&str; 4] = [
+        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&code_challenge=Wsku3vH2b8hWI2K57nYexUfrrk4fzIySQQhQn2cD7KE&code_challenge_method=S256&prom",
+        "pt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email+https%3A%2F%2Fwww.googl",
+        "eapis.com%2Fauth%2Fuserinfo.profile+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcclog+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fexperimentsandconfigs+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Faicode+openid&state=QIhBRUB8xh3S9zLKFA_G7Q",
+        "Copy and paste the URL or click on the link below:",
+    ];
+
+    #[test]
+    fn a_url_a_program_wrapped_short_of_the_edge_is_one_link() {
+        // agy's sign-in URL: its rows 236 wide on a screen 237 wide.
+        let rows = screen(&AGY, 237);
+        for (y, x) in [(0, 5), (1, 40), (2, 100)] {
+            let (text, at, cells) = joined_line(&rows, 237, y, x).unwrap();
+            let found: Vec<String> = urls(&text).into_iter().filter(|(s, e)| at >= *s && at < *e).map(|(s, e)| text[s..e].iter().collect()).collect();
+            assert_eq!(found, vec![format!("{}{}{}", AGY[0], AGY[1], AGY[2])], "from row {y}");
+            assert_eq!(cells[text.len() - 1].0, 2, "the link ends on the third row");
+        }
+    }
+
+    #[test]
+    fn a_short_row_does_not_go_on_in_the_next() {
+        let rows = screen(&["see https://example.com/a", "and more"], 80);
+        let (text, _, _) = joined_line(&rows, 80, 0, 6).unwrap();
+        assert_eq!(text.iter().collect::<String>().trim_end(), "see https://example.com/a");
+    }
 
     fn found(s: &str) -> Vec<String> {
         let c: Vec<char> = s.chars().collect();

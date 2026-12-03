@@ -445,6 +445,15 @@ impl App {
             Action::PopOut => self.pop_out(event_loop),
             Action::CopyOutput => self.copy_output_at(self.menu_at),
             Action::CopyCommand => self.copy_command_at(self.menu_at),
+            Action::OpenLinkAt => {
+                self.link = self.link_at_point(self.menu_at);
+                self.open_link();
+            }
+            Action::CopyLinkAt => {
+                if let Some(l) = self.link_at_point(self.menu_at) {
+                    self.clip_set(l.target.text(), false);
+                }
+            }
             Action::Rerun => self.rerun_at(self.menu_at),
             Action::Pin => {
                 if let (Some(cmd), Some((id, _))) = (self.command_at(self.menu_at), self.pane_at(self.menu_at.0, self.menu_at.1)) {
@@ -602,6 +611,15 @@ impl App {
         // The pane under the pointer running a command: it can be restarted.
         let busy = self.pane_at(self.pointer.0, self.pointer.1).and_then(|(id, _)| self.panes.get(&id)).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
         let mut items = Vec::new();
+        // A link or path under the pointer: opened, or copied, first.
+        if let Some(l) = self.link_at_point(self.pointer) {
+            let (open, copy) = match l.target {
+                super::links::Target::Url(_) => ("Open link", "Copy link"),
+                super::links::Target::File(..) => ("Open file", "Copy path"),
+                super::links::Target::Folder(_) => ("Open folder in a pane", "Copy path"),
+            };
+            items.extend([c(open, "Ctrl click", Action::OpenLinkAt), c(copy, "", Action::CopyLinkAt), None]);
+        }
         if has_selection {
             items.push(c("Copy", "Ctrl Shift C", Action::Copy));
         }
