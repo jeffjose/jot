@@ -80,6 +80,8 @@ jot: a terminal with splits and workspaces
 
   jot            start, offering to restore the last session
   jot --fresh    start from the workspaces in the config
+  jot -d         open the window apart from this shell (--bg): the shell back at
+                 once, the window not closed with it
   jot --debug    print each key as it is sent to the program
   jot debug on | off | toggle | status
                  every jot here writes what it does to
@@ -192,6 +194,7 @@ fn main() {
         _ => None,
     };
     let mut fresh = false;
+    let mut bg = false;
     // `--restore FILE`: a window of the last session, opened by the window
     // that restored it, its workspaces in FILE (taken away once read).
     let mut restore_from: Option<std::path::PathBuf> = None;
@@ -199,6 +202,7 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fresh" => fresh = true,
+            "-d" | "--bg" => bg = true,
             "--quake-window" => QUAKE.store(true, std::sync::atomic::Ordering::Relaxed),
             "--quake-hidden" => QUAKE_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed),
             "--debug" => DEBUG.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -224,6 +228,11 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    // --bg: the window opened apart from the shell it was typed in (as
+    // `jot &` would, without the job), the shell given back at once.
+    if bg && std::env::var_os("JOT_DETACHED").is_none() {
+        detach();
     }
     let config = persist::load_config();
     // The quake window has its own panes; the last session saved is the main
@@ -279,4 +288,34 @@ fn setup() {
     let _ = std::process::Command::new("gtk-update-icon-cache").arg("-q").arg(data.join("icons/hicolor")).stdout(quiet()).stderr(quiet()).status();
     let _ = std::process::Command::new("update-desktop-database").arg("-q").arg(data.join("applications")).stdout(quiet()).stderr(quiet()).status();
     app::quake::wayland::install_extension(&data);
+}
+
+/// This jot started again apart from the shell it was typed in (its own
+/// session, no terminal), with the same arguments; this one then ends,
+/// giving the shell back. Its errors go to state/jot/window.log.
+fn detach() -> ! {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().unwrap_or_else(|_| "jot".into());
+    let log = std::fs::create_dir_all(persist::state_dir()).ok().and_then(|_| std::fs::File::create(persist::state_dir().join("window.log")).ok());
+    let err = log.map_or_else(std::process::Stdio::null, std::process::Stdio::from);
+    let started = unsafe {
+        std::process::Command::new(&exe)
+            .args(std::env::args_os().skip(1))
+            .env("JOT_DETACHED", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(err)
+            .pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+            .spawn()
+    };
+    match started {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("jot: could not open the window apart from this shell ({e})");
+            std::process::exit(1);
+        }
+    }
 }
