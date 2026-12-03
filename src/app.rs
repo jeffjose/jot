@@ -1399,18 +1399,8 @@ impl App {
                 }
             }
         }
-        // What the pane showed before, if one of them still runs (in another
-        // pane too, maybe): back in its place, as closing a tab shows the one
-        // before; only with none does the pane itself close.
-        if self.roam != Some(id) && self.ws().root.contains(id) {
-            let free = self.free_terminals();
-            let mut under = self.under.remove(&id).unwrap_or_default();
-            while let Some((k, sid)) = under.pop() {
-                if free.iter().any(|f| f.k == k && f.sid == sid) || !self.views(crate::mux::app_id(k, sid)).is_empty() {
-                    self.under.insert(id, under);
-                    return self.take_terminal(k, sid, terminals::Place::Back(id));
-                }
-            }
+        if self.back_under(id) {
+            return;
         }
         // Running on, in no pane now: listed so at once, its row staying
         // where it was, instead of gone until the session next says.
@@ -1418,6 +1408,26 @@ impl App {
             self.list_free(id);
         }
         self.close(id, event_loop);
+    }
+
+    /// What pane `id` showed before (Alt N, a terminal put in it), if one
+    /// of them still runs (in another pane too, maybe): asked back into its
+    /// place, as closing a tab shows the one before, the workspace as it
+    /// was. False when there is none, and the pane itself is to close.
+    fn back_under(&mut self, id: PaneId) -> bool {
+        if self.roam == Some(id) || !self.workspaces.iter().any(|w| w.root.contains(id)) {
+            return false;
+        }
+        let free = self.free_terminals();
+        let mut under = self.under.remove(&id).unwrap_or_default();
+        while let Some((k, sid)) = under.pop() {
+            if free.iter().any(|f| f.k == k && f.sid == sid) || !self.views(crate::mux::app_id(k, sid)).is_empty() {
+                self.under.insert(id, under);
+                self.take_terminal(k, sid, terminals::Place::Back(id));
+                return true;
+            }
+        }
+        false
     }
 
     /// The pane closed last, back where it was, its command started
@@ -2756,7 +2766,15 @@ impl App {
         for id in exited {
             // Empty space's shell was ended on purpose: the space stays.
             if self.panes.contains_key(&id) && !self.is_space(id) {
-                self.close(id, event_loop);
+                // Exited (exit, Ctrl D): ended, not to be listed as running
+                // on; what the pane showed before back in it (A|B|C, Alt N
+                // in A, exit: A|B|C again), else the pane closed.
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.pty.end = true;
+                }
+                if !self.back_under(id) {
+                    self.close(id, event_loop);
+                }
             }
         }
         pty::reap();
@@ -4562,7 +4580,7 @@ impl App {
         }
         // Listed as running on at once, and where it stood noted,
         // for a step already on its way to this pane.
-        if self.views(old).len() == 1 {
+        if self.views(old).len() == 1 && !self.panes.get(&old).is_some_and(|p| p.pty.end) {
             self.list_free(old);
         }
         // An id back in use is no longer a pane that was replaced.
@@ -4572,7 +4590,9 @@ impl App {
             self.replaced.remove(0);
         }
         self.let_go(old);
-        if wi != self.current {
+        // Put there by hand, it is gone to; come back by itself (its pane's
+        // terminal exited), the workspace you are in stays.
+        if keep && wi != self.current {
             self.go_to(wi);
         }
     }
