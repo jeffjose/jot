@@ -965,3 +965,30 @@ fn another_machines_quake_window_does_not_put_this_ones_out() {
     let plain = s.window(9, false);
     assert!(!plain.given.contains(&theirs), "a new window took another machine's quake window's terminal");
 }
+
+#[test]
+fn the_quake_window_first_after_a_restart_does_not_save_over_the_last_session() {
+    // The machine restarted: the last session saved, and the quake window
+    // (Ctrl Space) starts the session before any other window.
+    let s = Session::start();
+    let file = s.dir.join("state").join("jot").join("session.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, format!("current = 0\n{}", ws("w-last", 77, 0, "v = [\"\", \"\"]"))).unwrap();
+    let mut quake = Window::hello(&s.socket(), QUAKE_WINDOW, true, 0);
+    let t = quake.spawn();
+    quake.says(&ws("quake", 5, 0, &one(t)));
+    std::thread::sleep(A_WHILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("w-last") && !text.contains("\"quake\""), "the last session saved over by the quake window's: {text}");
+    // The window that comes next is told it is the first, to offer the
+    // last session back.
+    let mut a = s.window(1, true);
+    assert!(a.layout.contains("first = true"), "not told it is the first window: {:?}", a.layout);
+    // Saved from then on.
+    let u = a.spawn();
+    a.says(&ws("w-new", 10, 0, &one(u)));
+    s.saved_with("w-new").expect("saved once a window came");
+    // A second window is not the first.
+    let b = s.window(2, true);
+    assert!(!b.layout.contains("first = true"), "a second window told it is the first: {:?}", b.layout);
+}

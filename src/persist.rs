@@ -402,6 +402,11 @@ pub struct Session {
     /// up the next (see App::new).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub more: u32,
+    /// Said by the session to the first window (not the quake window) to
+    /// come since it started, with none to take up: that window offers the
+    /// last session, as one that started the session does. Never saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
     /// The roaming terminal's folder, when it was open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roam: Option<String>,

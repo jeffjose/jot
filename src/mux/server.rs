@@ -372,6 +372,11 @@ struct Server {
     /// FROM_AFAR): a terminal of this one's is sized by a window here while
     /// one shows it, not by them (their fonts and splits are their own).
     afar: Vec<u64>,
+    /// Whether a window other than the quake window has come since the
+    /// session started. Until one has, nothing is saved: the quake window
+    /// opened first after the machine restarts (Ctrl Space) would save
+    /// itself over the last session, which the window to come offers back.
+    main_seen: bool,
 }
 
 impl Server {
@@ -514,6 +519,14 @@ impl Server {
             p.add_viewer(c, name);
         }
         let mine = mine.and_then(|(_, l)| toml::from_str::<crate::persist::Session>(&l).ok());
+        // The first window (not the quake window) since the session started,
+        // with no window's workspaces to take up: told so, to offer the last
+        // session as if it had started it (the quake window may have).
+        let quake = super::is_quake(name);
+        let first = !quake && !self.main_seen && mine.is_none() && self.shared.is_empty();
+        if !quake {
+            self.main_seen = true;
+        }
         let layout = if sharing && (mine.is_some() || !self.shared.is_empty()) {
             // The shared ones, in their order, then any of its own the session
             // does not share (yet: shared once the window says them); shown,
@@ -534,6 +547,7 @@ impl Server {
                 s.more = more;
                 s
             })
+            .or_else(|| first.then(|| crate::persist::Session { first: true, ..Default::default() }))
             .and_then(|s| toml::to_string(&s).ok())
             .unwrap_or_default()
         };
@@ -547,6 +561,9 @@ impl Server {
     /// taken from the connection it had if the session has not seen that
     /// drop yet. Its workspaces it has still; none are given.
     fn welcome_back(&mut self, c: u64, window: u64, want: &[u64]) {
+        if !super::is_quake(window) {
+            self.main_seen = true;
+        }
         let stale: Vec<u64> = self.names.iter().filter(|(conn, w)| **w == window && **conn != c).map(|(conn, _)| *conn).collect();
         for old in stale {
             self.names.remove(&old);
@@ -777,6 +794,9 @@ impl Server {
     /// machine restarts, each window as it was. The quake window's go with
     /// the first window's (it is placed by its settings).
     fn save(&self) {
+        if !self.main_seen {
+            return;
+        }
         if let Some(mut s) = self.saved() {
             self.add_keys(&mut s);
             crate::persist::save_session(&s);
@@ -982,7 +1002,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
             return;
         }
         None => match UnixListener::bind(path) {
-            Ok(l) => (Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new() }, l),
+            Ok(l) => (Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }, l),
             Err(e) => {
                 eprintln!("jot serve: {}: {e}", path.display());
                 return;
@@ -1587,7 +1607,7 @@ fn resume(file: &Path, tx: &Sender<Ev>) -> io::Result<(Server, i32)> {
         }
     }
     keep_on_exec(listener, false);
-    Ok((Server { panes, conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left, next_pane, desktop: None, abouts: HashMap::new(), shared, sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new() }, listener))
+    Ok((Server { panes, conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left, next_pane, desktop: None, abouts: HashMap::new(), shared, sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: true }, listener))
 }
 
 /// The session's names of the panes a window's layout has (its workspaces'
@@ -1655,7 +1675,7 @@ mod tests {
     use crate::persist::{Session, Spec, WorkspaceSpec};
 
     fn server() -> Server {
-        Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new() }
+        Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }
     }
 
     /// A window that shares workspaces, connected as `c`.

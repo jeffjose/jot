@@ -608,7 +608,9 @@ impl App {
         // one saved is not offered (it is what they show), and this window
         // begins with one shell.
         let taking_up = !attached.panes.is_empty();
-        let fresh = attached.fresh;
+        // Started the session, or the first window to come since it started
+        // (the quake window may have, after the machine restarted).
+        let fresh = attached.fresh || toml::from_str::<Session>(&attached.layout).is_ok_and(|s| s.first);
         let session = if taking_up {
             let given = toml::from_str::<Session>(&attached.layout).ok();
             match (given, session.filter(|_| crate::restoring())) {
@@ -3724,7 +3726,7 @@ impl App {
         workspaces.extend(self.unreached.iter().cloned());
         let roam = self.roam.and_then(|r| panes.get(&r)).and_then(|p| p.pty.cwd()).or(self.roam_cwd.clone()).map(|p| persist::shorten(&p));
         let popouts = self.popouts.iter().filter(|po| crate::mux::split_id(po.pane).0 == 0).map(|po| persist::spec(&Node::Pane(po.pane), &describe)).collect();
-        let session = Session { current: self.current, roam, workspaces, popouts, window: self.window_state(), more: 0, windows: Vec::new(), current_id: None };
+        let session = Session { current: self.current, roam, workspaces, popouts, window: self.window_state(), more: 0, first: false, windows: Vec::new(), current_id: None };
         // The window's machine's session keeps them all, for the next window
         // to take up (reaching the other machines again), and saves every
         // window's together for after a restart. Each other machine's keeps
