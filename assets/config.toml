@@ -131,6 +131,29 @@
 # on-open = "git fetch -q"
 # on-focus = "notify-send jog here"
 
+# ---- Resume ---------------------------------------------------------
+#
+# After a restart, Restore brings back each pane, and what ran in it if
+# jot knows how: claude, agy and codex resume their session, with the
+# flags they were started with. Then the pane is your shell again.
+#
+# A program not known here can say it itself, from a hook of its own run
+# in the pane:  jot resume-as 'mytool --open notes'  (jot resume-as --clear
+# to stop). Or give it a recipe; one for a program jot knows replaces
+# jot's:
+#
+# [[resume]]
+# program = "claude"                        # by the name it runs as
+# file = "~/.claude/sessions/{pid}.json"    # a file it keeps by its pid,
+# key = "sessionId"                         #   its session id under key
+# # open = "~/.mytool/sessions/*.jsonl"     # or the session file it has
+#                                           #   open (its id: the UUID in
+#                                           #   the name, else the name)
+# command = "claude {args} --resume {id}"   # {args}: the flags it ran with
+# # fallback = "mytool --continue"          # when no session is found
+# drop = ["-c", "--continue"]               # flags left out of {args}
+# drop-value = ["-r", "--resume"]           # and those with a value
+
 # ---- Triggers -------------------------------------------------------
 #
 # A pattern looked for in what every pane prints, and what to do when a

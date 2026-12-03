@@ -215,6 +215,9 @@ fn marks(bytes: &[u8], from: usize) -> Vec<Mark> {
 }
 
 struct Pane {
+    /// Its name for good (JOT_PANE_KEY), as it was started with; None for
+    /// one handed over by jot restart, whose shell's environment has it.
+    key: Option<String>,
     pty: Local,
     keys: Sender<Vec<u8>>,
     cmd: String,
@@ -799,8 +802,24 @@ impl Server {
         }
         if let Some(mut s) = self.saved() {
             self.add_keys(&mut s);
+            s.resume = self.resumes();
             crate::persist::save_session(&s);
         }
+    }
+
+    /// What each pane's program is resumed with after a restart (an agent's
+    /// session: see resume.rs), by the pane's key.
+    fn resumes(&self) -> std::collections::BTreeMap<String, String> {
+        let rules = crate::resume::rules(&crate::persist::load_config().resume);
+        let mut out = std::collections::BTreeMap::new();
+        for p in self.panes.values() {
+            let Some(key) = p.key.clone().or_else(|| pane_key(p.pty.pid)) else { continue };
+            let pgrp = p.pty.proc().pgrp;
+            if let Some(cmd) = crate::resume::of_pane(p.pty.pid, pgrp, &key, &rules) {
+                out.insert(key, cmd);
+            }
+        }
+        out
     }
 
     /// Each of this machine's panes in it with its name for good, as its
@@ -818,10 +837,13 @@ impl Server {
                 _ => {}
             }
         }
-        let key = |id: u64| self.panes.get(&id).and_then(|p| pane_key(p.pty.pid));
+        let key = |id: u64| self.panes.get(&id).and_then(|p| p.key.clone().or_else(|| pane_key(p.pty.pid)));
         let one = |s: &mut crate::persist::Session| {
+            // The saved layout too: it is what a restart opens (draft.rs),
+            // and a pane brought back keeps its key, and its program's
+            // resume (resume.rs), only by it.
             for w in s.workspaces.iter_mut() {
-                if let Some(l) = w.layout.as_mut() {
+                for l in [w.layout.as_mut(), w.saved.as_mut()].into_iter().flatten() {
                     walk(l, &key);
                 }
             }
@@ -950,9 +972,10 @@ impl Server {
         let mut desktop = self.desktop(c);
         // Its name for good, in its shell's environment: the one it had
         // before a restart, else a new one. Read back from there to be
-        // saved (see pane_key), so nothing else has to keep it.
+        // saved after jot restart (see pane_key); kept as well, since read
+        // back at once it is not there yet (the shell not exec'd).
         let key = if valid_key(&key) { key } else { new_key() };
-        if let Ok(k) = std::ffi::CString::new(key) {
+        if let Ok(k) = std::ffi::CString::new(key.clone()) {
             desktop.push((std::ffi::CString::from(c"JOT_PANE_KEY"), Some(k)));
         }
         let number = self.free_number();
@@ -962,7 +985,7 @@ impl Server {
                 let keys = start_io(tx, pane, &pty);
                 let mut log = Log::default();
                 log.size(cols, rows);
-                self.panes.insert(pane, Pane { pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: vec![c], windows: vec![self.names.get(&c).copied().unwrap_or(0)], sizes: HashMap::from([(c, (cols, rows, px))]), size: (cols, rows, px), owner: Some(c), number, title: String::new() });
+                self.panes.insert(pane, Pane { key: Some(key.clone()), pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: vec![c], windows: vec![self.names.get(&c).copied().unwrap_or(0)], sizes: HashMap::from([(c, (cols, rows, px))]), size: (cols, rows, px), owner: Some(c), number, title: String::new() });
                 pid
             }
             Err(e) => {
@@ -1583,7 +1606,7 @@ fn resume(file: &Path, tx: &Sender<Ev>) -> io::Result<(Server, i32)> {
         // Its /tee written on to the end of its file.
         let tee = tee.and_then(|(state, told)| std::fs::OpenOptions::new().create(true).append(true).open(&state.path).ok().map(|file| Tee { state, file, told }));
         let keys = start_io(tx, id, &pty);
-        panes.insert(id, Pane { pty, keys, cmd, log, raw: None, tail, at_prompt, queue, tee, proc: None, viewers: Vec::new(), windows, sizes: HashMap::new(), size, owner: None, number: 0, title: String::new() });
+        panes.insert(id, Pane { key: None, pty, keys, cmd, log, raw: None, tail, at_prompt, queue, tee, proc: None, viewers: Vec::new(), windows, sizes: HashMap::new(), size, owner: None, number: 0, title: String::new() });
     }
     // The shared workspaces, from a jot that shares them.
     let shared = (0..i.u32().unwrap_or(0)).map_while(|_| i.str().ok()).filter_map(|t| toml::from_str::<crate::persist::WorkspaceSpec>(&t).ok()).collect();

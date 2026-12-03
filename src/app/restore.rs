@@ -35,7 +35,9 @@ impl App {
             + session.popouts.len();
         let ago = persist::session_saved_at().and_then(|t| t.elapsed().ok()).map(|d| format!(" · {} ago", commands::human(d))).unwrap_or_default();
         let s = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        let summary = format!("{} · {}{ago}", s(ws, "workspace", "workspaces"), s(panes, "pane", "panes"));
+        // The programs that come back as they were (an agent's session).
+        let resumed = if session.resume.is_empty() { String::new() } else { format!(" · {} resumed", session.resume.len()) };
+        let summary = format!("{} · {}{resumed}{ago}", s(ws, "workspace", "workspaces"), s(panes, "pane", "panes"));
         self.offered = Some(Offer { session, summary, restore: Rect::default(), close: Rect::default(), hover: None });
     }
 
@@ -150,9 +152,11 @@ impl App {
         }
         let mine = windows.remove(0);
         let dir = persist::state_dir();
-        for (i, w) in windows.iter().enumerate() {
+        for (i, w) in windows.iter_mut().enumerate() {
             let path = dir.join(format!("restore-{}-{i}.toml", std::process::id()));
-            let Ok(text) = toml::to_string(w) else { continue };
+            // Its panes' programs resumed there too (resume.rs).
+            w.resume = s.resume.clone();
+            let Ok(text) = toml::to_string(&*w) else { continue };
             if std::fs::write(&path, text).is_err() {
                 continue;
             }

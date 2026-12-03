@@ -992,3 +992,16 @@ fn the_quake_window_first_after_a_restart_does_not_save_over_the_last_session() 
     let b = s.window(2, true);
     assert!(!b.layout.contains("first = true"), "a second window told it is the first: {:?}", b.layout);
 }
+
+#[test]
+fn a_pane_s_key_is_saved_in_the_saved_layout_too() {
+    // A restart opens a workspace as it was saved (draft.rs): its panes
+    // keep their keys, and their programs' resume, only if that has them.
+    let s = Session::start();
+    let mut a = s.window(1, true);
+    let t = a.spawn_keyed("0011223344556677");
+    a.says(&format!("{}[workspace.saved]\n{}\n", ws("w1", 10, 0, &one(t)), one(t)));
+    let saved = s.saved_with("0011223344556677").expect("saved");
+    let after = &saved[saved.find("[workspace.saved]").expect("a saved layout")..];
+    assert!(after.contains("key = \"0011223344556677\""), "no key in the saved layout: {saved}");
+}

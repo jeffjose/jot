@@ -474,6 +474,9 @@ pub struct App {
     /// Each pane made by a split, with the pane it was split from: closed,
     /// its room and the focus go back there.
     split_from: HashMap<PaneId, PaneId>,
+    /// The last session's resume commands, by pane key (resume.rs): a pane
+    /// started again with its key runs it, once.
+    resumes: HashMap<String, String>,
     /// The workspaces gone from, most recent last, by id: one closed, the
     /// one you were in before it is gone back to.
     ws_visited: Vec<u64>,
@@ -799,6 +802,7 @@ impl App {
             peeks: HashMap::new(),
             layout_undo: HashMap::new(),
             split_from: HashMap::new(),
+            resumes: HashMap::new(),
             ws_visited: Vec::new(),
             side_folded: persist::load_folded(),
             sent: HashMap::new(),
@@ -904,7 +908,21 @@ impl App {
                 (pane, 0, start.cmd)
             }
             None => {
-                match client.spawn(&start.cmd, &start.cwd, cols, rows, (0, 0), start.key.as_deref().unwrap_or("")) {
+                // Brought back after a restart: what ran in it resumed (an
+                // agent's session, resume.rs), then the shell; its own
+                // command is still what it was started with.
+                let resume = (m == 0).then(|| start.key.as_ref().and_then(|k| self.resumes.remove(k))).flatten();
+                if let Some(r) = &resume {
+                    crate::debuglog::log(format!("pane {}: resumed with {r}", start.key.as_deref().unwrap_or("")));
+                }
+                // The shell after it says it was resumed (JOT_RESUMED), so that
+                // a shell hook that resumes sessions itself (claude-sessions
+                // claim) leaves it be.
+                let run = match &resume {
+                    Some(r) => format!("{r}; exec env JOT_RESUMED=1 \"$SHELL\""),
+                    None => start.cmd.clone(),
+                };
+                match client.spawn(&run, &start.cwd, cols, rows, (0, 0), start.key.as_deref().unwrap_or("")) {
                     Ok((pane, pid)) => (pane, pid, start.cmd),
                     // Another machine failing: the shell here instead.
                     Err(e) if m > 0 => {
@@ -1101,6 +1119,11 @@ impl App {
         let session = self.session.take();
         let taking_up = !self.held.is_empty();
         let restoring = session.is_some() && !taking_up;
+        // Brought back after a restart: each pane's program resumed, as the
+        // session saved it (all windows' panes: the map is the session's).
+        if restoring {
+            self.resumes = session.as_ref().map(|s| s.resume.clone().into_iter().collect()).unwrap_or_default();
+        }
         let session = if restoring { session.map(|s| self.split_windows(s)) } else { session };
         // What is brought back told to the session at once: until then it
         // would save the last session without this window's.
@@ -3756,7 +3779,7 @@ impl App {
         workspaces.extend(self.unreached.iter().cloned());
         let roam = self.roam.and_then(|r| panes.get(&r)).and_then(|p| p.pty.cwd()).or(self.roam_cwd.clone()).map(|p| persist::shorten(&p));
         let popouts = self.popouts.iter().filter(|po| crate::mux::split_id(po.pane).0 == 0).map(|po| persist::spec(&Node::Pane(po.pane), &describe)).collect();
-        let session = Session { current: self.current, roam, workspaces, popouts, window: self.window_state(), more: 0, first: false, windows: Vec::new(), current_id: None };
+        let session = Session { current: self.current, roam, workspaces, popouts, window: self.window_state(), more: 0, first: false, resume: Default::default(), windows: Vec::new(), current_id: None };
         // The window's machine's session keeps them all, for the next window
         // to take up (reaching the other machines again), and saves every
         // window's together for after a restart. Each other machine's keeps

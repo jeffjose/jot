@@ -15,6 +15,7 @@ mod persist;
 mod palette;
 mod pty;
 mod remote;
+mod resume;
 mod theme;
 mod vt;
 
@@ -90,6 +91,7 @@ jot: a terminal with splits and workspaces
   jot setup      add jot and its icon to the desktop's programs
   jot ssh HOST    a window on HOST's session (jot installed there)
   jot status      what the session holds, and whether a window shows it
+  jot resume-as CMD  run in a pane (by a program's hook): what it is resumed with after a restart
   jot restart     swap the session's server for this jot (after an update), every pane kept running
   jot restart --all  that, and every window closed and opened again as it was (Ctrl P, Restart jot)
   jot kill        end the session and every pane in it
@@ -162,6 +164,17 @@ fn main() {
     // The session: what it holds, or ended.
     if args.first().is_some_and(|a| a == "status" || a == "kill" || a == "restart") {
         std::process::exit(mux::command(&args));
+    }
+    // `jot resume-as COMMAND`: what this pane's program is resumed with
+    // after a restart (see resume.rs); `--clear`, no longer.
+    if args.first().is_some_and(|a| a == "resume-as") {
+        let command = args[1..].join(" ");
+        let told = if command.is_empty() || command == "--clear" { None } else { Some(command.as_str()) };
+        if let Err(e) = resume::tell(told) {
+            eprintln!("jot resume-as: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     // `jot bridge`: run by ssh, from a window on another machine.
     if args.first().is_some_and(|a| a == "bridge") {
