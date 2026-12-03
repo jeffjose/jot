@@ -78,7 +78,7 @@ impl App {
         }
         // The quake window's is its own, not saved for the others.
         if !crate::quake_mode() {
-            persist::save_sidebar(self.sidebar_open, self.sidebar_width);
+            persist::save_sidebar(self.sidebar_open, self.sidebar_width, self.side_ws_frac);
         }
         self.side_lit = None;
         self.side_toggle = None;
@@ -102,7 +102,7 @@ impl App {
         }
         // The quake window's is its own, not saved for the others.
         if !crate::quake_mode() {
-            persist::save_sidebar(self.sidebar_open, self.sidebar_width);
+            persist::save_sidebar(self.sidebar_open, self.sidebar_width, self.side_ws_frac);
         }
         self.full = true;
         self.relayout();
@@ -170,7 +170,10 @@ impl App {
         };
         // The top: the workspaces, each a row (option A on the "jot: pane
         // header badge" canvas); then, after a line, the terminals.
-        let top = self.draw_side_workspaces(y0 + px(6.0), w, clip, focus_fill, hover);
+        // The foot (Settings) is at the bottom; the terminals end above it.
+        let foot = Rect { x: pad, y: h - row_h - px(8.0), w: inner_w, h: row_h };
+        let bottom = foot.y - px(10.0);
+        let top = self.draw_side_workspaces(y0 + px(6.0), w, bottom, clip, focus_fill, hover);
         // Then the button, List | Projects, and + to add a machine.
         // With jot's own title bar the button is there (see titlebar), not here.
         let mx = if self.title_h() > 0 {
@@ -201,7 +204,6 @@ impl App {
         }
         button(self, Rect { x: w - pad - b, y: top, w: b, h: b }, SideHit::AddMachine, icons::PLUS, true);
         // The foot: Settings, alone.
-        let foot = Rect { x: pad, y: h - row_h - px(8.0), w: inner_w, h: row_h };
         self.canvas.fill(Rect { x: 0, y: foot.y - px(6.0), w: w - 1, h: 1 }, c.edge);
         if lit == Some(SideHit::Settings) {
             self.canvas.round_fill(foot, px(7.0), hover, 255);
@@ -212,7 +214,6 @@ impl App {
         let kw = self.fonts.side_small.width("Ctrl ,");
         self.canvas.text(&mut self.fonts.side_small, "Ctrl ,", (foot.x + foot.w - px(8.0) - kw) as f32, foot.y + (row_h - dh) / 2, c.faint, clip);
         self.side_hits.push((foot, SideHit::Settings));
-        let bottom = foot.y - px(10.0);
         // The terminals scroll, between the List | Projects row and the
         // foot: a row is drawn only when it is wholly in there.
         let list_top = top + b + px(10.0);
@@ -366,10 +367,14 @@ impl App {
         if !self.sidebar_open || self.pointer.0 >= self.sidebar_w() || self.pointer.1 < self.title_h() {
             return false;
         }
-        let row = self.fonts.side.height + self.px(10.0);
-        let to = (self.side_scroll + lines as i32 * row).clamp(0, self.side_scroll_max);
-        if to != self.side_scroll {
-            self.side_scroll = to;
+        // Above the line, the workspaces, a row at a notch; below it, the
+        // terminals. Each scrolls on its own.
+        let over_ws = self.side_split.is_some_and(|(r, _, _)| self.pointer.1 < r.y + r.h / 2);
+        let (ws_row, term_row) = (self.fonts.side.height + self.px(14.0), self.fonts.side.height + self.px(10.0));
+        let (scroll, max, row) = if over_ws { (&mut self.side_ws_scroll, self.side_ws_scroll_max, ws_row) } else { (&mut self.side_scroll, self.side_scroll_max, term_row) };
+        let to = (*scroll + lines as i32 * row).clamp(0, max);
+        if to != *scroll {
+            *scroll = to;
             self.side_dirty = true;
             self.redraw();
             // What is under the pointer now.
@@ -442,6 +447,23 @@ impl App {
             }
             return true;
         }
+        // The line between the workspaces and the terminals, lit under it.
+        let on_split = self.side_split_at(x, y);
+        if on_split != self.side_split_lit {
+            self.side_split_lit = on_split;
+            self.side_dirty = true;
+            self.redraw();
+        }
+        if on_split {
+            if self.side_lit.take().is_some() {
+                self.side_dirty = true;
+                self.redraw();
+            }
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::NsResize);
+            }
+            return true;
+        }
         let on_toggle = self.side_toggle.is_some_and(|r| r.contains(x, y));
         // Below jot's title bar: above the sidebar is the title bar's.
         let inside = (x < self.sidebar_w() && y >= self.title_h()) || on_toggle;
@@ -487,7 +509,13 @@ impl App {
     /// lighter. One not as it was saved (draft.rs) says so with a dot after
     /// its name, and Revert and Save in place of its folder and key. Where
     /// the terminals begin, under a line, returned.
-    fn draw_side_workspaces(&mut self, top: i32, w: i32, clip: Rect, focus_fill: u32, hover: u32) -> i32 {
+    ///
+    /// They have their own room, the terminals theirs down to `bottom`:
+    /// as many rows as fit in two fifths of the two, or the share the line
+    /// under them was dragged to; no more than they need, and some left
+    /// for the terminals. More than fit scroll there, on their own, and
+    /// the one gone to is scrolled to.
+    fn draw_side_workspaces(&mut self, top: i32, w: i32, bottom: i32, clip: Rect, focus_fill: u32, hover: u32) -> i32 {
         use super::foot::FootDot;
         let c = self.cur_theme.chrome();
         let scale = self.scale;
@@ -506,12 +534,35 @@ impl App {
         }
         self.canvas.icon_in(icons::PLUS, plus, px(13.0), if lit == Some(SideHit::NewWorkspace) { c.text } else { c.dim });
         self.side_hits.push((plus, SideHit::NewWorkspace));
-        let mut y = top + head_h;
+        let rows_top = top + head_h;
         let set = self.machine_set(self.foot_machine());
         let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
         let marks = super::projects::workspace_marks(&names);
         let row_h = nh + px(12.0);
+        let step = row_h + px(2.0);
+        // The room for both: down to `bottom`, less the line and the
+        // List | Projects row between them.
+        let room = (bottom - rows_top - Self::side_between(scale)).max(step);
+        let (rows_h, max) = side_ws_room(set.len() as i32 * step, room, step, nh + px(10.0), self.side_ws_frac);
+        self.side_ws_scroll_max = max;
+        // The one gone to, scrolled to.
+        let here_at = set.iter().position(|(d, _, _)| *d == FootDot::Here(self.current));
+        if here_at.is_some() && self.side_ws_seen != here_at {
+            let at = here_at.unwrap() as i32 * step;
+            if at < self.side_ws_scroll {
+                self.side_ws_scroll = at;
+            } else if at + row_h > self.side_ws_scroll + rows_h {
+                self.side_ws_scroll = at + row_h - rows_h;
+            }
+        }
+        self.side_ws_seen = here_at;
+        self.side_ws_scroll = self.side_ws_scroll.clamp(0, max);
         for (i, (d, name, color)) in set.iter().enumerate() {
+            let y = rows_top - self.side_ws_scroll + i as i32 * step;
+            // A row is drawn only when it is wholly in their room.
+            if y < rows_top || y + row_h > rows_top + rows_h {
+                continue;
+            }
             let row = Rect { x: pad, y, w: inner_w, h: row_h };
             let hit = SideHit::Workspace(*d);
             let here = *d == FootDot::Here(self.current);
@@ -567,7 +618,6 @@ impl App {
             let renaming = wi.and_then(|wi| self.workspaces.get(wi)).map(|ws| super::inline::Target::Workspace(ws.id)).filter(|t| self.inline.as_ref().is_some_and(|i| i.target == *t && i.side));
             if let Some(target) = renaming {
                 self.draw_inline(target, nx, y + (row_h - nh) / 2, (right - nx).max(0), true, clip);
-                y += row_h + px(2.0);
                 continue;
             }
             // Its name, a draft's dot after it; then its folder, dim.
@@ -591,13 +641,82 @@ impl App {
                     self.canvas.text_fit(&mut self.fonts.side_small, &folder, fx, y + (row_h - dh) / 2, (right - fx).max(0), c.faint, clip);
                 }
             }
-            y += row_h + px(2.0);
         }
-        // A line, and the terminals under it.
-        y += px(6.0);
-        self.canvas.fill(Rect { x: pad + px(6.0), y, w: inner_w - px(12.0), h: 1 }, c.edge);
+        // A line, and the terminals under it; the line is dragged to give
+        // the one more room, the other less.
+        let y = rows_top + rows_h + px(6.0);
+        let held = matches!(self.drag, Some(Drag::SideSplit));
+        let lit = held || self.side_split_lit;
+        self.canvas.fill(Rect { x: pad + px(6.0), y, w: inner_w - px(12.0), h: 1 }, if lit { c.dim } else { c.edge });
+        self.side_split = Some((Rect { x: 0, y: y - px(4.0), w: w - 1, h: px(9.0) }, rows_top, room));
         y + px(6.0)
     }
+
+    /// Between the workspaces' room and the terminals': the line, and the
+    /// List | Projects row.
+    fn side_between(scale: f32) -> i32 {
+        let px = |v: f32| (v * scale).round() as i32;
+        px(13.0) + 1 + px(28.0) + px(10.0)
+    }
+
+    /// Whether (`x`, `y`) is on the line between the sidebar's workspaces
+    /// and its terminals, where it is dragged from.
+    pub(super) fn side_split_at(&self, x: i32, y: i32) -> bool {
+        self.sidebar_open && x < self.sidebar_w() && self.side_split.is_some_and(|(r, _, _)| r.contains(x, y))
+    }
+
+    /// The line dragged to `y`: the workspaces given the room above it,
+    /// as a share of the two's (kept as that when the window is resized).
+    pub(super) fn side_split_drag_to(&mut self, y: i32) {
+        let Some((_, rows_top, room)) = self.side_split else { return };
+        let to = (y - self.px(6.0) - rows_top) as f32 / room.max(1) as f32;
+        self.side_ws_frac = Some(to.clamp(0.0, 1.0));
+        self.side_dirty = true;
+        self.redraw();
+    }
+}
+
+/// The workspaces' room in the sidebar, and how far they scroll in it:
+/// all `need` of it when that fits in their share of `room` (`frac`, else
+/// two fifths), else that share; never less than a row (`step`), and three
+/// terminals' rows (`term_row`) left below when it can be.
+fn side_ws_room(need: i32, room: i32, step: i32, term_row: i32, frac: Option<f32>) -> (i32, i32) {
+    let share = (room as f32 * frac.unwrap_or(0.4)) as i32;
+    let most = (room - 3 * term_row).max(step);
+    let h = need.min(share.clamp(step, most)).max(0);
+    // Scrolled, whole rows: a notch moves one, none left half shown.
+    let h = if h < need { (h / step).max(1) * step } else { h };
+    (h, (need - h).max(0))
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::side_ws_room;
+
+    #[test]
+    fn workspaces_take_only_what_they_need_when_it_fits() {
+        assert_eq!(side_ws_room(90, 600, 30, 20, None), (90, 0));
+        assert_eq!(side_ws_room(90, 600, 30, 20, Some(0.9)), (90, 0));
+    }
+
+    #[test]
+    fn many_workspaces_scroll_in_their_share() {
+        // 20 rows of 30 in 600: two fifths, 240, the rest scrolled.
+        assert_eq!(side_ws_room(600, 600, 30, 20, None), (240, 360));
+        // Dragged to a tenth: 60.
+        assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.1)), (60, 540));
+        // A share between rows: the whole rows in it.
+        assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.12)), (60, 540));
+    }
+
+    #[test]
+    fn the_line_keeps_a_row_above_and_some_terminals_below() {
+        assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.0)).0, 30);
+        assert_eq!(side_ws_room(600, 600, 30, 20, Some(1.0)).0, 540);
+    }
+}
+
+impl App {
 
     /// A right click on a workspace's row: what can be done with it. Its
     /// name, mark and colors change at once; its layout is saved or put

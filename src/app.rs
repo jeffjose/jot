@@ -190,6 +190,8 @@ pub struct Workspace {
 enum Drag {
     /// The sidebar's edge, to make it wider or narrower, or tuck it away.
     Sidebar,
+    /// The line between the sidebar's workspaces and its terminals.
+    SideSplit,
     Divider(Divider),
     Select { pane: PaneId, from: (u16, u16) },
     Pane(dnd::Carry),
@@ -451,6 +453,18 @@ pub struct App {
     /// they can be (the list taller than its room by that much).
     side_scroll: i32,
     side_scroll_max: i32,
+    /// The same for its workspaces, which scroll on their own above.
+    side_ws_scroll: i32,
+    side_ws_scroll_max: i32,
+    /// How much of the sidebar's height its workspaces were given, the
+    /// line under them dragged; None, as many as fit in two fifths.
+    side_ws_frac: Option<f32>,
+    /// That line, where it is grabbed, and the span it is dragged in:
+    /// where the workspaces' rows begin and how tall the room is.
+    side_split: Option<(Rect, i32, i32)>,
+    side_split_lit: bool,
+    /// The workspace last shown there, so that one gone to is scrolled to.
+    side_ws_seen: Option<usize>,
     /// The machines whose terminals the sidebar folds away, by how they
     /// are reached ("" for this one).
     side_folded: std::collections::HashSet<String>,
@@ -762,6 +776,12 @@ impl App {
             side_heading: None,
             side_scroll: 0,
             side_scroll_max: 0,
+            side_ws_scroll: 0,
+            side_ws_scroll_max: 0,
+            side_ws_frac: persist::load_sidebar().2,
+            side_split: None,
+            side_split_lit: false,
+            side_ws_seen: None,
             side_folded: persist::load_folded(),
             sent: HashMap::new(),
             want_current: None,
@@ -2071,6 +2091,10 @@ impl App {
                 self.drag = Some(Drag::Sidebar);
                 return;
             }
+            if self.side_split_at(x, self.pointer.1) {
+                self.drag = Some(Drag::SideSplit);
+                return;
+            }
             // A pane's scrollbar.
             if self.scroll_press() {
                 return;
@@ -2331,6 +2355,9 @@ impl App {
         if matches!(self.drag, Some(Drag::Sidebar)) {
             return self.sidebar_drag_to(x);
         }
+        if matches!(self.drag, Some(Drag::SideSplit)) {
+            return self.side_split_drag_to(y);
+        }
         if self.drag.is_none() && (self.quake_side_hover(x, y) || self.sidebar_hover(x, y) || self.scroll_hover(x, y)) {
             return;
         }
@@ -2345,7 +2372,7 @@ impl App {
                 self.changed();
             }
             Some(Drag::Pane(_)) => self.carry_move(x, y),
-            Some(Drag::Sidebar) => {}
+            Some(Drag::Sidebar | Drag::SideSplit) => {}
             Some(Drag::QuakeGrip) => self.quake_grip_move(),
             Some(Drag::Scroll { .. }) => self.scroll_drag(y),
             Some(Drag::QuakeSide(_)) => self.quake_side_move(),
@@ -2412,6 +2439,13 @@ impl App {
         }
         if matches!(self.drag, Some(Drag::Sidebar)) {
             self.drag = None;
+            return;
+        }
+        if matches!(self.drag, Some(Drag::SideSplit)) {
+            self.drag = None;
+            if !crate::quake_mode() {
+                persist::save_sidebar(self.sidebar_open, self.sidebar_width, self.side_ws_frac);
+            }
             return;
         }
         self.bar_field_release();

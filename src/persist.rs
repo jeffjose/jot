@@ -674,18 +674,22 @@ pub fn empty_in_order(spec: &Spec) -> Vec<bool> {
     }
 }
 
-/// How the window's sidebar was left: shown or tucked away, and how wide.
-pub fn load_sidebar() -> (bool, f32) {
+/// How the window's sidebar was left: shown or tucked away, how wide, and
+/// how much of its height the workspaces were given (dragged; None, as
+/// many as fit in two fifths).
+pub fn load_sidebar() -> (bool, f32, Option<f32>) {
     let text = std::fs::read_to_string(state_dir().join("sidebar")).unwrap_or_default();
     let mut words = text.split_whitespace();
     let open = words.next().map_or(true, |w| w != "hidden");
     let width = words.next().and_then(|w| w.parse().ok()).unwrap_or(240.0);
-    (open, width)
+    let split = words.next().and_then(|w| w.parse::<f32>().ok()).filter(|f| (0.0..=1.0).contains(f));
+    (open, width, split)
 }
 
-pub fn save_sidebar(open: bool, width: f32) {
+pub fn save_sidebar(open: bool, width: f32, split: Option<f32>) {
     let _ = std::fs::create_dir_all(state_dir());
-    let _ = std::fs::write(state_dir().join("sidebar"), format!("{} {width:.0}\n", if open { "shown" } else { "hidden" }));
+    let split = split.map(|f| format!(" {f:.3}")).unwrap_or_default();
+    let _ = std::fs::write(state_dir().join("sidebar"), format!("{} {width:.0}{split}\n", if open { "shown" } else { "hidden" }));
 }
 
 /// The session's names of a layout's panes on its own machine (those it
