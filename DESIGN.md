@@ -73,7 +73,8 @@ time, and the reader always knows what it means.
   rest of its name dim, its number at the right. The two scroll each on
   its own; the workspaces take what they need up to two fifths, and the
   line between is dragged to give them more or less; with the pointer over
-  the sidebar each shows a thin rounded scrollbar at its right edge. The
+  the sidebar each shows a thin rounded scrollbar at its right edge, its
+  thumb dragged (a press on its track brings it there). The
   terminals as List (machine by machine), Recent (the one you were last
   in first) or Projects. A terminal's card shows beside its row only once
   the pointer rests there, not as it passes.

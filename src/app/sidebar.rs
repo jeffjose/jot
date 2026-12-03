@@ -127,6 +127,7 @@ impl App {
 
     pub(super) fn draw_sidebar(&mut self) {
         self.side_hits.clear();
+        self.side_bars.clear();
         // When you went into the terminal you are in, for Recent.
         if let Some(t) = self.focused().map(|f| crate::mux::split_id(crate::mux::base_id(f))) {
             if self.term_last != Some(t) {
@@ -290,7 +291,7 @@ impl App {
                 y += px(8.0);
             }
             self.side_scrolled_to(y, bottom);
-            self.side_scrollbar(list_top, bottom - list_top, self.side_scroll, self.side_scroll_max, w);
+            self.side_scrollbar(false, list_top, bottom - list_top, w);
             self.damage.push(area);
             return;
         }
@@ -314,7 +315,7 @@ impl App {
                 y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
             }
             self.side_scrolled_to(y, bottom);
-            self.side_scrollbar(list_top, bottom - list_top, self.side_scroll, self.side_scroll_max, w);
+            self.side_scrollbar(false, list_top, bottom - list_top, w);
             self.damage.push(area);
             return;
         }
@@ -382,7 +383,7 @@ impl App {
             }
         }
         self.side_scrolled_to(y, bottom);
-        self.side_scrollbar(list_top, bottom - list_top, self.side_scroll, self.side_scroll_max, w);
+        self.side_scrollbar(false, list_top, bottom - list_top, w);
         self.damage.push(area);
     }
 
@@ -481,6 +482,27 @@ impl App {
         if self.sidebar_edge_at(x) {
             if let Some(w) = &self.window {
                 w.set_cursor(CursorIcon::EwResize);
+            }
+            return true;
+        }
+        // A scrollbar's strip: the bar wider under the pointer, the row it
+        // runs over not lit.
+        let on_bar = self.sidebar_open && self.side_bars.iter().any(|b| b.track.contains(x, y));
+        if on_bar != self.side_bar_lit {
+            self.side_bar_lit = on_bar;
+            self.side_dirty = true;
+            self.redraw();
+        }
+        if on_bar {
+            self.side_hovered = true;
+            if self.side_lit.take().is_some() {
+                self.side_preview_due = None;
+                self.side_dirty = true;
+                self.full = true;
+                self.redraw();
+            }
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::Default);
             }
             return true;
         }
@@ -704,7 +726,7 @@ impl App {
         let lit = held || self.side_split_lit;
         self.canvas.fill(Rect { x: pad + px(6.0), y, w: inner_w - px(12.0), h: 1 }, if lit { c.dim } else { c.edge });
         self.side_split = Some((Rect { x: 0, y: y - px(4.0), w: w - 1, h: px(9.0) }, rows_top, room));
-        self.side_scrollbar(rows_top, rows_h, self.side_ws_scroll, max, w);
+        self.side_scrollbar(true, rows_top, rows_h, w);
         y + px(6.0)
     }
 
@@ -712,17 +734,53 @@ impl App {
     /// `scroll` of `max`): while the pointer is over the sidebar, a thin
     /// rounded thumb at its right edge saying where in it you are and how
     /// much of it shows. Nothing when it all fits.
-    fn side_scrollbar(&mut self, top: i32, h: i32, scroll: i32, max: i32, w: i32) {
-        if max <= 0 || h <= 0 || !self.side_hovered {
+    fn side_scrollbar(&mut self, ws: bool, top: i32, h: i32, w: i32) {
+        let (scroll, max) = if ws { (self.side_ws_scroll, self.side_ws_scroll_max) } else { (self.side_scroll, self.side_scroll_max) };
+        if max <= 0 || h <= 0 {
             return;
         }
-        let c = self.cur_theme.chrome();
-        let bw = self.px(4.0);
         let thumb = ((h as i64 * h as i64) / (h + max) as i64) as i32;
         let thumb = thumb.max(self.px(24.0)).min(h);
         let y = top + ((h - thumb) as i64 * scroll as i64 / max as i64) as i32;
+        // Grabbed by a strip wider than it is drawn, along the edge.
+        let track = Rect { x: w - 1 - self.px(12.0), y: top, w: self.px(12.0), h };
+        self.side_bars.push(SideBar { ws, track, thumb: Rect { y, h: thumb, ..track } });
+        let held = matches!(self.drag, Some(Drag::SideBar { ws: d, .. }) if d == ws);
+        if !self.side_hovered && !held {
+            return;
+        }
+        // Under the pointer, or held: wider, and a step brighter.
+        let (px, py) = self.pointer;
+        let near = held || track.contains(px, py);
+        let c = self.cur_theme.chrome();
+        let bw = self.px(if near { 6.0 } else { 4.0 });
         let r = Rect { x: w - 1 - bw - self.px(3.0), y, w: bw, h: thumb };
-        self.canvas.round_fill(r, bw / 2, mix(c.side, c.text, 60), 255);
+        self.canvas.round_fill(r, bw / 2, mix(c.side, c.text, if near { 110 } else { 60 }), 255);
+    }
+
+    /// A press on a sidebar scrollbar: its thumb held where it was grabbed,
+    /// or, on the track, the thumb brought there first. True when it was on one.
+    pub(super) fn side_bar_press(&mut self, x: i32, y: i32) -> bool {
+        let Some(bar) = self.side_bars.iter().find(|b| b.track.contains(x, y)).copied() else { return false };
+        let grab = if bar.thumb.contains(x, y) { y - bar.thumb.y } else { bar.thumb.h / 2 };
+        self.drag = Some(Drag::SideBar { ws: bar.ws, grab });
+        self.side_bar_drag(y);
+        true
+    }
+
+    /// The held thumb dragged to `y`: the part it is in scrolled to match.
+    pub(super) fn side_bar_drag(&mut self, y: i32) {
+        let Some(Drag::SideBar { ws, grab }) = self.drag else { return };
+        let Some(bar) = self.side_bars.iter().find(|b| b.ws == ws).copied() else { return };
+        let room = (bar.track.h - bar.thumb.h).max(1);
+        let max = if ws { self.side_ws_scroll_max } else { self.side_scroll_max };
+        let to = ((y - grab - bar.track.y).clamp(0, room) as i64 * max as i64 / room as i64) as i32;
+        let scroll = if ws { &mut self.side_ws_scroll } else { &mut self.side_scroll };
+        if *scroll != to {
+            *scroll = to;
+        }
+        self.side_dirty = true;
+        self.redraw();
     }
 
     /// Between the workspaces' room and the terminals': the line, and the
@@ -1149,6 +1207,16 @@ impl App {
             _ => false,
         }
     }
+}
+
+/// A sidebar scrollbar as last drawn: which part it scrolls (the
+/// workspaces, or the terminals), the strip along the edge it is grabbed
+/// by, and its thumb in it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SideBar {
+    pub ws: bool,
+    pub track: Rect,
+    pub thumb: Rect,
 }
 
 /// A terminal's row held: where the press was, whether it has moved far

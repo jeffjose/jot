@@ -192,6 +192,9 @@ enum Drag {
     Sidebar,
     /// The line between the sidebar's workspaces and its terminals.
     SideSplit,
+    /// A sidebar scrollbar's thumb: the workspaces' or the terminals', held
+    /// this far below its top.
+    SideBar { ws: bool, grab: i32 },
     Divider(Divider),
     Select { pane: PaneId, from: (u16, u16) },
     Pane(dnd::Carry),
@@ -444,6 +447,8 @@ pub struct App {
     sidebar_open: bool,
     sidebar_width: f32,
     side_hits: Vec<(Rect, sidebar::SideHit)>,
+    /// Its scrollbars as last drawn, to be grabbed.
+    side_bars: Vec<sidebar::SideBar>,
     side_lit: Option<sidebar::SideHit>,
     /// Its button, tucked away: where it is drawn in a caption.
     side_toggle: Option<Rect>,
@@ -469,6 +474,8 @@ pub struct App {
     side_preview_drawn: bool,
     /// Whether the pointer is over the sidebar: its scrollbars show.
     side_hovered: bool,
+    /// Whether the pointer is on a sidebar scrollbar's strip.
+    side_bar_lit: bool,
     /// When you last went into each terminal (machine, name), and the one
     /// you are in: the sidebar's Recent.
     term_used: HashMap<(usize, u64), Instant>,
@@ -798,6 +805,7 @@ impl App {
             sidebar_open: persist::load_sidebar().0 && !crate::quake_mode(),
             sidebar_width: persist::load_sidebar().1,
             side_hits: Vec::new(),
+            side_bars: Vec::new(),
             side_lit: None,
             side_toggle: None,
             side_heading: None,
@@ -811,6 +819,7 @@ impl App {
             side_preview_due: None,
             side_preview_drawn: false,
             side_hovered: false,
+            side_bar_lit: false,
             term_used: HashMap::new(),
             term_last: None,
             side_ws_seen: None,
@@ -2190,6 +2199,10 @@ impl App {
                 self.drag = Some(Drag::Sidebar);
                 return;
             }
+            // A sidebar scrollbar, its thumb held (or brought where pressed).
+            if self.side_bar_press(x, self.pointer.1) {
+                return;
+            }
             if self.side_split_at(x, self.pointer.1) {
                 self.drag = Some(Drag::SideSplit);
                 return;
@@ -2455,6 +2468,9 @@ impl App {
         if matches!(self.drag, Some(Drag::Sidebar)) {
             return self.sidebar_drag_to(x);
         }
+        if matches!(self.drag, Some(Drag::SideBar { .. })) {
+            return self.side_bar_drag(y);
+        }
         if matches!(self.drag, Some(Drag::SideSplit)) {
             return self.side_split_drag_to(y);
         }
@@ -2472,7 +2488,7 @@ impl App {
                 self.changed();
             }
             Some(Drag::Pane(_)) => self.carry_move(x, y),
-            Some(Drag::Sidebar | Drag::SideSplit) => {}
+            Some(Drag::Sidebar | Drag::SideSplit | Drag::SideBar { .. }) => {}
             Some(Drag::QuakeGrip) => self.quake_grip_move(),
             Some(Drag::Scroll { .. }) => self.scroll_drag(y),
             Some(Drag::QuakeSide(_)) => self.quake_side_move(),
@@ -2540,6 +2556,11 @@ impl App {
         if matches!(self.drag, Some(Drag::Sidebar)) {
             self.drag = None;
             return;
+        }
+        if matches!(self.drag, Some(Drag::SideBar { .. })) {
+            self.drag = None;
+            self.side_dirty = true;
+            return self.redraw();
         }
         if matches!(self.drag, Some(Drag::SideSplit)) {
             self.drag = None;
