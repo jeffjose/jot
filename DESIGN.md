@@ -74,9 +74,11 @@ time, and the reader always knows what it means.
   its own; the workspaces take what they need up to two fifths, and the
   line between is dragged to give them more or less; with the pointer over
   the sidebar each shows a thin rounded scrollbar at its right edge, its
-  thumb dragged (a press on its track brings it there). The
+  thumb dragged (a press on its track brings it there). Each is scrolled
+  only to where a row begins, its top row whole; a row only partly in view
+  at its bottom is drawn cut at the edge, never left out. The
   terminals as List (machine by machine), Recent (the one you were last
-  in first) or Projects. A terminal's card shows beside its row only once
+  in first, kept across restarts) or Projects. A terminal's card shows beside its row only once
   the pointer rests there, not as it passes.
 - **Workspaces are saved as you build them; a look is not.** A split, a
   pane closed, Alt N, a terminal dragged onto a pane: saved at once. A

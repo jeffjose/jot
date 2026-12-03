@@ -60,6 +60,7 @@ mod terminals;
 mod tooltip;
 mod space;
 mod draft;
+mod recent;
 mod toast;
 mod watch;
 
@@ -479,9 +480,9 @@ pub struct App {
     side_hovered: bool,
     /// Whether the pointer is on a sidebar scrollbar's strip.
     side_bar_lit: bool,
-    /// When you last went into each terminal (machine, name), and the one
+    /// When you last went into each terminal (recent.rs), and the one
     /// you are in: the sidebar's Recent.
-    term_used: HashMap<(usize, u64), Instant>,
+    term_recent: recent::Recent,
     term_last: Option<(usize, u64)>,
     /// The workspace last shown there, so that one gone to is scrolled to.
     side_ws_seen: Option<usize>,
@@ -824,7 +825,7 @@ impl App {
             side_preview_drawn: false,
             side_hovered: false,
             side_bar_lit: false,
-            term_used: HashMap::new(),
+            term_recent: recent::Recent::load(),
             term_last: None,
             side_ws_seen: None,
             peeks: HashMap::new(),

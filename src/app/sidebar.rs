@@ -132,7 +132,7 @@ impl App {
         if let Some(t) = self.focused().map(|f| crate::mux::split_id(crate::mux::base_id(f))) {
             if self.term_last != Some(t) {
                 self.term_last = Some(t);
-                self.term_used.insert(t, Instant::now());
+                self.recent_used(t.0, t.1);
             }
         }
         if !self.sidebar_open {
@@ -234,7 +234,10 @@ impl App {
         // places it is scrolled to, so that none is left half out of view.
         let base = y;
         let mut stops: Vec<i32> = Vec::new();
-        let shows = |y: i32, h: i32| y >= list_top && y + h <= bottom;
+        // A heading or row at least partly between them is drawn, cut at the
+        // edge (side_clip_begin).
+        let shows = |y: i32, h: i32| y + h > list_top && y < bottom;
+        let clip_rows = self.side_clip_begin(Rect { x: 0, y: list_top, w: w - 1, h: bottom - list_top });
         // Machine by machine, every terminal on it, in one flat list in the
         // order they were made: those a pane here shows (with its number
         // when it is in the workspace you are in) and those none does.
@@ -296,6 +299,7 @@ impl App {
                 }
                 y += px(8.0);
             }
+            self.side_clip_end(clip_rows);
             self.side_scrolled_to(y, bottom, list_top, stops);
             self.side_scrollbar(false, list_top, bottom - list_top, w);
             self.damage.push(area);
@@ -303,15 +307,13 @@ impl App {
         }
         // Recent: every terminal on every machine in one list, the one you
         // were in last first, then by when you were last in each; those
-        // you have not been in since jot started after, by number.
+        // you have never been in after, by number. Kept across restarts
+        // (recent.rs).
         if view == 1 {
+            let at: HashMap<(usize, u64), Option<u64>> = terms.iter().map(|t| ((t.k, t.sid), self.recent_at(t.k, t.sid))).collect();
             let numbers = &self.term_numbers;
-            let used = &self.term_used;
             let mut order: Vec<&SideTerm> = terms.iter().collect();
-            order.sort_by_key(|t| {
-                let at = used.get(&(t.k, t.sid)).copied();
-                (std::cmp::Reverse(at), numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid)
-            });
+            order.sort_by_key(|t| (std::cmp::Reverse(at[&(t.k, t.sid)]), numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid));
             for t in order {
                 stops.push(y - base);
                 if !shows(y, srow) {
@@ -321,6 +323,7 @@ impl App {
                 let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
                 y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
             }
+            self.side_clip_end(clip_rows);
             self.side_scrolled_to(y, bottom, list_top, stops);
             self.side_scrollbar(false, list_top, bottom - list_top, w);
             self.damage.push(area);
@@ -391,6 +394,7 @@ impl App {
                 y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
             }
         }
+        self.side_clip_end(clip_rows);
         self.side_scrolled_to(y, bottom, list_top, stops);
         self.side_scrollbar(false, list_top, bottom - list_top, w);
         self.damage.push(area);
@@ -647,17 +651,18 @@ impl App {
             if at < self.side_ws_scroll {
                 self.side_ws_scroll = at;
             } else if at + row_h > self.side_ws_scroll + rows_h {
-                // Its row the last whole one in view.
-                self.side_ws_scroll = at + step - rows_h;
+                // Its row whole at the bottom: whole rows scrolled, rounded up.
+                self.side_ws_scroll = (at + row_h - rows_h + step - 1) / step * step;
             }
         }
         self.side_ws_seen = here_at;
         // Whole rows: the top one never half out of view.
         self.side_ws_scroll = snap_rows(self.side_ws_scroll, step, max);
+        let clip_rows = self.side_clip_begin(Rect { x: 0, y: rows_top, w: w - 1, h: rows_h });
         for (i, (d, name, color)) in set.iter().enumerate() {
             let y = rows_top - self.side_ws_scroll + i as i32 * step;
-            // A row is drawn only when it is wholly in their room.
-            if y < rows_top || y + row_h > rows_top + rows_h {
+            // A row at least partly in their room is drawn, cut at its edge.
+            if y + row_h <= rows_top || y >= rows_top + rows_h {
                 continue;
             }
             let row = Rect { x: pad, y, w: inner_w, h: row_h };
@@ -739,6 +744,7 @@ impl App {
                 }
             }
         }
+        self.side_clip_end(clip_rows);
         // A line, and the terminals under it; the line is dragged to give
         // the one more room, the other less.
         let y = rows_top + rows_h + px(6.0);
@@ -806,6 +812,36 @@ impl App {
         self.redraw();
     }
 
+    /// Before drawing the rows of a part that scrolls (`region`, `w` wide):
+    /// what is just above and below it kept, for side_clip_end to put back,
+    /// so that a row only partly in it shows cut at its edge (not left out)
+    /// without drawing over what is round it.
+    fn side_clip_begin(&mut self, region: Rect) -> SideClip {
+        let spill = self.px(48.0);
+        let above = self.canvas.save(Rect { x: 0, y: region.y - spill, w: region.x + region.w + 1, h: spill });
+        let below = self.canvas.save(Rect { x: 0, y: region.y + region.h, w: region.x + region.w + 1, h: spill });
+        SideClip { region, above, below, hits: self.side_hits.len() }
+    }
+
+    /// After: what was round the part put back, and the rows' hits only
+    /// where they show.
+    fn side_clip_end(&mut self, c: SideClip) {
+        self.canvas.restore(&c.above);
+        self.canvas.restore(&c.below);
+        let r = c.region;
+        let mut i = c.hits;
+        while i < self.side_hits.len() {
+            let h = self.side_hits[i].0;
+            let (y0, y1) = (h.y.max(r.y), (h.y + h.h).min(r.y + r.h));
+            if y1 <= y0 {
+                self.side_hits.remove(i);
+                continue;
+            }
+            self.side_hits[i].0 = Rect { y: y0, h: y1 - y0, ..h };
+            i += 1;
+        }
+    }
+
     /// A workspace row and the gap under it, as draw_side_workspaces has it.
     fn ws_row_step(&self) -> i32 {
         self.fonts.side.height + self.px(12.0) + self.px(2.0)
@@ -843,9 +879,11 @@ fn side_ws_room(need: i32, room: i32, step: i32, term_row: i32, frac: Option<f32
     let share = (room as f32 * frac.unwrap_or(0.4)) as i32;
     let most = (room - 3 * term_row).max(step);
     let h = need.min(share.clamp(step, most)).max(0);
-    // Scrolled, whole rows: a notch moves one, none left half shown.
-    let h = if h < need { (h / step).max(1) * step } else { h };
-    (h, (need - h).max(0))
+    // Scrolled a whole row at a time, the top row whole: as far as the
+    // first row from which the rest fits (a row cut at the bottom until
+    // then, drawn so).
+    let max = if h < need { (need - h + step - 1) / step * step } else { 0 };
+    (h, max)
 }
 
 /// `scroll` to the nearest whole row of `step`, no further than `max`.
@@ -948,8 +986,8 @@ mod split_tests {
         assert_eq!(side_ws_room(600, 600, 30, 20, None), (240, 360));
         // Dragged to a tenth: 60.
         assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.1)), (60, 540));
-        // A share between rows: the whole rows in it.
-        assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.12)), (60, 540));
+        // A share between rows: all of it, a row cut at the bottom.
+        assert_eq!(side_ws_room(600, 600, 30, 20, Some(0.12)), (72, 540));
     }
 
     #[test]
@@ -1319,6 +1357,15 @@ impl App {
             _ => false,
         }
     }
+}
+
+/// What side_clip_begin kept round a part that scrolls, and where its
+/// rows' hits begin.
+pub(super) struct SideClip {
+    region: Rect,
+    above: (Rect, Vec<u32>),
+    below: (Rect, Vec<u32>),
+    hits: usize,
 }
 
 /// A sidebar scrollbar as last drawn: which part it scrolls (the
