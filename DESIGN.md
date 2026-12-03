@@ -73,11 +73,15 @@ time, and the reader always knows what it means.
   rest of its name dim, its number at the right. The two scroll each on
   its own; the workspaces take what they need up to two fifths, and the
   line between is dragged to give them more or less.
-- **Workspaces are saved, a change a draft.** A workspace's terminals and
-  splits are what it was saved as; a click in the sidebar, a split or a
-  pane closed makes a draft: a dot after its name, Revert and Save in its
-  row. Leaving it, or a restart, puts it back as saved. Its name and look
-  are not part of it: they change at once.
+- **Workspaces are saved as you build them; a look is not.** A split, a
+  pane closed, Alt N, a terminal dragged onto a pane: saved at once. A
+  terminal put in a pane to look at it (a sidebar click, Alt , and Alt .,
+  Alt ') is a peek: a quiet KEEP tag on its caption, a dot after the
+  workspace's name, Revert and Save in its row. Typed into, KEEP clicked
+  or Save, it is kept. A peek stays while jot runs (leave and come back,
+  it is there); a restart opens the workspace as saved. Ctrl Shift Z
+  undoes the last layout change saved. Its name and look are not part of
+  it: they change at once.
 - **Menus**: words only, keys dim at the right, `›` for a submenu, `✓` for
   what is in use, hairlines between groups. Right click gives one wherever
   something can be acted on (a bar, a pin, a tag). Verbs as Chrome and

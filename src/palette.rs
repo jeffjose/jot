@@ -93,6 +93,10 @@ pub enum Action {
     /// on); renamed in place; its mark and colors.
     WorkspaceSave(usize),
     WorkspaceRevert(usize),
+    /// Its layout as saved before the last change (Ctrl Shift Z).
+    WorkspaceUndo(usize),
+    /// A pane shown for a look kept, its workspace saved with it.
+    KeepPane(u64),
     WorkspaceSaveAsNew(usize),
     WorkspaceDuplicate(usize),
     WorkspaceMove(usize, i32),
@@ -325,6 +329,7 @@ pub fn commands() -> Vec<Item> {
         c("Rename workspace…", "", Action::Rename),
         c("Save workspace", "Ctrl Shift S", Action::WorkspaceSave(usize::MAX)),
         c("Revert workspace to saved", "", Action::WorkspaceRevert(usize::MAX)),
+        c("Undo layout change", "Ctrl Shift Z", Action::WorkspaceUndo(usize::MAX)),
         c("Close workspace", "", Action::CloseWorkspace),
         c("Toggle roaming terminal", "Alt `", Action::Roam),
         c("Clear terminal", "", Action::Clear),

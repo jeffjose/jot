@@ -288,7 +288,7 @@ impl App {
             Action::KillTerminalNow => self.kill_terminal(true, event_loop),
             Action::ShowTerminal(k, sid) => {
                 if let Some(at) = self.focused() {
-                    self.take_terminal(k, sid, terminals::Place::Into(at));
+                    self.take_terminal(k, sid, terminals::Place::Peek(at));
                 }
             }
             Action::PickTerminal => self.terminal_picker(),
@@ -397,6 +397,8 @@ impl App {
             // (usize::MAX from the palette: the one you are in.)
             Action::WorkspaceSave(wi) => self.save_workspace(if wi == usize::MAX { self.current } else { wi }),
             Action::WorkspaceRevert(wi) => self.revert_workspace(if wi == usize::MAX { self.current } else { wi }),
+            Action::WorkspaceUndo(wi) => self.undo_layout(if wi == usize::MAX { self.current } else { wi }),
+            Action::KeepPane(id) => self.keep_pane(id),
             Action::WorkspaceSaveAsNew(wi) => self.copy_workspace(wi, true),
             Action::WorkspaceDuplicate(wi) => self.copy_workspace(wi, false),
             Action::WorkspaceMove(wi, by) => self.move_workspace(wi, by),
@@ -1017,6 +1019,7 @@ impl App {
             Tag::Restart => vec![c("Restart", "Ctrl R", Action::Restart)],
             Tag::Minimize => vec![c("Minimize", "", Action::Minimize)],
             Tag::Close => vec![c("Close pane (it runs on)", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
+            Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
             Tag::Project | Tag::Rename | Tag::PaneCog => Vec::new(),
         };
         while matches!(items.last(), Some(None)) {

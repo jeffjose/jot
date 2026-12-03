@@ -17,6 +17,10 @@ pub(super) enum Place {
     /// Into this pane, in place of what it showed, which is kept under it
     /// (closing this one shows it again).
     Into(PaneId),
+    /// As Into, for a look (a sidebar click, Alt , and Alt ., Alt '): the
+    /// pane is temporary, the workspace saved with what it showed before
+    /// until it is kept (typed into, its Keep, Save). See draft.rs.
+    Peek(PaneId),
     /// Into this pane, the one under it come back (the one shown closed).
     Back(PaneId),
     /// Beside this pane, before it or after, across or down.
@@ -178,7 +182,7 @@ impl App {
         let (k, sid) = ring[(i + by).rem_euclid(n) as usize];
         crate::debuglog::log(format!("step {by:+}: pane {at:x} shows {}:{}, ring {ring:?}, to {k}:{sid}", here.0, here.1));
         self.stepping = Some((at, (k, sid)));
-        self.take_terminal(k, sid, Place::Into(at));
+        self.take_terminal(k, sid, Place::Peek(at));
     }
 
     /// The pane that stands where `id` stood, a step having put another

@@ -733,6 +733,9 @@ impl App {
         if draft {
             items.extend([c("Save", "Ctrl Shift S", Action::WorkspaceSave(wi)), c("Revert to saved", "", Action::WorkspaceRevert(wi)), c("Save as new workspace", "", Action::WorkspaceSaveAsNew(wi)), None]);
         }
+        if self.workspaces.get(wi).is_some_and(|w| self.layout_undo.get(&w.id).is_some_and(|u| !u.is_empty())) {
+            items.extend([c("Undo layout change", "Ctrl Shift Z", Action::WorkspaceUndo(wi)), None]);
+        }
         items.push(c("Duplicate", "", Action::WorkspaceDuplicate(wi)));
         if at > 0 {
             items.push(c("Move up", "", Action::WorkspaceMove(wi, -1)));
@@ -1105,7 +1108,7 @@ impl App {
             SideHit::Free(k, sid) => {
                 let place = match self.focused() {
                     Some(at) if self.mods.control_key() => terminals::Place::Split(at, Dir::Across, false),
-                    Some(at) => terminals::Place::Into(at),
+                    Some(at) => terminals::Place::Peek(at),
                     None => terminals::Place::Beside,
                 };
                 self.take_terminal(k, sid, place);
@@ -1122,7 +1125,7 @@ impl App {
                 let here = self.views(id).into_iter().find(|v| self.ws().root.contains(*v));
                 match (at, here) {
                     (Some(at), _) if self.mods.control_key() => self.take_terminal(k, sid, terminals::Place::Split(at, Dir::Across, false)),
-                    (Some(at), None) => self.take_terminal(k, sid, terminals::Place::Into(at)),
+                    (Some(at), None) => self.take_terminal(k, sid, terminals::Place::Peek(at)),
                     (at, Some(v)) => {
                         // A pane showing it in focus already stays so.
                         if !at.is_some_and(|a| crate::mux::base_id(a) == crate::mux::base_id(v)) {

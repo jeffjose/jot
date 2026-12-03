@@ -112,7 +112,10 @@ impl App {
             self.ask_for(&missing);
         }
         self.full = true;
-        self.changed();
+        // Changed in another window, saved there as it should be: not saved
+        // again here, which knows nothing of the panes shown there for a look.
+        self.unsaved = true;
+        self.relayout();
     }
 
     /// Terminals asked of their machines' sessions, each of those reached
@@ -207,6 +210,7 @@ impl App {
         // As saved where it was made (a draft there is one here), else as it is.
         let saved = spec.saved.as_ref().and_then(|s| self.saved_from_spec(s, k)).or_else(|| Some(super::draft::base_node(&root)));
         self.workspaces.push(Workspace { id, rev: spec.rev.unwrap_or(0), home: k, name, focus: ids[0], root, zoom: None, accent: spec.accent.clone(), theme: spec.theme.clone(), on_open: spec.on_open.clone(), on_focus: spec.on_focus.clone(), broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved });
+        self.infer_peeks(self.workspaces.len() - 1);
     }
 
     /// Workspace `wi` made again as another window changed it: its name,
@@ -250,6 +254,7 @@ impl App {
         ws.spaces.retain(|s| now.contains(s));
         ws.minimized.retain(|m| now.contains(m));
         ws.left_out.retain(|m| now.contains(m));
+        self.infer_peeks(wi);
         for id in was.into_iter().filter(|id| !now.contains(id)) {
             self.let_go_shown(id);
         }

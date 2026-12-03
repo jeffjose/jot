@@ -465,6 +465,12 @@ pub struct App {
     side_split_lit: bool,
     /// The workspace last shown there, so that one gone to is scrolled to.
     side_ws_seen: Option<usize>,
+    /// Panes shown for a look (draft.rs): each with the terminal its
+    /// workspace is saved with in its place (by base id).
+    peeks: HashMap<PaneId, u64>,
+    /// Each workspace's layouts saved before, most recent last, by its
+    /// id: what Undo layout change goes back to.
+    layout_undo: HashMap<u64, Vec<Node>>,
     /// The machines whose terminals the sidebar folds away, by how they
     /// are reached ("" for this one).
     side_folded: std::collections::HashSet<String>,
@@ -782,6 +788,8 @@ impl App {
             side_split: None,
             side_split_lit: false,
             side_ws_seen: None,
+            peeks: HashMap::new(),
+            layout_undo: HashMap::new(),
             side_folded: persist::load_folded(),
             sent: HashMap::new(),
             want_current: None,
@@ -1333,7 +1341,10 @@ impl App {
         }
     }
 
+    /// The layout changed here: saved as it is now (draft.rs), the panes
+    /// shown for a look as what they stand in for.
     fn changed(&mut self) {
+        self.autosave();
         self.unsaved = true;
         self.relayout();
     }
@@ -1529,12 +1540,9 @@ impl App {
 
     fn go_to(&mut self, i: usize) {
         if i < self.workspaces.len() && i != self.current {
-            // Gone from with a draft: put back as it was saved (draft.rs).
-            let was = self.current;
+            // Gone from as it is: a pane shown for a look stays one, there
+            // when you come back, until a restart (draft.rs).
             self.current = i;
-            if self.is_draft(was) {
-                self.revert_workspace(was);
-            }
             self.run_hook(i, false);
             self.roam_shown = false;
             let mut ids = Vec::new();
@@ -1722,6 +1730,7 @@ impl App {
 
     fn paste(&mut self, primary: bool) {
         let (Some(text), Some(id)) = (self.clip_get(primary), self.focused()) else { return };
+        self.keep_pane(id);
         for id in self.input_targets(id) {
             let Some(p) = self.panes.get_mut(&id) else { continue };
             let bytes = p.term.encode_paste(&text);
@@ -1836,6 +1845,8 @@ impl App {
                 // The workspace saved as it is (draft.rs); not Ctrl S, which
                 // a terminal's programs have.
                 KeyCode::KeyS => self.save_workspace(self.current),
+                // The layout saved before the last change (draft.rs).
+                KeyCode::KeyZ => self.undo_layout(self.current),
                 _ => return false,
             }
             return true;
@@ -1985,6 +1996,11 @@ impl App {
         // its own program would have it.
         if event.state == ElementState::Pressed {
             self.note_typing(id);
+            // Typed into, a pane shown for a look is kept (draft.rs): text,
+            // or Enter; not a key that only moves about or scrolls.
+            if !text.is_empty() || matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
+                self.keep_pane(id);
+            }
             // Typing is beginning fresh: the offer of the last session goes.
             self.dismiss_offer();
         }
@@ -2130,6 +2146,7 @@ impl App {
                     watch::Tag::TeeStop => self.stop_tee(id),
                     watch::Tag::Restart => self.restart(id),
                     watch::Tag::Minimize => self.minimize(id),
+                    watch::Tag::Keep => self.keep_pane(id),
                     watch::Tag::Rename => {
                         self.set_focus(id);
                         let (k, sid) = crate::mux::split_id(id);
@@ -3333,6 +3350,10 @@ impl App {
         let copying = self.copy_mode.as_ref().is_some_and(|c| self.panes.get(&c.pane).is_some_and(|p| p.rect == rect));
         let (tee, filter) = self.panes.get(&id).map_or((None, None), |p| (p.tee.as_ref().map(|t| format!("{} ({})", t.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), t.lines)), p.filter.as_ref().map(|f| (f.text.clone(), f.armed))));
         let mut tags: Vec<(Option<watch::Tag>, String, u32)> = Vec::new();
+        // Shown for a look (draft.rs): a click keeps it.
+        if self.is_peek(id) && self.ws().root.contains(id) {
+            tags.push((Some(watch::Tag::Keep), "keep".into(), 0x8B8D98));
+        }
         if copying {
             tags.push((None, "copy".into(), 0xFFC53D));
         }
@@ -4463,7 +4484,7 @@ impl App {
         }
         // Where it was to go: a pane still there, a workspace to put it in.
         let at = match place {
-            terminals::Place::Into(p) | terminals::Place::Back(p) | terminals::Place::Split(p, ..) => {
+            terminals::Place::Into(p) | terminals::Place::Peek(p) | terminals::Place::Back(p) | terminals::Place::Split(p, ..) => {
                 let p = self.replaced_by(p);
                 self.workspaces.iter().position(|w| w.root.contains(p)).map(|wi| (wi, p))
             }
@@ -4477,8 +4498,10 @@ impl App {
             let new = self.spawn(Start { cmd: String::new(), cwd: pty::home(), pane: first, host: None, key: None });
             match (place, at) {
                 // In place of what the pane showed, which runs on.
-                (terminals::Place::Into(_) | terminals::Place::Back(_), Some((wi, old))) => {
-                    self.stand_in(wi, old, new, matches!(place, terminals::Place::Into(_)));
+                (terminals::Place::Into(_) | terminals::Place::Peek(_) | terminals::Place::Back(_), Some((wi, old))) => {
+                    let peek = matches!(place, terminals::Place::Peek(_));
+                    self.stand_in(wi, old, new, peek || matches!(place, terminals::Place::Into(_)));
+                    self.peeked(old, new, peek);
                 }
                 (terminals::Place::Split(_, dir, before), Some((wi, near))) => {
                     let ws = &mut self.workspaces[wi];

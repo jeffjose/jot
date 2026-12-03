@@ -243,6 +243,8 @@ pub enum Tag {
     /// Beside its name, under the pointer: rename it; its own settings.
     Rename,
     PaneCog,
+    /// A pane shown for a look (draft.rs): kept, its workspace saved so.
+    Keep,
 }
 
 impl App {

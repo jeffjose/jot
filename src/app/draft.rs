@@ -1,17 +1,25 @@
-//! Workspaces kept as saved, a change to one a draft until Save (option A
+//! Workspaces saved as they are built, a look around kept apart (option A
 //! on the "jot: pane header badge" canvas, Workspaces page). A workspace's
-//! saved layout is its terminals and how they are split; how it is now may
-//! differ (a terminal clicked into a pane from the sidebar, a split, a pane
-//! closed): a draft, said in its sidebar row with a dot, Revert and Save.
-//! Save makes the layout as it is the saved one; Revert puts the saved one
-//! back, the terminals that left it taken back from the session (they ran
-//! on all the while: a pane gone is only a view gone). Gone from with a
-//! draft (another workspace gone to), it is put back as saved; and after a
-//! restart each opens as saved. Its name, mark and colors are not part of
-//! it: they change at once.
+//! saved layout is its terminals and how they are split. What builds it is
+//! saved at once: a split, a pane closed, Alt N, a terminal dragged onto a
+//! pane. What only looks is not: a terminal clicked into a pane from the
+//! sidebar, Alt , and Alt ., Alt ' put it there for a look, the pane a
+//! peek, saved as the terminal it showed before. A peek says so with a
+//! KEEP tag on its caption, and its workspace with a dot in its sidebar row,
+//! Revert and Save. Typed into, its KEEP clicked, or Save (Ctrl Shift S),
+//! it is kept: saved as it is. Revert puts the saved layout back, the
+//! terminals that left it taken back from the session (they ran on all the
+//! while: a pane gone is only a view gone). A peek stays while jot runs
+//! (another workspace gone to and back, it is there); after a restart each
+//! workspace opens as saved. Each workspace's last layouts saved are kept,
+//! for Undo layout change (Ctrl Shift Z). Its name, mark and colors are not
+//! part of it: they change at once.
 
 use super::*;
 use crate::mux::{app_id, base_id, split_id};
+
+/// How many layouts saved before each workspace keeps for Undo.
+const UNDO_KEPT: usize = 20;
 
 /// A layout's shape, as drafts compare them: each terminal by its base
 /// id (whatever view shows it), each split by its way; sizes are not part
@@ -31,6 +39,15 @@ pub(super) fn base_node(n: &Node) -> Node {
     }
 }
 
+/// A layout as it is saved: each pane by its terminal's base id, a peek by
+/// the terminal it stands in for.
+pub(super) fn with_peeks(n: &Node, peeks: &HashMap<PaneId, u64>) -> Node {
+    match n {
+        Node::Pane(id) => Node::Pane(peeks.get(id).copied().unwrap_or_else(|| base_id(*id))),
+        Node::Split { dir, children, sizes } => Node::Split { dir: *dir, children: children.iter().map(|c| with_peeks(c, peeks)).collect(), sizes: sizes.clone() },
+    }
+}
+
 impl App {
     /// Whether workspace `wi` is not as it was saved.
     pub(super) fn is_draft(&self, wi: usize) -> bool {
@@ -38,12 +55,121 @@ impl App {
         ws.saved.as_ref().is_some_and(|s| node_shape(s) != node_shape(&ws.root))
     }
 
-    /// Workspace `wi` saved as it is now.
+    /// Workspace `wi` saved as it is now, its peeks kept.
     pub(super) fn save_workspace(&mut self, wi: usize) {
-        let Some(ws) = self.workspaces.get_mut(wi) else { return };
-        ws.saved = Some(base_node(&ws.root));
+        let Some(ws) = self.workspaces.get(wi) else { return };
+        let mut ids = Vec::new();
+        ws.root.panes(&mut ids);
+        self.peeks.retain(|p, _| !ids.contains(p));
         crate::debuglog::log(format!("workspace {}: saved", ws.name));
+        self.autosave();
         self.unsaved = true;
+        self.side_dirty = true;
+        self.full = true;
+        self.redraw();
+    }
+
+    /// Workspace `wi`'s layout as it is saved now: as it is, each peek as
+    /// the terminal it stands in for.
+    fn saved_now(&self, wi: usize) -> Node {
+        with_peeks(&self.workspaces[wi].root, &self.peeks)
+    }
+
+    /// Each workspace saved as it is now (see saved_now), when that is not
+    /// how it was saved: the layout it had kept for Undo layout change. One
+    /// being put back as saved (its terminals on their way) is left be.
+    pub(super) fn autosave(&mut self) {
+        let mut live = Vec::new();
+        for ws in &self.workspaces {
+            ws.root.panes(&mut live);
+        }
+        self.peeks.retain(|p, _| live.contains(p));
+        for wi in 0..self.workspaces.len() {
+            let ws_id = self.workspaces[wi].id;
+            if self.workspaces[wi].saved.is_none() || self.taking.iter().any(|(_, _, p)| *p == terminals::Place::Revert(ws_id)) {
+                continue;
+            }
+            let now = self.saved_now(wi);
+            let ws = &mut self.workspaces[wi];
+            let was = ws.saved.take().unwrap();
+            if node_shape(&was) != node_shape(&now) {
+                crate::debuglog::log(format!("workspace {}: saved as {}", ws.name, node_shape(&now)));
+                let undo = self.layout_undo.entry(ws_id).or_default();
+                undo.push(was);
+                if undo.len() > UNDO_KEPT {
+                    undo.remove(0);
+                }
+                self.side_dirty = true;
+            }
+            ws.saved = Some(now);
+        }
+    }
+
+    /// Pane `old` is `new` now (stand_in): for a look (`peek`), saved as
+    /// what `old` was saved as, unless that is what it shows now; else kept.
+    pub(super) fn peeked(&mut self, old: PaneId, new: PaneId, peek: bool) {
+        let was = self.peeks.remove(&old).unwrap_or_else(|| base_id(old));
+        if peek && was != base_id(new) {
+            self.peeks.insert(new, was);
+        }
+        self.side_dirty = true;
+    }
+
+    /// Whether pane `id` is shown for a look.
+    pub(super) fn is_peek(&self, id: PaneId) -> bool {
+        self.peeks.contains_key(&id)
+    }
+
+    /// Pane `id`, shown for a look, kept: its workspace saved with it.
+    pub(super) fn keep_pane(&mut self, id: PaneId) {
+        if self.peeks.remove(&id).is_some() {
+            crate::debuglog::log(format!("pane {id:x}: kept"));
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.full = true;
+            }
+            self.autosave();
+            self.unsaved = true;
+            self.side_dirty = true;
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// Workspace `wi` as another window has it: its panes where the saved
+    /// layout has another terminal, the splits the same, taken for peeks
+    /// (that window's), so that a change here does not save them.
+    pub(super) fn infer_peeks(&mut self, wi: usize) {
+        fn walk(n: &Node, s: &Node, out: &mut Vec<(PaneId, u64)>) {
+            match (n, s) {
+                (Node::Pane(id), Node::Pane(b)) if base_id(*id) != *b => out.push((*id, *b)),
+                (Node::Split { dir: d1, children: c1, .. }, Node::Split { dir: d2, children: c2, .. }) if d1 == d2 && c1.len() == c2.len() => {
+                    for (a, b) in c1.iter().zip(c2) {
+                        walk(a, b, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(ws) = self.workspaces.get(wi) else { return };
+        let Some(saved) = &ws.saved else { return };
+        let mut found = Vec::new();
+        walk(&ws.root, saved, &mut found);
+        self.peeks.extend(found);
+    }
+
+    /// Workspace `wi` back to the layout saved before the last change
+    /// saved (Undo layout change).
+    pub(super) fn undo_layout(&mut self, wi: usize) {
+        let Some(ws_id) = self.workspaces.get(wi).map(|w| w.id) else { return };
+        let Some(prev) = self.layout_undo.get_mut(&ws_id).and_then(|u| u.pop()) else {
+            return self.toast("Nothing to undo", "No layout change saved in this workspace since jot started", None, None);
+        };
+        crate::debuglog::log(format!("workspace {}: undo, back to {}", self.workspaces[wi].name, node_shape(&prev)));
+        let mut ids = Vec::new();
+        self.workspaces[wi].root.panes(&mut ids);
+        self.peeks.retain(|p, _| !ids.contains(p));
+        self.workspaces[wi].saved = Some(prev);
+        self.revert_workspace(wi);
         self.side_dirty = true;
         self.full = true;
         self.redraw();
@@ -131,6 +257,8 @@ impl App {
         let Some(saved) = self.workspaces[wi].saved.clone() else { return };
         let mut was = Vec::new();
         self.workspaces[wi].root.panes(&mut was);
+        // As saved, nothing in it is a peek.
+        self.peeks.retain(|p, _| !was.contains(p));
         let mut used = self.shown_ids();
         used.retain(|id| !was.contains(id));
         let Some(root) = self.node_from_saved(&saved, &mut used) else {
@@ -289,5 +417,17 @@ mod tests {
     fn a_saved_layout_is_kept_by_terminal_not_by_view() {
         let n = split(Dir::Across, vec![Node::Pane((2 << 56) | 7), Node::Pane(9)]);
         assert_eq!(node_shape(&base_node(&n)), "a(p7,p9)");
+    }
+
+    #[test]
+    fn a_split_is_saved_and_a_peek_is_saved_as_what_it_stands_in_for() {
+        // Pane 1 split, the new pane (3) a second view of terminal 5 put
+        // there for a look in place of terminal 2.
+        let peek = (1 << 56) | 5;
+        let n = split(Dir::Across, vec![Node::Pane(1), Node::Pane(peek)]);
+        let mut peeks = HashMap::new();
+        assert_eq!(node_shape(&with_peeks(&n, &peeks)), "a(p1,p5)");
+        peeks.insert(peek, 2);
+        assert_eq!(node_shape(&with_peeks(&n, &peeks)), "a(p1,p2)");
     }
 }

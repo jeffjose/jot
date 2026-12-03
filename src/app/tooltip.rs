@@ -27,6 +27,7 @@ impl App {
                 watch::Tag::Focus => "This pane alone  ·  Alt Shift F".to_string(),
                 watch::Tag::Minimize => "Minimize to a row  ·  it runs on".to_string(),
                 watch::Tag::Restart => "Run the command again  ·  Ctrl R".to_string(),
+                watch::Tag::Keep => "Shown for a look, gone after a restart  ·  click or type to keep it".to_string(),
                 watch::Tag::Multi => "Typed into with the others  ·  click to leave it out".to_string(),
                 watch::Tag::Tee => format!("Writing to {tee}  ·  click for more"),
                 watch::Tag::TeeStop => "Stop writing to the file".to_string(),
