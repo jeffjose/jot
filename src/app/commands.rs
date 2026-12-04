@@ -81,7 +81,10 @@ impl App {
         let now = self.replay_at.unwrap_or_else(Instant::now);
         let shown = self.focused_window && (self.ws().root.contains(id) && !self.roam_shown || self.roam == Some(id) && self.roam_shown || self.popout_of(id).is_some());
         let place = self.pane_label(id);
-        let looking = self.focused_window && self.focused() == Some(id);
+        // In its pane, or its old output played back on attaching: nothing
+        // asks for you.
+        let looking = self.focused_window && self.focused() == Some(id) || self.replaying;
+        let self_replaying = self.replaying;
         let Some(p) = self.panes.get_mut(&id) else { return };
         let events = p.term.take_events();
         if events.is_empty() {
@@ -132,6 +135,7 @@ impl App {
                 }
                 ShellEvent::Bell | ShellEvent::Notify(..) => {}
                 // What it says it is doing (OSC 7501).
+                ShellEvent::Status(..) if self_replaying => {}
                 ShellEvent::Status(state, what) => {
                     p.shell.need = match state {
                         1..=4 => Some((state as u8, what, now)),

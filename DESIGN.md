@@ -63,7 +63,9 @@ time, and the reader always knows what it means.
 
 - **The title bar** (P5a on the "jot: refresh, with Rex" canvas): the
   sidebar's button, then the machine as a chip (its icon, its name, a
-  chevron: the machines, down from it), a line, and the machine's
+  chevron: the machines, down from it, each with how many workspaces it
+  has and how many of its panes wait on you, and Add a machine…), a line,
+  and the machine's
   workspaces as tabs: each its mark in Glass, no square under it (its color a shade
   lighter at the top to a shade darker at the foot, a sheen across the top
   half, a soft shadow), its name, and on the one you are in its Alt key;

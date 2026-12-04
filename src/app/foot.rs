@@ -191,9 +191,27 @@ impl App {
                 } else {
                     String::new()
                 };
-                Some(Item { label: self.machine_name(k), hint, action: Action::ShowMachine(k) })
+                // From the title bar's chip: how many workspaces it has, and
+                // how many of its panes wait on you.
+                let label = if self.ws_on_top() {
+                    let n = self.machine_set(k).len();
+                    let waiting = self.activity().iter().filter(|d| d.state == 3 && self.ws_machine(d.wi) == k).count();
+                    let mut l = format!("{}   {n} workspace{}", self.machine_name(k), if n == 1 { "" } else { "s" });
+                    if waiting > 0 {
+                        l.push_str(&format!(" · ○ {waiting}"));
+                    }
+                    l
+                } else {
+                    self.machine_name(k)
+                };
+                Some(Item { label, hint, action: Action::ShowMachine(k) })
             })
             .collect();
+        let mut items = items;
+        if self.ws_on_top() {
+            items.push(None);
+            items.push(Some(Item { label: "Add a machine…".into(), hint: String::new(), action: Action::AddMachinePrompt }));
+        }
         // Up from the button, its right edges in line, as a menu from a bar
         // at the foot opens.
         let rows = items.len() as i32;

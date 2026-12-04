@@ -159,6 +159,8 @@ pub enum Action {
     NotifyOff(u64),
     /// A row of Activity: its pane, in its workspace.
     GoPane(u64),
+    /// The machines menu's Add a machine…: the box asking for its name.
+    AddMachinePrompt,
     /// The text field of a pane's command line: its menu.
     FieldCut,
     FieldCopy,
