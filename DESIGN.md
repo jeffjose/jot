@@ -79,7 +79,11 @@ time, and the reader always knows what it means.
   for each of the machine's workspaces (the one you are in ringed), and at
   the right the machine as a button and the clock. One machine's set at a
   time.
-- **The sidebar**: with the workspaces as tabs, the terminals alone; else
+- **The sidebar**: with the workspaces as tabs, the terminals alone: the
+  ones of the workspace you are in first, under its Glass mark and name
+  ("this workspace"), then the rest under Elsewhere, each with its
+  workspace's mark at its right before its number (another machine's under
+  its name there). Else
   the workspaces first (the machine the foot bar shows),
   a row each: its mark on its color, its name, its folder dim, its Alt key
   at the right; the one you are in a neutral step lighter. Under a line,

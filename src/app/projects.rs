@@ -810,7 +810,7 @@ impl App {
         // The shadow: close and firm, then wider and fainter.
         self.canvas.round_fill(Rect { x: r.x - px1, y: r.y + px1, w: r.w + 2 * px1, h: r.h + px1 }, radius + px1, 0x000000, 34);
         self.canvas.round_fill(Rect { y: r.y + px1, ..r }, radius, 0x000000, 90);
-        self.canvas.round_gradient(r, radius, mix(color, 0xFFFFFF, 77), mix(color, 0x000000, 46), true);
+        self.canvas.round_gradient(r, radius, mix(color, 0xFFFFFF, 115), mix(color, 0x000000, 77), true);
         let ink = mix(color, 0x000000, 215);
         match mark {
             Some(m) => {
