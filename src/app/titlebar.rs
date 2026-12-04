@@ -21,6 +21,10 @@ pub enum TitleHit {
     Machine,
     /// A workspace's tab: gone to; its menu on a right click.
     Tab(super::foot::FootDot),
+    /// The bell: Activity, what the programs said.
+    Activity,
+    /// Go to anything: the palette.
+    Find,
     /// + after the tabs: a new workspace.
     NewWorkspace,
     Minimize,
@@ -58,6 +62,10 @@ impl App {
         if h == 0 || self.workspaces.is_empty() {
             return;
         }
+        // The pane you are in: what it said that wanted you, put away.
+        if self.activity_seen() {
+            self.side_dirty = true;
+        }
         let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
         let ws = self.ws();
         let name = ws.name.clone();
@@ -78,7 +86,8 @@ impl App {
             let set = self.machine_set(self.foot_machine());
             let drafts: Vec<bool> = set.iter().map(|(d, ..)| matches!(d, super::foot::FootDot::Here(wi) if self.is_draft(*wi))).collect();
             let typing = self.inline.as_ref().map(|i| (i.target, i.field.string(), i.field.selection()));
-            format!("{set:?}{drafts:?}{typing:?}{}{}", self.current, self.machine_name(self.foot_machine()))
+            let waiting: Vec<bool> = (0..self.workspaces.len()).map(|wi| self.ws_waiting(wi)).collect();
+            format!("{set:?}{drafts:?}{typing:?}{}{}{waiting:?}{}", self.current, self.machine_name(self.foot_machine()), self.waiting_count())
         } else {
             String::new()
         };
@@ -130,6 +139,7 @@ impl App {
         let uh = self.fonts.ui.height;
         let ty = (h - uh) / 2;
         if tabs {
+            let right = self.draw_title_right(bar, right - px(6.0));
             self.draw_title_tabs(bar, side.x + side.w + px(6.0), right - px(12.0));
             self.damage.push(bar);
             return;
@@ -212,7 +222,7 @@ impl App {
         if over {
             if let Some(w) = &self.window {
                 // The arrow over the window's own buttons too, as every desktop has it.
-                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::NewWorkspace)) { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity)) { CursorIcon::Pointer } else { CursorIcon::Default });
             }
         }
         over
@@ -256,6 +266,12 @@ impl App {
                 self.go_dot(d);
             }
             Some(TitleHit::NewWorkspace) => self.new_workspace(),
+            Some(TitleHit::Find) => self.open_palette(),
+            Some(TitleHit::Activity) => {
+                let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Activity).map(|(r, _)| *r).unwrap_or_default();
+                self.activity_menu(r);
+                return true;
+            }
             Some(TitleHit::Minimize) => w.set_minimized(true),
             Some(TitleHit::Maximize) => w.set_maximized(!w.is_maximized()),
             Some(TitleHit::Close) => {
@@ -349,6 +365,11 @@ impl App {
                 if draft {
                     full += px(12.0);
                 }
+                let (mut full, mut bare) = (full, bare);
+                if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
+                    full += px(16.0);
+                    bare += px(14.0);
+                }
                 (full, bare)
             })
             .collect();
@@ -390,6 +411,15 @@ impl App {
                     }
                 }
             }
+            // One of its panes waiting on you: a ring at its right.
+            if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
+                let rd = px(7.0);
+                let rx = tab.x + tab.w - px(9.0) - rd;
+                let ry = (h - rd) / 2;
+                self.canvas.round_fill(Rect { x: rx, y: ry, w: rd, h: rd }, rd / 2, c.text, 255);
+                let inner = px(1.5).max(1);
+                self.canvas.round_fill(Rect { x: rx + inner, y: ry + inner, w: rd - 2 * inner, h: rd - 2 * inner }, (rd - 2 * inner) / 2, c.side, 255);
+            }
             self.title.hits.push((tab, hit));
             x += w + gap;
         }
@@ -414,5 +444,54 @@ impl App {
             }
             _ => false,
         }
+    }
+}
+
+impl App {
+    /// At the bar's right, before the window's buttons, ending at `x1`:
+    /// Activity (the bell, and how many wait on you) and Go to anything
+    /// (the palette, Ctrl K). Where they begin, returned.
+    fn draw_title_right(&mut self, bar: Rect, x1: i32) -> i32 {
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
+        let h = bar.h;
+        let lit = self.title.lit;
+        let (uh, sh) = (self.fonts.ui.height, self.fonts.side_small.height);
+        let bh = px(24.0).min(h - px(6.0));
+        let ih = px(13.0);
+        // Go to anything.
+        let words = "Go to anything";
+        let key = "Ctrl K";
+        let fw = px(9.0) + ih + px(7.0) + self.fonts.ui.width(words) + px(8.0) + self.fonts.side_small.width(key) + px(9.0);
+        let find = Rect { x: x1 - fw, y: (h - bh) / 2, w: fw, h: bh };
+        let on = lit == Some(TitleHit::Find);
+        if on {
+            self.canvas.round_fill(find, px(6.0), mix(c.side, c.text, 10), 255);
+        }
+        self.canvas.ring(find, px(6.0), 1, mix(c.side, c.text, if on { 30 } else { 16 }));
+        self.canvas.icon_in(icons::SEARCH, Rect { x: find.x + px(9.0), y: find.y + (bh - ih) / 2, w: ih, h: ih }, ih, c.dim);
+        let tx = find.x + px(9.0) + ih + px(7.0);
+        let after = self.canvas.text(&mut self.fonts.ui, words, tx as f32, (h - uh) / 2, if on { c.text } else { c.dim }, bar);
+        self.canvas.text(&mut self.fonts.side_small, key, (after + px(8.0)) as f32, (h - sh) / 2, c.faint, bar);
+        self.title.hits.push((find, TitleHit::Find));
+        // Activity: the bell; with how many wait on you, said beside it, on
+        // a lighter step.
+        let n = self.waiting_count();
+        let say = if n > 0 { format!("{n} needs you") } else { String::new() };
+        let aw = if n > 0 { px(9.0) + ih + px(7.0) + self.fonts.ui.width(&say) + px(10.0) } else { px(30.0) };
+        let act = Rect { x: find.x - px(8.0) - aw, y: (h - bh) / 2, w: aw, h: bh };
+        let on = lit == Some(TitleHit::Activity);
+        if n > 0 || on {
+            self.canvas.round_fill(act, px(6.0), mix(c.side, c.text, if on { 24 } else { 16 }), 255);
+        }
+        if n > 0 {
+            self.canvas.icon_in(icons::BELL, Rect { x: act.x + px(9.0), y: act.y + (bh - ih) / 2, w: ih, h: ih }, ih, c.text);
+            self.canvas.text(&mut self.fonts.ui, &say, (act.x + px(9.0) + ih + px(7.0)) as f32, (h - uh) / 2, c.text, bar);
+        } else {
+            self.canvas.icon_in(icons::BELL, act, ih, if on { c.text } else { c.dim });
+        }
+        self.title.hits.push((act, TitleHit::Activity));
+        act.x
     }
 }

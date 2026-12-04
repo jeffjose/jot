@@ -157,6 +157,8 @@ pub enum Action {
     TeeCopyPath(u64),
     FilterStop(u64),
     NotifyOff(u64),
+    /// A row of Activity: its pane, in its workspace.
+    GoPane(u64),
     /// The text field of a pane's command line: its menu.
     FieldCut,
     FieldCopy,

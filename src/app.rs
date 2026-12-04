@@ -64,6 +64,7 @@ mod draft;
 mod recent;
 mod toast;
 mod watch;
+mod activity;
 
 // Colors from Radix, as the screen setup has them.
 const STATUS_BG: u32 = 0x111111;

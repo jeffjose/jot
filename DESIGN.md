@@ -73,6 +73,16 @@ time, and the reader always knows what it means.
   window's buttons at the right. `workspace-tabs = false` puts the
   workspaces back at the sidebar's top; with the desktop's title bar they
   are there anyway.
+- **Activity**: what the programs say of themselves. A program that rings
+  (BEL) or sends a desktop notice (OSC 9, OSC 777: Claude Code's notices)
+  while you are not in its pane waits on you; one that speaks Rex's
+  program status (OSC 7501) says working, done, waiting or failed, and
+  why. The title bar's bell says "N needs you" on a lighter step and opens
+  the list (waiting, failed, done, working: ○ ✗ ✓ ◐, its workspace, its
+  program, what it said, how long ago), a row going to its pane; a tab
+  whose workspace has a pane waiting has a ring at its right. Being in the
+  pane puts away what it said, but for working. Beside the bell, "Go to
+  anything · Ctrl K", the palette.
 - **The foot bar** (off by default since the workspaces are tabs in the
   title bar; `project-bar = true` brings it): the workspace's square with its number (one day an
   icon you choose), its name, the folder of the pane you are in (dim), a dot

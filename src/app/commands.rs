@@ -57,6 +57,10 @@ pub struct Shell {
     /// The command's end is meant (/restart, Ctrl C pressed in the pane,
     /// /stop, /kill, a queued one sent now): its failing holds nothing.
     pub restarting: bool,
+    /// What its program last said of itself, for Activity: working (1),
+    /// done (2), waiting on you (3), failed (4); one line saying what; and
+    /// since when. Done, waiting and failed go once you are in the pane.
+    pub need: Option<(u8, String, Instant)>,
     /// Commands waiting for another pane's command to end (@2 cmd): then
     /// they join this pane's queue.
     pub after: Vec<(PaneId, String)>,
@@ -77,6 +81,7 @@ impl App {
         let now = self.replay_at.unwrap_or_else(Instant::now);
         let shown = self.focused_window && (self.ws().root.contains(id) && !self.roam_shown || self.roam == Some(id) && self.roam_shown || self.popout_of(id).is_some());
         let place = self.pane_label(id);
+        let looking = self.focused_window && self.focused() == Some(id);
         let Some(p) = self.panes.get_mut(&id) else { return };
         let events = p.term.take_events();
         if events.is_empty() {
@@ -89,6 +94,7 @@ impl App {
         let mut ended: Option<bool> = None;
         // What /notify asked to be told, whatever the time it took.
         let mut told: Vec<(String, String, u32)> = Vec::new();
+        let need_was = p.shell.need.as_ref().map(|n| (n.0, n.1.clone()));
         for e in events {
             match e {
                 ShellEvent::Prompt => {
@@ -113,6 +119,25 @@ impl App {
                     p.full = true;
                 }
                 ShellEvent::Output(_) => {}
+                // A program asking to be looked at: the bell, or a desktop
+                // notice; not while you are in its pane.
+                ShellEvent::Bell if !looking => {
+                    if !p.shell.need.as_ref().is_some_and(|n| n.0 == 3) {
+                        p.shell.need = Some((3, String::new(), now));
+                    }
+                }
+                ShellEvent::Notify(title, body) if !looking => {
+                    let what = if body.trim().is_empty() { title } else { body };
+                    p.shell.need = Some((3, what.trim().to_string(), now));
+                }
+                ShellEvent::Bell | ShellEvent::Notify(..) => {}
+                // What it says it is doing (OSC 7501).
+                ShellEvent::Status(state, what) => {
+                    p.shell.need = match state {
+                        1..=4 => Some((state as u8, what, now)),
+                        _ => None,
+                    };
+                }
                 ShellEvent::End(exit) => {
                     let Some((started, start, line)) = p.shell.running.take() else { continue };
                     let took = now.saturating_duration_since(started);
@@ -166,6 +191,13 @@ impl App {
                     }
                 }
             }
+        }
+        // What it said of itself changed: the title bar's bell and tabs, and
+        // the sidebar, drawn again.
+        if need_was != p.shell.need.as_ref().map(|n| (n.0, n.1.clone())) {
+            self.full = true;
+            self.side_dirty = true;
+            self.redraw();
         }
         // Replayed on attaching: long done, nothing to tell.
         if self.replaying {

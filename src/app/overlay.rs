@@ -408,6 +408,7 @@ impl App {
             Action::WorkspaceMove(wi, by) => self.move_workspace(wi, by),
             Action::WorkspaceDelete(wi) => self.delete_workspace(wi, event_loop),
             Action::WorkspaceRename(wi) => self.rename_workspace_at(wi),
+            Action::GoPane(id) => self.go_pane(id),
             Action::WorkspaceLook(wi) => {
                 self.go_to(wi);
                 self.open_settings();

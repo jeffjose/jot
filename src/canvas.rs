@@ -545,6 +545,9 @@ pub mod icons {
     pub const PICTURE: char = '\u{e342}';
     pub const VIDEO: char = '\u{e343}';
     pub const GLOBE: char = '\u{e344}';
+    /// The title bar's Activity (what needs you) and Go to anything.
+    pub const BELL: char = '\u{e345}';
+    pub const SEARCH: char = '\u{e346}';
     /// The marks of programs a terminal runs, from Simple Icons (CC0):
     /// claude, cargo, git, nvim, vim, pytest, python, node, docker, go,
     /// codex, gemini. See `program_mark`.

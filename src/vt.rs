@@ -105,6 +105,15 @@ pub enum ShellEvent {
     Output(String),
     /// It ended, with its exit status if the shell said.
     End(Option<i32>),
+    /// The bell (BEL): a program asking to be looked at.
+    Bell,
+    /// A desktop notice the program asked for (OSC 9, OSC 777): its title
+    /// and body.
+    Notify(String, String),
+    /// What the program says it is doing (OSC 7501, Rex's program status):
+    /// 0 idle, 1 working, 2 done, 3 waiting on you, 4 failed, 5 cleared;
+    /// and one line saying what.
+    Status(u32, String),
 }
 
 unsafe extern "C" fn on_semantic_prompt(_t: GhosttyTerminal, user: *mut c_void, ev: *const GhosttyTerminalSemanticPrompt) {
@@ -126,6 +135,47 @@ unsafe extern "C" fn on_semantic_prompt(_t: GhosttyTerminal, user: *mut c_void, 
     hooks.events.push(event);
 }
 
+
+unsafe fn ghostty_str(s: &GhosttyString) -> String {
+    if s.ptr.is_null() || s.len == 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(std::slice::from_raw_parts(s.ptr, s.len)).into_owned()
+}
+
+unsafe extern "C" fn on_bell(_t: GhosttyTerminal, user: *mut c_void) {
+    if !user.is_null() {
+        (*(user as *mut Hooks)).events.push(ShellEvent::Bell);
+    }
+}
+
+unsafe extern "C" fn on_notification(_t: GhosttyTerminal, user: *mut c_void, n: *const GhosttyTerminalDesktopNotification) {
+    if user.is_null() || n.is_null() {
+        return;
+    }
+    let n = &*n;
+    (*(user as *mut Hooks)).events.push(ShellEvent::Notify(ghostty_str(&n.title), ghostty_str(&n.body)));
+}
+
+unsafe extern "C" fn on_program_status(_t: GhosttyTerminal, user: *mut c_void, s: *const GhosttyTerminalProgramStatus) {
+    if user.is_null() || s.is_null() {
+        return;
+    }
+    let s = &*s;
+    // Only the program's own record, not each of the parts it reports on.
+    if s.id.len > 0 {
+        return;
+    }
+    let state = match s.state {
+        GHOSTTY_PROGRAM_STATUS_STATE_IDLE => 0,
+        GHOSTTY_PROGRAM_STATUS_STATE_WORKING => 1,
+        GHOSTTY_PROGRAM_STATUS_STATE_DONE => 2,
+        GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED => 3,
+        GHOSTTY_PROGRAM_STATUS_STATE_ERROR => 4,
+        _ => 5,
+    };
+    (*(user as *mut Hooks)).events.push(ShellEvent::Status(state, ghostty_str(&s.message)));
+}
 unsafe extern "C" fn on_write_pty(_t: GhosttyTerminal, user: *mut c_void, data: *const u8, len: usize) {
     if user.is_null() || data.is_null() {
         return;
@@ -156,6 +206,12 @@ impl Terminal {
             ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, sp.map_or(null(), |f| f as *const c_void));
             let f: GhosttyTerminalWritePtyFn = Some(on_write_pty);
             ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_WRITE_PTY, f.map_or(null(), |f| f as *const c_void));
+            let bell: GhosttyTerminalBellFn = Some(on_bell);
+            ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_BELL, bell.map_or(null(), |f| f as *const c_void));
+            let note: GhosttyTerminalDesktopNotificationFn = Some(on_notification);
+            ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION, note.map_or(null(), |f| f as *const c_void));
+            let status: GhosttyTerminalProgramStatusFn = Some(on_program_status);
+            ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, status.map_or(null(), |f| f as *const c_void));
             ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &scrollback as *const usize as *const c_void);
             term.set_theme(theme);
             term
@@ -1010,6 +1066,21 @@ mod tests {
 
     fn key(t: &mut Terminal, key: GhosttyKey, mods: u32, text: &str, unshifted: char) -> Vec<u8> {
         t.encode_key(key, mods as u16, GHOSTTY_KEY_ACTION_PRESS, text, unshifted as u32)
+    }
+
+    /// What a program asks of you reaches jot: the bell, a desktop notice
+    /// (OSC 9, OSC 777, as Claude Code sends), and Rex's program status
+    /// (OSC 7501) are events.
+    #[test]
+    fn a_program_asking_for_you_is_heard() {
+        let mut t = term();
+        t.write(b"\x07");
+        t.write(b"\x1b]9;Allow cargo publish?\x07");
+        t.write(b"\x1b]777;notify;Claude Code;Waiting for input\x07");
+        let ev = t.take_events();
+        assert!(ev.contains(&ShellEvent::Bell), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, ShellEvent::Notify(_, b) if b == "Allow cargo publish?")), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, ShellEvent::Notify(t, b) if t == "Claude Code" && b == "Waiting for input")), "{ev:?}");
     }
 
     /// With the kitty keyboard protocol on (nvim turns it on), a key that
