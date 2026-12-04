@@ -94,7 +94,7 @@ time, and the reader always knows what it means.
 - **The sidebar**: with the workspaces as tabs, the terminals alone: the
   ones of the workspace you are in first (each row's mark that of the
   program it runs, gray, when jot carries one: Claude, Rust, git, Neovim,
-  Vim, pytest, Python, Node, Docker, Go, codex, Gemini), under its mark in
+  Vim, pytest, Python, Node, Docker, Go, codex, Gemini, agy), under its mark in
   Glass and its name
   ("this workspace"), then the rest under Elsewhere, each with its
   workspace's mark at its right before its number (another machine's under

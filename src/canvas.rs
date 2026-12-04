@@ -550,7 +550,7 @@ pub mod icons {
     pub const SEARCH: char = '\u{e346}';
     /// The marks of programs a terminal runs, from Simple Icons (CC0):
     /// claude, cargo, git, nvim, vim, pytest, python, node, docker, go,
-    /// codex, gemini. See `program_mark`.
+    /// codex, gemini, agy. See `program_mark`.
     pub const PROG_CLAUDE: char = '\u{e350}';
     pub const PROG_RUST: char = '\u{e351}';
     pub const PROG_GIT: char = '\u{e352}';
@@ -563,6 +563,7 @@ pub mod icons {
     pub const PROG_GO: char = '\u{e359}';
     pub const PROG_OPENAI: char = '\u{e35a}';
     pub const PROG_GEMINI: char = '\u{e35b}';
+    pub const PROG_AGY: char = '\u{e35c}';
 
     /// The mark of the program a command line runs (its first word, its
     /// path and an env's assignments left off), when jot carries one.
@@ -582,6 +583,7 @@ pub mod icons {
             "go" | "gopls" => PROG_GO,
             "codex" => PROG_OPENAI,
             "gemini" => PROG_GEMINI,
+            "agy" | "antigravity" => PROG_AGY,
             _ => return None,
         })
     }
@@ -673,6 +675,7 @@ mod program_mark_tests {
         assert_eq!(program_mark("env RUST_LOG=debug nvim src/app.rs"), Some(PROG_NVIM));
         assert_eq!(program_mark("python3 -m http.server"), Some(PROG_PYTHON));
         assert_eq!(program_mark("codex"), Some(PROG_OPENAI));
+        assert_eq!(program_mark("agy --continue"), Some(PROG_AGY));
         assert_eq!(program_mark("htop"), None);
         assert_eq!(program_mark(""), None);
     }
