@@ -75,10 +75,11 @@
 # A status line along the bottom of the window: host, workspaces, clock.
 # status-line = false
 
-# The last session, when jot starts: "ask" opens fresh with a card at
-# the top right to bring it back (typing begins fresh); "always" brings
-# it back; "never" does not.
-# restore = "ask"
+# The last session, when jot starts: "always" (the default) brings it
+# back, as it was; "ask" opens fresh with a card at
+# the top right to bring it back (typing begins fresh); "never" does not.
+# (Missed, jot restore opens it in a window of its own.)
+# restore = "always"
 
 # What puts frames on the screen: "gpu", through Vulkan or OpenGL on
 # NVIDIA, AMD or Intel alike, with the CPU when there is no GPU to use;

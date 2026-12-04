@@ -495,6 +495,13 @@ pub fn save_session(session: &Session) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_last_session_comes_back_by_default() {
+        // Asked for: jot opens the last session, no card to take up first.
+        let c: Config = toml::from_str("font-size = 14").unwrap();
+        assert_eq!(c.restore, "always");
+    }
+
     // Asked for: bold text off unless turned on, in a config without the
     // setting and in the default one.
     #[test]
@@ -608,7 +615,7 @@ pub struct TriggerSpec {
 }
 
 fn default_restore() -> String {
-    "ask".into()
+    "always".into()
 }
 
 fn default_renderer() -> String {
