@@ -27,6 +27,9 @@ pub enum Action {
     /// `jot restart --all`: the session, the quake window and every window
     /// as the jot installed now, each as it was.
     RestartAll,
+    /// `jot restore`: the last session, kept as the session started afresh,
+    /// in a window of its own.
+    RestoreLast,
     /// The quake window full width, centered (its width kept), its height
     /// the default again.
     QuakeFullWidth,
@@ -348,6 +351,7 @@ pub fn commands() -> Vec<Item> {
         c("Connect to machine…", "", Action::ConnectPrompt),
         c("Show or hide the sidebar", "", Action::Sidebar),
         c("Restart all windows", "", Action::RestartAll),
+        c("Restore last session", "", Action::RestoreLast),
         c("Quit and end all panes", "", Action::QuitAll),
         c("Go to workspace, pane or folder", "Ctrl K", Action::Palette),
     ]

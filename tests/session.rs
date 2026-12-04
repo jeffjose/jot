@@ -29,12 +29,19 @@ struct Session {
 
 impl Session {
     fn start() -> Session {
+        Self::start_with(|_| {})
+    }
+
+    /// One started with `before` done to its folder first (a session file
+    /// left from before, say).
+    fn start_with(before: impl FnOnce(&Path)) -> Session {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Short: a socket's path has room for little more than 100 bytes.
         let dir = std::env::temp_dir().join(format!("jot-t{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("state")).unwrap();
+        before(&dir);
         let serve = Command::new(env!("CARGO_BIN_EXE_jot")).arg("serve").arg(dir.join("jot-sock")).envs(env(&dir)).spawn().expect("jot serve");
         let s = Session { dir, serve };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1004,4 +1011,23 @@ fn a_pane_s_key_is_saved_in_the_saved_layout_too() {
     let saved = s.saved_with("0011223344556677").expect("saved");
     let after = &saved[saved.find("[workspace.saved]").expect("a saved layout")..];
     assert!(after.contains("key = \"0011223344556677\""), "no key in the saved layout: {saved}");
+}
+
+#[test]
+fn a_session_started_afresh_keeps_the_last_one_apart() {
+    // The session saved before the machine restarted.
+    let last = format!("current = 0\n{}", ws("w-before", 77, 0, "v = [\"\", \"\"]"));
+    let before = last.clone();
+    let s = Session::start_with(move |dir| {
+        std::fs::create_dir_all(dir.join("state/jot")).unwrap();
+        std::fs::write(dir.join("state/jot/session.toml"), &before).unwrap();
+    });
+    let kept = s.dir.join("state/jot/session.last.toml");
+    assert_eq!(std::fs::read_to_string(&kept).ok().as_deref(), Some(last.as_str()), "not kept apart");
+    // A window starting fresh, its work saved over session.toml: the kept one stays.
+    let mut a = s.window(1, true);
+    let t = a.spawn();
+    a.says(&ws("w-new", 10, 0, &one(t)));
+    s.saved_with("w-new").expect("saved");
+    assert!(std::fs::read_to_string(&kept).unwrap().contains("w-before"), "the kept one was saved over");
 }

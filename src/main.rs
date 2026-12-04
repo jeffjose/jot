@@ -79,6 +79,8 @@ const HELP: &str = "\
 jot: a terminal with splits and workspaces
 
   jot            start, offering to restore the last session
+  jot restore    the last session (kept as the session started afresh, as after
+                 a reboot) in a window of its own, if its card was missed
   jot --fresh    start from the workspaces in the config
   jot -d         open the window apart from this shell (--bg): the shell back at
                  once, the window not closed with it
@@ -166,6 +168,11 @@ fn main() {
     // The session: what it holds, or ended.
     if args.first().is_some_and(|a| a == "status" || a == "kill" || a == "restart") {
         std::process::exit(mux::command(&args));
+    }
+    // `jot restore`: the last session, as kept when this one started afresh,
+    // opened in a window of its own.
+    if args.first().is_some_and(|a| a == "restore") {
+        std::process::exit(restore_last());
     }
     // `jot resume-as COMMAND`: what this pane's program is resumed with
     // after a restart (see resume.rs); `--clear`, no longer.
@@ -316,6 +323,52 @@ fn detach() -> ! {
         Err(e) => {
             eprintln!("jot: could not open the window apart from this shell ({e})");
             std::process::exit(1);
+        }
+    }
+}
+
+/// `jot restore`: the last session (persist::last_session_path, kept as
+/// this session started afresh, so that what has been saved since does
+/// not lose it) opened in a window of its own, as Restore on the card
+/// would: its workspaces, each pane's program resumed. The window this
+/// runs in, and the session's other windows, are left as they are.
+fn restore_last() -> i32 {
+    let kept = persist::last_session_path();
+    let session = std::fs::read_to_string(&kept).ok().and_then(|t| toml::from_str::<persist::Session>(&t).ok()).filter(|s| !s.workspaces.is_empty());
+    let Some(session) = session else {
+        eprintln!("jot restore: no last session kept (one is kept each time the session starts afresh, as after a reboot)");
+        return 1;
+    };
+    // A copy for the window to take (it takes its file away once read).
+    let copy = persist::state_dir().join(format!("restore-{}.toml", std::process::id()));
+    if let Err(e) = std::fs::copy(&kept, &copy) {
+        eprintln!("jot restore: {e}");
+        return 1;
+    }
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().unwrap_or_else(|_| "jot".into());
+    let started = unsafe {
+        std::process::Command::new(exe)
+            .arg("--restore")
+            .arg(&copy)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+            .spawn()
+    };
+    match started {
+        Ok(_) => {
+            let n = session.workspaces.len();
+            println!("jot restore: the last session, {n} workspace{}, opening in a window of its own", if n == 1 { "" } else { "s" });
+            0
+        }
+        Err(e) => {
+            eprintln!("jot restore: could not open the window: {e}");
+            1
         }
     }
 }

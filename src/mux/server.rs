@@ -1024,7 +1024,9 @@ pub fn run(path: &Path, handover: Option<&Path>) {
             eprintln!("jot serve: could not take up the session handed over: {e}");
             return;
         }
-        None => match UnixListener::bind(path) {
+        // A session started afresh: the last one kept apart first, for jot
+        // restore, whatever this one saves over session.toml.
+        None => match { crate::persist::keep_last_session(); UnixListener::bind(path) } {
             Ok(l) => (Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }, l),
             Err(e) => {
                 eprintln!("jot serve: {}: {e}", path.display());

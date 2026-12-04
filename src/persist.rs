@@ -653,6 +653,24 @@ pub fn load_scrollback(name: &str) -> Option<(String, std::time::SystemTime)> {
 }
 
 /// When the last session was saved.
+/// Where the last session is kept as it was when this machine's session
+/// last started afresh (after a reboot, or jot kill): what `jot restore`
+/// opens, whatever has been saved over session.toml since.
+pub fn last_session_path() -> PathBuf {
+    state_dir().join("session.last.toml")
+}
+
+/// The session saved, kept apart (last_session_path) as a session starts
+/// afresh, before anything this one does is saved over it. One with no
+/// workspaces is not kept: the one kept before stays.
+pub fn keep_last_session() {
+    let from = state_dir().join("session.toml");
+    let worth = std::fs::read_to_string(&from).ok().and_then(|t| toml::from_str::<Session>(&t).ok()).is_some_and(|s| !s.workspaces.is_empty());
+    if worth {
+        let _ = std::fs::copy(&from, last_session_path());
+    }
+}
+
 pub fn session_saved_at() -> Option<std::time::SystemTime> {
     std::fs::metadata(state_dir().join("session.toml")).and_then(|m| m.modified()).ok()
 }
