@@ -64,7 +64,7 @@ time, and the reader always knows what it means.
 - **The title bar** (P5a on the "jot: refresh, with Rex" canvas): the
   sidebar's button, then the machine as a chip (its icon, its name, a
   chevron: the machines, down from it), a line, and the machine's
-  workspaces as tabs: each its mark on a Glass square (its color a shade
+  workspaces as tabs: each its mark in Glass, no square under it (its color a shade
   lighter at the top to a shade darker at the foot, a sheen across the top
   half, a soft shadow), its name, and on the one you are in its Alt key;
   one not as saved a dot after its name. + after them. Short of room, the
@@ -80,7 +80,7 @@ time, and the reader always knows what it means.
   the right the machine as a button and the clock. One machine's set at a
   time.
 - **The sidebar**: with the workspaces as tabs, the terminals alone: the
-  ones of the workspace you are in first, under its Glass mark and name
+  ones of the workspace you are in first, under its mark in Glass and its name
   ("this workspace"), then the rest under Elsewhere, each with its
   workspace's mark at its right before its number (another machine's under
   its name there). Else

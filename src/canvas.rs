@@ -592,6 +592,28 @@ impl Canvas {
         self.coverage(&mask, size, size, x, y, color, clip, false);
     }
 
+    /// An icon in a gradient, `top` down to `bottom`, with `sheen` a white
+    /// light across its top half ("Glass" on the "jot: refresh, with Rex"
+    /// canvas): drawn a row at a time, each row its own color.
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_gradient(&mut self, icon: char, size: i32, x: i32, y: i32, top: u32, bottom: u32, sheen: bool, clip: crate::layout::Rect) {
+        let n = size.max(1) as usize;
+        let mask = icon_mask(icon, n);
+        for row in 0..size.max(1) {
+            let t = (row as f32 + 0.5) / size.max(1) as f32;
+            let mut color = blend(top, bottom, (t * 255.0) as u32);
+            if sheen {
+                let a = if t < 0.48 { 0.38 - 0.30 * t / 0.48 } else if t < 0.52 { 0.08 * (0.52 - t) / 0.04 } else { 0.0 };
+                color = blend(color, 0xFFFFFF, (a * 255.0) as u32);
+            }
+            let ry = y + row;
+            if ry < clip.y || ry >= clip.y + clip.h {
+                continue;
+            }
+            self.coverage(&mask, n, n, x, y, color, crate::layout::Rect { x: clip.x, y: ry, w: clip.w, h: 1 }, false);
+        }
+    }
+
     /// An icon `size` pixels square in the middle of a button.
     pub fn icon_in(&mut self, icon: char, button: crate::layout::Rect, size: i32, color: u32) {
         self.icon(icon, size, button.x + (button.w - size) / 2, button.y + (button.h - size) / 2, color, button);
