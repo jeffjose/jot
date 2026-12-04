@@ -293,7 +293,7 @@ impl App {
                     }
                     // Under its project's heading, by its own name: no mark,
                     // the project's name not said again.
-                    let mut own = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: None, ws: t.ws, mark: None };
+                    let mut own = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: None, ws: t.ws, mark: None, prog: t.prog };
                     if let Some(p) = &project {
                         own.label = super::projects::without_project(&t.label, &p.name).to_string();
                     }
@@ -405,7 +405,7 @@ impl App {
                             y += srow;
                             continue;
                         }
-                        let mut t2 = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: t.project.clone(), ws: t.ws, mark: None };
+                        let mut t2 = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: t.project.clone(), ws: t.ws, mark: None, prog: t.prog };
                         t2.mark = t.ws.and_then(|wi| look.get(&wi).copied());
                         let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
                         y = self.side_term_row(&t2, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
@@ -1167,6 +1167,9 @@ pub(super) struct SideTerm {
     /// Its workspace's color and mark, drawn at its row's right, before its
     /// number (under Elsewhere, with the workspaces as tabs).
     pub mark: Option<(u32, Option<char>)>,
+    /// The mark of the program it runs, when jot carries one: in its dot's
+    /// place, gray.
+    pub prog: Option<char>,
 }
 
 impl App {
@@ -1195,10 +1198,11 @@ impl App {
                 let failed = running.is_none() && p.shell.blocks.last().is_some_and(|b| b.exit.is_some_and(|e| e != 0));
                 let status = if running.is_some() { 1 } else if failed { 2 } else { 0 };
                 let label = self.terminal_label(*id);
+                let prog = running.as_deref().and_then(crate::canvas::icons::program_mark);
                 let cmd = running.filter(|r| r.split_whitespace().next() != Some(label.as_str()) || r.contains(' '));
                 let project = self.badge_of(*id).map(|(p, _)| p);
                 super::projects::remember(k, sid, project.clone());
-                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: Some(wi), mark: None });
+                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: Some(wi), mark: None, prog });
             }
         }
         for f in self.free_terminals() {
@@ -1210,7 +1214,8 @@ impl App {
                 Some((l, c, s)) => (l.clone(), c.clone(), *s),
                 None => (f.label, None, u8::from(f.running)),
             };
-            out.push(SideTerm { k: f.k, sid: f.sid, pane: None, label: self.given_name(f.k, f.sid).unwrap_or(label), cmd, status, here: false, project: super::projects::remembered(f.k, f.sid), ws: None, mark: None });
+            let seen_prog = if status == 1 { cmd.as_deref().or(Some(label.as_str())).and_then(crate::canvas::icons::program_mark) } else { None };
+            out.push(SideTerm { k: f.k, sid: f.sid, pane: None, label: self.given_name(f.k, f.sid).unwrap_or(label), cmd, status, here: false, project: super::projects::remembered(f.k, f.sid), ws: None, mark: None, prog: seen_prog });
         }
         // One on its way into a pane, in no list for the moment: its row
         // stays where it is, as it was.
@@ -1220,7 +1225,7 @@ impl App {
                     continue;
                 }
                 let Some((l, c, s)) = self.term_seen.get(&(*k, sid)) else { continue };
-                out.push(SideTerm { k: *k, sid, pane: None, label: self.given_name(*k, sid).unwrap_or_else(|| l.clone()), cmd: c.clone(), status: *s, here: false, project: super::projects::remembered(*k, sid), ws: None, mark: None });
+                out.push(SideTerm { k: *k, sid, pane: None, label: self.given_name(*k, sid).unwrap_or_else(|| l.clone()), cmd: c.clone(), status: *s, here: false, project: super::projects::remembered(*k, sid), ws: None, mark: None, prog: c.as_deref().and_then(crate::canvas::icons::program_mark) });
             }
         }
         // By machine, then by number (one new since numbers were last given
@@ -1254,8 +1259,13 @@ impl App {
             _ => mix(c.side, c.text, 60),
         };
         let mut x = row.x + px(10.0);
-        // In a project: its mark, in its color, where the dot would be.
-        if let Some(pr) = &t.project {
+        // Running a program jot knows: its mark, gray, where the dot would
+        // be. Else in a project: its mark, in its color.
+        if let Some(m) = t.prog {
+            let ih = px(13.0);
+            self.canvas.icon_in(m, Rect { x: x - px(3.0), y: y + (h - ih) / 2, w: ih, h: ih }, ih, if focused { c.text } else { c.dim });
+            x += ih - px(3.0) + px(8.0);
+        } else if let Some(pr) = &t.project {
             let ih = px(13.0);
             let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
             self.canvas.icon_in(pr.icon, Rect { x: x - px(3.0), y: y + (h - ih) / 2, w: ih, h: ih }, ih, tone);

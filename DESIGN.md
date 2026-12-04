@@ -80,7 +80,10 @@ time, and the reader always knows what it means.
   the right the machine as a button and the clock. One machine's set at a
   time.
 - **The sidebar**: with the workspaces as tabs, the terminals alone: the
-  ones of the workspace you are in first, under its mark in Glass and its name
+  ones of the workspace you are in first (each row's mark that of the
+  program it runs, gray, when jot carries one: Claude, Rust, git, Neovim,
+  Vim, pytest, Python, Node, Docker, Go, codex, Gemini), under its mark in
+  Glass and its name
   ("this workspace"), then the rest under Elsewhere, each with its
   workspace's mark at its right before its number (another machine's under
   its name there). Else

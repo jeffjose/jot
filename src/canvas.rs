@@ -545,6 +545,44 @@ pub mod icons {
     pub const PICTURE: char = '\u{e342}';
     pub const VIDEO: char = '\u{e343}';
     pub const GLOBE: char = '\u{e344}';
+    /// The marks of programs a terminal runs, from Simple Icons (CC0):
+    /// claude, cargo, git, nvim, vim, pytest, python, node, docker, go,
+    /// codex, gemini. See `program_mark`.
+    pub const PROG_CLAUDE: char = '\u{e350}';
+    pub const PROG_RUST: char = '\u{e351}';
+    pub const PROG_GIT: char = '\u{e352}';
+    pub const PROG_NVIM: char = '\u{e353}';
+    pub const PROG_VIM: char = '\u{e354}';
+    pub const PROG_PYTEST: char = '\u{e355}';
+    pub const PROG_PYTHON: char = '\u{e356}';
+    pub const PROG_NODE: char = '\u{e357}';
+    pub const PROG_DOCKER: char = '\u{e358}';
+    pub const PROG_GO: char = '\u{e359}';
+    pub const PROG_OPENAI: char = '\u{e35a}';
+    pub const PROG_GEMINI: char = '\u{e35b}';
+
+    /// The mark of the program a command line runs (its first word, its
+    /// path and an env's assignments left off), when jot carries one.
+    pub fn program_mark(command: &str) -> Option<char> {
+        let word = command.split_whitespace().find(|w| !w.contains('=') && *w != "env" && *w != "sudo" && *w != "exec")?;
+        let name = word.rsplit('/').next().unwrap_or(word);
+        Some(match name {
+            "claude" => PROG_CLAUDE,
+            "cargo" | "rustc" | "rustup" | "bacon" => PROG_RUST,
+            "git" | "lazygit" | "tig" | "gitui" => PROG_GIT,
+            "nvim" => PROG_NVIM,
+            "vim" | "vi" | "gvim" => PROG_VIM,
+            "pytest" | "py.test" => PROG_PYTEST,
+            "python" | "python3" | "ipython" | "uv" | "pip" | "pip3" => PROG_PYTHON,
+            "node" | "npm" | "npx" | "pnpm" | "yarn" | "bun" | "deno" => PROG_NODE,
+            "docker" | "docker-compose" | "podman" => PROG_DOCKER,
+            "go" | "gopls" => PROG_GO,
+            "codex" => PROG_OPENAI,
+            "gemini" => PROG_GEMINI,
+            _ => return None,
+        })
+    }
+
     /// Projects' marks, one picked by the project's name (see app::projects).
     pub const PROJECT: [char; 16] = ['\u{e310}', '\u{e311}', '\u{e312}', '\u{e313}', '\u{e314}', '\u{e315}', '\u{e316}', '\u{e317}', '\u{e318}', '\u{e319}', '\u{e31a}', '\u{e31b}', '\u{e31c}', '\u{e31d}', '\u{e31e}', '\u{e31f}'];
     /// Workspaces' marks on the foot bar, one picked by the workspace's
@@ -617,5 +655,22 @@ impl Canvas {
     /// An icon `size` pixels square in the middle of a button.
     pub fn icon_in(&mut self, icon: char, button: crate::layout::Rect, size: i32, color: u32) {
         self.icon(icon, size, button.x + (button.w - size) / 2, button.y + (button.h - size) / 2, color, button);
+    }
+}
+
+#[cfg(test)]
+mod program_mark_tests {
+    use super::icons::*;
+
+    #[test]
+    fn a_command_is_known_by_its_program() {
+        assert_eq!(program_mark("claude --resume abc"), Some(PROG_CLAUDE));
+        assert_eq!(program_mark("cargo watch -x build"), Some(PROG_RUST));
+        assert_eq!(program_mark("/usr/bin/git log --oneline"), Some(PROG_GIT));
+        assert_eq!(program_mark("env RUST_LOG=debug nvim src/app.rs"), Some(PROG_NVIM));
+        assert_eq!(program_mark("python3 -m http.server"), Some(PROG_PYTHON));
+        assert_eq!(program_mark("codex"), Some(PROG_OPENAI));
+        assert_eq!(program_mark("htop"), None);
+        assert_eq!(program_mark(""), None);
     }
 }
