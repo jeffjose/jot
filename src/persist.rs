@@ -215,9 +215,16 @@ pub struct Config {
     #[serde(default)]
     pub status_line: bool,
     /// A bar along the bottom in the workspace's color: its name, the folder
-    /// of the pane you are in, and its machine.
-    #[serde(default = "yes")]
+    /// of the pane you are in, and its machine. Off by default since the
+    /// workspaces moved to the title bar, which says all it did.
+    #[serde(default)]
     pub project_bar: bool,
+    /// The workspaces as tabs across jot's own title bar, the machine's chip
+    /// before them ("P5a" on the "jot: refresh, with Rex" canvas); off, they
+    /// are listed at the sidebar's top as before. With the desktop's title
+    /// bar they are at the sidebar's top either way.
+    #[serde(default = "yes")]
+    pub workspace_tabs: bool,
     /// The window's title bar: "jot" (jot's own, in its interface font) or
     /// "system" (the desktop's).
     #[serde(default = "default_title_bar")]
@@ -393,7 +400,7 @@ fn default_projects() -> Vec<String> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new() }
+        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new() }
     }
 }
 
@@ -494,6 +501,16 @@ pub fn save_session(session: &Session) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspaces_are_tabs_and_the_foot_bar_is_off_by_default() {
+        let c: Config = toml::from_str("").unwrap();
+        assert!(c.workspace_tabs);
+        assert!(!c.project_bar);
+        let c: Config = toml::from_str("workspace-tabs = false\nproject-bar = true").unwrap();
+        assert!(!c.workspace_tabs);
+        assert!(c.project_bar);
+    }
 
     #[test]
     fn the_last_session_comes_back_by_default() {

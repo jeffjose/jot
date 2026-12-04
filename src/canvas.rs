@@ -189,6 +189,39 @@ impl Canvas {
         }
     }
 
+    /// A rectangle with rounded corners in a gradient, `top` down to
+    /// `bottom`, its edges smoothed; with `sheen`, a white light across its
+    /// top half, strongest at the top and gone at the middle ("Glass" on the
+    /// "jot: refresh, with Rex" canvas).
+    pub fn round_gradient(&mut self, r: Rect, radius: i32, top: u32, bottom: u32, sheen: bool) {
+        if r.w <= 0 || r.h <= 0 {
+            return;
+        }
+        let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
+        let rad = radius as f32;
+        let (x0, y0, x1, y1) = self.bounds(r);
+        for y in y0..y1 {
+            let t = ((y - r.y) as f32 + 0.5) / r.h as f32;
+            let mut color = blend(top, bottom, (t * 255.0) as u32);
+            if sheen {
+                // 0.38 at the top easing to 0.08 by 48%, then off by 52%.
+                let a = if t < 0.48 { 0.38 - 0.30 * t / 0.48 } else if t < 0.52 { 0.08 * (0.52 - t) / 0.04 } else { 0.0 };
+                color = blend(color, 0xFFFFFF, (a * 255.0) as u32);
+            }
+            let dy = if y < r.y + radius { (r.y + radius) as f32 - (y as f32 + 0.5) } else if y >= r.y + r.h - radius { (y as f32 + 0.5) - (r.y + r.h - radius) as f32 } else { 0.0 };
+            let row = (y * self.width) as usize;
+            for x in x0..x1 {
+                let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else if x >= r.x + r.w - radius { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 } else { 0.0 };
+                let cover = if dx > 0.0 && dy > 0.0 { (rad + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 };
+                let a = (cover * 255.0) as u32;
+                if a > 0 {
+                    let p = &mut self.pixels[row + x as usize];
+                    *p = blend(*p, color, a);
+                }
+            }
+        }
+    }
+
     /// A round dot centred on (cx, cy), `r` across half, its edge smoothed
     /// by how much of each pixel it covers: the same at any size, unlike a
     /// rounded square, which is flat at odd sizes.

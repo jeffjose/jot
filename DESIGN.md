@@ -61,12 +61,26 @@ time, and the reader always knows what it means.
 
 ## Parts
 
-- **The foot bar**: the workspace's square with its number (one day an
+- **The title bar** (P5a on the "jot: refresh, with Rex" canvas): the
+  sidebar's button, then the machine as a chip (its icon, its name, a
+  chevron: the machines, down from it), a line, and the machine's
+  workspaces as tabs: each its mark on a Glass square (its color a shade
+  lighter at the top to a shade darker at the foot, a sheen across the top
+  half, a soft shadow), its name, and on the one you are in its Alt key;
+  one not as saved a dot after its name. + after them. Short of room, the
+  tabs you are not in keep only their marks. A tab is clicked to go there,
+  clicked twice to rename it in place, right-clicked for its menu. The
+  window's buttons at the right. `workspace-tabs = false` puts the
+  workspaces back at the sidebar's top; with the desktop's title bar they
+  are there anyway.
+- **The foot bar** (off by default since the workspaces are tabs in the
+  title bar; `project-bar = true` brings it): the workspace's square with its number (one day an
   icon you choose), its name, the folder of the pane you are in (dim), a dot
   for each of the machine's workspaces (the one you are in ringed), and at
   the right the machine as a button and the clock. One machine's set at a
   time.
-- **The sidebar**: the workspaces first (the machine the foot bar shows),
+- **The sidebar**: with the workspaces as tabs, the terminals alone; else
+  the workspaces first (the machine the foot bar shows),
   a row each: its mark on its color, its name, its folder dim, its Alt key
   at the right; the one you are in a neutral step lighter. Under a line,
   the terminals machine by machine, each its project's mark and name, the
@@ -122,7 +136,8 @@ time, and the reader always knows what it means.
 
 ## Words
 
-- **Say it once.** The workspace is said at the foot bar alone (the title
+- **Say it once.** The workspace is said in the title bar's tabs alone (at the
+  foot bar alone, when it is on and the tabs are not; then the title
   bar says the pane you are in); a thing's state is shown, not labelled.
 - **No state labels.** Never "closed", "not open", "not saved", "(not
   shown)". A terminal is always running; we are only not looking at it.

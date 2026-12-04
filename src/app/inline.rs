@@ -42,7 +42,7 @@ impl App {
     /// The workspace you are in renamed in place, on the project bar; in
     /// the box when there is no bar.
     pub(super) fn rename_workspace(&mut self) -> bool {
-        if self.foot_h() == 0 || self.workspaces.is_empty() {
+        if (self.foot_h() == 0 && !self.ws_on_top()) || self.workspaces.is_empty() {
             return false;
         }
         let (id, name) = (self.ws().id, self.ws().name.clone());
@@ -56,6 +56,11 @@ impl App {
     pub(super) fn rename_workspace_at(&mut self, wi: usize) {
         let Some(ws) = self.workspaces.get(wi) else { return };
         let (id, name) = (ws.id, ws.name.clone());
+        // With the workspaces as tabs in the title bar: in its tab.
+        if self.ws_on_top() {
+            self.start_inline(Target::Workspace(id), &name);
+            return;
+        }
         if !self.sidebar_open || crate::quake_mode() {
             if wi != self.current {
                 self.go_to(wi);

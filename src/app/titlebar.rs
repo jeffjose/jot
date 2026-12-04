@@ -17,6 +17,12 @@ pub enum TitleHit {
     Sidebar,
     /// The workspace's chip: the switcher, down from it.
     Workspace,
+    /// The machine's chip, before the tabs: the machines, down from it.
+    Machine,
+    /// A workspace's tab: gone to; its menu on a right click.
+    Tab(super::foot::FootDot),
+    /// + after the tabs: a new workspace.
+    NewWorkspace,
     Minimize,
     Maximize,
     Close,
@@ -64,8 +70,19 @@ impl App {
         // looking at: the pane you are in, its project and its name. With no
         // foot bar, the workspace is said here after all.
         let once = self.foot_h() > 0;
-        let looking = if once { self.title_looking() } else { None };
-        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}", self.title.lit, self.canvas.width);
+        let tabs = self.ws_on_top();
+        let looking = if once && !tabs { self.title_looking() } else { None };
+        // The tabs' say: each workspace's name, color, draft; a name being
+        // typed; the machine.
+        let tab_said = if tabs {
+            let set = self.machine_set(self.foot_machine());
+            let drafts: Vec<bool> = set.iter().map(|(d, ..)| matches!(d, super::foot::FootDot::Here(wi) if self.is_draft(*wi))).collect();
+            let typing = self.inline.as_ref().map(|i| (i.target, i.field.string(), i.field.selection()));
+            format!("{set:?}{drafts:?}{typing:?}{}{}", self.current, self.machine_name(self.foot_machine()))
+        } else {
+            String::new()
+        };
+        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}", self.title.lit, self.canvas.width, self.cur_theme.bg);
         if !full && said == self.title.said {
             return;
         }
@@ -112,6 +129,11 @@ impl App {
         self.title.hits.push((side, TitleHit::Sidebar));
         let uh = self.fonts.ui.height;
         let ty = (h - uh) / 2;
+        if tabs {
+            self.draw_title_tabs(bar, side.x + side.w + px(6.0), right - px(12.0));
+            self.damage.push(bar);
+            return;
+        }
         if once {
             // Its project in the bar's ink, then › and the rest of its name
             // dimmer; nothing to click: the bar drags the window there.
@@ -190,7 +212,7 @@ impl App {
         if over {
             if let Some(w) = &self.window {
                 // The arrow over the window's own buttons too, as every desktop has it.
-                w.set_cursor(if lit == Some(TitleHit::Workspace) { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::NewWorkspace)) { CursorIcon::Pointer } else { CursorIcon::Default });
             }
         }
         over
@@ -217,6 +239,23 @@ impl App {
                 let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Workspace).map(|(r, _)| *r).unwrap_or_default();
                 self.toggle_switcher(false, (r.x, r.y + r.h));
             }
+            Some(TitleHit::Machine) => {
+                let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Machine).map(|(r, _)| *r).unwrap_or_default();
+                self.machine_menu_at(r, false);
+                self.redraw();
+                return true;
+            }
+            // A tab: gone to; its name clicked twice, renamed there.
+            Some(TitleHit::Tab(d)) => {
+                if let super::foot::FootDot::Here(wi) = d {
+                    let id = self.workspaces[wi].id;
+                    if self.inline_click(super::inline::Target::Workspace(id)) {
+                        return true;
+                    }
+                }
+                self.go_dot(d);
+            }
+            Some(TitleHit::NewWorkspace) => self.new_workspace(),
             Some(TitleHit::Minimize) => w.set_minimized(true),
             Some(TitleHit::Maximize) => w.set_maximized(!w.is_maximized()),
             Some(TitleHit::Close) => {
@@ -241,5 +280,139 @@ impl App {
         self.full = true;
         self.redraw();
         true
+    }
+}
+
+impl App {
+    /// The workspaces as tabs across the bar, from `x0` to `x1` ("P5a" on
+    /// the "jot: refresh, with Rex" canvas): first the machine whose they
+    /// are, a chip that opens the machines; a line; then a tab each, its
+    /// mark in Glass, its name, and on the one you are in its Alt key; one
+    /// not as it was saved a dot after its name. + after them, a new one.
+    /// Short of room, the tabs you are not in lose their names, their marks
+    /// left.
+    fn draw_title_tabs(&mut self, bar: Rect, x0: i32, x1: i32) {
+        use super::foot::FootDot;
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
+        let h = bar.h;
+        let lit = self.title.lit;
+        let (uh, sh) = (self.fonts.ui.height, self.fonts.side_small.height);
+        let ty = (h - uh) / 2;
+        let hover = mix(c.side, c.text, 10);
+        // The machine's chip.
+        let k = self.foot_machine();
+        let machine = self.machine_name(k);
+        let micon = if k == 0 { icons::MONITOR } else { icons::SERVER };
+        let (ih, cih) = (px(12.0), px(10.0));
+        let ch = px(24.0).min(h - px(6.0));
+        let cw = px(9.0) + ih + px(7.0) + self.fonts.ui.width(&machine) + px(6.0) + cih + px(8.0);
+        let chip = Rect { x: x0, y: (h - ch) / 2, w: cw.min((x1 - x0).max(0)), h: ch };
+        self.canvas.round_fill(chip, px(6.0), mix(c.side, c.text, if lit == Some(TitleHit::Machine) { 18 } else { 9 }), 255);
+        self.canvas.icon_in(micon, Rect { x: chip.x + px(9.0), y: chip.y + (ch - ih) / 2, w: ih, h: ih }, ih, c.dim);
+        let mx = chip.x + px(9.0) + ih + px(7.0);
+        let after = self.canvas.text_fit(&mut self.fonts.ui, &machine, mx, ty, (chip.x + chip.w - mx - cih - px(14.0)).max(0), c.text, bar);
+        self.canvas.icon_in(icons::CHEVRON_DOWN, Rect { x: after + px(6.0), y: chip.y + (ch - cih) / 2, w: cih, h: cih }, cih, c.dim);
+        self.title.hits.push((chip, TitleHit::Machine));
+        let line_x = chip.x + chip.w + px(10.0);
+        self.canvas.fill(Rect { x: line_x, y: (h - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
+        // The tabs.
+        let set = self.machine_set(k);
+        let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
+        let marks = super::projects::workspace_marks(&names);
+        let th = px(26.0).min(h - px(4.0));
+        let ts = px(16.0);
+        let gap = px(6.0);
+        let plus_w = px(24.0);
+        let start = line_x + px(11.0);
+        let room = (x1 - start - plus_w - gap).max(0);
+        let renaming = |app: &App, d: &FootDot| match d {
+            FootDot::Here(wi) => app.workspaces.get(*wi).map(|ws| super::inline::Target::Workspace(ws.id)).filter(|t| app.inline.as_ref().is_some_and(|i| i.target == *t)),
+            FootDot::There(..) => None,
+        };
+        // Each tab's width with its name, and without.
+        let widths: Vec<(i32, i32)> = set
+            .iter()
+            .enumerate()
+            .map(|(i, (d, name, _))| {
+                let here = *d == FootDot::Here(self.current);
+                let draft = matches!(d, FootDot::Here(wi) if self.is_draft(*wi));
+                let bare = px(6.0) + ts + px(6.0);
+                let mut full = px(6.0) + ts + px(8.0) + self.fonts.ui.width(name) + px(10.0);
+                if renaming(self, d).is_some() {
+                    full = full.max(px(6.0) + ts + px(8.0) + self.fonts.ui.width(name) + px(60.0));
+                }
+                if here && i < 9 {
+                    full += self.fonts.side_small.width(&format!("Alt {}", i + 1)) + px(8.0);
+                }
+                if draft {
+                    full += px(12.0);
+                }
+                (full, bare)
+            })
+            .collect();
+        let total: i32 = widths.iter().map(|w| w.0 + gap).sum();
+        let current = self.current;
+        let named = |i: usize| total <= room || set[i].0 == FootDot::Here(current);
+        let mut x = start;
+        for (i, (d, name, color)) in set.iter().enumerate() {
+            let here = *d == FootDot::Here(self.current);
+            let w = if named(i) { widths[i].0 } else { widths[i].1 };
+            if x + w > start + room && !here {
+                continue;
+            }
+            let tab = Rect { x, y: (h - th) / 2, w, h: th };
+            let hit = TitleHit::Tab(*d);
+            if here {
+                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if lit == Some(hit) { 18 } else { 14 }), 255);
+                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 30));
+            } else {
+                if lit == Some(hit) {
+                    self.canvas.round_fill(tab, px(7.0), hover, 255);
+                }
+                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 12));
+            }
+            self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, *color, marks.get(i).copied());
+            if named(i) {
+                let nx = tab.x + px(6.0) + ts + px(8.0);
+                if let Some(target) = renaming(self, d) {
+                    self.draw_inline(target, nx, ty, (tab.x + tab.w - nx - px(10.0)).max(0), false, tab);
+                } else {
+                    let mut ex = self.canvas.text(&mut self.fonts.ui, name, nx as f32, ty, if here { c.text } else { c.dim }, tab);
+                    if matches!(d, FootDot::Here(wi) if self.is_draft(*wi)) {
+                        let dd = px(6.0);
+                        self.canvas.round_fill(Rect { x: ex + px(6.0), y: (h - dd) / 2, w: dd, h: dd }, dd / 2, c.text, 255);
+                        ex += px(12.0);
+                    }
+                    if here && i < 9 {
+                        self.canvas.text(&mut self.fonts.side_small, &format!("Alt {}", i + 1), (ex + px(8.0)) as f32, (h - sh) / 2, c.faint, tab);
+                    }
+                }
+            }
+            self.title.hits.push((tab, hit));
+            x += w + gap;
+        }
+        let plus = Rect { x, y: (h - px(24.0)) / 2, w: plus_w, h: px(24.0) };
+        if lit == Some(TitleHit::NewWorkspace) {
+            self.canvas.round_fill(plus, px(6.0), hover, 255);
+        }
+        self.canvas.icon_in(icons::PLUS, plus, px(13.0), if lit == Some(TitleHit::NewWorkspace) { c.text } else { c.dim });
+        self.title.hits.push((plus, TitleHit::NewWorkspace));
+    }
+
+    /// A right click on the bar: a tab's menu. True when it was on one.
+    pub(super) fn title_menu(&mut self) -> bool {
+        let (x, y) = self.pointer;
+        if y >= self.title_h() {
+            return false;
+        }
+        match self.title.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h) {
+            Some(TitleHit::Tab(super::foot::FootDot::Here(wi))) => {
+                self.workspace_menu(wi);
+                true
+            }
+            _ => false,
+        }
     }
 }

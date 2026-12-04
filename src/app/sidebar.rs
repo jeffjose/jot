@@ -183,7 +183,14 @@ impl App {
         // The foot (Settings) is at the bottom; the terminals end above it.
         let foot = Rect { x: pad, y: h - row_h - px(8.0), w: inner_w, h: row_h };
         let bottom = foot.y - px(10.0);
-        let top = self.draw_side_workspaces(y0 + px(6.0), w, bottom, clip, focus_fill, hover);
+        // With the workspaces as tabs in the title bar, the terminals have
+        // the sidebar to themselves.
+        let top = if self.ws_on_top() {
+            self.side_split = None;
+            y0 + px(6.0)
+        } else {
+            self.draw_side_workspaces(y0 + px(6.0), w, bottom, clip, focus_fill, hover)
+        };
         // Then the button, List | Projects, and + to add a machine.
         // With jot's own title bar the button is there (see titlebar), not here.
         let mx = if self.title_h() > 0 {
@@ -918,10 +925,10 @@ impl App {
         }
         items.push(c("Duplicate", "", Action::WorkspaceDuplicate(wi)));
         if at > 0 {
-            items.push(c("Move up", "", Action::WorkspaceMove(wi, -1)));
+            items.push(c(if self.ws_on_top() { "Move left" } else { "Move up" }, "", Action::WorkspaceMove(wi, -1)));
         }
         if at + 1 < same.len() {
-            items.push(c("Move down", "", Action::WorkspaceMove(wi, 1)));
+            items.push(c(if self.ws_on_top() { "Move right" } else { "Move down" }, "", Action::WorkspaceMove(wi, 1)));
         }
         items.extend([None, c("Delete workspace", "", Action::WorkspaceDelete(wi))]);
         self.open_items_menu(items);

@@ -799,6 +799,30 @@ impl App {
             }
         }
     }
+
+    /// A workspace's mark as the title bar's tabs have it ("Glass" on the
+    /// "jot: refresh, with Rex" canvas): a rounded square of its color, a
+    /// shade lighter at the top to a shade darker at the foot, a sheen
+    /// across its top half and a soft shadow under it; its mark dark on it.
+    pub(super) fn glass_tile(&mut self, r: Rect, color: u32, mark: Option<char>) {
+        let radius = (r.w as f32 * 0.28).round() as i32;
+        let px1 = self.px(1.0).max(1);
+        // The shadow: close and firm, then wider and fainter.
+        self.canvas.round_fill(Rect { x: r.x - px1, y: r.y + px1, w: r.w + 2 * px1, h: r.h + px1 }, radius + px1, 0x000000, 34);
+        self.canvas.round_fill(Rect { y: r.y + px1, ..r }, radius, 0x000000, 90);
+        self.canvas.round_gradient(r, radius, mix(color, 0xFFFFFF, 77), mix(color, 0x000000, 46), true);
+        let ink = mix(color, 0x000000, 215);
+        match mark {
+            Some(m) => {
+                let size = (r.w as f32 * 0.66).round() as i32;
+                self.canvas.icon_in(m, r, size, ink);
+            }
+            None => {
+                let d = (r.w as f32 * 0.36).round() as f32;
+                self.canvas.disc(r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0, d / 2.0, ink);
+            }
+        }
+    }
 }
 
 /// Each workspace's own mark, from its name, as its color is (see

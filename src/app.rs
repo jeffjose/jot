@@ -913,6 +913,12 @@ impl App {
         }
     }
 
+    /// The workspaces are tabs in jot's own title bar (titlebar.rs), not
+    /// rows at the sidebar's top.
+    fn ws_on_top(&self) -> bool {
+        self.config.workspace_tabs && self.title_h() > 0
+    }
+
     /// All taken along the bottom: the project bar, and the status line
     /// under it.
     fn bottom_h(&self) -> i32 {
@@ -2334,7 +2340,7 @@ impl App {
             }
         }
         // The command line's text, right clicked: a text box's menu.
-        if button == MouseButton::Right && (self.quake_bar_menu() || self.sidebar_menu() || self.editor_menu() || self.bar_field_menu() || self.pin_menu() || self.mini_menu() || self.space_menu() || self.foot_menu()) {
+        if button == MouseButton::Right && (self.quake_bar_menu() || self.title_menu() || self.sidebar_menu() || self.editor_menu() || self.bar_field_menu() || self.pin_menu() || self.mini_menu() || self.space_menu() || self.foot_menu()) {
             return;
         }
         // A tag on a caption, right clicked: what can be done with it.
