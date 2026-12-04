@@ -89,6 +89,16 @@ until_ '[ "$(panes1 | tail -1)" = "$remote" ]'
 check "clicked into the split's second pane, the split stays: $(panes1 | tr '\n' ' ')" '[ "$(panes1 | wc -l)" = 2 ] && [ "$(panes1 | tail -1)" = "$remote" ]'
 check "the workspace is shared, the remote terminal in it" 'shared | grep -q "pfakehost:${remote#1:}"'
 
+
+# A new workspace from the remote pane (Ctrl N, or + in the title bar) is
+# this machine's, as the bar shows: it went to the pane's machine, and the
+# bar over to it.
+key "$A" ctrl+n
+here_ws() { here1 list -v | grep "  machine [0-9]*  (here)$"; }
+until_ '! here_ws | grep -q "^1 "'
+check "Ctrl N in the remote pane: a workspace of this machine's: $(here_ws)" 'here_ws | grep -q "machine 0  (here)$"'
+key "$A" alt+1
+until_ '[ "$(panes1 | tail -1)" = "$remote" ]'
 key "$A" ctrl+shift+n
 until_ '[ "$(here1 status -v | grep -c "pfakehost:${remote#1:}")" -ge 3 ]'
 check "a new window has it as well, the remote terminal in it" '[ "$(here1 status -v | grep -c "(shown)  a(p[0-9]*,pfakehost:${remote#1:})")" = 2 ]'

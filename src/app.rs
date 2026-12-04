@@ -1683,8 +1683,13 @@ impl App {
         if crate::quake_mode() {
             return self.toast("One workspace in the quake window", "Alt 1-9: another machine's", None, None);
         }
-        let cwd = self.focused().and_then(|f| self.panes.get(&f)).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home);
-        let m = self.focused().map_or(0, |f| self.machine_of(f));
+        // On the machine whose workspaces the bar shows (the one the
+        // workspace you are in is on), not the one the pane you are in runs
+        // on: a terminal of another machine shown here made the new
+        // workspace that machine's, and the bar went over to it. The pane's
+        // folder only when it is on that machine.
+        let m = self.foot_machine();
+        let cwd = self.focused().filter(|f| self.machine_of(*f) == m).and_then(|f| self.panes.get(&f)).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home);
         let host = (m > 0).then(|| self.machines[m].host.clone()).flatten();
         self.add_workspace(&WorkspaceSpec { name: String::new(), host, cwd: Some(cwd.display().to_string()), panes: vec![], split: None, layout: None, ..Default::default() });
         self.go_to(self.workspaces.len() - 1);
