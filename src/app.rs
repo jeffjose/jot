@@ -2413,7 +2413,6 @@ impl App {
         }
         match button {
             MouseButton::Left => {
-                let Some(p) = self.panes.get_mut(&id) else { return };
                 // One click, two (a word), three (the line), then round again.
                 // The third may land anywhere on the row the second did.
                 let n = match self.last_click {
@@ -2421,6 +2420,18 @@ impl App {
                     _ => 1,
                 };
                 self.last_click = Some((Instant::now(), cell, n));
+                // A picture or a video opens in its viewer (jog) on a double
+                // click, or Ctrl click: one click is too easy to make by
+                // mistake for a whole program to come up.
+                let media = self.link.clone().filter(|l| l.pane == id && matches!(&l.target, links::Target::File(path, _) if card::media_of(path).is_some()));
+                if let (2, Some(link)) = (n, media.clone()) {
+                    self.link = Some(link);
+                    self.drag = None;
+                    self.close_card();
+                    self.open_link();
+                    return;
+                }
+                let Some(p) = self.panes.get_mut(&id) else { return };
                 if n > 1 {
                     if n == 2 {
                         p.term.select_word(cell);
@@ -2433,8 +2444,9 @@ impl App {
                 } else {
                     p.term.clear_selection();
                     self.drag = Some(Drag::Select { pane: id, from: cell });
-                    // On a link: let go here, and it opens.
-                    self.link_press = self.link.clone().filter(|l| l.pane == id).map(|l| ((x, y), l));
+                    // On a link: let go here, and it opens (a picture or a
+                    // video: twice, above).
+                    self.link_press = if media.is_some() { None } else { self.link.clone().filter(|l| l.pane == id).map(|l| ((x, y), l)) };
                 }
                 self.redraw();
             }
