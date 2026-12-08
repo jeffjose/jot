@@ -36,7 +36,7 @@ time, and the reader always knows what it means.
 
 ## Shape and size
 
-- **One line a thing.** Rows are 26 px, captions 26, the foot bar 24. Never
+- **One line a thing.** Rows are 26 px, captions 30, the foot bar 24. Never
   a two-line list item; a second fact goes dim at the right of the same
   line.
 - **Small icons, tucked away.** Solar's linear set at a 2.25 line, 12 to
@@ -185,7 +185,8 @@ time, and the reader always knows what it means.
 - **Numbers**: a slider for a range where "about here" matters (quality,
   volume), its number beside it to type exactly; a stepper (`−  value  +`)
   for small counts and sizes.
-- **Numbers and badges**: a pane's number in an outlined box; a count in a
+- **Numbers and badges**: a terminal's number in an outlined box (sidebar
+  rows, the quake window's tabs; not pane headers); a count in a
   pill only when it is a label (`current`).
 - **Dropups** open from the foot bar's buttons, upward, their edges in line
   with the button.
@@ -196,11 +197,19 @@ time, and the reader always knows what it means.
   else a dot; the name; the number, ringed while a pane here shows it),
   those on screen first, a hairline, the rest; then + and, at the right,
   hide. Details (folder, what runs) belong in the headers, not the bar.
-- **A pane's header** says where it is and what it does: after its name
-  the folder, dim (unless the name says it); before its buttons the
-  program running (its mark, how long once a minute has gone), or, back at
-  the prompt, the last command without the `cd DIR &&` before it, ✓ or ✗,
-  and its time.
+- **Panes are cards** (P5a, "A the project chip first"): 8 px of ground
+  between them and round them, the ground a step darker than the
+  terminals; 8 px corners; a 1 px edge, a step lighter round the pane you
+  are in. Their heads are 30 px, a breath off the terminal, the pane you
+  are in a step lighter.
+- **A pane's header** says where it is and what it does: the project's
+  gray chip; the program running, its mark and, when the title says no
+  more, its name; the title; the folder, dim (unless the name says it).
+  Before its buttons how long the program has run once a minute has gone,
+  or, back at the prompt, the last command without the `cd DIR &&` before
+  it, ✓ or ✗ in gray, and its time. No number. The buttons (split right,
+  split down, this pane alone, close) are on the pane you are in only;
+  restart and minimize are in its menu.
 
 ## Words
 

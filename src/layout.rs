@@ -48,8 +48,17 @@ pub struct Divider {
     pub span: Rect,
 }
 
-/// Pixels between panes.
-pub const GAP: i32 = 1;
+/// Pixels between panes: the ground the cards sit on, as wide as the
+/// window's scale makes it (App::lay_out sets it).
+static GAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+pub fn set_gap(px: i32) {
+    GAP.store(px.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn gap() -> i32 {
+    GAP.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 impl Node {
     pub fn panes(&self, out: &mut Vec<PaneId>) {
@@ -382,7 +391,7 @@ impl Node {
                 match dir {
                     Dir::Down => {
                         let rows_h = (children.len() - live.len()) as i32 * row_h;
-                        let room = (area.h - rows_h - GAP * (live.len() as i32 - 1)).max(0);
+                        let room = (area.h - rows_h - gap() * (live.len() as i32 - 1)).max(0);
                         let (mut y, mut used, mut given, mut seen) = (area.y, 0.0f32, 0, 0);
                         for (i, child) in children.iter().enumerate() {
                             if is_min(child) {
@@ -403,14 +412,14 @@ impl Node {
                             y = r.y + r.h;
                             // A line to the next pane, when it is not a row.
                             if i + 1 < children.len() && !is_min(&children[i + 1]) {
-                                let line = Rect { x: area.x, y, w: area.w, h: GAP };
+                                let line = Rect { x: area.x, y, w: area.w, h: gap() };
                                 dividers.push(Divider { rect: line, path: path.clone(), gap: i, dir: *dir, span: area });
-                                y += GAP;
+                                y += gap();
                             }
                         }
                     }
                     Dir::Across => {
-                        let room = (area.w - GAP * (live.len() as i32 - 1)).max(0);
+                        let room = (area.w - gap() * (live.len() as i32 - 1)).max(0);
                         // Each row goes over the pane after it, or the one
                         // before when it is last.
                         let mut over: Vec<Vec<PaneId>> = vec![Vec::new(); children.len()];
@@ -440,11 +449,11 @@ impl Node {
                             if k + 1 < live.len() {
                                 // The share a drag moves is between the two
                                 // panes either side, rows aside.
-                                let line = Rect { x, y: area.y, w: GAP, h: area.h };
+                                let line = Rect { x, y: area.y, w: gap(), h: area.h };
                                 if live[k + 1] == i + 1 {
                                     dividers.push(Divider { rect: line, path: path.clone(), gap: i, dir: *dir, span: area });
                                 }
-                                x += GAP;
+                                x += gap();
                             }
                         }
                     }

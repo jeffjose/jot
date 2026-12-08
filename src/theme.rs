@@ -20,15 +20,6 @@ impl Theme {
         THEMES.iter().find(|t| t.name.eq_ignore_ascii_case(name.trim())).unwrap_or(&THEMES[0])
     }
 
-    fn toward(&self, share: u32) -> u32 {
-        crate::canvas::mix(self.bg, self.fg, share)
-    }
-
-    /// The line between panes.
-    pub fn divider(&self) -> u32 {
-        self.toward(if self.dark { 40 } else { 50 })
-    }
-
 }
 
 const fn t(name: &'static str, dark: bool, bg: u32, fg: u32, cursor: u32, selection: u32, ansi: [u32; 16]) -> Theme {

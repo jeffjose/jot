@@ -949,7 +949,8 @@ impl App {
         if !self.config.captions {
             return 0;
         }
-        self.fonts.ui.height + self.px(9.0)
+        // A card's head: a little more air than a list row (P5a's cards).
+        self.fonts.ui.height + self.px(12.0)
     }
 
     /// Starts a pane: its program in the session, and the terminal it
@@ -1305,6 +1306,31 @@ impl App {
         Rect { x: side, y: top, w: self.canvas.width - side, h: self.canvas.height - self.bottom_h() - bar - self.title_h() }
     }
 
+    /// The room between and around the panes, which are cards on the
+    /// ground (P5a, "A the project chip first" on the "jot: refresh, with
+    /// Rex" canvas).
+    fn card_gap(&self) -> i32 {
+        self.px(8.0)
+    }
+
+    /// The corners of a pane's card.
+    fn card_radius(&self) -> i32 {
+        self.px(8.0)
+    }
+
+    /// The ground the cards sit on: a step darker than the terminals.
+    fn card_ground(&self) -> u32 {
+        let t = self.cur_theme;
+        mix(t.bg, 0x000000, if t.dark { 72 } else { 26 })
+    }
+
+    /// Where the panes go: the area, the ground's width in from each side.
+    fn panes_area(&self) -> Rect {
+        let a = self.area();
+        let g = self.card_gap();
+        Rect { x: a.x + g, y: a.y + g, w: (a.w - 2 * g).max(0), h: (a.h - 2 * g).max(0) }
+    }
+
     /// Lays out every workspace, so panes not shown are the right size
     /// too, and resizes the terminals whose size changed.
     fn relayout(&mut self) {
@@ -1343,7 +1369,8 @@ impl App {
         self.bar_hits.clear();
         self.pin_hits.clear();
         self.lay_out_popouts();
-        let area = self.area();
+        crate::layout::set_gap(self.card_gap());
+        let area = self.panes_area();
         let mut shown = Vec::new();
         let mut here = 0;
         let row_h = self.mini_row_h();
@@ -1651,7 +1678,7 @@ impl App {
         let (mut panes, mut divs) = (Vec::new(), Vec::new());
         // Minimized rows and empty space are not gone to.
         let (mut rows, row_h) = (Vec::new(), self.mini_row_h());
-        self.ws().root.layout_with(self.area(), &self.ws().minimized, row_h, &mut panes, &mut rows, &mut divs);
+        self.ws().root.layout_with(self.panes_area(), &self.ws().minimized, row_h, &mut panes, &mut rows, &mut divs);
         panes.retain(|(p, _)| !self.ws().spaces.contains(p));
         if let Some(id) = neighbour(&panes, self.ws().focus, dx, dy) {
             self.set_focus(id);
@@ -2325,7 +2352,6 @@ impl App {
                     watch::Tag::Multi => self.toggle_multi_pane(id),
                     watch::Tag::Tee => self.open_tag_menu(id, kind),
                     watch::Tag::TeeStop => self.stop_tee(id),
-                    watch::Tag::Restart => self.restart(id),
                     watch::Tag::Minimize => self.minimize(id),
                     watch::Tag::Keep => self.keep_pane(id),
                     watch::Tag::Rename => {
@@ -2352,6 +2378,10 @@ impl App {
                         let ws = self.ws_mut();
                         ws.zoom = if ws.zoom.is_some() { None } else { Some(id) };
                         self.changed();
+                    }
+                    watch::Tag::SplitRight | watch::Tag::SplitDown => {
+                        self.set_focus(id);
+                        self.split(if kind == watch::Tag::SplitRight { Dir::Across } else { Dir::Down });
                     }
                     watch::Tag::Filter => self.stop_filter(id),
                     watch::Tag::Notify => self.set_notify(id, false),
@@ -2496,7 +2526,7 @@ impl App {
         }
         if let Some(old) = self.divider_lit.take() {
             // The line as it was; the panes it ran over, drawn again.
-            self.canvas.fill(old, self.cur_theme.divider());
+            self.canvas.fill(old, self.card_ground());
             self.damage.push(old);
             let band = self.divider_band(old);
             for p in self.panes.values_mut() {
@@ -3167,7 +3197,7 @@ impl App {
                 .map(|r| Rect { x: r.x, y: r.y + cap_h, w: r.w, h: r.h - cap_h })
                 .collect();
             let whole = Rect { x: 0, y: 0, w: self.canvas.width, h: self.canvas.height };
-            let ground = self.cur_theme.divider();
+            let ground = self.card_ground();
             self.canvas.fill_except(whole, &holes, ground);
             self.damage.push(whole);
         }
@@ -3199,9 +3229,11 @@ impl App {
                 let before = self.damage.len();
                 // Its number, its terminal's: the same in the sidebar.
                 let number = self.term_number(*id).unwrap_or(n + 1);
-                self.draw_pane(*id, number, full, Some(*id) == focus && !self.roam_shown);
+                let is_focus = Some(*id) == focus && !self.roam_shown;
+                self.draw_pane(*id, number, full, is_focus);
                 if self.damage.len() > before {
                     drawn.push(*id);
+                    self.card_edge(*id, is_focus);
                 }
             }
         }
@@ -3723,11 +3755,11 @@ impl App {
         let (white, black) = (0xFFFFFF, 0x000000);
         let (bg, fg, dim, num) = match (focused, t.dark) {
             // The pane you are in: a neutral step lighter, never tinted; the
-            // workspace's color is the window's, in the bar at its foot.
-            (true, true) => (mix(t.bg, white, 24), 0xF2F2F3, 0xA9ABB2, 0xA9ABB2),
-            (true, false) => (mix(t.bg, black, 6), 0x17181B, 0x5C5F66, 0x5C5F66),
-            (false, true) => (mix(t.bg, white, 12), if activity { ACTIVITY } else { 0x9A9CA2 }, 0x6E7077, 0x6E7077),
-            (false, false) => (mix(t.bg, black, 18), if activity { ACTIVITY } else { 0x5C5F66 }, 0x8A8D94, 0x8A8D94),
+            // others a breath off the terminal, as the cards' heads.
+            (true, true) => (mix(t.bg, white, 14), 0xF2F2F3, 0xA9ABB2, 0xA9ABB2),
+            (true, false) => (mix(t.bg, black, 8), 0x17181B, 0x5C5F66, 0x5C5F66),
+            (false, true) => (mix(t.bg, white, 6), if activity { ACTIVITY } else { 0xA9ABB2 }, 0x6E7077, 0x6E7077),
+            (false, false) => (mix(t.bg, black, 4), if activity { ACTIVITY } else { 0x5C5F66 }, 0x8A8D94, 0x8A8D94),
         };
         let lift = if t.dark { white } else { black };
         self.canvas.fill(bar, bg);
@@ -3745,20 +3777,19 @@ impl App {
             ids.len() > 1
         };
         let in_layout = n > 0 && self.ws().root.contains(id);
-        let running = self.panes.get(&id).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
+        // On the pane you are in only, from the right: close, this pane
+        // alone, split down, split right (P5a's cards). Restart and
+        // minimize are in its menu.
         let mut buttons: Vec<(watch::Tag, char)> = Vec::new();
-        // At the far right, close: the pane goes, its terminal runs on.
-        if in_layout {
+        if in_layout && focused {
             buttons.push((watch::Tag::Close, crate::canvas::icons::CLOSE));
-        }
-        if in_layout && (many || zoomed) {
-            buttons.push((watch::Tag::Focus, if zoomed { crate::canvas::icons::UNFOCUS } else { crate::canvas::icons::FOCUS }));
-        }
-        if in_layout && many && !zoomed {
-            buttons.push((watch::Tag::Minimize, crate::canvas::icons::MINUS));
-        }
-        if n > 0 && running {
-            buttons.push((watch::Tag::Restart, crate::canvas::icons::RESTART));
+            if many || zoomed {
+                buttons.push((watch::Tag::Focus, if zoomed { crate::canvas::icons::UNFOCUS } else { crate::canvas::icons::FOCUS }));
+            }
+            if !zoomed {
+                buttons.push((watch::Tag::SplitDown, '\0'));
+                buttons.push((watch::Tag::SplitRight, '\0'));
+            }
         }
         for (kind, glyph) in buttons {
             let r = Rect { x: right - b, y: bar.y + (h - b) / 2, w: b, h: b };
@@ -3766,7 +3797,22 @@ impl App {
             if lit {
                 self.canvas.round_fill(r, self.px(5.0), lift, 24);
             }
-            self.canvas.icon_in(glyph, r, icon, if lit { fg } else { dim });
+            let ink = if lit { fg } else { dim };
+            match kind {
+                // A pane with its line: down the middle, or across it.
+                watch::Tag::SplitRight | watch::Tag::SplitDown => {
+                    let s = icon;
+                    let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
+                    let line = self.px(1.25).max(1);
+                    self.canvas.ring(q, self.px(2.5), line, ink);
+                    if kind == watch::Tag::SplitRight {
+                        self.canvas.fill(Rect { x: q.x + (s - line) / 2, y: q.y, w: line, h: s }, ink);
+                    } else {
+                        self.canvas.fill(Rect { x: q.x, y: q.y + (s - line) / 2, w: s, h: line }, ink);
+                    }
+                }
+                _ => self.canvas.icon_in(glyph, r, icon, ink),
+            }
             self.multi_tags.push((r, id, kind));
             right = r.x - self.px(2.0);
         }
@@ -3826,10 +3872,24 @@ impl App {
         // What it is doing, before the buttons: the program running and for
         // how long, or, back at the prompt, the last command, ✓ or ✗, and
         // the time it took (the T6 header on the "jot: quake bar" canvas).
-        // A program its title already names: its mark and time alone.
+        // A program running has its mark before the name, at the left (P5a's
+        // cards), and its name there too when the title says nothing more
+        // than the project; at the right, its time, and its name only when
+        // the title is something else.
+        let title_rest = match self.badge_of(id) {
+            Some((pr, _)) => projects::without_project(caption, &pr.name).to_string(),
+            None => caption.to_string(),
+        };
+        let bare_title = title_rest.is_empty() || self.badge_of(id).is_some_and(|(pr, _)| title_rest == pr.name);
+        let mut lead: (Option<char>, Option<String>) = (None, None);
         let doing = self.pane_doing(id).map(|mut d| {
-            if d.ok.is_none() && caption.split_whitespace().any(|w| w == d.words) {
-                d.words.clear();
+            if d.ok.is_none() {
+                lead.0 = d.mark.take();
+                if bare_title {
+                    lead.1 = Some(std::mem::take(&mut d.words));
+                } else if caption.split_whitespace().any(|w| w == d.words) {
+                    d.words.clear();
+                }
             }
             d
         });
@@ -3850,8 +3910,9 @@ impl App {
                 self.canvas.text_fit(&mut self.fonts.ui, &doing.words, cx, ty, words_w, ink, bar);
                 cx += words_w;
                 if let Some(ok) = doing.ok {
-                    let (glyph, color) = if ok { (crate::canvas::icons::CHECK, 0x3DBB7E) } else { (crate::canvas::icons::CLOSE, 0xE5484D) };
-                    self.canvas.icon_in(glyph, Rect { x: cx + gap, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, color);
+                    // A glyph, gray: no status colors (DESIGN.md).
+                    let glyph = if ok { crate::canvas::icons::CHECK } else { crate::canvas::icons::CLOSE };
+                    self.canvas.icon_in(glyph, Rect { x: cx + gap, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, if ok { dim } else { mix(dim, fg, 140) });
                     cx += gap + iw;
                 }
                 if !doing.took.is_empty() {
@@ -3860,16 +3921,15 @@ impl App {
                 right = start - self.px(4.0);
             }
         }
-        // The number and title, in what room is left; the sidebar's button
-        // first, tucked away, in the pane at the top left (not in the quake
-        // window: its header is the standalone one, as it is).
+        // The project and the title, in what room is left (no number: P5a's
+        // cards); the sidebar's button first, tucked away, in the pane at
+        // the top left (not in the quake window: its header is the
+        // standalone one, as it is).
+        let _ = num;
         let mut x = bar.x + pad;
-        let a = self.area();
+        let a = self.panes_area();
         if !crate::quake_mode() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
             x = self.draw_side_button(bar);
-        }
-        if n > 0 {
-            x = self.canvas.text(&mut self.fonts.ui, &format!("{n}"), x as f32, ty, num, bar) + self.px(8.0);
         }
         // Its machine, when another, and its project: one badge (L1 on the
         // "jot: pane header badge" canvas). Slim: 10px short of the
@@ -3891,7 +3951,8 @@ impl App {
                 Mark(char),
                 Name(String),
             }
-            let (bh, r, ih, blk) = (h - self.px(10.0), self.px(4.0), self.px(12.0), self.px(18.0));
+            // As tall as it was in the 26 px caption, whatever the caption's.
+            let (bh, r, ih, blk) = (self.fonts.ui.height - self.px(1.0), self.px(4.0), self.px(12.0), self.px(18.0));
             let (p6, p7) = (self.px(6.0), self.px(7.0));
             // Each part: its width, fill, mark or name, ink; and whether it is
             // the project's.
@@ -3959,17 +4020,26 @@ impl App {
             // its color at the badge's end, as Settings › Projects says.
             if differs {
                 let (d, end) = (self.px(5.0), x - self.px(6.0));
-                let top = bar.y + (h - (h - self.px(10.0))) / 2;
+                let bh = self.fonts.ui.height - self.px(1.0);
+                let top = bar.y + (h - bh) / 2;
                 self.canvas.disc((end + self.px(1.0)) as f32 - d as f32 / 2.0, (top + self.px(1.0)) as f32, d as f32 / 2.0 + 0.5, if pr.colored { mix(pr.color, white, 150) } else { fg });
             }
             // A name that is only the project's says nothing more.
             let rest = projects::without_project(&caption, &pr.name).to_string();
-            if rest == pr.name {
-                caption.clear();
-            } else {
-                x = self.canvas.text(&mut self.fonts.ui, "›", x as f32, ty, dim, bar) + self.px(6.0);
-                caption = rest;
+            caption = if rest == pr.name { String::new() } else { rest };
+            x += self.px(2.0);
+        }
+        // The program running: its mark, and its name when the title said
+        // nothing more (worked out with what it is doing, above).
+        if let Some(name) = lead.1.take().filter(|n| !n.is_empty()) {
+            if caption.is_empty() {
+                caption = name;
             }
+        }
+        if let Some(m) = lead.0 {
+            let iw = self.px(13.0);
+            self.canvas.icon_in(m, Rect { x, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, if focused { mix(dim, fg, 140) } else { dim });
+            x += iw + self.px(7.0);
         }
         // Under the pointer: a pencil to rename the pane and a cog for its
         // own settings after its name, room kept for them.
@@ -4002,6 +4072,17 @@ impl App {
         self.damage.push(bar);
     }
 
+    /// A pane drawn: its card's rounded corners on the ground and its edge,
+    /// a step lighter round the one you are in.
+    fn card_edge(&mut self, id: PaneId, focused: bool) {
+        let Some(r) = self.panes.get(&id).map(|p| p.rect) else { return };
+        let t = self.cur_theme;
+        let lift = if t.dark { 0xFFFFFF } else { 0x000000 };
+        let edge = mix(t.bg, lift, if focused { 36 } else { 16 });
+        let (radius, ground) = (self.card_radius(), self.card_ground());
+        self.canvas.card(r, radius, ground, edge);
+    }
+
     /// What a pane is doing, for its header: the program running (its mark,
     /// its name, how long once a minute has gone), or, at the prompt, the
     /// last command, whether it worked and how long it took.
@@ -4010,6 +4091,8 @@ impl App {
         let s = &p.shell;
         if !s.at_prompt {
             if let Some((since, _, cmd)) = s.running.as_ref().filter(|_| s.marked) {
+                // "cd ~ && python3": the program is python3.
+                let cmd = commands::without_cd(cmd);
                 let word = commands::program_word(cmd)?;
                 let t = since.elapsed();
                 let took = if t.as_secs() >= 60 { commands::short_time(t) } else { String::new() };

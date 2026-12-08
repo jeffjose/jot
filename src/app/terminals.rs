@@ -290,6 +290,10 @@ impl App {
 /// folder it is in ("~" at home).
 pub(super) fn term_name(place: &str, running: Option<&str>) -> String {
     if let Some(cmd) = running.map(str::trim).filter(|c| !c.is_empty()) {
+        // Its program: "cd ~ && python3 -q" is python3, "X=1 cargo" cargo.
+        if let Some(word) = super::commands::program_word(super::commands::without_cd(cmd)) {
+            return word;
+        }
         let first = cmd.split_whitespace().next().unwrap_or(cmd);
         return first.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(first).to_string();
     }
@@ -529,5 +533,21 @@ impl App {
         }
         let exe = std::env::current_exe().map(|e| std::path::PathBuf::from(e.to_string_lossy().trim_end_matches(" (deleted)"))).unwrap_or_else(|_| std::path::PathBuf::from("jot"));
         super::open_detached(&exe, &[]);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::term_name;
+
+    /// A terminal running a command is named by its program, not by the cd
+    /// or the setting before it; at a prompt, by its folder.
+    #[test]
+    fn a_terminal_is_named_by_its_program() {
+        assert_eq!(term_name("~/scripts", Some("cd ~ && python3 -q")), "python3");
+        assert_eq!(term_name("~/scripts", Some("RUST_LOG=1 /usr/bin/cargo run")), "cargo");
+        assert_eq!(term_name("~/scripts", Some("claude --resume")), "claude");
+        assert_eq!(term_name("~/scripts/jot", None), "jot");
+        assert_eq!(term_name("~", None), "~");
     }
 }

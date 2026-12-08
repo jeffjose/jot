@@ -232,8 +232,10 @@ pub enum Tag {
     Notify,
     /// The minimize button: the pane shrunk to a row.
     Minimize,
-    /// The restart button, on a pane running a command.
-    Restart,
+    /// The split buttons, on the pane you are in: a new pane beside it, or
+    /// under it.
+    SplitRight,
+    SplitDown,
     /// The focus button: this pane alone, or all of them again.
     Focus,
     /// The close button: the pane closed, its terminal running on.

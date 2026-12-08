@@ -249,6 +249,45 @@ impl Canvas {
         }
     }
 
+    /// A card's outline over what is drawn in `r`: outside its rounded
+    /// corners `ground` again, and a line of `edge` 1 px wide along its
+    /// sides and round its corners, smoothed. Only the four corners and
+    /// the four sides are touched, so it is cheap after every redraw.
+    pub fn card(&mut self, r: Rect, radius: i32, ground: u32, edge: u32) {
+        if r.w <= 2 || r.h <= 2 {
+            return;
+        }
+        let radius = radius.min(r.w / 2).min(r.h / 2).max(1);
+        self.fill(Rect { x: r.x + radius, y: r.y, w: r.w - 2 * radius, h: 1 }, edge);
+        self.fill(Rect { x: r.x + radius, y: r.y + r.h - 1, w: r.w - 2 * radius, h: 1 }, edge);
+        self.fill(Rect { x: r.x, y: r.y + radius, w: 1, h: r.h - 2 * radius }, edge);
+        self.fill(Rect { x: r.x + r.w - 1, y: r.y + radius, w: 1, h: r.h - 2 * radius }, edge);
+        let rad = radius as f32;
+        // Each corner's square, and the center of its curve.
+        let corners = [
+            (r.x, r.y, (r.x + radius) as f32, (r.y + radius) as f32),
+            (r.x + r.w - radius, r.y, (r.x + r.w - radius) as f32, (r.y + radius) as f32),
+            (r.x, r.y + r.h - radius, (r.x + radius) as f32, (r.y + r.h - radius) as f32),
+            (r.x + r.w - radius, r.y + r.h - radius, (r.x + r.w - radius) as f32, (r.y + r.h - radius) as f32),
+        ];
+        for (sx, sy, cx, cy) in corners {
+            for y in sy.max(0)..(sy + radius).min(self.height) {
+                let row = (y * self.width) as usize;
+                for x in sx.max(0)..(sx + radius).min(self.width) {
+                    let (dx, dy) = ((x as f32 + 0.5) - cx, (y as f32 + 0.5) - cy);
+                    let d = (dx * dx + dy * dy).sqrt();
+                    // How much of the pixel is on the card, and how much
+                    // inside its edge line.
+                    let on = (rad + 0.5 - d).clamp(0.0, 1.0);
+                    let inside = (rad - 0.5 - d).clamp(0.0, 1.0);
+                    let p = &mut self.pixels[row + x as usize];
+                    *p = blend(*p, edge, ((1.0 - inside) * 255.0) as u32);
+                    *p = blend(*p, ground, ((1.0 - on) * 255.0) as u32);
+                }
+            }
+        }
+    }
+
     /// A rounded outline `width` thick, the inside left as it is.
     pub fn ring(&mut self, r: Rect, radius: i32, width: i32, color: u32) {
         // Drawn row by row as the difference of two rounded shapes.
