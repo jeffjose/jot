@@ -26,7 +26,9 @@ impl App {
                     (Do::Open, Target::File(..)) if card.media.is_some() => if super::card::jog() { "Open in jog" } else { "Open" }.to_string(),
                     (Do::Open, Target::File(_, Some(n))) => format!("Open at line {n}"),
                     (Do::Open, Target::File(..)) => "Open in editor".to_string(),
-                    (Do::Peek, _) => return None,
+                    (Do::Peek, Target::Folder(_)) => "Show what is in it".to_string(),
+                    (Do::Peek, Target::File(..)) if card.media.is_some() => "Preview".to_string(),
+                    (Do::Peek, _) => "Show its lines".to_string(),
                 };
                 return Some((*r, words));
             }
@@ -109,7 +111,9 @@ impl App {
         let x = (anchor.x + anchor.w / 2 - w / 2).clamp(margin, (self.canvas.width - w - margin).max(margin));
         // Under the button; over it when there is no room below.
         let below = anchor.y + anchor.h + self.px(6.0);
-        let y = if below + h + margin > self.canvas.height { anchor.y - h - self.px(6.0) } else { below };
+        // Over it too where under it is a link's peek (card.rs), not to hide it.
+        let on_peek = self.card.as_ref().and_then(|c| c.peek_rect).is_some_and(|p| x < p.x + p.w && x + w > p.x && below < p.y + p.h && below + h > p.y);
+        let y = if below + h + margin > self.canvas.height || on_peek { anchor.y - h - self.px(6.0) } else { below };
         let r = Rect { x, y, w, h };
         let s = self.px(16.0);
         let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };

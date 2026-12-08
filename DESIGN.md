@@ -140,8 +140,9 @@ time, and the reader always knows what it means.
   of buttons at the end of its row ("B" on the "jot: link card rework"
   canvas): Copy (lit: the URL, the path with its line), Open (↗), each
   with its tooltip (Copy link, Copy path; Open in browser, Open at line N,
-  Open in jog, Open a pane here), and the
-  eye for a file, a folder, a picture or a video. Its goals are two: copy
+  Open in jog, Open a pane here), and the eye (Preview, Show its lines,
+  Show what is in it; over the strip where under it is the peek) for
+  a file, a folder, a picture or a video. Its goals are two: copy
   it, or see it. On the eye, or rested a second longer, the peek: a
   picture or a video above the link (jog's picture, a video's play mark
   and length, a picture's size in its corner), a file's lines or a
