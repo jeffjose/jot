@@ -16,6 +16,33 @@ pub enum Target {
     /// A file, and the line named after it.
     File(PathBuf, Option<u32>),
     Folder(PathBuf),
+    /// A thing to copy, nothing to open: a size, a hash, a UUID, an
+    /// email address, a version, a colour (see tokens). A click copies it.
+    Text(String, Token),
+}
+
+/// What a Text is, for its tooltip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Token {
+    Size,
+    Hash,
+    Uuid,
+    Email,
+    Version,
+    Color,
+}
+
+impl Token {
+    pub fn name(self) -> &'static str {
+        match self {
+            Token::Size => "size",
+            Token::Hash => "hash",
+            Token::Uuid => "UUID",
+            Token::Email => "email address",
+            Token::Version => "version",
+            Token::Color => "color",
+        }
+    }
 }
 
 impl Target {
@@ -25,8 +52,125 @@ impl Target {
             Target::Url(u) => u.clone(),
             Target::File(p, Some(n)) => format!("{}:{n}", p.display()),
             Target::File(p, None) | Target::Folder(p) => p.display().to_string(),
+            Target::Text(t, _) => t.clone(),
         }
     }
+}
+
+/// Things to copy in a line of text, none a link (see Target::Text):
+/// where each starts and ends, and what it is. A size (5.7GiB, 6.7 GB,
+/// 4.0K as ls -h says it), a commit's hash (7 to 40 of 0-9 a-f, a digit
+/// and a letter among them), a UUID, an email address, a version
+/// (v1.2.3, 0.30.5-beta), a colour (#3E63DD).
+pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        let fresh = i == 0 || !(line[i - 1].is_alphanumeric() || "._-/@#:".contains(line[i - 1]));
+        let found = if fresh { token_at(line, i) } else { None };
+        match found {
+            Some((end, kind)) => {
+                out.push((i, end, kind));
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// The token that begins at `i`, if one does: where it ends, and what.
+fn token_at(line: &[char], i: usize) -> Option<(usize, Token)> {
+    let at = |j: usize| line.get(j).copied();
+    let run = |mut j: usize, ok: &dyn Fn(char) -> bool| {
+        while at(j).is_some_and(ok) {
+            j += 1;
+        }
+        j
+    };
+    // Where a token may end: not in the middle of a word or a number.
+    let ends = |j: usize| !at(j).is_some_and(|c| c.is_alphanumeric() || c == '_' || (c == '.' && at(j + 1).is_some_and(|d| d.is_alphanumeric())));
+    let hex = |c: char| c.is_ascii_hexdigit();
+    // #RGB, #RRGGBB, #RRGGBBAA.
+    if at(i) == Some('#') {
+        let e = run(i + 1, &hex);
+        return ([3, 6, 8].contains(&(e - i - 1)) && ends(e)).then_some((e, Token::Color));
+    }
+    // A UUID: 8-4-4-4-12.
+    let mut j = i;
+    let mut groups = 0;
+    for (n, want) in [8, 4, 4, 4, 12].iter().enumerate() {
+        let e = run(j, &hex);
+        if e - j != *want {
+            break;
+        }
+        groups += 1;
+        j = e;
+        if n < 4 {
+            if at(j) != Some('-') {
+                break;
+            }
+            j += 1;
+        }
+    }
+    if groups == 5 && ends(j) {
+        return Some((j, Token::Uuid));
+    }
+    // An email address.
+    let local = run(i, &|c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c));
+    if local > i && at(local) == Some('@') {
+        let host = run(local + 1, &|c: char| c.is_ascii_alphanumeric() || ".-".contains(c));
+        let host = (local + 1..host).rev().find(|&k| line[k].is_ascii_alphanumeric()).map_or(local + 1, |k| k + 1);
+        let tld = line[local + 1..host].iter().collect::<String>();
+        if tld.rsplit('.').next().is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic())) && tld.contains('.') {
+            return Some((host, Token::Email));
+        }
+    }
+    // A number: a size after it, or a version's parts.
+    let v = usize::from(matches!(at(i), Some('v' | 'V')) && at(i + 1).is_some_and(|c| c.is_ascii_digit()));
+    let digits = run(i + v, &|c: char| c.is_ascii_digit());
+    if digits > i + v {
+        // A version: three parts or more, a pre-release after them.
+        let mut e = digits;
+        let mut parts = 1;
+        while at(e) == Some('.') && at(e + 1).is_some_and(|c| c.is_ascii_digit()) {
+            e = run(e + 1, &|c: char| c.is_ascii_digit());
+            parts += 1;
+        }
+        if parts >= 3 && parts <= 4 {
+            if at(e) == Some('-') && at(e + 1).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                e = run(e + 1, &|c: char| c.is_ascii_alphanumeric() || c == '.');
+            }
+            if ends(e) {
+                return Some((e, Token::Version));
+            }
+        }
+        if v == 0 && parts <= 2 {
+            // A size: the number (one decimal part at most), a space or
+            // none, its unit.
+            let mut e = digits;
+            if parts == 2 {
+                e = run(digits + 1, &|c: char| c.is_ascii_digit());
+            }
+            let after = if at(e) == Some(' ') { e + 1 } else { e };
+            let word: String = line[after..run(after, &|c: char| c.is_ascii_alphabetic())].iter().collect();
+            let long = ["B", "KB", "MB", "GB", "TB", "PB", "KiB", "MiB", "GiB", "TiB", "PiB", "kB", "bytes"];
+            // ls -h's: one capital letter, right after the number, which
+            // has a decimal under 10 (5.0G, 12M; 3G is a network).
+            let short = after == e && ["K", "M", "G", "T", "P"].contains(&word.as_str()) && (parts == 2 || digits - i >= 2);
+            let unit = long.iter().any(|u| u.eq_ignore_ascii_case(&word)) && word != "b" || short;
+            if unit && ends(after + word.chars().count()) {
+                return Some((after + word.chars().count(), Token::Size));
+            }
+        }
+    }
+    // A commit's hash.
+    let e = run(i, &|c: char| c.is_ascii_digit() || ('a'..='f').contains(&c));
+    let n = e - i;
+    if (7..=40).contains(&n) && ends(e) && line[i..e].iter().any(|c| c.is_ascii_digit()) && line[i..e].iter().any(|c| c.is_ascii_alphabetic()) {
+        return Some((e, Token::Hash));
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -269,7 +413,12 @@ impl App {
                 let (_, offset, _) = p.term.scrollbar();
                 let row = offset + y as u64;
                 let listed = p.shell.blocks.iter().rev().find(|b| b.row < row && row <= b.end).and_then(|b| listing_dir(&b.command, &cwd));
-                listed.and_then(|dir| path_at(&joined, at, &dir)).or_else(|| path_at(&joined, at, &cwd))?
+                let path = listed.and_then(|dir| path_at(&joined, at, &dir)).or_else(|| path_at(&joined, at, &cwd));
+                // Else a thing to copy: a size, a hash, a UUID...
+                match path {
+                    Some(found) => found,
+                    None => tokens(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e).map(|(s, e, kind)| (s, e, Target::Text(joined[s..e].iter().collect(), kind)))?,
+                }
             }
         };
         // Its cells, row by row: an underline a row.
@@ -330,6 +479,23 @@ impl App {
     /// Opens the link lit, in the browser. True when there was one.
     pub(super) fn open_link(&mut self) -> bool {
         let Some(link) = self.link.take() else { return false };
+        // A size, a hash...: copied, its chip lit still and its strip up,
+        // Copy ticked (card.rs).
+        if let Target::Text(text, _) = &link.target {
+            let text = text.clone();
+            self.clip_set(text.clone(), false);
+            self.link = Some(link);
+            if self.card.is_none() {
+                self.card_due = None;
+                self.card = self.make_card();
+            }
+            if let Some(c) = self.card.as_mut() {
+                c.copied = Some((super::card::Do::Copy(text), Instant::now()));
+            }
+            self.full = true;
+            self.redraw();
+            return true;
+        }
         match link.target {
             Target::Url(url) => {
                 let _ = std::process::Command::new("xdg-open").arg(&url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
@@ -351,6 +517,7 @@ impl App {
                 self.split_with(Dir::Across, Start { cmd: format!("{editor}{at} {quoted}"), cwd, pane: None, host: None, key: None });
             }
             Target::Folder(path) => self.split_with(Dir::Across, Start { cmd: String::new(), cwd: path, pane: None, host: None, key: None }),
+            Target::Text(..) => {}
         }
         if let Some(p) = self.panes.get_mut(&link.pane) {
             p.full = true;
@@ -372,6 +539,37 @@ mod tests {
     fn addrs(line: &str) -> Vec<(String, String)> {
         let c: Vec<char> = line.chars().collect();
         hosts(&c).into_iter().map(|(s, e, u)| (c[s..e].iter().collect(), u)).collect()
+    }
+
+    /// The tokens in a line, as their text and kind.
+    fn toks(line: &str) -> Vec<(String, super::Token)> {
+        let c: Vec<char> = line.chars().collect();
+        super::tokens(&c).into_iter().map(|(s, e, k)| (c[s..e].iter().collect(), k)).collect()
+    }
+
+    #[test]
+    fn sizes_hashes_and_more_are_things_to_copy() {
+        use super::Token::*;
+        let one = |line: &str, text: &str, kind| assert_eq!(toks(line), vec![(text.to_string(), kind)], "{line}");
+        one("disk: 5.7GiB free", "5.7GiB", Size);
+        one("total 6.7 GB,", "6.7 GB", Size);
+        one("-rw-r--r-- 1 me me 4.0K Dec  7 notes", "4.0K", Size);
+        one("wrote 512 bytes", "512 bytes", Size);
+        one("1.2MB/s", "1.2MB", Size);
+        one("HEAD is now at a077468 Shift Insert", "a077468", Hash);
+        one("commit 3b23408f9a1c2d7e5b6a8c9d0e1f2a3b4c5d6e7f", "3b23408f9a1c2d7e5b6a8c9d0e1f2a3b4c5d6e7f", Hash);
+        one("id=550e8400-e29b-41d4-a716-446655440000;", "550e8400-e29b-41d4-a716-446655440000", Uuid);
+        one("mail jeff@example.com now", "jeff@example.com", Email);
+        one("winit v0.30.5 compiled", "v0.30.5", Version);
+        one("Compiling jot 0.9.0-beta.2 (", "0.9.0-beta.2", Version);
+        one("accent #3E63DD.", "#3E63DD", Color);
+    }
+
+    #[test]
+    fn what_only_looks_like_a_token_is_not() {
+        for line in ["deadbeef", "added 12 files", "1.5", "page 3 of 8", "abcdefabcdef", "12345678", "v1.2", "issue #12", "3G network", "a.b@c", "build-a077468x"] {
+            assert!(toks(line).is_empty(), "{line}: {:?}", toks(line));
+        }
     }
 
     #[test]

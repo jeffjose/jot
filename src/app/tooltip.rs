@@ -24,6 +24,8 @@ impl App {
                 use super::links::Target;
                 let words = match (act, &card.link.target) {
                     (Do::Copy(_), Target::Url(_)) => "Copy link".to_string(),
+                    (Do::Copy(_), Target::Text(_, kind)) => format!("Copy {}", kind.name()),
+                    (Do::Open, Target::Text(..)) => return None,
                     (Do::Copy(_), _) => "Copy path".to_string(),
                     (Do::Open, Target::Url(_)) => "Open in browser".to_string(),
                     (Do::Open, Target::Folder(_)) => "Open a pane here".to_string(),

@@ -268,6 +268,8 @@ impl App {
         let (first, last) = (*rows.first()?, *rows.last()?);
         let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Copy(link.target.text()), Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
+            // A size, a hash...: Copy alone.
+            Target::Text(..) => card.buttons = vec![Do::Copy(link.target.text())],
             // A URL's peek would be its own text: none.
             Target::Url(_) => {}
             Target::Folder(dir) => {

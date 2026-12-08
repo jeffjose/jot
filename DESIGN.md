@@ -150,7 +150,12 @@ time, and the reader always knows what it means.
   picture or a video (jog's picture, a video's play mark and length, a
   picture's size in its corner), a file's lines, a folder's names; a URL
   has none. No names, details or words on
-  any of it. A bare name (ls's `src`) is a path when it is there, in the
+  any of it. A picture or a video opens on a double click or Ctrl click
+  (one is too easy by mistake). Things to copy, not links, get the chip
+  and the hand too: a size (5.7GiB, 6.7 GB, ls -h's 4.0K), a commit's hash,
+  a UUID, an email address, a version (v0.30.5), a colour (#3E63DD); a
+  click copies one (its strip up, Copy ticked), its strip Copy alone.
+  A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
 - **A pane scrolled back** ("2" and "5" on the "jot: scrolled back"
   canvas): with the keys (Alt Shift K J U D, G back down) or the wheel,

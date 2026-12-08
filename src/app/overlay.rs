@@ -620,11 +620,13 @@ impl App {
         // A link or path under the pointer: opened, or copied, first.
         if let Some(l) = self.link_at_point(self.pointer) {
             let (open, copy) = match l.target {
-                super::links::Target::Url(_) => ("Open link", "Copy link"),
-                super::links::Target::File(..) => ("Open file", "Copy path"),
-                super::links::Target::Folder(_) => ("Open folder in a pane", "Copy path"),
+                super::links::Target::Url(_) => (Some("Open link"), "Copy link"),
+                super::links::Target::File(..) => (Some("Open file"), "Copy path"),
+                super::links::Target::Folder(_) => (Some("Open folder in a pane"), "Copy path"),
+                // A size, a hash...: nothing to open.
+                super::links::Target::Text(..) => (None, "Copy"),
             };
-            items.extend([c(open, "Ctrl click", Action::OpenLinkAt), c(copy, "", Action::CopyLinkAt), None]);
+            items.extend([open.and_then(|o| c(o, "Ctrl click", Action::OpenLinkAt)), c(copy, "", Action::CopyLinkAt), None]);
         }
         if has_selection {
             items.push(c("Copy", "Ctrl Shift C", Action::Copy));
