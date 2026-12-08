@@ -428,6 +428,7 @@ impl App {
             }
             Action::Copy => self.copy(false),
             Action::Paste => self.paste(false),
+            Action::ClipboardHistory => self.toggle_clips(),
             Action::FontLarger => self.set_font_size(self.font_size + 1.0),
             Action::FontSmaller => self.set_font_size(self.font_size - 1.0),
             Action::FontReset => self.set_font_size(self.config.font_size),

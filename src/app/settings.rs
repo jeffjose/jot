@@ -192,6 +192,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Alt `", "Toggle roaming terminal"),
     ("Ctrl Shift C", "Copy"),
     ("Ctrl Shift V", "Paste"),
+    ("Ctrl Shift H", "Clipboard history: everything copied, to copy again, join or save"),
     ("Shift PageUp", "Scroll up a page"),
     ("Alt Shift K  J", "Scroll this pane a line up / down (U D: half a pane; G: to the bottom)"),
     ("Ctrl =  -  0", "Zoom in, out, reset"),

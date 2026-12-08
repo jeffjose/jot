@@ -168,6 +168,20 @@ time, and the reader always knows what it means.
   each a click to copy (the one written lit).
   A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
+- **The clipboard history** (Ctrl Shift H, or Clipboard history in the
+  palette; the "jot: clipboard history" canvas): all jot copies, newest
+  first, kept across restarts (500, 30 days; pinned ones always), in a
+  panel over the window as Go to anything is. A search; the rows grouped
+  by Date, Session or Kind (Tab); a row one line (a colour's swatch, #
+  for a hash, ↗ for a link, "+N lines" for a long one, its pane and when),
+  its copy button and box on the pointer; the row shown whole on the
+  right, a long one's first 14 lines and the rest folded. Enter copies,
+  Shift Enter pastes. Rows picked (their boxes, Shift and the arrows)
+  copy as one, joined by new lines, commas, comma and space, spaces,
+  tabs, a JSON array or a Markdown list; a row of many lines can be
+  joined so too. Saved sets (Ctrl S, a name) sit under Saved at the top,
+  each with its join: a click copies it. Still to come: a calendar for
+  when, and clusters.
 - **Text selected with the mouse** (dragged over one row or many, a word
   clicked twice, a line three times): the selection a middle click
   pastes at once; for the clipboard, a copy button just below and right

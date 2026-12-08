@@ -65,6 +65,7 @@ mod recent;
 mod toast;
 mod watch;
 mod activity;
+mod clips;
 mod looks;
 
 // Colors from Radix, as the screen setup has them.
@@ -267,6 +268,9 @@ pub struct App {
     divider_lit: Option<Rect>,
     /// The workspace switcher, while it is open.
     switcher: Option<switcher::Switcher>,
+    /// The clipboard history, and its panel when it is up (clips.rs).
+    clips: Option<clips::Store>,
+    clips_panel: Option<clips::Panel>,
     /// The pane whose caption the pointer is on: its pencil and cog shown.
     caption_hover: Option<PaneId>,
     /// A theme hovered in a Theme submenu: shown on that pane while the
@@ -742,6 +746,8 @@ impl App {
             dividers: Vec::new(),
             divider_lit: None,
             switcher: None,
+            clips: None,
+            clips_panel: None,
             caption_hover: None,
             theme_preview: None,
             full: true,
@@ -1820,6 +1826,8 @@ impl App {
             self.copied.1 = Some(text);
         } else {
             let _ = cb.set_text(text.clone());
+            // Kept in the clipboard history (clips.rs).
+            self.clip_record(&text);
             self.copied.0 = Some(text);
         }
     }
@@ -2034,6 +2042,8 @@ impl App {
                 KeyCode::KeyC => self.copy(false),
                 KeyCode::KeyV => self.paste(false),
                 KeyCode::KeyT => self.reopen(),
+                // The clipboard history (clips.rs).
+                KeyCode::KeyH => self.toggle_clips(),
                 // As a browser's new window: another view of the session's
                 // workspaces.
                 KeyCode::KeyN => self.new_window(),
@@ -2158,6 +2168,13 @@ impl App {
         if self.switcher.is_some() && event.state == ElementState::Pressed && self.switcher_key(code) {
             return;
         }
+        // The clipboard history up: the keys are its.
+        if self.clips_panel.is_some() {
+            if event.state == ElementState::Pressed {
+                self.clips_key(&event);
+            }
+            return;
+        }
         if self.menu.is_some() && event.state == ElementState::Pressed {
             self.close_overlay();
             if code == KeyCode::Escape {
@@ -2269,6 +2286,15 @@ impl App {
 
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         self.tip_quiet = Some(self.pointer);
+        // The clipboard history up: a press is its (outside it, it shuts).
+        if self.clips_panel.is_some() {
+            if button == MouseButton::Left {
+                self.clips_click();
+            } else {
+                self.close_clips();
+            }
+            return;
+        }
         // The workspace switcher up: a press is its (outside it, it shuts).
         if self.switcher.is_some() {
             if button == MouseButton::Left {
@@ -2515,7 +2541,7 @@ impl App {
         match &self.drag {
             Some(Drag::Divider(d)) => self.dividers.iter().find(|e| e.path == d.path && e.gap == d.gap).map(|e| e.rect),
             Some(_) => None,
-            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() => None,
+            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.clips_panel.is_some() => None,
             None => self.divider_at(x, y).map(|d| d.rect),
         }
     }
@@ -2574,6 +2600,9 @@ impl App {
         self.pointer = (x, y);
         self.float_track(x, y);
         // The workspace switcher up: the pointer is its.
+        if self.clips_panel.is_some() {
+            return self.clips_hover(x, y);
+        }
         if self.switcher.is_some() {
             return self.switcher_hover(x, y);
         }
@@ -2790,6 +2819,10 @@ impl App {
     }
 
     fn scroll(&mut self, lines: isize) {
+        // The clipboard history up: its list scrolls.
+        if self.clips_panel.is_some() {
+            return self.clips_wheel(lines);
+        }
         let (x, y) = self.pointer;
         let Some((id, _)) = self.pane_at(x, y) else { return };
         if self.mouse_to_program(id) {
@@ -3321,6 +3354,7 @@ impl App {
         self.draw_copied();
         self.draw_sel_copy();
         self.draw_switcher();
+        self.draw_clips();
         self.draw_tooltip();
         let drawn = t0.elapsed();
         // How much is sent to the screen (each rect damaged, overlaps counted twice).

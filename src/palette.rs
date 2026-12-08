@@ -110,6 +110,8 @@ pub enum Action {
     Clear,
     Copy,
     Paste,
+    /// The clipboard history (app::clips).
+    ClipboardHistory,
     FontLarger,
     FontSmaller,
     FontReset,
@@ -345,6 +347,7 @@ pub fn commands() -> Vec<Item> {
         c("Clear terminal", "", Action::Clear),
         c("Copy", "Ctrl Shift C", Action::Copy),
         c("Paste", "Ctrl Shift V", Action::Paste),
+        c("Clipboard history", "Ctrl Shift H", Action::ClipboardHistory),
         c("Zoom in", "Ctrl =", Action::FontLarger),
         c("Zoom out", "Ctrl -", Action::FontSmaller),
         c("Reset zoom", "Ctrl 0", Action::FontReset),
