@@ -66,7 +66,7 @@ every terminal of a machine: pick one and the pane you are in shows it.
 ### And the small things
 
 - `Ctrl F` finds in a pane; `Alt P` walks its scrollback from the keyboard.
-- Click a link (or an address such as `192.168.1.20:8080` or `localhost:3000`) to open it, or a path (`src/app.rs:42`) to open it in your editor.
+- Click a link, an address (`192.168.1.20:8080`, `localhost:3000`), a path, a hash, a size, a colour... to copy it; double-click (or Ctrl click) a link or path to open it (a path in your editor, `src/app.rs:42` at its line).
 - `Ctrl Shift ↑` `↓` jumps from prompt to prompt; a long command that ends out of sight says so.
 - Long commands open in an editor of their own (`/edit`), to break over lines.
 - `Alt Shift M` types into every pane at once; `Alt Shift O` moves a pane to a window of its own.

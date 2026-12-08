@@ -264,16 +264,16 @@ impl App {
         let rows: Vec<Rect> = link.spans.iter().map(|s| Rect { x: p.content.x + s.x0 as i32 * cw, y: p.content.y + s.y as i32 * ch, w: (s.x1 - s.x0 + 1) as i32 * cw, h: ch }).collect();
         let (px, py) = self.pointer;
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
-        // Copy (the URL, the path with its line) and Open, and Peek when
-        // there is something to peek at ("B" on the "jot: link card
-        // rework" canvas).
+        // Open, and Peek when there is something to peek at ("B" on the
+        // "jot: link card rework" canvas; a click copies, so no Copy). A hash,
+        // a size...: none; a colour: its card alone.
         let (first, last) = (*rows.first()?, *rows.last()?);
-        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Copy(link.target.text()), Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
+        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
             // A size, a hash...: Copy alone. A colour: its card shown at
             // once, the colour as hex, rgb and hsl to copy.
             Target::Text(text, kind) => {
-                card.buttons = vec![Do::Copy(link.target.text())];
+                card.buttons = Vec::new();
                 if *kind == super::links::Token::Color {
                     if let Some((rgb, alpha)) = super::links::color_of(text) {
                         card.body = Body::Color { rgb, alpha, forms: super::links::color_forms(rgb, alpha) };
@@ -313,7 +313,8 @@ impl App {
         if !matches!(card.body, Body::None | Body::Color { .. }) {
             card.buttons.push(Do::Peek);
         }
-        Some(card)
+        // A hash, a size...: nothing to show; the chip and a click say it.
+        (!card.buttons.is_empty() || card.peek).then_some(card)
     }
 
     fn thumb_size(&self, (w, h): (f32, f32)) -> (u32, u32) {
@@ -390,6 +391,16 @@ impl App {
             }
         }
         let mut next = self.card.as_ref().and_then(|c| c.copied.as_ref().map(|(_, at)| *at + COPIED_FOR));
+        // A link's "Copied", gone after a moment.
+        match self.copied_flash {
+            Some((_, at)) if now.duration_since(at) >= COPIED_FOR => {
+                self.copied_flash = None;
+                self.full = true;
+                self.redraw();
+            }
+            Some((_, at)) => next = Some(next.map_or(at + COPIED_FOR, |n| n.min(at + COPIED_FOR))),
+            None => {}
+        }
         // Rested on longer: the peek, by itself.
         if let Some(c) = self.card.as_mut().filter(|c| !c.peek && c.buttons.contains(&Do::Peek)) {
             let due = c.since + PEEK_AFTER;
@@ -502,6 +513,29 @@ impl App {
         self.redraw();
     }
 
+    /// "✓ Copied" just over where a link, a path or a hash was clicked to
+    /// copy it, a moment.
+    pub(super) fn draw_copied(&mut self) {
+        let Some(((x, y), _)) = self.copied_flash else { return };
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
+        let sh = self.fonts.small.height;
+        let words = "Copied";
+        let ib = px(12.0);
+        let w = px(8.0) + ib + px(5.0) + self.fonts.small.width(words) + px(9.0);
+        let h = sh + px(10.0);
+        let margin = px(4.0);
+        let r = Rect { x: (x - w / 2).clamp(margin, (self.canvas.width - w - margin).max(margin)), y: (y - h - px(12.0)).max(margin), w, h };
+        let s = px(16.0);
+        let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
+        self.float_save(area);
+        self.canvas.panel(r, px(6.0), c.panel, c.edge);
+        self.canvas.icon_in(icons::CHECK, Rect { x: r.x + px(8.0), y: r.y + (h - ib) / 2, w: ib, h: ib }, ib, 0x8FD6A8);
+        self.canvas.text(&mut self.fonts.small, words, (r.x + px(8.0) + ib + px(5.0)) as f32, r.y + (h - sh) / 2, c.text, r);
+        self.damage.push(area);
+    }
+
     /// The card, over all else but the toasts and tooltips ("B" on the
     /// "jot: link card rework" canvas): its buttons in a strip over the
     /// pointer (Copy lit, Open, the eye), and, peeked, what is in it on top
@@ -524,8 +558,10 @@ impl App {
         // edges move them sideways.
         let (bw, bh, inset) = (px(28.0), px(24.0), px(3.0));
         let n = card.buttons.len() as i32;
-        let sw = n * bw + (n - 1) * px(1.0) + 2 * inset;
-        let shh = bh + 2 * inset;
+        // No buttons (a colour: its card alone): no strip, the card right
+        // over the link.
+        let sw = if n > 0 { n * bw + (n - 1) * px(1.0) + 2 * inset } else { 0 };
+        let shh = if n > 0 { bh + 2 * inset } else { 0 };
         let gap = px(3.0);
         let sx = (card.at_x - inset - bw / 2).min(cw - sw - margin).max(margin);
 
@@ -706,12 +742,15 @@ impl App {
                         let row = Rect { x: inner.x + px(2.0), y: ry, w: inner.w - px(4.0), h: px(24.0) };
                         let act = Do::Copy(form.clone());
                         let lit_row = lit.as_ref() == Some(&act);
-                        let was = form.eq_ignore_ascii_case(&written) || (form.starts_with('#') && written.starts_with('#'));
+                        // The row of the form it was written in: #, rgb() or hsl().
+                        let kind = |s: &str| s.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '#').collect::<String>().to_ascii_lowercase().trim_end_matches('a').to_string();
+                        let was = kind(form) == kind(&written);
                         if lit_row || was {
                             self.canvas.round_fill(row, px(5.0), mix(c.panel, c.text, if lit_row { 30 } else { 16 }), 255);
                         }
                         self.canvas.text_fit(&mut self.fonts.mono, form, row.x + px(8.0), row.y + (row.h - mh) / 2, (row.w - px(34.0)).max(0), if lit_row || was { c.text } else { c.dim }, r);
-                        let copied = card.copied.as_ref().is_some_and(|(d, _)| *d == act);
+                        // Copied from its row, or the colour clicked as written (its row).
+                        let copied = card.copied.as_ref().is_some_and(|(d, _)| *d == act || (was && *d == Do::Copy(written.clone())));
                         let ib = px(14.0);
                         let ir = Rect { x: row.x + row.w - px(8.0) - ib, y: row.y + (row.h - ib) / 2, w: ib, h: ib };
                         self.canvas.icon_in(if copied { icons::CHECK } else { icons::COPY }, ir, px(12.0), if copied { 0x8FD6A8 } else { c.dim });
@@ -725,7 +764,9 @@ impl App {
 
         // The strip's buttons: icons, Copy on a lighter step (it is what is
         // most often wanted), the eye too while the peek is shown.
-        self.canvas.panel(strip, px(7.0), c.panel, c.edge);
+        if n > 0 {
+            self.canvas.panel(strip, px(7.0), c.panel, c.edge);
+        }
         let mut hits: Vec<(Rect, Do)> = Vec::new();
         let mut bx = strip.x + inset;
         for act in &card.buttons {

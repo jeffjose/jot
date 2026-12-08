@@ -1,7 +1,7 @@
 //! Links in what a pane shows: the URL under the pointer has a chip, a
-//! soft tint, behind it and the hand, and a click opens it in the browser
-//! (a Ctrl click in a program that takes the mouse). A URL that runs on
-//! past the end of a row, wrapped, is one link across the rows. A path that is there on disk is a link
+//! soft tint, behind it and the hand; a click copies it, a double click
+//! (or a Ctrl click) opens it in the browser. A URL that runs on past the
+//! end of a row, wrapped, is one link across the rows. A path that is there on disk is a link
 //! too: a file opens in your editor in a pane to the right, at the line
 //! after it (`src/app.rs:42`), and a folder opens a pane in it.
 
@@ -647,7 +647,7 @@ impl App {
     }
 
     /// The link under the pointer is the one lit: a chip behind it as the
-    /// pointer is on it, and the hand where a click opens it.
+    /// pointer is on it, and the hand: a click copies it, two open it.
     pub(super) fn update_link(&mut self) {
         // On the link's card (card.rs): the link is that one still, whatever
         // asks again (a modifier said changed as the window takes a click).
@@ -678,31 +678,40 @@ impl App {
         }
     }
 
-    /// Whether a click opens a link: one is lit (its chip shown). A click
+    /// Whether a click is the link's (copies it): one is lit. A click
     /// on it is the link's even in a program that takes the mouse (Claude
     /// Code, an editor, a pager): the chip and the hand say so.
     pub(super) fn link_clicks(&self) -> bool {
         self.link.is_some()
     }
 
+    /// A link clicked once: copied (the URL, the path with its line, the
+    /// hash as it reads), "Copied" over the pointer a moment, the link lit
+    /// still. A colour's card ticks the row it was written as.
+    pub(super) fn copy_link(&mut self, link: Link) {
+        let text = link.target.text();
+        self.clip_set(text.clone(), false);
+        self.link = Some(link);
+        self.copied_flash = Some((self.pointer, Instant::now()));
+        // Its card as it was (the press, starting a selection, put it out):
+        // a colour's, its row ticked.
+        if self.card.is_none() {
+            self.card_due = None;
+            self.card = self.make_card();
+        }
+        if let Some(c) = self.card.as_mut() {
+            c.copied = Some((super::card::Do::Copy(text), Instant::now()));
+        }
+        self.full = true;
+        self.redraw();
+    }
+
     /// Opens the link lit, in the browser. True when there was one.
     pub(super) fn open_link(&mut self) -> bool {
         let Some(link) = self.link.take() else { return false };
-        // A size, a hash...: copied, its chip lit still and its strip up,
-        // Copy ticked (card.rs).
-        if let Target::Text(text, _) = &link.target {
-            let text = text.clone();
-            self.clip_set(text.clone(), false);
-            self.link = Some(link);
-            if self.card.is_none() {
-                self.card_due = None;
-                self.card = self.make_card();
-            }
-            if let Some(c) = self.card.as_mut() {
-                c.copied = Some((super::card::Do::Copy(text), Instant::now()));
-            }
-            self.full = true;
-            self.redraw();
+        // A size, a hash...: nothing to open; copied, as a click does.
+        if matches!(link.target, Target::Text(..)) {
+            self.copy_link(link);
             return true;
         }
         match link.target {

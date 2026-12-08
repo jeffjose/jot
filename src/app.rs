@@ -401,6 +401,8 @@ pub struct App {
     /// they come from the threads that make them.
     card: Option<card::Card>,
     card_due: Option<Instant>,
+    /// "Copied", over where a link was clicked to copy it, and when (card.rs).
+    copied_flash: Option<((i32, i32), Instant)>,
     card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
     card_infos: HashMap<std::path::PathBuf, String>,
     card_info_asked: std::collections::HashSet<std::path::PathBuf>,
@@ -802,6 +804,7 @@ impl App {
             link_press: None,
             card: None,
             card_due: None,
+            copied_flash: None,
             card_thumbs: HashMap::new(),
             card_infos: HashMap::new(),
             card_info_asked: Default::default(),
@@ -2459,11 +2462,10 @@ impl App {
                     _ => 1,
                 };
                 self.last_click = Some((Instant::now(), cell, n));
-                // A picture or a video opens in its viewer (jog) on a double
-                // click, or Ctrl click: one click is too easy to make by
-                // mistake for a whole program to come up.
-                let media = self.link.clone().filter(|l| l.pane == id && matches!(&l.target, links::Target::File(path, _) if card::media_of(path).is_some()));
-                if let (2, Some(link)) = (n, media.clone()) {
+                // A link, a path, a hash...: one click copies it (let go
+                // where pressed, below), two open it (as Ctrl click does).
+                let on_link = self.link.clone().filter(|l| l.pane == id);
+                if let (2, Some(link)) = (n, on_link.clone()) {
                     self.link = Some(link);
                     self.drag = None;
                     self.close_card();
@@ -2483,9 +2485,8 @@ impl App {
                 } else {
                     p.term.clear_selection();
                     self.drag = Some(Drag::Select { pane: id, from: cell });
-                    // On a link: let go here, and it opens (a picture or a
-                    // video: twice, above).
-                    self.link_press = if media.is_some() { None } else { self.link.clone().filter(|l| l.pane == id).map(|l| ((x, y), l)) };
+                    // On a link: let go here, and it is copied.
+                    self.link_press = on_link.map(|l| ((x, y), l));
                 }
                 self.redraw();
             }
@@ -2735,14 +2736,12 @@ impl App {
         self.settings_release();
         let pressed = self.link_press.take();
         if let Some(Drag::Select { .. }) = self.drag.take() {
-            // A click on a link, let go where it was pressed: the link
-            // opens. Dragged away from it, the press selected.
-            // The link is the one pressed: the press, starting a selection,
-            // put out the lit one.
+            // A click on a link, let go where it was pressed: it is copied.
+            // Dragged away from it, the press selected. The link is the one
+            // pressed: the press, starting a selection, put out the lit one.
             let reach = self.px(4.0);
             if let Some((_, link)) = pressed.filter(|((px, py), _)| (self.pointer.0 - px).abs().max((self.pointer.1 - py).abs()) <= reach) {
-                self.link = Some(link);
-                self.open_link();
+                self.copy_link(link);
                 return;
             }
             // What is selected is copied, to the clipboard and to the
@@ -3297,6 +3296,7 @@ impl App {
         self.draw_toasts();
         self.draw_side_preview();
         self.draw_card();
+        self.draw_copied();
         self.draw_switcher();
         self.draw_tooltip();
         let drawn = t0.elapsed();

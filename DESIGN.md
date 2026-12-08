@@ -133,15 +133,17 @@ time, and the reader always knows what it means.
   on a URL, an address a server printed (192.168.1.20:8080,
   localhost:5173, [::1]:8080: opened over http), a file or a folder puts
   a chip (the text color, faint) behind
-  it at once and shows the hand, and a plain click opens it (the "jot:
-  link affordance" canvas, D); a drag from it still selects. In a program
+  it at once and shows the hand. One click copies it (the URL, the path
+  with its line, the hash as it reads), "✓ Copied" over the pointer a
+  moment; a double click or a Ctrl click opens it (the "jot: link
+  affordance" canvas, D); a drag from it still selects. In a program
   that takes the mouse (Claude Code, vim) too: a click on a link is the
   link's, the rest of the pane the program's. Rested there 0.6 s, a strip
   of buttons right over the pointer ("B" on the "jot: link card rework"
-  canvas; placed as its "B, placed" board: Copy's middle over where the
-  pointer was, above the link's first row, under its last with no room
-  above; only the window's edges slide it): Copy (lit: the URL, the path with its line), Open (↗), each
-  with its tooltip (Copy link, Copy path; Open in browser, Open at line N,
+  canvas; placed as its "B, placed" board: its first button over where
+  the pointer was, above the link's first row, under its last with no
+  room above; only the window's edges slide it): Open (↗; no Copy, as a
+  click copies), with its tooltip (Open in browser, Open at line N,
   Open in jog, Open a pane here), and the eye (Preview, Show its lines,
   Show what is in it; over the strip where under it is the peek) for
   a file, a folder, a picture or a video. Its goals are two: copy
@@ -150,12 +152,11 @@ time, and the reader always knows what it means.
   picture or a video (jog's picture, a video's play mark and length, a
   picture's size in its corner), a file's lines, a folder's names; a URL
   has none. No names, details or words on
-  any of it. A picture or a video opens on a double click or Ctrl click
-  (one is too easy by mistake). Things to copy, not links, get the chip
+  any of it. Things to copy, not links, get the chip
   and the hand too: a size (5.7GiB, 6.7 GB, ls -h's 4.0K), a commit's hash,
   a UUID, an email address, a version (v0.30.5), a duration (3.4s, 2m30s),
   a time (2026-12-07T22:45:00Z, 23:47:05), a colour (#3E63DD); a
-  click copies one (its strip up, Copy ticked), its strip Copy alone. A
+  click copies one; they have no strip. A
   colour (#3E63DD, #fff8, rgb(), rgba(), hsl(), hsla()) is shown as itself
   in the pane as Settings › Colors in output has it ("jot: colors in
   output" canvas): Background (the default: its colour behind it in a
