@@ -403,6 +403,8 @@ pub struct App {
     card_due: Option<Instant>,
     /// "Copied", over where a link was clicked to copy it, and when (card.rs).
     copied_flash: Option<((i32, i32), Instant)>,
+    /// A selection's copy button, by where the mouse let go (card.rs).
+    sel_copy: Option<card::SelCopy>,
     card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
     card_infos: HashMap<std::path::PathBuf, String>,
     card_info_asked: std::collections::HashSet<std::path::PathBuf>,
@@ -805,6 +807,7 @@ impl App {
             card: None,
             card_due: None,
             copied_flash: None,
+            sel_copy: None,
             card_thumbs: HashMap::new(),
             card_infos: HashMap::new(),
             card_info_asked: Default::default(),
@@ -2098,6 +2101,11 @@ impl App {
 
     fn key(&mut self, event: winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
         let PhysicalKey::Code(code) = event.physical_key else { return };
+        // A key typed (not a modifier alone): a selection's copy button goes.
+        let modifier = matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight);
+        if event.state == ElementState::Pressed && !modifier && self.sel_copy.is_some() {
+            self.sel_copy_off();
+        }
         if self.settings.is_some() {
             if event.state == ElementState::Pressed {
                 self.settings_key(&event);
@@ -2271,6 +2279,13 @@ impl App {
             return;
         }
         // A link's card, over all else: a click on it is its (card.rs).
+        // A selection's copy button: a click on it copies; anywhere else, it goes.
+        if self.sel_copy.is_some() {
+            if button == MouseButton::Left && self.sel_copy_click() {
+                return;
+            }
+            self.sel_copy_off();
+        }
         if button == MouseButton::Left && self.card_click() {
             return;
         }
@@ -2480,8 +2495,7 @@ impl App {
                         p.term.select_line(cell);
                     }
                     self.drag = None;
-                    self.copy(true);
-                    self.copy(false);
+                    self.selected();
                 } else {
                     p.term.clear_selection();
                     self.drag = Some(Drag::Select { pane: id, from: cell });
@@ -2646,7 +2660,7 @@ impl App {
             }
             None => {
                 // On the card of a link: its buttons, the card kept (card.rs).
-                if self.card_hover(x, y) {
+                if self.sel_copy_hover(x, y) || self.card_hover(x, y) {
                     return;
                 }
                 if self.quake_bar_hover(x, y) || self.mini_hover(x, y) || self.pin_hover(x, y) || self.editor_drag(x, y) || self.edge_hover(x, y) || self.title_hover(x, y) || self.editor_run_hover(x, y) || self.editor_hover(x, y) || self.bar_field_drag(x, y) || self.bar_field_hover(x, y) || self.bar_hover(x, y) || self.multi_hover(x, y) || self.handle_hover(x, y) {
@@ -2744,10 +2758,18 @@ impl App {
                 self.copy_link(link);
                 return;
             }
-            // What is selected is copied, to the clipboard and to the
-            // selection a middle click pastes.
+            self.selected();
+        }
+    }
+
+    /// Text selected with the mouse: the selection a middle click pastes
+    /// at once; for the clipboard, a copy button by the pointer (card.rs),
+    /// as Google Docs and Notion have it.
+    fn selected(&mut self) {
+        let some = self.focused().and_then(|f| self.panes.get(&f)).and_then(|p| p.term.selection_text()).is_some_and(|t| !t.is_empty());
+        if some {
             self.copy(true);
-            self.copy(false);
+            self.sel_copy_at(self.pointer);
         }
     }
 
@@ -3297,6 +3319,7 @@ impl App {
         self.draw_side_preview();
         self.draw_card();
         self.draw_copied();
+        self.draw_sel_copy();
         self.draw_switcher();
         self.draw_tooltip();
         let drawn = t0.elapsed();

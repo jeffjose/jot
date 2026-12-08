@@ -13,6 +13,10 @@ impl App {
             return None;
         }
         let (x, y) = self.pointer;
+        // A selection's copy button (card.rs).
+        if let Some(s) = self.sel_copy.as_ref().filter(|s| s.copied.is_none() && s.rect.contains(x, y)) {
+            return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));
+        }
         // A pane's ↓, scrolled back (scrollbar.rs).
         if let Some(tip) = self.down_tip() {
             return Some(tip);

@@ -134,6 +134,15 @@ impl Card {
     }
 }
 
+/// A selection's copy button (as Google Docs and Notion have one): where it
+/// is, when it was clicked (a tick, then gone), and whether the pointer is
+/// on it.
+pub(super) struct SelCopy {
+    pub rect: Rect,
+    pub copied: Option<Instant>,
+    pub lit: bool,
+}
+
 /// How much longer the pointer rests on a link, its buttons shown, before
 /// the peek opens by itself.
 const PEEK_AFTER: Duration = Duration::from_millis(1000);
@@ -391,6 +400,14 @@ impl App {
             }
         }
         let mut next = self.card.as_ref().and_then(|c| c.copied.as_ref().map(|(_, at)| *at + COPIED_FOR));
+        // A selection's copy button, ticked: gone after a moment.
+        if let Some(at) = self.sel_copy.as_ref().and_then(|s| s.copied) {
+            if now.duration_since(at) >= COPIED_FOR {
+                self.sel_copy_off();
+            } else {
+                next = Some(next.map_or(at + COPIED_FOR, |n| n.min(at + COPIED_FOR)));
+            }
+        }
         // A link's "Copied", gone after a moment.
         match self.copied_flash {
             Some((_, at)) if now.duration_since(at) >= COPIED_FOR => {
@@ -511,6 +528,70 @@ impl App {
         }
         self.full = true;
         self.redraw();
+    }
+
+    /// A selection's copy button, just below and right of where the mouse
+    /// let go of it (kept in the window).
+    pub(super) fn sel_copy_at(&mut self, (x, y): (i32, i32)) {
+        let s = self.px(28.0);
+        let margin = self.px(4.0);
+        let rx = (x + self.px(10.0)).clamp(margin, (self.canvas.width - s - margin).max(margin));
+        let below = y + self.px(14.0);
+        let ry = if below + s + margin <= self.canvas.height { below } else { (y - self.px(14.0) - s).max(margin) };
+        self.sel_copy = Some(SelCopy { rect: Rect { x: rx, y: ry, w: s, h: s }, copied: None, lit: false });
+        self.redraw();
+    }
+
+    /// The copy button gone (a click elsewhere, a key).
+    pub(super) fn sel_copy_off(&mut self) {
+        if self.sel_copy.take().is_some() {
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// A click on the copy button: the selection to the clipboard, the
+    /// button a tick a moment. True when it was on it.
+    pub(super) fn sel_copy_click(&mut self) -> bool {
+        let (x, y) = self.pointer;
+        if !self.sel_copy.as_ref().is_some_and(|s| s.rect.contains(x, y)) {
+            return false;
+        }
+        self.copy(false);
+        if let Some(s) = self.sel_copy.as_mut() {
+            s.copied = Some(Instant::now());
+        }
+        self.redraw();
+        true
+    }
+
+    /// The pointer over the copy button: lit, the hand. True when on it.
+    pub(super) fn sel_copy_hover(&mut self, x: i32, y: i32) -> bool {
+        let Some(s) = self.sel_copy.as_mut() else { return false };
+        let on = s.rect.contains(x, y);
+        if on != s.lit {
+            s.lit = on;
+            self.redraw();
+        }
+        if on {
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::Pointer);
+            }
+        }
+        on
+    }
+
+    pub(super) fn draw_sel_copy(&mut self) {
+        let Some(s) = self.sel_copy.as_ref() else { return };
+        let (r, copied, lit) = (s.rect, s.copied.is_some(), s.lit);
+        let c = self.cur_theme.chrome();
+        let sp = self.px(16.0);
+        let area = Rect { x: r.x - sp, y: r.y - sp, w: r.w + 2 * sp, h: r.h + 2 * sp };
+        self.float_save(area);
+        self.canvas.panel(r, self.px(7.0), if lit { mix(c.panel, c.text, 22) } else { c.panel }, c.edge);
+        let ib = self.px(14.0);
+        self.canvas.icon_in(if copied { icons::CHECK } else { icons::COPY }, r, ib, if copied { 0x8FD6A8 } else { c.text });
+        self.damage.push(area);
     }
 
     /// "✓ Copied" just over where a link, a path or a hash was clicked to

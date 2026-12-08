@@ -168,6 +168,12 @@ time, and the reader always knows what it means.
   each a click to copy (the one written lit).
   A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
+- **Text selected with the mouse** (dragged over one row or many, a word
+  clicked twice, a line three times): the selection a middle click
+  pastes at once; for the clipboard, a copy button just below and right
+  of where the mouse let go, as Google Docs and Notion have one ("Copy ·
+  Ctrl Shift C"). Clicked, it copies and is a tick a moment, then goes;
+  another click or a key typed puts it away. Ctrl Shift C copies too.
 - **A pane scrolled back** ("2" and "5" on the "jot: scrolled back"
   canvas): with the keys (Alt Shift K J U D, G back down) or the wheel,
   off the bottom, its scrollbar stays up (where it is in what it holds)
