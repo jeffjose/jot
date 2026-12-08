@@ -526,7 +526,25 @@ impl App {
         let w = px(8.0) + ib + px(5.0) + self.fonts.small.width(words) + px(9.0);
         let h = sh + px(10.0);
         let margin = px(4.0);
-        let r = Rect { x: (x - w / 2).clamp(margin, (self.canvas.width - w - margin).max(margin)), y: (y - h - px(12.0)).max(margin), w, h };
+        // Over the pointer; under it where that is the link's card (its
+        // strip, a colour's card); beside the card where both are.
+        let (cw, chh) = (self.canvas.width, self.canvas.height);
+        let fit_x = |x: i32| x.clamp(margin, (cw - w - margin).max(margin));
+        let fit_y = |y: i32| y.clamp(margin, (chh - h - margin).max(margin));
+        let card: Vec<Rect> = self.card.as_ref().map(|c| [Some(c.rect).filter(|r| r.w > 0), c.peek_rect].into_iter().flatten().collect()).unwrap_or_default();
+        let clear = |r: &Rect| card.iter().all(|k| r.x + r.w <= k.x || k.x + k.w <= r.x || r.y + r.h <= k.y || k.y + k.h <= r.y);
+        let above = Rect { x: fit_x(x - w / 2), y: fit_y(y - h - px(12.0)), w, h };
+        let below = Rect { y: fit_y(y + px(16.0)), ..above };
+        let r = if clear(&above) {
+            above
+        } else if clear(&below) {
+            below
+        } else {
+            // Beside the card, at the pointer's height: its right, else its left.
+            let (left, right) = card.iter().fold((i32::MAX, i32::MIN), |(l, r), k| (l.min(k.x), r.max(k.x + k.w)));
+            let x = if right + px(8.0) + w + margin <= cw { right + px(8.0) } else { left - px(8.0) - w };
+            Rect { x: fit_x(x), y: fit_y(y - h / 2), w, h }
+        };
         let s = px(16.0);
         let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
         self.float_save(area);
