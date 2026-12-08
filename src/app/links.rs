@@ -30,6 +30,8 @@ pub enum Token {
     Email,
     Version,
     Color,
+    Duration,
+    Time,
 }
 
 impl Token {
@@ -41,6 +43,8 @@ impl Token {
             Token::Email => "email address",
             Token::Version => "version",
             Token::Color => "color",
+            Token::Duration => "duration",
+            Token::Time => "time",
         }
     }
 }
@@ -278,6 +282,39 @@ fn token_at(line: &[char], i: usize) -> Option<(usize, Token)> {
             return Some((host, Token::Email));
         }
     }
+    // A date (2026-12-07), a time after it or not (T22:45, 22:45:05.123,
+    // Z or +05:30), or a time of day alone with its seconds (23:47:05).
+    let two = |j: usize| at(j).is_some_and(|c| c.is_ascii_digit()) && at(j + 1).is_some_and(|c| c.is_ascii_digit());
+    let time_at = |j: usize| -> Option<usize> {
+        (two(j) && at(j + 2) == Some(':') && two(j + 3)).then_some(())?;
+        let mut e = j + 5;
+        if at(e) == Some(':') && two(e + 1) {
+            e += 3;
+            if at(e) == Some('.') && at(e + 1).is_some_and(|c| c.is_ascii_digit()) {
+                e = run(e + 1, &|c: char| c.is_ascii_digit());
+            }
+        }
+        if at(e) == Some('Z') {
+            e += 1;
+        } else if matches!(at(e), Some('+' | '-')) && two(e + 1) && at(e + 3) == Some(':') && two(e + 4) {
+            e += 6;
+        }
+        Some(e)
+    };
+    if run(i, &|c: char| c.is_ascii_digit()) == i + 4 && at(i + 4) == Some('-') && two(i + 5) && at(i + 7) == Some('-') && two(i + 8) {
+        let mut e = i + 10;
+        if matches!(at(e), Some('T' | ' ')) {
+            if let Some(t) = time_at(e + 1) {
+                e = t;
+            }
+        }
+        if ends(e) {
+            return Some((e, Token::Time));
+        }
+    }
+    if let Some(e) = time_at(i).filter(|&e| e >= i + 8 && ends(e)) {
+        return Some((e, Token::Time));
+    }
     // A number: a size after it, or a version's parts.
     let v = usize::from(matches!(at(i), Some('v' | 'V')) && at(i + 1).is_some_and(|c| c.is_ascii_digit()));
     let digits = run(i + v, &|c: char| c.is_ascii_digit());
@@ -313,6 +350,26 @@ fn token_at(line: &[char], i: usize) -> Option<(usize, Token)> {
             let unit = long.iter().any(|u| u.eq_ignore_ascii_case(&word)) && word != "b" || short;
             if unit && ends(after + word.chars().count()) {
                 return Some((after + word.chars().count(), Token::Size));
+            }
+            // A duration: a number and its unit, or several (2m30s, 1h30m),
+            // the units small letters (12M is a size).
+            let mut e = i;
+            let mut found = false;
+            loop {
+                let d = run(e, &|c: char| c.is_ascii_digit());
+                if d == e {
+                    break;
+                }
+                let mut n = d;
+                if at(n) == Some('.') && at(n + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    n = run(n + 1, &|c: char| c.is_ascii_digit());
+                }
+                let Some(u) = ["min", "ms", "µs", "us", "ns", "h", "m", "s", "d"].iter().find(|u| u.chars().enumerate().all(|(k, c)| at(n + k) == Some(c))) else { break };
+                e = n + u.chars().count();
+                found = true;
+            }
+            if found && ends(e) {
+                return Some((e, Token::Duration));
             }
         }
     }
@@ -730,6 +787,25 @@ mod tests {
         assert_eq!(color_of("hsl(151 55% 42%)"), Some((0x30A66D, 255)));
         assert_eq!(color_of("rgb(300, 0, 0)"), None);
         assert_eq!(color_forms(0x3E63DD, 255), ["#3E63DD".to_string(), "rgb(62, 99, 221)".into(), "hsl(226 70% 55%)".into()]);
+    }
+
+    #[test]
+    fn durations_and_timestamps_are_things_to_copy() {
+        use super::Token::{Duration, Time};
+        let one = |line: &str, text: &str, kind| assert_eq!(toks(line), vec![(text.to_string(), kind)], "{line}");
+        one("Finished dev in 3.4s", "3.4s", Duration);
+        one("took 12ms.", "12ms", Duration);
+        one("ping 250µs", "250µs", Duration);
+        one("elapsed 2m30s total", "2m30s", Duration);
+        one("uptime 1h30m", "1h30m", Duration);
+        one("expires in 3d", "3d", Duration);
+        one("[23:47:05] done", "23:47:05", Time);
+        one("at 2026-12-07 then", "2026-12-07", Time);
+        one("ts=2026-12-07T22:45:00Z ok", "2026-12-07T22:45:00Z", Time);
+        one("2026-12-07 22:45:05.123+05:30 INFO", "2026-12-07 22:45:05.123+05:30", Time);
+        for line in ["localhost:8080", "16:9", "12:30 lunch", "12M", "3dmodel", "5 s", "a1s"] {
+            assert!(toks(line).iter().all(|(_, k)| *k != Duration && *k != Time), "{line}: {:?}", toks(line));
+        }
     }
 
     #[test]

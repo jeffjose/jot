@@ -153,7 +153,8 @@ time, and the reader always knows what it means.
   any of it. A picture or a video opens on a double click or Ctrl click
   (one is too easy by mistake). Things to copy, not links, get the chip
   and the hand too: a size (5.7GiB, 6.7 GB, ls -h's 4.0K), a commit's hash,
-  a UUID, an email address, a version (v0.30.5), a colour (#3E63DD); a
+  a UUID, an email address, a version (v0.30.5), a duration (3.4s, 2m30s),
+  a time (2026-12-07T22:45:00Z, 23:47:05), a colour (#3E63DD); a
   click copies one (its strip up, Copy ticked), its strip Copy alone. A
   colour (#3E63DD, #fff8, rgb(), rgba(), hsl(), hsla()) is shown as itself
   in the pane as Settings › Colors in output has it ("jot: colors in
