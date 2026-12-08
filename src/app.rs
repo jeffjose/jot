@@ -3373,7 +3373,7 @@ impl App {
         // from the scrollback over it (y NOT_GRID: no cursor, link or match
         // is on it).
         const NOT_GRID: u16 = u16::MAX;
-        let mut paint = |top: i32, y: u16, cells: &[Cell]| {
+        let mut paint = |top: i32, y: u16, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
             if top < view.y || top + ch > view.y + view.h.max(ch) || top + ch > rect.y + rect.h {
                 return;
             }
@@ -3409,11 +3409,35 @@ impl App {
             // is drawn here, in the colour of over and not at all where hide.
             let mut over: Vec<Option<u32>> = Vec::new();
             let mut hide: Vec<bool> = Vec::new();
-            if color_marks != links::ColorMarks::Off && cells.iter().any(|c| c.ch == '#' || c.ch == '(') {
-                let chars: Vec<char> = cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect();
+            // A colour the terminal wrapped is found across the rows it runs
+            // over (the terminal says which rows are one line): this one
+            // joined to the one before and the one after; each row marks its
+            // own part.
+            let norm = |c: &char| if *c == '\0' { ' ' } else { *c };
+            let chars: Vec<char> = cells.iter().map(|c| norm(&c.ch)).collect();
+            let joins_prev = prev.is_some();
+            let joins_next = next.is_some();
+            if color_marks != links::ColorMarks::Off && (joins_prev || joins_next || cells.iter().any(|c| c.ch == '#' || c.ch == '(')) {
+                let mut joined: Vec<char> = Vec::new();
+                if let (true, Some(p)) = (joins_prev, prev) {
+                    joined.extend(p.iter().take(cols_n).map(norm));
+                }
+                let off = joined.len();
+                joined.extend(chars.iter().copied());
+                if let (true, Some(n)) = (joins_next, next) {
+                    joined.extend(n.iter().take(cols_n).map(norm));
+                }
                 over = vec![None; cells.len()];
                 hide = vec![false; cells.len()];
-                for (x0, x1, rgb, alpha) in links::color_spans(&chars) {
+                for (s, e, rgb, alpha) in links::color_spans(&joined) {
+                    if e <= off || s >= off + chars.len() {
+                        continue;
+                    }
+                    // Its part on this row, and whether it begins here.
+                    let (x0, x1, starts_here) = (s.saturating_sub(off), (e - off).min(chars.len()), s >= off);
+                    if !starts_here || e > off + chars.len() {
+                        *wrapped_any = true;
+                    }
                     let cell = |x: usize| Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch };
                     let span = Rect { x: content.x + x0 as i32 * cw, y: top, w: (x1 - x0) as i32 * cw, h: ch };
                     if span.x < left_edge || span.x + span.w > rect.x + rect.w {
@@ -3444,7 +3468,7 @@ impl App {
                         let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
                         canvas.round_fill(inner, (s / 4).max(1), seen, 255);
                     };
-                    let space_before = x0 > 0 && chars[x0 - 1] == ' ' && content.x + (x0 as i32 - 1) * cw >= left_edge;
+                    let space_before = starts_here && x0 > 0 && chars[x0 - 1] == ' ' && content.x + (x0 as i32 - 1) * cw >= left_edge;
                     match color_marks {
                         links::ColorMarks::Background => {
                             if alpha < 255 {
@@ -3465,15 +3489,21 @@ impl App {
                             canvas.fill(Rect { x: span.x, y: top + ch - 3, w: span.w, h: 2 }, seen);
                         }
                         links::ColorMarks::Underline => underline(canvas),
+                        // The square marks where it begins; the row it runs
+                        // on to has none of its own.
                         links::ColorMarks::Square => {
                             if space_before {
                                 square(canvas, cell(x0 - 1));
                             }
                         }
                         links::ColorMarks::Mixed => {
-                            if space_before {
+                            // Marked where it begins by a square (a space before
+                            // it, or its own #): nothing on the row it runs on to.
+                            let squared = (s > 0 && joined[s - 1] == ' ') || joined[s] == '#';
+                            if !starts_here && squared {
+                            } else if space_before {
                                 square(canvas, cell(x0 - 1));
-                            } else if chars[x0] == '#' {
+                            } else if starts_here && chars[x0] == '#' {
                                 // The hex's own # drawn as its colour.
                                 square(canvas, cell(x0));
                                 hide[x0] = true;
@@ -3599,13 +3629,20 @@ impl App {
             }
             damage.push(line);
         };
-        p.term.rows(full || dirty == 2 || !placements.is_empty(), &extra, &mut row, |y, cells: &[Cell]| {
+        // A colour found wrapped over rows: drawn as the rows next to it were
+        // last drawn, which may be older than this frame's.
+        let mut wrapped = false;
+        p.term.rows(full || dirty == 2 || !placements.is_empty(), &extra, &mut row, |y, cells: &[Cell], (wraps, goes_on)| {
             // The row's characters, one a column, for finding links in.
             if let Some(l) = lines.get_mut(y as usize) {
                 l.clear();
                 l.extend(cells.iter().take(cols_n).map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
             }
-            paint(content.y + y as i32 * ch, y, cells);
+            let rows_now: &Vec<Vec<char>> = lines;
+            // The rows it is one line with, as the terminal wrapped it.
+            let prev = (goes_on && y > 0).then(|| rows_now.get(y as usize - 1)).flatten().map(|r| r.as_slice());
+            let next = wraps.then(|| rows_now.get(y as usize + 1)).flatten().map(|r| r.as_slice());
+            paint(content.y + y as i32 * ch, y, cells, prev, next, &mut wrapped);
         });
         // The pane taller than its terminal (another window's size): the
         // rows from over its top, from the scrollback, fill it above.
@@ -3614,7 +3651,16 @@ impl App {
             let mut hist = Vec::new();
             for i in 0..above {
                 p.term.screen_row(offset - (above - i) as u64, p.cols, &mut hist);
-                paint(view.y + i * ch, NOT_GRID, &hist);
+                paint(view.y + i * ch, NOT_GRID, &hist, None, None, &mut wrapped);
+            }
+        }
+        // A wrapped colour drawn in part of the rows: all of them again next
+        // frame, each then knowing its neighbours as they are now (once: a
+        // whole frame asks no more).
+        if wrapped && !full {
+            p.full = true;
+            if let Some(w) = &self.window {
+                w.request_redraw();
             }
         }
         // What of it is in view follows its last rows, as just drawn.

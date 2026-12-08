@@ -1049,7 +1049,7 @@ impl App {
             term.update();
             lines.resize(rows, Vec::new());
             let mut row = Vec::new();
-            term.rows(true, &[], &mut row, |y, cells| {
+            term.rows(true, &[], &mut row, |y, cells, _| {
                 if let Some(l) = lines.get_mut(y as usize) {
                     l.clear();
                     l.extend(cells.iter().take(cols).map(|c| if c.ch == '\0' { ' ' } else { c.ch }));

@@ -400,7 +400,10 @@ impl Terminal {
     /// Calls `draw` with each row to be drawn: every row when `all`, else
     /// the rows that changed and `extra` (where the cursor was and is).
     /// The cells are filled into `row`, which is reused.
-    pub fn rows(&mut self, all: bool, extra: &[u16], row: &mut Vec<Cell>, mut draw: impl FnMut(u16, &[Cell])) {
+    /// Each row to draw (all, the dirty ones, or those in `extra`): its
+    /// number, its cells, and whether it wraps onto the next row and goes on
+    /// from the one before (one line the terminal wrapped).
+    pub fn rows(&mut self, all: bool, extra: &[u16], row: &mut Vec<Cell>, mut draw: impl FnMut(u16, &[Cell], (bool, bool))) {
         unsafe {
             ghostty_render_state_get(self.render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut self.rows as *mut _ as *mut c_void);
             let mut y: u16 = 0;
@@ -416,6 +419,12 @@ impl Terminal {
                 ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut dirty as *mut bool as *mut c_void);
                 if all || dirty || extra.contains(&y) {
                     row.clear();
+                    let mut raw: GhosttyRow = 0;
+                    let (mut wraps, mut goes_on) = (false, false);
+                    if ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &mut raw as *mut _ as *mut c_void) == GHOSTTY_SUCCESS {
+                        ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &mut wraps as *mut bool as *mut c_void);
+                        ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &mut goes_on as *mut bool as *mut c_void);
+                    }
                     ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut self.cells as *mut _ as *mut c_void);
                     while ghostty_render_state_row_cells_next(self.cells) {
                         let mut cell = Cell::default();
@@ -453,7 +462,7 @@ impl Terminal {
                         ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED, &mut cell.selected as *mut bool as *mut c_void);
                         row.push(cell);
                     }
-                    draw(y, row);
+                    draw(y, row, (wraps, goes_on));
                 }
                 y += 1;
             }
