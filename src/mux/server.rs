@@ -703,6 +703,19 @@ impl Server {
                 changed = true;
             }
         }
+        // Moved in this window (a tab dragged, Move left): its workspaces in
+        // the list in its order, in the places they had among the others.
+        let slots: Vec<usize> = (0..self.shared.len()).filter(|&i| self.shared[i].id.is_some_and(|id| now.contains(&id))).collect();
+        let order: Vec<u64> = slots.iter().filter_map(|&i| self.shared[i].id).collect();
+        let want: Vec<u64> = now.iter().copied().filter(|id| order.contains(id)).collect();
+        if order != want {
+            let moved: Vec<_> = want.iter().filter_map(|id| self.shared.iter().find(|s| s.id == Some(*id)).cloned()).collect();
+            for (i, w) in slots.into_iter().zip(moved) {
+                self.shared[i] = w;
+            }
+            crate::debuglog::log(format!("session: window {c}: workspaces moved"));
+            changed = true;
+        }
         self.seen.insert(c, now);
         if changed {
             crate::debuglog::log(format!("session: shared workspaces changed by window {c}: {}", self.shared.len()));

@@ -19,8 +19,12 @@ pub enum TitleHit {
     Workspace,
     /// The machine's chip, before the tabs: the machines, down from it.
     Machine,
-    /// A workspace's tab: gone to; its menu on a right click.
+    /// A workspace's tab: gone to; its menu on a right click; dragged,
+    /// moved among the others.
     Tab(super::foot::FootDot),
+    /// The × on a tab, the pointer on it: the workspace closed, once you
+    /// say so.
+    TabClose(super::foot::FootDot),
     /// The bell: Activity, what the programs said.
     Activity,
     /// Go to anything: the palette.
@@ -43,6 +47,9 @@ pub struct TitleBar {
     said: String,
     /// When it was last pressed, for a double click.
     pressed: Option<Instant>,
+    /// A tab held: its workspace (by id), where it was pressed, and
+    /// whether it has been dragged yet.
+    drag: Option<(u64, i32, bool)>,
 }
 
 impl App {
@@ -222,7 +229,7 @@ impl App {
         if over {
             if let Some(w) = &self.window {
                 // The arrow over the window's own buttons too, as every desktop has it.
-                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity)) { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::TabClose(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity)) { CursorIcon::Pointer } else { CursorIcon::Default });
             }
         }
         over
@@ -233,6 +240,48 @@ impl App {
         if self.title.lit.take().is_some() {
             self.redraw();
         }
+    }
+
+    /// A tab held and the pointer moved: past the middle of the tab beside
+    /// it, the two change places, as a browser's tabs do. True while one
+    /// is held (the move is the tab's).
+    pub(super) fn title_drag_move(&mut self, x: i32) -> bool {
+        use super::foot::FootDot;
+        let Some((id, from, moving)) = self.title.drag else { return false };
+        if !moving {
+            if (x - from).abs() < self.px(5.0) {
+                return true;
+            }
+            self.title.drag = Some((id, from, true));
+        }
+        let Some(wi) = self.workspaces.iter().position(|w| w.id == id) else {
+            self.title.drag = None;
+            return true;
+        };
+        // The tabs as last drawn (none until drawn again after a move).
+        let tabs: Vec<(Rect, usize)> = self.title.hits.iter().filter_map(|(r, h)| if let TitleHit::Tab(FootDot::Here(i)) = h { Some((*r, *i)) } else { None }).collect();
+        let Some(at) = tabs.iter().position(|(_, i)| *i == wi) else { return true };
+        let mid = |r: &Rect| r.x + r.w / 2;
+        let by = if tabs.get(at + 1).is_some_and(|(r, _)| x > mid(r)) {
+            1
+        } else if at > 0 && x < mid(&tabs[at - 1].0) {
+            -1
+        } else {
+            0
+        };
+        if by != 0 {
+            self.move_workspace(wi, by);
+            // Where the tabs are is known again once drawn.
+            self.title.hits.retain(|(_, h)| !matches!(h, TitleHit::Tab(_) | TitleHit::TabClose(_)));
+            self.full = true;
+            self.redraw();
+        }
+        true
+    }
+
+    /// A held tab let go. True when one was.
+    pub(super) fn title_drag_end(&mut self) -> bool {
+        self.title.drag.take().is_some()
     }
 
     /// A press on the bar: its button done, or the window moved (dragged)
@@ -262,9 +311,33 @@ impl App {
                     if self.inline_click(super::inline::Target::Workspace(id)) {
                         return true;
                     }
+                    // Held: dragged, it moves among the tabs.
+                    self.title.drag = Some((id, x, false));
                 }
                 self.go_dot(d);
             }
+            // Its ×: asked first, in a menu at the pointer; a click
+            // elsewhere (or Esc) keeps it.
+            Some(TitleHit::TabClose(super::foot::FootDot::Here(wi))) => {
+                use crate::palette::{Action, Item};
+                let mut ids = Vec::new();
+                self.workspaces[wi].root.panes(&mut ids);
+                let runs = match ids.len() {
+                    0 => String::new(),
+                    1 => "its terminal runs on".to_string(),
+                    n => format!("its {n} terminals run on"),
+                };
+                let label = format!("Close {}", self.workspaces[wi].name);
+                self.open_items_menu(vec![Some(Item { label, hint: runs, action: Action::WorkspaceDelete(wi) })]);
+                // Under the ×, not over the tabs.
+                let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::TabClose(super::foot::FootDot::Here(wi))).map(|(r, _)| *r).unwrap_or_default();
+                let below = r.y + r.h + self.px(4.0);
+                if let Some(m) = self.menu.as_mut() {
+                    m.at = (r.x, below);
+                }
+                return true;
+            }
+            Some(TitleHit::TabClose(_)) => {}
             Some(TitleHit::NewWorkspace) => self.new_workspace(),
             Some(TitleHit::Find) => self.open_palette(),
             Some(TitleHit::Activity) => {
@@ -343,6 +416,12 @@ impl App {
         let plus_w = px(24.0);
         let start = line_x + px(11.0);
         let room = (x1 - start - plus_w - gap).max(0);
+        // A × at a named tab's right, shown with the pointer on the tab
+        // (room kept for it, so the tab doesn't grow): a workspace of this
+        // window's, while the machine has another to go to.
+        let mine = set.iter().filter(|(d, ..)| matches!(d, FootDot::Here(_))).count();
+        let closes = |d: &FootDot| mine > 1 && matches!(d, FootDot::Here(_));
+        let (xs, xpad) = (px(16.0), px(5.0));
         let renaming = |app: &App, d: &FootDot| match d {
             FootDot::Here(wi) => app.workspaces.get(*wi).map(|ws| super::inline::Target::Workspace(ws.id)).filter(|t| app.inline.as_ref().is_some_and(|i| i.target == *t)),
             FootDot::There(..) => None,
@@ -365,6 +444,9 @@ impl App {
                 if draft {
                     full += px(12.0);
                 }
+                if closes(d) && renaming(self, d).is_none() {
+                    full += xs + xpad - px(4.0);
+                }
                 let (mut full, mut bare) = (full, bare);
                 if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
                     full += px(16.0);
@@ -385,11 +467,12 @@ impl App {
             }
             let tab = Rect { x, y: (h - th) / 2, w, h: th };
             let hit = TitleHit::Tab(*d);
+            let on_tab = lit == Some(hit) || lit == Some(TitleHit::TabClose(*d));
             if here {
-                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if lit == Some(hit) { 18 } else { 14 }), 255);
+                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 14 }), 255);
                 self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 30));
             } else {
-                if lit == Some(hit) {
+                if on_tab {
                     self.canvas.round_fill(tab, px(7.0), hover, 255);
                 }
                 self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 12));
@@ -411,10 +494,22 @@ impl App {
                     }
                 }
             }
+            let close = (closes(d) && named(i) && renaming(self, d).is_none()).then(|| Rect { x: tab.x + tab.w - xpad - xs, y: tab.y + (th - xs) / 2, w: xs, h: xs });
+            if let Some(xr) = close {
+                let on_x = lit == Some(TitleHit::TabClose(*d));
+                if on_tab {
+                    if on_x {
+                        self.canvas.round_fill(xr, px(4.0), mix(c.side, c.text, 24), 255);
+                    }
+                    self.canvas.icon_in(icons::CLOSE, xr, px(10.0), if on_x { c.text } else { c.dim });
+                }
+                self.title.hits.push((xr, TitleHit::TabClose(*d)));
+            }
+            let kept = if close.is_some() { xs + xpad - px(4.0) } else { 0 };
             // One of its panes waiting on you: a ring at its right.
             if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
                 let rd = px(7.0);
-                let rx = tab.x + tab.w - px(9.0) - rd;
+                let rx = tab.x + tab.w - kept - px(9.0) - rd;
                 let ry = (h - rd) / 2;
                 self.canvas.round_fill(Rect { x: rx, y: ry, w: rd, h: rd }, rd / 2, c.text, 255);
                 let inner = px(1.5).max(1);

@@ -358,6 +358,27 @@ fn closed_in_one_window_is_gone_from_the_other() {
     assert!(named(&specs, "w1").is_some());
 }
 
+/// The bug: workspaces moved in a window (a tab dragged, Move left) were
+/// moved there only: the session kept its order, and a restart, or another
+/// window, had them as before.
+#[test]
+fn workspaces_moved_in_one_window_are_moved_for_all() {
+    let s = Session::start();
+    let mut a = s.window(1, true);
+    let (t1, t2, t3) = (a.spawn(), a.spawn(), a.spawn());
+    a.says(&(ws("w1", 10, 0, &one(t1)) + &ws("w2", 20, 0, &one(t2)) + &ws("w3", 30, 0, &one(t3))));
+    a.settles(A_WHILE);
+    let mut b = s.window(2, true);
+    b.settles(A_WHILE);
+    a.says(&(ws("w2", 20, 1, &one(t2)) + &ws("w3", 30, 1, &one(t3)) + &ws("w1", 10, 1, &one(t1))));
+    let order = |specs: &[String]| -> Vec<String> { specs.iter().filter_map(|s| s.lines().find(|l| l.starts_with("name = ")).map(|l| l.to_string())).collect() };
+    let specs = b.settles(A_WHILE).expect("told");
+    assert_eq!(order(&specs), ["name = \"w2\"", "name = \"w3\"", "name = \"w1\""], "{specs:?}");
+    let c = s.window(3, true);
+    let names: Vec<usize> = ["\"w2\"", "\"w3\"", "\"w1\""].iter().map(|n| c.layout.find(&format!("name = {n}")).expect(n)).collect();
+    assert!(names[0] < names[1] && names[1] < names[2], "a new window's: {}", c.layout);
+}
+
 #[test]
 fn a_window_from_before_sharing_is_not_told() {
     let s = Session::start();

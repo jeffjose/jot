@@ -2482,6 +2482,10 @@ impl App {
         if self.switcher.is_some() {
             return self.switcher_hover(x, y);
         }
+        // A workspace's tab held: the move is its (titlebar.rs).
+        if self.title_drag_move(x) {
+            return;
+        }
         let lit = self.divider_to_light(x, y);
         self.light_divider(lit);
         // Onto a caption or off it: its pencil and cog come or go.
@@ -2603,6 +2607,9 @@ impl App {
     }
 
     fn mouse_release(&mut self) {
+        if self.title_drag_end() {
+            return;
+        }
         if matches!(self.drag, Some(Drag::QuakeSide(_))) {
             return self.quake_side_end();
         }
