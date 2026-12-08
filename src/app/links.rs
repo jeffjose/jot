@@ -66,7 +66,10 @@ pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < line.len() {
-        let fresh = i == 0 || !(line[i - 1].is_alphanumeric() || "._-/@#:".contains(line[i - 1]));
+        // A colour may follow a colon (color:#3E63DD); nothing else may
+        // (a port, a time).
+        let colour = line[i] == '#' || ["rgb", "hsl"].iter().any(|w| line[i..].iter().take(3).collect::<String>().eq_ignore_ascii_case(w));
+        let fresh = i == 0 || !(line[i - 1].is_alphanumeric() || "._-/@#".contains(line[i - 1]) || (line[i - 1] == ':' && !colour));
         let found = if fresh { token_at(line, i) } else { None };
         match found {
             Some((end, kind)) => {
@@ -77,6 +80,148 @@ pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
         }
     }
     out
+}
+
+/// The colour a token says (#3E63DD, #fff8, rgb(229, 72, 77), rgba(0 0 0 /
+/// 50%), hsl(151 55% 42%), hsla(151deg, 55%, 42%, .5)): as 0xRRGGBB, and its
+/// alpha 0 to 255.
+pub fn color_of(text: &str) -> Option<(u32, u8)> {
+    let t = text.trim();
+    if let Some(h) = t.strip_prefix('#') {
+        let d: Vec<u32> = h.chars().map(|c| c.to_digit(16)).collect::<Option<_>>()?;
+        let (rgb, a) = match d.len() {
+            3 | 4 => (d[..3].iter().fold(0, |acc, v| (acc << 8) | (v * 17)), d.get(3).map_or(255, |v| v * 17)),
+            6 | 8 => (d[..6].iter().fold(0, |acc, v| (acc << 4) | v), if d.len() == 8 { d[6] * 16 + d[7] } else { 255 }),
+            _ => return None,
+        };
+        return Some((rgb, a as u8));
+    }
+    let lower = t.to_ascii_lowercase();
+    let open = lower.find('(')?;
+    let name = &lower[..open];
+    let inner = lower[open + 1..].strip_suffix(')')?;
+    // Its numbers, by commas, spaces or a slash before the alpha.
+    let parts: Vec<&str> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    let num = |p: &str| -> Option<(f32, bool)> {
+        let (v, pct) = match p.strip_suffix('%') {
+            Some(v) => (v, true),
+            None => (p.strip_suffix("deg").unwrap_or(p), false),
+        };
+        v.parse::<f32>().ok().filter(|f| f.is_finite()).map(|f| (f, pct))
+    };
+    let alpha = match parts.get(3) {
+        Some(p) => {
+            let (v, pct) = num(p)?;
+            let a = if pct { v / 100.0 } else { v };
+            (0.0..=1.0).contains(&a).then_some((a * 255.0).round() as u8)?
+        }
+        None => 255,
+    };
+    let rgb = match name {
+        "rgb" | "rgba" => {
+            let mut out = 0u32;
+            for p in &parts[..3] {
+                let (v, pct) = num(p)?;
+                let v = if pct { v * 2.55 } else { v };
+                (0.0..=255.0).contains(&v).then_some(())?;
+                out = (out << 8) | v.round() as u32;
+            }
+            out
+        }
+        "hsl" | "hsla" => {
+            let (h, _) = num(parts[0])?;
+            let (s, sp) = num(parts[1])?;
+            let (l, lp) = num(parts[2])?;
+            let (s, l) = (if sp { s / 100.0 } else { s }, if lp { l / 100.0 } else { l });
+            ((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&l)).then_some(())?;
+            let h = h.rem_euclid(360.0) / 60.0;
+            let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+            let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+            let (r, g, b) = match h as u32 {
+                0 => (c, x, 0.0),
+                1 => (x, c, 0.0),
+                2 => (0.0, c, x),
+                3 => (0.0, x, c),
+                4 => (x, 0.0, c),
+                _ => (c, 0.0, x),
+            };
+            let m = l - c / 2.0;
+            let to = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+            (to(r) << 16) | (to(g) << 8) | to(b)
+        }
+        _ => return None,
+    };
+    Some((rgb, alpha))
+}
+
+/// How colours written in a pane are shown (Settings › Colors in output;
+/// the "jot: colors in output" canvas).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ColorMarks {
+    /// Its own colour behind it, in a rounded box; its text black or white.
+    Background,
+    /// That at a third, a line in the colour at its foot; its text as it was.
+    Soft,
+    /// A thick line under it in the colour.
+    Underline,
+    /// A square of it in the space before it (none where there is none).
+    Square,
+    /// The square; with no space before, a hex's # drawn as its colour; an
+    /// rgb() or hsl() with none, the line.
+    Mixed,
+    Off,
+}
+
+impl From<&str> for ColorMarks {
+    fn from(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "soft background" | "soft" => ColorMarks::Soft,
+            "underline" => ColorMarks::Underline,
+            "square" => ColorMarks::Square,
+            "mixed" => ColorMarks::Mixed,
+            "off" | "none" => ColorMarks::Off,
+            _ => ColorMarks::Background,
+        }
+    }
+}
+
+/// The colours written in a row: where each starts and ends (end not
+/// included), its colour and its alpha.
+pub fn color_spans(line: &[char]) -> Vec<(usize, usize, u32, u8)> {
+    tokens(line)
+        .into_iter()
+        .filter(|(_, _, k)| *k == Token::Color)
+        .filter_map(|(s, e, _)| color_of(&line[s..e].iter().collect::<String>()).map(|(rgb, a)| (s, e, rgb, a)))
+        .collect()
+}
+
+/// A colour as hex, rgb() and hsl(), as its card offers it to copy (its
+/// alpha in each when it has one).
+pub fn color_forms(rgb: u32, alpha: u8) -> [String; 3] {
+    let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+    let (rf, gf, bf) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (max, min) = (rf.max(gf).max(bf), rf.min(gf).min(bf));
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    let s = if d == 0.0 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()) };
+    let h = if d == 0.0 {
+        0.0
+    } else if max == rf {
+        60.0 * (((gf - bf) / d).rem_euclid(6.0))
+    } else if max == gf {
+        60.0 * ((bf - rf) / d + 2.0)
+    } else {
+        60.0 * ((rf - gf) / d + 4.0)
+    };
+    let a = alpha as f32 / 255.0;
+    if alpha == 255 {
+        [format!("#{rgb:06X}"), format!("rgb({r}, {g}, {b})"), format!("hsl({} {}% {}%)", h.round() as u32 % 360, (s * 100.0).round(), (l * 100.0).round())]
+    } else {
+        [format!("#{rgb:06X}{alpha:02X}"), format!("rgba({r}, {g}, {b}, {a:.2})"), format!("hsl({} {}% {}% / {a:.2})", h.round() as u32 % 360, (s * 100.0).round(), (l * 100.0).round())]
+    }
 }
 
 /// The token that begins at `i`, if one does: where it ends, and what.
@@ -91,10 +236,17 @@ fn token_at(line: &[char], i: usize) -> Option<(usize, Token)> {
     // Where a token may end: not in the middle of a word or a number.
     let ends = |j: usize| !at(j).is_some_and(|c| c.is_alphanumeric() || c == '_' || (c == '.' && at(j + 1).is_some_and(|d| d.is_alphanumeric())));
     let hex = |c: char| c.is_ascii_hexdigit();
-    // #RGB, #RRGGBB, #RRGGBBAA.
+    // #RGB, #RGBA, #RRGGBB, #RRGGBBAA.
     if at(i) == Some('#') {
         let e = run(i + 1, &hex);
-        return ([3, 6, 8].contains(&(e - i - 1)) && ends(e)).then_some((e, Token::Color));
+        return ([3, 4, 6, 8].contains(&(e - i - 1)) && ends(e)).then_some((e, Token::Color));
+    }
+    // rgb(), rgba(), hsl(), hsla(): to their ")", a colour in between.
+    let word: String = line[i..run(i, &|c: char| c.is_ascii_alphabetic())].iter().collect::<String>().to_ascii_lowercase();
+    if ["rgb", "rgba", "hsl", "hsla"].contains(&word.as_str()) && at(i + word.len()) == Some('(') {
+        let close = (i + word.len()..line.len().min(i + 48)).find(|&j| line[j] == ')')?;
+        let text: String = line[i..=close].iter().collect();
+        return color_of(&text).is_some().then_some((close + 1, Token::Color));
     }
     // A UUID: 8-4-4-4-12.
     let mut j = i;
@@ -563,6 +715,21 @@ mod tests {
         one("winit v0.30.5 compiled", "v0.30.5", Version);
         one("Compiling jot 0.9.0-beta.2 (", "0.9.0-beta.2", Version);
         one("accent #3E63DD.", "#3E63DD", Color);
+    }
+
+    #[test]
+    fn colours_in_any_form_are_found_and_read() {
+        use super::{color_forms, color_of, Token::Color};
+        for (line, text) in [("a{color:#3E63DD;fill:#E5484D}", "#3E63DD"), ("bg=rgb(229,72,77)", "rgb(229,72,77)"), ("  --ok: hsl(151 55% 42%);", "hsl(151 55% 42%)"), ("scrim: rgba(0, 0, 0, 0.5);", "rgba(0, 0, 0, 0.5)"), ("fill=\"#fff8\"", "#fff8")] {
+            assert_eq!(toks(line).first(), Some(&(text.to_string(), Color)), "{line}");
+        }
+        assert_eq!(color_of("#3E63DD"), Some((0x3E63DD, 255)));
+        assert_eq!(color_of("#fff8"), Some((0xFFFFFF, 0x88)));
+        assert_eq!(color_of("rgb(229, 72, 77)"), Some((0xE5484D, 255)));
+        assert_eq!(color_of("rgba(0 0 0 / 50%)"), Some((0, 128)));
+        assert_eq!(color_of("hsl(151 55% 42%)"), Some((0x30A66D, 255)));
+        assert_eq!(color_of("rgb(300, 0, 0)"), None);
+        assert_eq!(color_forms(0x3E63DD, 255), ["#3E63DD".to_string(), "rgb(62, 99, 221)".into(), "hsl(226 70% 55%)".into()]);
     }
 
     #[test]

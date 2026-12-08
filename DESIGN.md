@@ -154,7 +154,16 @@ time, and the reader always knows what it means.
   (one is too easy by mistake). Things to copy, not links, get the chip
   and the hand too: a size (5.7GiB, 6.7 GB, ls -h's 4.0K), a commit's hash,
   a UUID, an email address, a version (v0.30.5), a colour (#3E63DD); a
-  click copies one (its strip up, Copy ticked), its strip Copy alone.
+  click copies one (its strip up, Copy ticked), its strip Copy alone. A
+  colour (#3E63DD, #fff8, rgb(), rgba(), hsl(), hsla()) is shown as itself
+  in the pane as Settings › Colors in output has it ("jot: colors in
+  output" canvas): Background (the default: its colour behind it in a
+  rounded box, its text black or white, a faint edge when it is close to
+  the pane's own, a checkerboard under a see-through one), Soft background,
+  Underline, Square (in the space before it), Mixed (the square; with no
+  space, a hex's # drawn as its colour; else the underline) or Off. The
+  pointer on one: its card at once, the colour and it as hex, rgb and hsl,
+  each a click to copy (the one written lit).
   A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
 - **A pane scrolled back** ("2" and "5" on the "jot: scrolled back"

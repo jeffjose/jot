@@ -3320,6 +3320,7 @@ impl App {
         let (rows, cols) = self.panes.get(&id).map_or((0, 0), |p| (p.rows, p.cols));
         let (hl_all, hl_pick) = self.find_spans(id, rows, cols);
         let (link_sp, link_color) = (self.link_spans(id), self.cur_accent);
+        let color_marks = links::ColorMarks::from(self.config.color_marks.as_str());
         let (chip_pad, chip_radius) = (self.px(2.0), self.px(4.0));
         let copy_cur = self.copy_cursor(id);
         let Some(p) = self.panes.get_mut(&id) else { return };
@@ -3403,6 +3404,87 @@ impl App {
                     canvas.fill(Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch }, bg);
                 }
             }
+            // Colours written in the row (#3E63DD, rgb(), hsl()) shown as the
+            // setting has it (links::ColorMarks): their text drawn over what
+            // is drawn here, in the colour of over and not at all where hide.
+            let mut over: Vec<Option<u32>> = Vec::new();
+            let mut hide: Vec<bool> = Vec::new();
+            if color_marks != links::ColorMarks::Off && cells.iter().any(|c| c.ch == '#' || c.ch == '(') {
+                let chars: Vec<char> = cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect();
+                over = vec![None; cells.len()];
+                hide = vec![false; cells.len()];
+                for (x0, x1, rgb, alpha) in links::color_spans(&chars) {
+                    let cell = |x: usize| Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch };
+                    let span = Rect { x: content.x + x0 as i32 * cw, y: top, w: (x1 - x0) as i32 * cw, h: ch };
+                    if span.x < left_edge || span.x + span.w > rect.x + rect.w {
+                        continue;
+                    }
+                    // A see-through colour over a small checkerboard.
+                    let checker = |canvas: &mut Canvas, r: Rect| {
+                        let s = (ch / 4).max(2);
+                        let mut yy = r.y;
+                        while yy < r.y + r.h {
+                            let mut xx = r.x;
+                            while xx < r.x + r.w {
+                                let odd = ((xx - r.x) / s + (yy - r.y) / s) % 2 == 1;
+                                canvas.fill(Rect { x: xx, y: yy, w: s.min(r.x + r.w - xx), h: s.min(r.y + r.h - yy) }, if odd { 0x5A5A5A } else { 0x8A8A8A });
+                                xx += s;
+                            }
+                            yy += s;
+                        }
+                    };
+                    let seen = if alpha < 255 { mix(0x727272, rgb, alpha as u32) } else { rgb };
+                    let radius = (ch / 5).max(2);
+                    let pill = Rect { x: span.x - 1, y: top + 1, w: span.w + 2, h: ch - 2 };
+                    let underline = |canvas: &mut Canvas| canvas.fill(Rect { x: span.x, y: top + ch - (ch / 7).max(3), w: span.w, h: (ch / 7).max(3) }, seen);
+                    let square = |canvas: &mut Canvas, at: Rect| {
+                        let s = (ch * 11 / 20).min(cw).max(4);
+                        let r = Rect { x: at.x + (at.w - s) / 2, y: at.y + (at.h - s) / 2, w: s, h: s };
+                        canvas.round_fill(r, (s / 4).max(1), mix(dbg, tfg, 70), 255);
+                        let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
+                        canvas.round_fill(inner, (s / 4).max(1), seen, 255);
+                    };
+                    let space_before = x0 > 0 && chars[x0 - 1] == ' ' && content.x + (x0 as i32 - 1) * cw >= left_edge;
+                    match color_marks {
+                        links::ColorMarks::Background => {
+                            if alpha < 255 {
+                                checker(canvas, Rect { x: span.x, y: top + 1, w: span.w, h: ch - 2 });
+                            }
+                            canvas.round_fill(pill, radius, rgb, alpha as u32);
+                            // One close to the pane's own ground (#111 on a
+                            // dark theme): a faint edge, so it shows.
+                            if crate::canvas::contrast(seen, dbg) < 1.4 {
+                                canvas.ring(pill, radius, 1, mix(dbg, tfg, 70));
+                            }
+                            for o in over.iter_mut().take(x1).skip(x0) {
+                                *o = Some(crate::canvas::on(seen));
+                            }
+                        }
+                        links::ColorMarks::Soft => {
+                            canvas.round_fill(pill, radius, rgb, (alpha as u32 * 85 / 255).max(20));
+                            canvas.fill(Rect { x: span.x, y: top + ch - 3, w: span.w, h: 2 }, seen);
+                        }
+                        links::ColorMarks::Underline => underline(canvas),
+                        links::ColorMarks::Square => {
+                            if space_before {
+                                square(canvas, cell(x0 - 1));
+                            }
+                        }
+                        links::ColorMarks::Mixed => {
+                            if space_before {
+                                square(canvas, cell(x0 - 1));
+                            } else if chars[x0] == '#' {
+                                // The hex's own # drawn as its colour.
+                                square(canvas, cell(x0));
+                                hide[x0] = true;
+                            } else {
+                                underline(canvas);
+                            }
+                        }
+                        links::ColorMarks::Off => {}
+                    }
+                }
+            }
             // The link lit: a chip behind its cells on this row, the text's
             // color faint, a little past them each side (the grid can't
             // make room), kept in the pane.
@@ -3450,16 +3532,22 @@ impl App {
                     continue;
                 }
                 let (mut fg, bg) = colors(c, x as u16, y);
+                // A colour's text on its own colour: black or white.
+                if let Some(Some(f)) = over.get(x) {
+                    fg = *f;
+                }
                 // A link's text, on its chip, brighter.
                 if link_sp.iter().any(|s| s.y == y && (x as u16) >= s.x0 && (x as u16) <= s.x1) {
                     fg = mix(fg, crate::canvas::on(dbg), 110);
                 }
+                // A hex's # drawn as its colour (Mixed): no glyph of its own.
+                let hidden = hide.get(x).copied().unwrap_or(false);
                 let on_cursor = cursor.visible && focused && cursor.y == y && cursor.x as usize == x && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
                 if on_cursor {
                     canvas.fill(Rect { x: left, y: top, w: cw, h: ch }, cursor.color.unwrap_or(tfg));
                     fg = bg;
                 }
-                if c.flags & vt::INVISIBLE == 0 {
+                if c.flags & vt::INVISIBLE == 0 && !hidden {
                     if let Some(chr) = Some(c.ch).filter(|&ch| ch != '\0') {
                         if chr != ' ' {
                             // An emoji, or a symbol wider than a cell, has two

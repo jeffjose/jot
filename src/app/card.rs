@@ -83,6 +83,8 @@ pub(super) enum Body {
     Items { items: Vec<(String, bool)>, more: usize },
     Picture { video: bool },
     Pictures(Vec<PathBuf>),
+    /// A colour: it, and it as hex, rgb() and hsl() to copy.
+    Color { rgb: u32, alpha: u8, forms: [String; 3] },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -268,8 +270,17 @@ impl App {
         let (first, last) = (*rows.first()?, *rows.last()?);
         let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Copy(link.target.text()), Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
-            // A size, a hash...: Copy alone.
-            Target::Text(..) => card.buttons = vec![Do::Copy(link.target.text())],
+            // A size, a hash...: Copy alone. A colour: its card shown at
+            // once, the colour as hex, rgb and hsl to copy.
+            Target::Text(text, kind) => {
+                card.buttons = vec![Do::Copy(link.target.text())];
+                if *kind == super::links::Token::Color {
+                    if let Some((rgb, alpha)) = super::links::color_of(text) {
+                        card.body = Body::Color { rgb, alpha, forms: super::links::color_forms(rgb, alpha) };
+                        card.peek = true;
+                    }
+                }
+            }
             // A URL's peek would be its own text: none.
             Target::Url(_) => {}
             Target::Folder(dir) => {
@@ -299,7 +310,7 @@ impl App {
                 }
             }
         }
-        if !matches!(card.body, Body::None) {
+        if !matches!(card.body, Body::None | Body::Color { .. }) {
             card.buttons.push(Do::Peek);
         }
         Some(card)
@@ -551,6 +562,10 @@ impl App {
                 let h = (items.len() + usize::from(*more > 0)).div_ceil(3) as i32 * (sh + px(6.0)) + px(12.0);
                 (px(380.0), h, h)
             }
+            Body::Color { .. } => {
+                let h = px(34.0) + 3 * px(24.0) + px(4.0);
+                (px(210.0), h, h)
+            }
             Body::None => (0, 0, 0),
         };
         let pw = pw.min(cw - 2 * margin);
@@ -583,6 +598,7 @@ impl App {
         self.float_save(area);
         let lit = card.lit.clone();
 
+        let mut peek_hits: Vec<(Rect, Do)> = Vec::new();
         if let Some(r) = peek {
             self.canvas.panel(r, px(8.0), c.panel, c.edge);
             let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
@@ -665,6 +681,44 @@ impl App {
                         self.canvas.text_fit(&mut self.fonts.small, name, tx, cy, (cx + colw - px(6.0) - tx).max(0), ink, r);
                     }
                 }
+                Body::Color { rgb, alpha, forms } => {
+                    // The colour across its top (over a checkerboard when
+                    // see-through), then it as hex, rgb and hsl, a row each,
+                    // a click on one copying it.
+                    let band = Rect { x: inner.x, y: inner.y, w: inner.w, h: px(34.0) };
+                    if *alpha < 255 {
+                        let s = px(6.0).max(2);
+                        let mut yy = band.y;
+                        while yy < band.y + band.h {
+                            let mut xx = band.x;
+                            while xx < band.x + band.w {
+                                let odd = ((xx - band.x) / s + (yy - band.y) / s) % 2 == 1;
+                                self.canvas.fill(Rect { x: xx, y: yy, w: s.min(band.x + band.w - xx), h: s.min(band.y + band.h - yy) }, if odd { 0x5A5A5A } else { 0x8A8A8A });
+                                xx += s;
+                            }
+                            yy += s;
+                        }
+                    }
+                    self.canvas.round_fill(band, 0, *rgb, *alpha as u32);
+                    let written = card.link.target.text();
+                    let mut ry = band.y + band.h + px(2.0);
+                    for form in forms.iter() {
+                        let row = Rect { x: inner.x + px(2.0), y: ry, w: inner.w - px(4.0), h: px(24.0) };
+                        let act = Do::Copy(form.clone());
+                        let lit_row = lit.as_ref() == Some(&act);
+                        let was = form.eq_ignore_ascii_case(&written) || (form.starts_with('#') && written.starts_with('#'));
+                        if lit_row || was {
+                            self.canvas.round_fill(row, px(5.0), mix(c.panel, c.text, if lit_row { 30 } else { 16 }), 255);
+                        }
+                        self.canvas.text_fit(&mut self.fonts.mono, form, row.x + px(8.0), row.y + (row.h - mh) / 2, (row.w - px(34.0)).max(0), if lit_row || was { c.text } else { c.dim }, r);
+                        let copied = card.copied.as_ref().is_some_and(|(d, _)| *d == act);
+                        let ib = px(14.0);
+                        let ir = Rect { x: row.x + row.w - px(8.0) - ib, y: row.y + (row.h - ib) / 2, w: ib, h: ib };
+                        self.canvas.icon_in(if copied { icons::CHECK } else { icons::COPY }, ir, px(12.0), if copied { 0x8FD6A8 } else { c.dim });
+                        peek_hits.push((row, act));
+                        ry += px(24.0);
+                    }
+                }
                 Body::None => {}
             }
         }
@@ -699,6 +753,7 @@ impl App {
         }
         card.rect = strip;
         card.peek_rect = peek;
+        hits.extend(peek_hits);
         card.hits = hits;
         self.card = Some(card);
         self.damage.push(area);

@@ -44,6 +44,8 @@ pub enum Key {
     QuakeHideOnBlur,
     /// The long-command editor's colors.
     EditorColors,
+    /// How colours written in a pane are shown (see COLOR_MARKS).
+    ColorMarks,
     /// The project shown in Settings › Projects: its theme, its tint.
     ProjTheme,
     ProjTint,
@@ -51,7 +53,7 @@ pub enum Key {
     Debug,
 }
 
-const ALL_KEYS: [Key; 22] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
+const ALL_KEYS: [Key; 23] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -149,6 +151,11 @@ const DANGER: u32 = 0xC9423A;
 /// The quake window's choices, as the config has them.
 const QUAKE_POSITIONS: &[&str] = &["top", "bottom"];
 const QUAKE_ALIGNS: &[&str] = &["left", "center", "right"];
+/// How a colour written in a pane is shown (the "jot: colors in output"
+/// canvas): its own colour behind it, that at a third with a line at its
+/// foot, a line under it, a square in the space before it, the best of
+/// those where each fits, or not at all.
+pub(super) const COLOR_MARKS: &[&str] = &["Background", "Soft background", "Underline", "Square", "Mixed", "Off"];
 const QUAKE_MONITORS: &[&str] = &["pointer", "primary"];
 
 const KEYS: &[(&str, &str)] = &[
@@ -215,6 +222,7 @@ fn config_key(key: Key) -> &'static str {
         Key::QuakeAllWorkspaces => "quake-all-workspaces",
         Key::QuakeHideOnBlur => "quake-hide-on-blur",
         Key::EditorColors => "editor-colors",
+        Key::ColorMarks => "color-marks",
         Key::Debug | Key::ProjTheme | Key::ProjTint => "",
     }
 }
@@ -309,6 +317,7 @@ impl App {
             Key::QuakeAllWorkspaces => !c.quake_all_workspaces,
             Key::QuakeHideOnBlur => c.quake_hide_on_blur,
             Key::EditorColors => !c.editor_colors.eq_ignore_ascii_case(&persist::default_editor_colors()),
+            Key::ColorMarks => !c.color_marks.eq_ignore_ascii_case(&persist::default_color_marks()),
             Key::Debug | Key::ProjTheme | Key::ProjTint => false,
         }
     }
@@ -400,6 +409,10 @@ impl App {
             }
             Key::QuakePosition => self.config.quake_position = persist::default_quake_position(),
             Key::EditorColors => self.config.editor_colors = persist::default_editor_colors(),
+            Key::ColorMarks => {
+                self.config.color_marks = persist::default_color_marks();
+                self.refresh_panes();
+            }
             Key::QuakeAlign => {
                 self.config.quake_align = persist::default_quake_align();
                 self.quake_sides_unset();
@@ -607,9 +620,10 @@ impl App {
                 self.quake_apply_settings();
             }
             // Its choices, the arrows going round them.
-            Hit::Step(key @ (Key::QuakePosition | Key::QuakeAlign | Key::QuakeMonitor | Key::EditorColors), by) => {
+            Hit::Step(key @ (Key::QuakePosition | Key::QuakeAlign | Key::QuakeMonitor | Key::EditorColors | Key::ColorMarks), by) => {
                 let (choices, now): (&[&str], &mut String) = match key {
                     Key::EditorColors => (super::editor::syntax::SCHEMES, &mut self.config.editor_colors),
+                    Key::ColorMarks => (COLOR_MARKS, &mut self.config.color_marks),
                     Key::QuakePosition => (QUAKE_POSITIONS, &mut self.config.quake_position),
                     Key::QuakeAlign => (QUAKE_ALIGNS, &mut self.config.quake_align),
                     _ => (QUAKE_MONITORS, &mut self.config.quake_monitor),
@@ -621,7 +635,9 @@ impl App {
                 if key == Key::QuakeAlign {
                     self.quake_sides_unset();
                 }
-                if key != Key::EditorColors {
+                if key == Key::ColorMarks {
+                    self.refresh_panes();
+                } else if key != Key::EditorColors {
                     self.quake_apply_settings();
                 }
             }
@@ -1019,6 +1035,7 @@ impl App {
         let (ws_given, ws_colors) = (self.ws_accents(), self.config.workspace_colors);
         let min_contrast = self.config.min_contrast;
         let editor_scheme = super::editor::syntax::scheme(&self.config.editor_colors, self.cur_theme);
+        let color_marks = self.config.color_marks.clone();
         let ligatures = self.config.ligatures;
         let bold_text = self.config.bold_text;
         let command_bars = self.config.command_bars;
@@ -1232,6 +1249,26 @@ impl App {
                 }
             }
             y = strip.y + strip.h + px(18.0);
+            canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
+        }
+        {
+            // How colours written in a pane are shown: its name before − and +.
+            let mid = title(canvas, fonts, &mut page, y, "Colors in output", "How #3E63DD, rgb() and hsl() in a pane show their color.", Key::ColorMarks);
+            let b = field_h;
+            let plus = Rect { x: right - b, y: mid - b / 2, w: b, h: b };
+            let minus = Rect { x: plus.x - b - px(6.0), ..plus };
+            for (rect, by, glyph) in [(minus, -1, "−"), (plus, 1, "+")] {
+                let hit = Hit::Step(Key::ColorMarks, by);
+                canvas.round_fill(rect, px(7.0), if hover == Some(hit) { c.hover } else { c.field }, 255);
+                canvas.ring(rect, px(7.0), 1, c.edge);
+                let gw = fonts.ui.width(glyph);
+                canvas.text(&mut fonts.ui, glyph, (rect.x + (b - gw) / 2) as f32, rect.y + (b - uh) / 2, c.text, rect);
+                page.push((rect, hit));
+            }
+            let name = COLOR_MARKS.iter().find(|m| m.eq_ignore_ascii_case(&color_marks)).copied().unwrap_or(COLOR_MARKS[0]);
+            let nw = fonts.ui.width(name);
+            canvas.text(&mut fonts.ui, name, (minus.x - px(12.0) - nw) as f32, mid - uh / 2, c.text, view);
+            y += row_h;
             canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
         }
         for (name, what, key, value) in [

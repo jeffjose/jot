@@ -72,6 +72,14 @@
 # the first keeps the accent above.
 # workspace-colors = true
 
+# A colour written in a pane (#3E63DD, rgb(229, 72, 77), hsl(151 55% 42%)):
+# "Background" (its own colour behind it, its text black or white),
+# "Soft background" (that at a third, a line at its foot), "Underline",
+# "Square" (in the space before it), "Mixed" (the square; with no space,
+# a hex's # drawn as its colour; else the underline) or "Off". The pointer
+# on one gives it as hex, rgb and hsl to copy.
+# color-marks = "Background"
+
 # A status line along the bottom of the window: host, workspaces, clock.
 # status-line = false
 
