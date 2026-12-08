@@ -138,7 +138,9 @@ impl App {
         if !self.sidebar_open {
             // No caption held the button (captions off, or empty space or a
             // minimized row at the top left): it floats over that corner.
-            if self.side_toggle.is_none() && self.title_h() == 0 {
+            // Not in the quake window, whose headers are the standalone
+            // ones as they are (the palette shows its sidebar).
+            if self.side_toggle.is_none() && self.title_h() == 0 && !crate::quake_mode() {
                 let a = self.area();
                 let bar = Rect { x: a.x, y: a.y, w: self.px(30.0), h: self.px(28.0) };
                 self.draw_side_button(bar);

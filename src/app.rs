@@ -144,6 +144,15 @@ pub struct Pane {
     program_title: Option<String>,
 }
 
+/// What a pane is doing, as its header says it (App::pane_doing).
+struct Doing {
+    mark: Option<char>,
+    words: String,
+    /// Back at the prompt: whether the last command worked.
+    ok: Option<bool>,
+    took: String,
+}
+
 /// A pane closed, to bring back.
 struct Closed {
     workspace: String,
@@ -3680,11 +3689,49 @@ impl App {
             }
             right = r.x - self.px(2.0);
         }
+        // What it is doing, before the buttons: the program running and for
+        // how long, or, back at the prompt, the last command, ✓ or ✗, and
+        // the time it took (the T6 header on the "jot: quake bar" canvas).
+        // A program its title already names: its mark and time alone.
+        let doing = self.pane_doing(id).map(|mut d| {
+            if d.ok.is_none() && caption.split_whitespace().any(|w| w == d.words) {
+                d.words.clear();
+            }
+            d
+        });
+        if let Some(doing) = doing.filter(|d| !d.words.is_empty() || d.mark.is_some() || !d.took.is_empty()) {
+            let (gap, iw) = (self.px(6.0), self.px(11.0));
+            let took_w = if doing.took.is_empty() { 0 } else { gap + self.fonts.ui.width(&doing.took) };
+            let worded = !doing.words.is_empty();
+            let fixed = doing.mark.map_or(0, |_| iw + if worded { gap } else { 0 }) + doing.ok.map_or(0, |_| gap + iw) + took_w;
+            let words_w = self.fonts.ui.width(&doing.words).min((bar.w / 3 - fixed).max(0));
+            let start = right - self.px(8.0) - fixed - words_w;
+            if (!worded || words_w > self.px(24.0)) && start > bar.x + bar.w / 3 {
+                let mut cx = start;
+                if let Some(m) = doing.mark {
+                    self.canvas.icon_in(m, Rect { x: cx, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, dim);
+                    cx += iw + if worded { gap } else { 0 };
+                }
+                let ink = mix(dim, fg, 110);
+                self.canvas.text_fit(&mut self.fonts.ui, &doing.words, cx, ty, words_w, ink, bar);
+                cx += words_w;
+                if let Some(ok) = doing.ok {
+                    let (glyph, color) = if ok { (crate::canvas::icons::CHECK, 0x3DBB7E) } else { (crate::canvas::icons::CLOSE, 0xE5484D) };
+                    self.canvas.icon_in(glyph, Rect { x: cx + gap, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, color);
+                    cx += gap + iw;
+                }
+                if !doing.took.is_empty() {
+                    self.canvas.text(&mut self.fonts.ui, &doing.took, (cx + gap) as f32, ty, dim, bar);
+                }
+                right = start - self.px(4.0);
+            }
+        }
         // The number and title, in what room is left; the sidebar's button
-        // first, tucked away, in the pane at the top left.
+        // first, tucked away, in the pane at the top left (not in the quake
+        // window: its header is the standalone one, as it is).
         let mut x = bar.x + pad;
         let a = self.area();
-        if !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
+        if !crate::quake_mode() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
             x = self.draw_side_button(bar);
         }
         if n > 0 {
@@ -3796,6 +3843,7 @@ impl App {
         let tools = if hovered { 2 * b + self.px(6.0) } else { 0 };
         let room = right - self.px(8.0) - x - tools;
         let end = self.canvas.text_fit(&mut self.fonts.ui, &caption, x, ty, room.max(0), fg, bar);
+        let mut after = if caption.is_empty() { x } else { end + self.px(10.0) };
         if hovered {
             let mut bx = (if caption.is_empty() { x - self.px(4.0) } else { end + self.px(4.0) }).max(bar.x);
             for (kind, glyph) in [(watch::Tag::Rename, crate::canvas::icons::PENCIL), (watch::Tag::PaneCog, crate::canvas::icons::SETTINGS)] {
@@ -3808,8 +3856,38 @@ impl App {
                 self.multi_tags.push((r, id, kind));
                 bx += b + self.px(2.0);
             }
+            after = bx + self.px(6.0);
+        }
+        // Its folder, dim, after its name: unless the name says it already.
+        if let Some(dir) = self.panes.get(&id).and_then(|p| p.pty.cwd()).map(|c| persist::shorten(&c)) {
+            let room = right - self.px(8.0) - after;
+            if !caption.contains(&dir) && room > self.px(40.0) {
+                self.canvas.text_fit(&mut self.fonts.ui, &dir, after, ty, room, dim, bar);
+            }
         }
         self.damage.push(bar);
+    }
+
+    /// What a pane is doing, for its header: the program running (its mark,
+    /// its name, how long once a minute has gone), or, at the prompt, the
+    /// last command, whether it worked and how long it took.
+    fn pane_doing(&self, id: PaneId) -> Option<Doing> {
+        let p = self.panes.get(&id)?;
+        let s = &p.shell;
+        if !s.at_prompt {
+            if let Some((since, _, cmd)) = s.running.as_ref().filter(|_| s.marked) {
+                let word = commands::program_word(cmd)?;
+                let t = since.elapsed();
+                let took = if t.as_secs() >= 60 { commands::short_time(t) } else { String::new() };
+                return Some(Doing { mark: crate::canvas::icons::program_mark(cmd), words: word, ok: None, took });
+            }
+            let fg = p.pty.foreground().filter(|_| p.pty.busy())?;
+            return Some(Doing { mark: crate::canvas::icons::program_mark(&fg), words: fg, ok: None, took: String::new() });
+        }
+        let last = s.blocks.last()?;
+        let words = commands::without_cd(&last.command);
+        let took = if last.took.as_millis() < 100 { String::new() } else { commands::short_time(last.took) };
+        (!words.is_empty()).then(|| Doing { mark: None, words: words.to_string(), ok: Some(last.exit.unwrap_or(0) == 0), took })
     }
 
     fn draw_status(&mut self) {

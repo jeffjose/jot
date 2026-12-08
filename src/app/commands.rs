@@ -19,6 +19,35 @@ pub struct Block {
     pub command: String,
 }
 
+/// The program a command line runs: its first word that is not a
+/// setting (X=1), env, sudo or exec, without its folder.
+pub fn program_word(command: &str) -> Option<String> {
+    let word = command.split_whitespace().find(|w| !w.contains('=') && !matches!(*w, "env" | "sudo" | "exec" | "time" | "nohup"))?;
+    Some(word.rsplit('/').next().unwrap_or(word).to_string())
+}
+
+/// A command line without the `cd DIR &&` (or `cd DIR;`) it starts with:
+/// the folder is said already; what follows is the news.
+pub fn without_cd(command: &str) -> &str {
+    let mut words = command.trim();
+    while let Some(rest) = words.strip_prefix("cd ").and_then(|r| r.split_once("&&").or_else(|| r.split_once(';'))).map(|(_, rest)| rest.trim()) {
+        words = rest;
+    }
+    words
+}
+
+/// A time, short: 0.4s, 41s, 12m, 2h 5m.
+pub fn short_time(t: Duration) -> String {
+    let s = t.as_secs();
+    match s {
+        0 => format!("{:.1}s", t.as_secs_f32()),
+        1..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        _ if s % 3600 / 60 == 0 => format!("{}h", s / 3600),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 #[derive(Default)]
 pub struct Shell {
     /// The shell has marked its prompts: there is something to build on.
@@ -419,7 +448,7 @@ fn strip_prompt(line: &str) -> &str {
 
 #[cfg(test)]
 mod prompt_tests {
-    use super::strip_prompt;
+    use super::{program_word, short_time, strip_prompt, without_cd};
 
     #[test]
     fn a_prompt_s_sign_is_not_the_command() {
@@ -429,5 +458,25 @@ mod prompt_tests {
         assert_eq!(strip_prompt("#"), "");
         assert_eq!(strip_prompt("git commit -m '#1'"), "git commit -m '#1'");
         assert_eq!(strip_prompt("cargo build"), "cargo build");
+    }
+
+    /// What a pane's header says it is doing: the program, the command
+    /// without the cd before it, and the time it took.
+    #[test]
+    fn a_header_says_the_program_the_command_and_its_time() {
+        assert_eq!(program_word("python3 -q").as_deref(), Some("python3"));
+        assert_eq!(program_word("RUST_LOG=debug /usr/bin/cargo run").as_deref(), Some("cargo"));
+        assert_eq!(program_word("sudo env X=1 nohup claude --resume").as_deref(), Some("claude"));
+        assert_eq!(program_word("FOO=1"), None);
+        assert_eq!(without_cd("cd /home/me/scripts && ls /nonexistent"), "ls /nonexistent");
+        assert_eq!(without_cd("cd a; cd b && make -j8"), "make -j8");
+        assert_eq!(without_cd("cd ~/scripts"), "cd ~/scripts");
+        assert_eq!(without_cd("  git pull  "), "git pull");
+        let t = std::time::Duration::from_millis;
+        assert_eq!(short_time(t(400)), "0.4s");
+        assert_eq!(short_time(t(41_200)), "41s");
+        assert_eq!(short_time(t(12 * 60_000 + 5_000)), "12m");
+        assert_eq!(short_time(t(2 * 3_600_000)), "2h");
+        assert_eq!(short_time(t(2 * 3_600_000 + 5 * 60_000)), "2h 5m");
     }
 }

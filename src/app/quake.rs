@@ -437,65 +437,12 @@ pub(super) enum QuakeHit {
     /// The bar's empty stretch, dragged for the height.
     Grip,
     Hide,
+    /// A new terminal on the machine, after its tabs.
+    New,
     /// Make it full width again (there while it is narrower).
     Full,
     /// Its default height again (there while it is not).
     Height,
-}
-
-/// jot's own color, its icon's: the quake window's square, which stands
-/// for jot rather than a workspace.
-const JOT_COLOR: u32 = 0xE54D2E;
-
-/// jot's icon `size` pixels square, 0xAARRGGBB: each pixel the mean of the
-/// part of the 256-pixel icon it stands for, its colors weighed by how
-/// opaque they are, so the edges stay clean; kept once made.
-fn app_mark(size: u32) -> std::rc::Rc<Vec<u32>> {
-    thread_local! {
-        static MADE: std::cell::RefCell<Option<(u32, std::rc::Rc<Vec<u32>>)>> = const { std::cell::RefCell::new(None) };
-    }
-    if let Some(m) = MADE.with(|m| m.borrow().as_ref().filter(|(s, _)| *s == size).map(|(_, p)| p.clone())) {
-        return m;
-    }
-    static PNG: &[u8] = include_bytes!("../../assets/jot.png");
-    let out = (|| {
-        let mut reader = png::Decoder::new(std::io::Cursor::new(PNG)).read_info().ok()?;
-        let mut buf = vec![0; reader.output_buffer_size()?];
-        let info = reader.next_frame(&mut buf).ok()?;
-        if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-            return None;
-        }
-        let (w, h, s) = (info.width as usize, info.height as usize, size as usize);
-        let mut out = vec![0u32; s * s];
-        for y in 0..s {
-            let (y0, y1) = (y * h / s, ((y + 1) * h / s).max(y * h / s + 1));
-            for x in 0..s {
-                let (x0, x1) = (x * w / s, ((x + 1) * w / s).max(x * w / s + 1));
-                let mut sum = [0u64; 4];
-                for sy in y0..y1 {
-                    for sx in x0..x1 {
-                        let i = (sy * w + sx) * 4;
-                        let a = buf[i + 3] as u64;
-                        sum[0] += buf[i] as u64 * a;
-                        sum[1] += buf[i + 1] as u64 * a;
-                        sum[2] += buf[i + 2] as u64 * a;
-                        sum[3] += a;
-                    }
-                }
-                let n = ((y1 - y0) * (x1 - x0)) as u64;
-                let a = sum[3] / n;
-                if sum[3] > 0 {
-                    let ch = |v: u64| (v / sum[3]) as u32;
-                    out[y * s + x] = (a as u32) << 24 | ch(sum[0]) << 16 | ch(sum[1]) << 8 | ch(sum[2]);
-                }
-            }
-        }
-        Some(out)
-    })()
-    .unwrap_or_else(|| vec![0; (size * size) as usize]);
-    let out = std::rc::Rc::new(out);
-    MADE.with(|m| *m.borrow_mut() = Some((size, out.clone())));
-    out
 }
 
 /// The workspace the quake window opens with, which its bar does not name.
@@ -550,13 +497,27 @@ impl App {
         let by = bar.y + (h - bh) / 2;
         let lit = self.quake_lit;
         let mut hits = Vec::new();
-        // The square: jot's mark on jot's color.
-        let tile = Rect { x: bar.x, y: bar.y, w: h, h };
-        self.canvas.fill(tile, JOT_COLOR);
-        let m = (h as f32 * 0.9).round() as i32;
-        let mark = app_mark(m.max(1) as u32);
-        self.canvas.picture(&mark, m as u32, (0, 0, m as u32, m as u32), Rect { x: tile.x + (h - m) / 2, y: tile.y + (h - m) / 2, w: m, h: m }, tile);
-        // The right: hide; the machine, a button.
+        // At the far left, the machine whose terminals these are: a block
+        // the bar's height, a click on it the machines (the "T6 matched"
+        // board on the "jot: quake bar" canvas).
+        let k = self.foot_machine();
+        let machine = self.machine_name(k);
+        let open = if self.quake_bar_on_top() { crate::canvas::icons::CHEVRON_DOWN } else { crate::canvas::icons::CHEVRON_UP };
+        let (mi, ci) = (px(13.0), px(10.0));
+        let hw_ = px(10.0) + mi + px(7.0) + self.fonts.ui.width(&machine) + px(7.0) + ci + px(10.0);
+        let host = Rect { x: bar.x, y: bar.y, w: hw_, h };
+        let on = lit == Some(QuakeHit::Machine);
+        self.canvas.fill(host, mix(c.side, lift, if on { 30 } else { 14 }));
+        let edge_x = host.x + host.w - 1;
+        self.canvas.fill(Rect { x: edge_x, y: bar.y, w: 1, h }, c.edge);
+        let mut hx = host.x + px(10.0);
+        self.canvas.icon_in(crate::canvas::icons::MONITOR, Rect { x: hx, y: bar.y + (h - mi) / 2, w: mi, h: mi }, mi, c.dim);
+        hx += mi + px(7.0);
+        hx = self.canvas.text(&mut self.fonts.ui, &machine, hx as f32, ty, c.text, bar) + px(7.0);
+        self.canvas.icon_in(open, Rect { x: hx, y: bar.y + (h - ci) / 2, w: ci, h: ci }, ci, c.dim);
+        hits.push((host, QuakeHit::Machine));
+        let tile = host;
+        // The right: hide.
         let hw = bh + px(4.0);
         let hide = Rect { x: bar.x + bar.w - px(4.0) - hw, y: by, w: hw, h: bh };
         if lit == Some(QuakeHit::Hide) {
@@ -604,29 +565,34 @@ impl App {
             hits.push((tall, QuakeHit::Height));
             left_of = tall.x;
         }
-        let k = self.foot_machine();
-        let machine = self.machine_name(k);
-        let ih = px(10.0);
-        let bw = px(8.0) + self.fonts.ui.width(&machine) + px(6.0) + ih + px(7.0);
-        let button = Rect { x: left_of - px(6.0) - bw, y: by, w: bw, h: bh };
-        let on = lit == Some(QuakeHit::Machine);
-        self.canvas.round_fill(button, px(5.0), lift, if on { 30 } else { 14 });
-        self.canvas.text(&mut self.fonts.ui, &machine, (button.x + px(8.0)) as f32, ty, if on { c.text } else { mix(c.dim, c.text, 128) }, bar);
-        let ix = button.x + button.w - px(7.0) - ih;
-        let open = if self.quake_bar_on_top() { crate::canvas::icons::CHEVRON_DOWN } else { crate::canvas::icons::CHEVRON_UP };
-        self.canvas.icon_in(open, Rect { x: ix, y: button.y + (button.h - ih) / 2, w: ih, h: ih }, ih, c.dim);
-        hits.push((button, QuakeHit::Machine));
-        // The machine's terminals, in the order its session made them: in a
-        // pane of this window its number, the one you are in lit.
-        let end = button.x - px(12.0);
+        // The machine's terminals, as its sidebar rows laid flat: those in a
+        // pane here first, then a hairline, then the rest. Each the
+        // sidebar's mark (the program it runs, else its project's, else a
+        // dot), its name, and its number at the right, ringed while a pane
+        // here shows it; the one you are in on the row's fill. Then +.
+        let plus_w = bh + px(4.0);
+        let end = left_of - px(12.0) - plus_w;
         let focus = self.focused().map(crate::mux::base_id);
-        let mut x = tile.x + tile.w + px(6.0);
-        for t in self.side_terminals().into_iter().filter(|t| t.k == k) {
-            let num = t.pane.filter(|_| t.here).and_then(|p| self.term_number(p)).map(|n| n.to_string());
+        let mut x = tile.x + tile.w + px(4.0);
+        let mut terms: Vec<_> = self.side_terminals().into_iter().filter(|t| t.k == k).collect();
+        terms.sort_by_key(|t| !t.here);
+        let mut was_here = terms.first().is_some_and(|t| t.here);
+        let (ih, sh) = (px(13.0), self.fonts.small.height);
+        for t in terms {
+            if was_here && !t.here {
+                // Between those on screen and the rest.
+                was_here = false;
+                if x + px(9.0) < end {
+                    self.canvas.fill(Rect { x: x + px(4.0), y: bar.y + (h - px(14.0)) / 2, w: 1, h: px(14.0) }, c.edge);
+                    x += px(9.0);
+                }
+            }
+            let num = self.term_numbers.get(&(t.k, t.sid)).map(|n| n.to_string());
             let label = t.label.clone();
-            let nw = num.as_ref().map_or(px(5.0), |n| self.fonts.small.width(n) + px(8.0));
+            let chip_w = num.as_ref().map_or(0, |n| (self.fonts.small.width(n) + px(10.0)).max(px(22.0)));
             let editing = self.inline.as_ref().is_some_and(|i| i.target == super::inline::Target::Terminal(t.k, t.sid));
-            let w = (px(8.0) + nw + px(6.0) + self.fonts.ui.width(&label) + px(9.0)).min(px(180.0)).max(if editing { px(200.0) } else { 0 });
+            let fixed = px(8.0) + ih + px(8.0) + if chip_w > 0 { px(8.0) + chip_w } else { 0 } + px(6.0);
+            let w = (fixed + self.fonts.ui.width(&label)).min(px(200.0)).max(if editing { px(220.0) } else { 0 });
             if x + w > end {
                 break;
             }
@@ -637,34 +603,55 @@ impl App {
             };
             let current = t.here && t.pane.map(crate::mux::base_id) == focus;
             if current {
-                self.canvas.round_fill(r, px(5.0), lift, 34);
+                self.canvas.round_fill(r, px(6.0), lift, 34);
             } else if lit == Some(hit) {
-                self.canvas.round_fill(r, px(5.0), lift, 16);
+                self.canvas.round_fill(r, px(6.0), lift, 16);
             }
             let mut cx = r.x + px(8.0);
-            match &num {
-                // Its number in a small outlined box, as the sidebar has it.
-                Some(n) => {
-                    let sh = self.fonts.small.height;
-                    let nb = Rect { x: cx, y: bar.y + (h - sh - px(2.0)) / 2, w: nw - px(2.0), h: sh + px(2.0) };
-                    self.canvas.ring(nb, px(3.0), 1, c.edge);
-                    let sty = nb.y + (nb.h - sh) / 2;
-                    self.canvas.text(&mut self.fonts.small, n, (nb.x + px(3.0)) as f32, sty, c.dim, r);
-                }
-                // In no pane here: a quiet dot, as a sidebar row has.
-                None => {
-                    let d = 2.5 * scale;
-                    self.canvas.disc(cx as f32 + d, bar.y as f32 + h as f32 / 2.0, d, c.faint);
-                }
+            let icon_r = Rect { x: cx, y: bar.y + (h - ih) / 2, w: ih, h: ih };
+            if let Some(m) = t.prog {
+                self.canvas.icon_in(m, icon_r, ih, if current { c.text } else { c.dim });
+            } else if let Some(pr) = &t.project {
+                let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
+                self.canvas.icon_in(pr.icon, icon_r, ih, tone);
+            } else {
+                let d = px(6.0);
+                let dot = match t.status {
+                    1 => 0x3DBB7E,
+                    2 => 0xE5484D,
+                    _ => mix(c.side, c.text, 60),
+                };
+                self.canvas.round_fill(Rect { x: cx + (ih - d) / 2, y: bar.y + (h - d) / 2, w: d, h: d }, d / 2, dot, 255);
             }
-            cx += nw + px(6.0);
+            cx += ih + px(8.0);
+            let name_end = r.x + r.w - px(6.0) - if chip_w > 0 { chip_w + px(8.0) } else { 0 };
             let color = if current { c.text } else if t.here { mix(c.dim, c.text, 160) } else { c.dim };
-            if self.draw_inline(super::inline::Target::Terminal(t.k, t.sid), cx, ty, (r.x + r.w - px(9.0) - cx).max(0), false, bar).is_none() {
-                self.canvas.text_fit(&mut self.fonts.ui, &label, cx, ty, r.x + r.w - px(9.0) - cx, color, r);
+            if self.draw_inline(super::inline::Target::Terminal(t.k, t.sid), cx, ty, (name_end - cx).max(0), false, bar).is_none() {
+                self.canvas.text_fit(&mut self.fonts.ui, &label, cx, ty, (name_end - cx).max(0), color, r);
+            }
+            if let Some(n) = &num {
+                let chip = Rect { x: r.x + r.w - px(6.0) - chip_w, y: bar.y + (h - sh - px(4.0)) / 2, w: chip_w, h: sh + px(4.0) };
+                if t.here {
+                    self.canvas.ring(chip, px(4.0), 1, mix(c.side, c.text, 40));
+                }
+                let tw = self.fonts.small.width(n);
+                let ncolor = if current { c.text } else if t.here { c.dim } else { mix(c.side, c.dim, 160) };
+                self.canvas.text(&mut self.fonts.small, n, (chip.x + (chip_w - tw) / 2) as f32, chip.y + px(2.0), ncolor, r);
             }
             hits.push((r, hit));
             x += w + px(2.0);
         }
+        // A new terminal on the machine, beside the pane you are in (the
+        // sidebar's +).
+        let plus = Rect { x: x + px(2.0), y: by, w: plus_w, h: bh };
+        let on = lit == Some(QuakeHit::New);
+        if on {
+            self.canvas.round_fill(plus, px(5.0), lift, 30);
+        }
+        self.canvas.icon_in(crate::canvas::icons::PLUS, plus, px(13.0), if on { c.text } else { c.dim });
+        hits.push((plus, QuakeHit::New));
+        x = plus.x + plus.w + px(2.0);
+        let end = left_of - px(6.0);
         // What is left: dragged for the height.
         if end > x {
             hits.push((Rect { x, y: bar.y, w: end - x, h }, QuakeHit::Grip));
@@ -717,6 +704,10 @@ impl App {
             Some(QuakeHit::Machine) => self.quake_machine_menu(),
             Some(QuakeHit::Grip) => self.drag = Some(Drag::QuakeGrip),
             Some(QuakeHit::Hide) => self.quake_hide(),
+            Some(QuakeHit::New) => {
+                let k = self.foot_machine();
+                self.new_terminal_on(k);
+            }
             Some(QuakeHit::Full) => self.quake_full_width(),
             Some(QuakeHit::Height) => self.quake_reset_height(),
             None => {}

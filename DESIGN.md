@@ -180,8 +180,18 @@ time, and the reader always knows what it means.
   pill only when it is a label (`current`).
 - **Dropups** open from the foot bar's buttons, upward, their edges in line
   with the button.
-- **The quake window** speaks the same language: its bar is the foot bar
-  with a terminal list where the workspace dots would be.
+- **The quake window** speaks the same language. Its pane headers are the
+  standalone ones, one for one (no sidebar button in them). Its bar is
+  simple: the machine at the far left, a block the bar's height; then the
+  sidebar's rows laid flat as tabs (the program's mark, else the project's,
+  else a dot; the name; the number, ringed while a pane here shows it),
+  those on screen first, a hairline, the rest; then + and, at the right,
+  hide. Details (folder, what runs) belong in the headers, not the bar.
+- **A pane's header** says where it is and what it does: after its name
+  the folder, dim (unless the name says it); before its buttons the
+  program running (its mark, how long once a minute has gone), or, back at
+  the prompt, the last command without the `cd DIR &&` before it, ✓ or ✗,
+  and its time.
 
 ## Words
 
