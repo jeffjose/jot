@@ -47,9 +47,10 @@ pub struct TitleBar {
     said: String,
     /// When it was last pressed, for a double click.
     pressed: Option<Instant>,
-    /// A tab held: its workspace (by id), where it was pressed, and
-    /// whether it has been dragged yet.
-    drag: Option<(u64, i32, bool)>,
+    /// A tab held: its workspace (by id), where it was pressed, whether
+    /// it has been dragged yet, and how far into the tab it was taken (it
+    /// follows the pointer by that).
+    drag: Option<(u64, i32, bool, i32)>,
 }
 
 impl App {
@@ -98,7 +99,7 @@ impl App {
         } else {
             String::new()
         };
-        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}", self.title.lit, self.canvas.width, self.cur_theme.bg);
+        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}\0{:?}", self.title.lit, self.canvas.width, self.cur_theme.bg, self.title.drag.filter(|d| d.2).map(|_| self.pointer.0));
         if !full && said == self.title.said {
             return;
         }
@@ -247,24 +248,28 @@ impl App {
     /// is held (the move is the tab's).
     pub(super) fn title_drag_move(&mut self, x: i32) -> bool {
         use super::foot::FootDot;
-        let Some((id, from, moving)) = self.title.drag else { return false };
+        let Some((id, from, moving, grab)) = self.title.drag else { return false };
         if !moving {
             if (x - from).abs() < self.px(5.0) {
                 return true;
             }
-            self.title.drag = Some((id, from, true));
+            self.title.drag = Some((id, from, true, grab));
         }
         let Some(wi) = self.workspaces.iter().position(|w| w.id == id) else {
             self.title.drag = None;
             return true;
         };
         // The tabs as last drawn (none until drawn again after a move).
-        let tabs: Vec<(Rect, usize)> = self.title.hits.iter().filter_map(|(r, h)| if let TitleHit::Tab(FootDot::Here(i)) = h { Some((*r, *i)) } else { None }).collect();
+        let mut tabs: Vec<(Rect, usize)> = self.title.hits.iter().filter_map(|(r, h)| if let TitleHit::Tab(FootDot::Here(i)) = h { Some((*r, *i)) } else { None }).collect();
+        tabs.sort_by_key(|(r, _)| r.x);
         let Some(at) = tabs.iter().position(|(_, i)| *i == wi) else { return true };
+        // The tab as drawn, following the pointer: its edge past the middle
+        // of the one beside it, the two change places.
         let mid = |r: &Rect| r.x + r.w / 2;
-        let by = if tabs.get(at + 1).is_some_and(|(r, _)| x > mid(r)) {
+        let (left, right) = (x - grab, x - grab + tabs[at].0.w);
+        let by = if tabs.get(at + 1).is_some_and(|(r, _)| right > mid(r)) {
             1
-        } else if at > 0 && x < mid(&tabs[at - 1].0) {
+        } else if at > 0 && left < mid(&tabs[at - 1].0) {
             -1
         } else {
             0
@@ -273,15 +278,25 @@ impl App {
             self.move_workspace(wi, by);
             // Where the tabs are is known again once drawn.
             self.title.hits.retain(|(_, h)| !matches!(h, TitleHit::Tab(_) | TitleHit::TabClose(_)));
-            self.full = true;
-            self.redraw();
         }
+        // Drawn again where the pointer is: the tab follows it.
+        self.full = true;
+        self.redraw();
         true
     }
 
     /// A held tab let go. True when one was.
     pub(super) fn title_drag_end(&mut self) -> bool {
-        self.title.drag.take().is_some()
+        let held = self.title.drag.take();
+        // Put down in its place; what is lit found again as the pointer moves
+        // (the tab under it now is another).
+        if held.is_some_and(|d| d.2) {
+            let (x, y) = self.pointer;
+            self.title.lit = self.title.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h).filter(|h| matches!(h, TitleHit::Tab(_)));
+            self.full = true;
+            self.redraw();
+        }
+        held.is_some()
     }
 
     /// A press on the bar: its button done, or the window moved (dragged)
@@ -312,7 +327,8 @@ impl App {
                         return true;
                     }
                     // Held: dragged, it moves among the tabs.
-                    self.title.drag = Some((id, x, false));
+                    let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Tab(d)).map(|(r, _)| *r).unwrap_or_default();
+                    self.title.drag = Some((id, x, false, x - r.x));
                 }
                 self.go_dot(d);
             }
@@ -386,7 +402,8 @@ impl App {
         let scale = self.scale;
         let px = move |v: f32| (v * scale).round() as i32;
         let h = bar.h;
-        let lit = self.title.lit;
+        // A tab being dragged: nothing lit under it (what was lit is behind).
+        let lit = if self.title.drag.is_some_and(|d| d.2) { None } else { self.title.lit };
         let (uh, sh) = (self.fonts.ui.height, self.fonts.side_small.height);
         let ty = (h - uh) / 2;
         let hover = mix(c.side, c.text, 10);
@@ -455,17 +472,42 @@ impl App {
         let total: i32 = widths.iter().map(|w| w.0 + gap).sum();
         let current = self.current;
         let named = |i: usize| total <= room || set[i].0 == FootDot::Here(current);
+        // Each tab's place, then the tabs drawn: a tab held and dragged
+        // last, over the others, where the pointer has it (its place left
+        // empty for it), the others moving aside as it passes them.
         let mut x = start;
-        for (i, (d, name, color)) in set.iter().enumerate() {
+        let mut slots: Vec<(usize, Rect)> = Vec::new();
+        for (i, (d, ..)) in set.iter().enumerate() {
             let here = *d == FootDot::Here(self.current);
             let w = if named(i) { widths[i].0 } else { widths[i].1 };
             if x + w > start + room && !here {
                 continue;
             }
-            let tab = Rect { x, y: (h - th) / 2, w, h: th };
+            slots.push((i, Rect { x, y: (h - th) / 2, w, h: th }));
+            x += w + gap;
+        }
+        let held = self.title.drag.filter(|d| d.2).and_then(|(id, _, _, grab)| self.workspaces.iter().position(|w| w.id == id).map(|wi| (wi, grab)));
+        let held_slot = held.and_then(|(wi, _)| slots.iter().position(|(i, _)| set[*i].0 == FootDot::Here(wi)));
+        if let Some(s) = held_slot {
+            let last = slots.remove(s);
+            slots.push(last);
+        }
+        let end_x = x;
+        for (n, &(i, slot)) in slots.iter().enumerate() {
+            let (d, name, color) = (&set[i].0, &set[i].1, set[i].2);
+            let here = *d == FootDot::Here(self.current);
+            let floating = held_slot.is_some() && n + 1 == slots.len();
+            let tab = match held {
+                Some((_, grab)) if floating => Rect { x: (self.pointer.0 - grab).clamp(start, (end_x - gap - slot.w).max(start)), ..slot },
+                _ => slot,
+            };
             let hit = TitleHit::Tab(*d);
-            let on_tab = lit == Some(hit) || lit == Some(TitleHit::TabClose(*d));
-            if here {
+            let on_tab = !floating && (lit == Some(hit) || lit == Some(TitleHit::TabClose(*d)));
+            if floating {
+                // Its own ground under it, over the tabs it passes.
+                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if here { 18 } else { 12 }), 255);
+                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 34));
+            } else if here {
                 self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 14 }), 255);
                 self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 30));
             } else {
@@ -474,7 +516,7 @@ impl App {
                 }
                 self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 12));
             }
-            self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, *color, marks.get(i).copied());
+            self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, color, marks.get(i).copied());
             if named(i) {
                 let nx = tab.x + px(6.0) + ts + px(8.0);
                 if let Some(target) = renaming(self, d) {
@@ -522,10 +564,10 @@ impl App {
                 }
                 self.title.hits.push((xr, TitleHit::TabClose(*d)));
             }
-            self.title.hits.push((tab, hit));
-            x += w + gap;
+            // (Its place, held or not: where the others make room.)
+            self.title.hits.push((slot, hit));
         }
-        let plus = Rect { x, y: (h - px(24.0)) / 2, w: plus_w, h: px(24.0) };
+        let plus = Rect { x: end_x, y: (h - px(24.0)) / 2, w: plus_w, h: px(24.0) };
         if lit == Some(TitleHit::NewWorkspace) {
             self.canvas.round_fill(plus, px(6.0), hover, 255);
         }

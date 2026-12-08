@@ -72,7 +72,8 @@ time, and the reader always knows what it means.
   one not as saved a dot after its name. + after them. Short of room, the
   tabs you are not in keep only their marks. A tab is clicked to go there,
   clicked twice to rename it in place, right-clicked for its menu, dragged
-  to move it among the others (every window and the session keep the
+  to move it among the others (it follows the pointer, over the tabs, which
+  move aside as its edge passes their middle; every window and the session keep the
   order). With the pointer on a named tab, a × at its right, over the end
   of its name (faded into it; no room kept), while the machine has another
   workspace: it asks, in a one-row menu
