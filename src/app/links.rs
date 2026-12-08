@@ -293,7 +293,7 @@ impl App {
     pub(super) fn update_link(&mut self) {
         // On the link's card (card.rs): the link is that one still, whatever
         // asks again (a modifier said changed as the window takes a click).
-        if self.card.as_ref().is_some_and(|c| c.rect.contains(self.pointer.0, self.pointer.1)) {
+        if self.card.as_ref().is_some_and(|c| c.contains(self.pointer.0, self.pointer.1)) {
             return;
         }
         let free =self.palette.is_none() && self.settings.is_none() && self.menu.is_none() && self.drag.is_none() && self.mouse_held.is_none();

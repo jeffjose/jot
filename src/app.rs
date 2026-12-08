@@ -392,7 +392,6 @@ pub struct App {
     /// they come from the threads that make them.
     card: Option<card::Card>,
     card_due: Option<Instant>,
-    card_folded: bool,
     card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
     card_infos: HashMap<std::path::PathBuf, String>,
     card_info_asked: std::collections::HashSet<std::path::PathBuf>,
@@ -792,7 +791,6 @@ impl App {
             link_press: None,
             card: None,
             card_due: None,
-            card_folded: std::fs::read_to_string(persist::state_dir().join("card")).is_ok_and(|t| t.trim() == "folded"),
             card_thumbs: HashMap::new(),
             card_infos: HashMap::new(),
             card_info_asked: Default::default(),

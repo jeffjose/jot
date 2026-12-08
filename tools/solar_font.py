@@ -39,9 +39,11 @@ PICKS = {
     "WIN_MAX": "stop", "WIN_RESTORE": "copy",
     "CHECK": "check", "INFO": "info-circle", "DANGER": "danger-circle", "PENCIL": "pen-2",
     # A path's card (app::card): what the path is.
-    "FILE": "file-text", "FOLDER": "folder", "PICTURE": "gallery", "VIDEO": "video-frame-play-horizontal", "GLOBE": "global",
+    "FILE": "file-text", "FOLDER": "folder",
     # The title bar's Activity and Go to anything.
     "BELL": "bell", "SEARCH": "magnifier",
+    # A link's buttons, at its end (app::card): copy it, open it, peek.
+    "COPY": "copy", "OPEN": "arrow-right-up", "EYE": "eye",
     # Projects' marks, in Solar's bold (its line reads badly at 14):
     # one picked by its name, as its color is.
     "PROJ_PEN": "pen-bold", "PROJ_MOON": "moon-bold", "PROJ_SERVER": "server-bold", "PROJ_CODE": "code-bold",

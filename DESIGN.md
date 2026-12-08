@@ -136,17 +136,16 @@ time, and the reader always knows what it means.
   it at once and shows the hand, and a plain click opens it (the "jot:
   link affordance" canvas, D); a drag from it still selects. In a program
   that takes the mouse (Claude Code, vim) too: a click on a link is the
-  link's, the rest of the pane the program's. Rested there 0.6 s,
-  a card opens under it. A URL: its site, its path. A file: its name,
-  folder, size and when it changed, its first lines (or those round the
-  line it is named at, that one lit). A folder: what is in it, folders
-  first; one mostly of pictures, a grid of them. A picture or a video:
-  the picture, made by jog (`jog --thumb`), what jog says of it, a
-  video's play mark and length. Buttons a click away: Open,
-  Copy link or path, Copy name or contents, Copy image, Open in jog. The
-  chevron folds it to one line, remembered for the cards after. A bare
-  name (ls's `src`) is a path when it is there, in the folder `ls DIR`
-  listed.
+  link's, the rest of the pane the program's. Rested there 0.6 s, a strip
+  of buttons at the end of its row ("B" on the "jot: link card rework"
+  canvas): Copy (lit: the URL, the path with its line), Open (↗), and the
+  eye for a file, a folder, a picture or a video. Its goals are two: copy
+  it, or see it. On the eye, or rested a second longer, the peek: a
+  picture or a video above the link (jog's picture, a video's play mark
+  and length, a picture's size in its corner), a file's lines or a
+  folder's names under it; a URL has none. No names, details or words on
+  any of it. A bare name (ls's `src`) is a path when it is there, in the
+  folder `ls DIR` listed.
 - **Menus**: words only, keys dim at the right, `›` for a submenu, `✓` for
   what is in use, hairlines between groups. Right click gives one wherever
   something can be acted on (a bar, a pin, a tag). Verbs as Chrome and

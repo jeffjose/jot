@@ -1,31 +1,25 @@
-//! A link's or a path's card (the "jot: link hover" canvas): the pointer on
-//! a URL, a file or a folder underlines it at once; rested there a moment
-//! (CARD_AFTER), a card opens under it saying what it is, with what can be
-//! done to it a click away.
+
+
+//! A link's or a path's card ("B" on the "jot: link card rework" canvas):
+//! rested on a moment (CARD_AFTER), a link gets a strip of buttons at the
+//! end of its row: Copy (the URL, the path with its line), Open, and for a
+//! file, a folder, a picture or a video the eye, Peek. On the eye, or
+//! rested on PEEK_AFTER longer, the peek: a picture or a video above the
+//! link (made by jog, `jog --thumb`; a video's play mark and length, a
+//! picture's size, as `jog --info` says them), a file's lines under it (or
+//! those round the line it is named at, that line lit), a folder's names
+//! (one mostly of pictures, a grid of them). A URL has no peek. Without
+//! jog, a PNG is read here and the rest have no picture.
 //!
-//! - A URL: its site first, its path under it; Open, Copy link.
-//! - A file: its name, its folder, its size and when it changed; its
-//!   first lines (or those round the line it is named at, that line lit);
-//!   Open (at that line), Copy path, and Copy name (Copy contents for one
-//!   just written).
-//! - A folder: what is in it, folders first; Open a pane here, Copy path.
-//!   One mostly of pictures and videos: a grid of them, and Open in jog.
-//! - A picture or a video: the picture, made by jog (`jog --thumb`), its
-//!   details as jog says them (`jog --info`); a video's with a play mark
-//!   and its length. Open in jog, Copy path, Copy image. Without jog, a
-//!   PNG is read here and the rest have no picture.
-//!
-//! The chevron in its corner folds it to one line (its name, its details
-//! and its buttons); jot remembers, and the cards after open folded until
-//! one is unfolded. The card stays while the pointer is on the link or on
-//! it, and goes as it leaves both, or with a key.
+//! The strip and the peek stay while the pointer is on the link or on
+//! them, and go as it leaves, or with a key. A click on the peek opens the
+//! link.
 
 use super::links::{Link, Target};
 use super::*;
 use crate::canvas::{icons, mix};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long the pointer rests on a link before its card opens.
 pub(super) const CARD_AFTER: Duration = Duration::from_millis(600);
@@ -82,8 +76,6 @@ pub(super) enum Made {
 
 pub(super) enum Body {
     None,
-    /// A URL's path.
-    Line(String),
     /// A file's lines, by number, the one it is named at lit.
     Lines { lines: Vec<(u32, String)>, at: Option<u32> },
     /// A folder's names, each whether it is a folder, and how many more.
@@ -94,99 +86,53 @@ pub(super) enum Body {
 
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum Do {
+    /// The link, as a click on it does.
     Open,
-    Jog(PathBuf),
+    /// The URL, or the path (a file's line after it).
     Copy(String),
-    CopyImage(PathBuf),
-    Fold,
-}
-
-pub(super) struct Button {
-    pub label: String,
-    pub hint: &'static str,
-    pub act: Do,
+    /// What is in it shown: the picture, the lines, the names.
+    Peek,
 }
 
 pub(super) struct Card {
     pub link: Link,
     /// The row of the link the pointer is on, in the window.
     pub anchor: Rect,
-    pub icon: char,
-    pub name: String,
-    pub place: String,
+    /// What jog says of a picture or a video (its size, a video's length).
     pub meta: String,
     /// A picture's or video's, whose details jog gives.
     pub media: Option<(PathBuf, Media)>,
     pub body: Body,
-    pub buttons: Vec<Button>,
+    /// Its buttons, in the order drawn: Copy, Open, and Peek when there
+    /// is something to peek at.
+    pub buttons: Vec<Do>,
+    /// Where its buttons are, and the peek when it is shown.
     pub rect: Rect,
+    pub peek_rect: Option<Rect>,
     pub hits: Vec<(Rect, Do)>,
     pub lit: Option<Do>,
     pub copied: Option<(Do, Instant)>,
+    /// The peek shown: the eye pointed at, or the pointer rested on the
+    /// link PEEK_AFTER longer.
+    pub peek: bool,
+    pub since: Instant,
 }
 
-/// The size of a picture on a card, and of one in a folder's grid, in
+impl Card {
+    /// Whether a point is on it: its buttons, or the peek.
+    pub(super) fn contains(&self, x: i32, y: i32) -> bool {
+        self.rect.contains(x, y) || self.peek_rect.is_some_and(|r| r.contains(x, y))
+    }
+}
+
+/// How much longer the pointer rests on a link, its buttons shown, before
+/// the peek opens by itself.
+const PEEK_AFTER: Duration = Duration::from_millis(1000);
+
+/// The size of a peek's picture, and of one in a folder's grid, in
 /// logical pixels.
-const BIG: (f32, f32) = (446.0, 320.0);
+const BIG: (f32, f32) = (300.0, 300.0);
 const GRID: (f32, f32) = (150.0, 90.0);
-
-fn human_size(n: u64) -> String {
-    let f = n as f64;
-    if n < 1024 {
-        format!("{n} B")
-    } else if f < 1024.0 * 1024.0 {
-        format!("{:.0} KB", f / 1024.0)
-    } else if f < 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1} MB", f / 1024.0 / 1024.0)
-    } else {
-        format!("{:.1} GB", f / 1024.0 / 1024.0 / 1024.0)
-    }
-}
-
-/// When a file changed, as a person says it: just now, 5 min ago, today
-/// 21:45, Dec 02.
-pub(super) fn human_when(t: SystemTime, now: SystemTime) -> String {
-    let ago = now.duration_since(t).unwrap_or_default().as_secs();
-    if ago < 60 {
-        return "just now".into();
-    }
-    if ago < 3600 {
-        return format!("{} min ago", ago / 60);
-    }
-    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
-    let fmt = |at: libc::time_t, f: &std::ffi::CStr| unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&at, &mut tm);
-        let mut buf = [0u8; 64];
-        let n = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), f.as_ptr(), &tm);
-        String::from_utf8_lossy(&buf[..n]).into_owned()
-    };
-    let today = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
-    if fmt(secs, c"%Y%j") == fmt(today, c"%Y%j") {
-        format!("today {}", fmt(secs, c"%H:%M"))
-    } else {
-        fmt(secs, c"%b %d")
-    }
-}
-
-/// A path as it is said: home as ~.
-fn said(path: &Path) -> String {
-    let home = crate::pty::home();
-    match path.strip_prefix(&home) {
-        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => path.display().to_string(),
-    }
-}
-
-/// A URL's site and the rest of it.
-pub(super) fn site_of(url: &str) -> (String, String) {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    match rest.find('/') {
-        Some(i) => (rest[..i].to_string(), rest[i..].to_string()),
-        None => (rest.to_string(), String::new()),
-    }
-}
 
 /// The lines a file's card shows: round line `at` (two before, two after)
 /// or its first six; None for one that is not text.
@@ -310,49 +256,28 @@ impl App {
         let (px, py) = self.pointer;
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
         let _ = px;
-        let now = SystemTime::now();
-        // A click on the link opens it, so Open needs no hint.
-        let open_hint = "";
-        let b = |label: &str, hint: &'static str, act: Do| Button { label: label.into(), hint, act };
-        let mut card = Card { link: link.clone(), anchor, icon: icons::FILE, name: String::new(), place: String::new(), meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), hits: Vec::new(), lit: None, copied: None };
+        // Copy (the URL, the path with its line) and Open, and Peek when
+        // there is something to peek at ("B" on the "jot: link card
+        // rework" canvas).
+        let mut card = Card { link: link.clone(), anchor, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Copy(link.target.text()), Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
-            Target::Url(url) => {
-                let (site, rest) = site_of(url);
-                card.icon = icons::GLOBE;
-                card.name = site;
-                card.body = if rest.len() > 1 { Body::Line(rest) } else { Body::None };
-                card.buttons = vec![b("Open", open_hint, Do::Open), b("Copy link", "", Do::Copy(url.clone()))];
-            }
+            // A URL's peek would be its own text: none.
+            Target::Url(_) => {}
             Target::Folder(dir) => {
                 let (items, count, media) = folder_items(dir, 12);
                 let files = items.iter().filter(|(_, d)| !d).count().max(count.saturating_sub(items.iter().filter(|(_, d)| *d).count()));
-                card.icon = icons::FOLDER;
-                card.name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| said(dir));
-                card.place = dir.parent().map(said).unwrap_or_default();
                 if !media.is_empty() && media.len() * 2 >= files {
-                    card.meta = format!("{} pictures", media.len());
                     let shown: Vec<PathBuf> = media.into_iter().take(6).collect();
                     for m in &shown {
                         self.card_ask(m, self.thumb_size(GRID));
                     }
                     card.body = Body::Pictures(shown);
-                    card.buttons = vec![b("Open a pane here", open_hint, Do::Open), b("Open in jog", "", Do::Jog(dir.clone())), b("Copy path", "", Do::Copy(dir.display().to_string()))];
-                } else {
-                    card.meta = format!("{count} item{}", if count == 1 { "" } else { "s" });
+                } else if count > 0 {
                     card.body = Body::Items { more: count.saturating_sub(items.len()), items };
-                    card.buttons = vec![b("Open a pane here", open_hint, Do::Open), b("Copy path", "", Do::Copy(dir.display().to_string()))];
                 }
             }
             Target::File(path, line) => {
-                let meta = std::fs::metadata(path).ok();
-                let size = meta.as_ref().map_or(0, |m| m.len());
-                let changed = meta.as_ref().and_then(|m| m.modified().ok());
-                card.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                card.place = path.parent().map(said).unwrap_or_default();
-                card.meta = format!("{}{}", human_size(size), changed.map(|t| format!("  ·  {}", human_when(t, now))).unwrap_or_default());
-                let copy_path = path.display().to_string();
                 if let Some(kind) = media_of(path) {
-                    card.icon = if kind == Media::Video { icons::VIDEO } else { icons::PICTURE };
                     card.media = Some((path.clone(), kind));
                     card.body = Body::Picture { video: kind == Media::Video };
                     self.card_ask(path, self.thumb_size(BIG));
@@ -360,31 +285,13 @@ impl App {
                     if let Some(said) = self.card_infos.get(path) {
                         card.meta = said.clone();
                     }
-                    let open = if jog() { "Open in jog" } else { "Open" };
-                    card.buttons = vec![b(open, open_hint, Do::Open), b("Copy path", "", Do::Copy(copy_path))];
-                    if kind == Media::Picture {
-                        card.buttons.push(b("Copy image", "", Do::CopyImage(path.clone())));
-                    }
-                } else {
-                    card.icon = icons::FILE;
-                    let lines = file_lines(path, *line);
-                    if let Some(lines) = lines.filter(|l| !l.is_empty()) {
-                        card.body = Body::Lines { lines, at: *line };
-                    }
-                    if let Some(n) = line {
-                        card.meta = format!("line {n}  ·  {}", card.meta);
-                    }
-                    let open = line.map_or("Open".to_string(), |n| format!("Open at line {n}"));
-                    card.buttons = vec![b(&open, open_hint, Do::Open), b("Copy path", "", Do::Copy(copy_path))];
-                    // Just written (a program said it saved it): its contents
-                    // are the likelier thing to want; else its name.
-                    let fresh = changed.is_some_and(|t| now.duration_since(t).unwrap_or_default() < Duration::from_secs(600));
-                    match (fresh && size <= 1 << 20, std::fs::read_to_string(path)) {
-                        (true, Ok(text)) => card.buttons.push(b("Copy contents", "", Do::Copy(text))),
-                        _ => card.buttons.push(b("Copy name", "", Do::Copy(card.name.clone()))),
-                    }
+                } else if let Some(lines) = file_lines(path, *line).filter(|l| !l.is_empty()) {
+                    card.body = Body::Lines { lines, at: *line };
                 }
             }
+        }
+        if !matches!(card.body, Body::None) {
+            card.buttons.push(Do::Peek);
         }
         Some(card)
     }
@@ -463,6 +370,16 @@ impl App {
             }
         }
         let mut next = self.card.as_ref().and_then(|c| c.copied.as_ref().map(|(_, at)| *at + COPIED_FOR));
+        // Rested on longer: the peek, by itself.
+        if let Some(c) = self.card.as_mut().filter(|c| !c.peek && c.buttons.contains(&Do::Peek)) {
+            let due = c.since + PEEK_AFTER;
+            if due <= now {
+                c.peek = true;
+                changed = true;
+            } else {
+                next = Some(next.map_or(due, |n| n.min(due)));
+            }
+        }
         match self.card_due {
             Some(due) if due <= now => {
                 self.card_due = None;
@@ -495,10 +412,14 @@ impl App {
     pub(super) fn card_hover(&mut self, x: i32, y: i32) -> bool {
         let Some(card) = self.card.as_mut() else { return false };
         let slack = (self.scale * 4.0) as i32;
-        let near = Rect { x: card.rect.x - slack, y: card.rect.y - slack, w: card.rect.w + 2 * slack, h: card.rect.h + 2 * slack };
-        if near.contains(x, y) {
+        let grow = |r: Rect| Rect { x: r.x - slack, y: r.y - slack, w: r.w + 2 * slack, h: r.h + 2 * slack };
+        if grow(card.rect).contains(x, y) || card.peek_rect.is_some_and(|r| grow(r).contains(x, y)) {
             let lit = card.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, d)| d.clone());
             if lit != card.lit {
+                // On the eye: the peek.
+                if lit == Some(Do::Peek) {
+                    card.peek = true;
+                }
                 card.lit = lit.clone();
                 self.full = true;
                 self.redraw();
@@ -520,32 +441,32 @@ impl App {
     pub(super) fn card_click(&mut self) -> bool {
         let (x, y) = self.pointer;
         let Some(card) = self.card.as_ref() else { return false };
-        if !card.rect.contains(x, y) {
+        if !card.contains(x, y) {
             return false;
         }
-        let Some(act) = card.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, d)| d.clone()) else { return true };
+        let Some(act) = card.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, d)| d.clone()) else {
+            // The peek clicked: the link opened, as a click on it does.
+            if card.peek_rect.is_some_and(|r| r.contains(x, y)) {
+                self.link = Some(card.link.clone());
+                self.close_card();
+                self.open_link();
+            }
+            return true;
+        };
         match act.clone() {
             Do::Open => {
                 self.link = Some(card.link.clone());
                 self.close_card();
                 self.open_link();
             }
-            Do::Jog(p) => {
-                open_in_jog(&p);
-                self.close_card();
-            }
             Do::Copy(text) => {
                 self.clip_set(text, false);
                 self.card_copied(act);
             }
-            Do::CopyImage(path) => {
-                copy_image(path);
-                self.card_copied(act);
-            }
-            Do::Fold => {
-                self.card_folded = !self.card_folded;
-                let _ = std::fs::create_dir_all(persist::state_dir());
-                let _ = std::fs::write(persist::state_dir().join("card"), if self.card_folded { "folded\n" } else { "open\n" });
+            Do::Peek => {
+                if let Some(c) = self.card.as_mut() {
+                    c.peek = true;
+                }
                 self.full = true;
                 self.redraw();
             }
@@ -561,157 +482,141 @@ impl App {
         self.redraw();
     }
 
-    /// The card, over all else but the toasts and tooltips.
+    /// The card, over all else but the toasts and tooltips ("B" on the
+    /// "jot: link card rework" canvas): its buttons in a strip at the end
+    /// of the link's row (Copy lit, Open, the eye), and, peeked, what is
+    /// in it: a picture or a video above the link, a file's lines or a
+    /// folder's names under it.
     pub(super) fn draw_card(&mut self) {
         let Some(mut card) = self.card.take() else { return };
         let c = self.cur_theme.chrome();
         let bg = self.cur_theme.bg;
         let scale = self.scale;
         let px = |v: f32| (v * scale).round() as i32;
-        let folded = self.card_folded;
-        let (sh, uh, mh) = (self.fonts.small.height, self.fonts.ui.height, self.fonts.mono.height);
-        let pad = px(12.0);
-        let gap = px(8.0);
-        let ih = px(14.0);
-        let head_h = uh.max(px(22.0)) + px(14.0);
-        let btn_h = px(24.0);
-        let chev = px(22.0);
+        let (sh, mh) = (self.fonts.small.height, self.fonts.mono.height);
         let margin = px(6.0);
-        let copied = card.copied.as_ref().map(|(d, _)| d.clone());
-        let label = |b: &Button| if copied.as_ref() == Some(&b.act) { "Copied".to_string() } else { b.label.clone() };
-        let btn_w = |app: &mut App, b: &Button, hint: bool| {
-            // By its own label, "Copied" shown in it: the card does not move.
-            let mut w = app.fonts.small.width(&b.label).max(app.fonts.small.width("Copied")) + px(18.0);
-            if hint && !b.hint.is_empty() {
-                w += app.fonts.small.width(b.hint) + px(8.0);
-            }
-            w
-        };
-        // Folded: one line, its first two buttons in it.
-        let folded_btns: Vec<usize> = (0..card.buttons.len().min(2)).collect();
+        let (cw, ch) = (self.canvas.width, self.canvas.height);
+        let a = card.anchor;
+
+        // The strip: at the end of the link's row, kept in the window.
+        let (bw, bh, inset) = (px(28.0), px(24.0), px(3.0));
+        let n = card.buttons.len() as i32;
+        let sw = n * bw + (n - 1) * px(1.0) + 2 * inset;
+        let shh = bh + 2 * inset;
+        let sx = (a.x + a.w + px(4.0)).min(cw - sw - margin).max(margin);
+        let sy = (a.y + (a.h - shh) / 2).clamp(margin, (ch - shh - margin).max(margin));
+        let strip = Rect { x: sx, y: sy, w: sw, h: shh };
+
+        // The peek: its size, then above the link (a picture, a video) or
+        // under it (lines, names), on the other side when there is no room.
         let thumb = card.media.as_ref().and_then(|(p, _)| match self.card_thumbs.get(&(p.clone(), self.thumb_size(BIG))) {
             Some(Thumb::Ready(pic)) => Some(pic.clone()),
             _ => None,
         });
-        let name_w = self.fonts.ui.width(&card.name);
-        let meta_w = self.fonts.small.width(&card.meta);
-        let place_w = self.fonts.small.width(&card.place).min(px(220.0));
-        let max_w = self.canvas.width - 2 * margin;
-        let w = if folded {
-            let mut w = pad + px(28.0).max(ih) + gap + name_w + gap + place_w + px(16.0) + meta_w + px(10.0);
-            for &i in &folded_btns {
-                w += btn_w(self, &card.buttons[i], true) + px(4.0);
-            }
-            (w + px(6.0) + chev + pad).min(max_w)
-        } else {
-            px(470.0).min(max_w)
-        };
-        let inner = w - 2 * pad;
-        let body_h = if folded {
-            0
-        } else {
-            match &card.body {
-                Body::None => 0,
-                Body::Line(_) => sh + px(10.0),
-                Body::Lines { lines, .. } => lines.len() as i32 * (mh + px(2.0)) + px(12.0),
-                Body::Items { items, more } => (items.len() + usize::from(*more > 0)).div_ceil(3) as i32 * (sh + px(6.0)) + px(12.0),
+        let gap = px(3.0);
+        let peek = if card.peek {
+            let (w, h, up) = match &card.body {
                 Body::Picture { .. } => {
-                    let pic_h = match &thumb {
-                        Some(t) => ((inner as f32 * t.h as f32 / t.w.max(1) as f32) as i32).min(px(BIG.1)),
-                        None => inner * 9 / 16,
+                    let w = px(BIG.0);
+                    let h = match &thumb {
+                        Some(t) => ((w as f32 * t.h as f32 / t.w.max(1) as f32) as i32).clamp(px(60.0), px(BIG.1)),
+                        None => w * 9 / 16,
                     };
-                    pic_h + px(4.0)
+                    // A tall picture narrower, as it is.
+                    let w = match &thumb {
+                        Some(t) if (w as f32 * t.h as f32 / t.w.max(1) as f32) as i32 > h => ((h as f32 * t.w as f32 / t.h.max(1) as f32) as i32).max(px(60.0)),
+                        _ => w,
+                    };
+                    (w + 2, h + 2, true)
                 }
-                Body::Pictures(ps) => ps.len().div_ceil(3) as i32 * (px(84.0) + px(6.0)) + px(4.0),
-            }
+                Body::Pictures(ps) => (px(380.0), ps.len().div_ceil(3) as i32 * (px(84.0) + px(6.0)) + px(6.0), false),
+                Body::Lines { lines, .. } => (px(460.0), lines.len() as i32 * (mh + px(2.0)) + px(12.0), false),
+                Body::Items { items, more } => (px(380.0), (items.len() + usize::from(*more > 0)).div_ceil(3) as i32 * (sh + px(6.0)) + px(12.0), false),
+                Body::None => (0, 0, false),
+            };
+            let above = a.y - gap - h;
+            let below = a.y + a.h + gap;
+            let room_below = below + h + margin <= ch;
+            let y = if (up && above >= margin) || !room_below { above.max(margin) } else { below };
+            let x = a.x.min(cw - w - margin).max(margin);
+            (w > 0).then_some(Rect { x, y, w, h })
+        } else {
+            None
         };
-        let foot_h = if folded { 0 } else { btn_h + px(20.0) };
-        let h = head_h + body_h + foot_h;
-        // Under the row the pointer is on; over it when there is no room below.
-        let x = card.anchor.x.clamp(margin, (self.canvas.width - w - margin).max(margin));
-        let below = card.anchor.y + card.anchor.h;
-        let y = if below + h + margin > self.canvas.height { (card.anchor.y - h).max(margin) } else { below };
-        let r = Rect { x, y, w, h };
+
         let s = px(16.0);
-        let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
+        let both = match peek {
+            Some(p) => {
+                let (x0, y0) = (strip.x.min(p.x), strip.y.min(p.y));
+                let (x1, y1) = ((strip.x + strip.w).max(p.x + p.w), (strip.y + strip.h).max(p.y + p.h));
+                Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+            }
+            None => strip,
+        };
+        let area = Rect { x: both.x - s, y: both.y - s, w: both.w + 2 * s, h: both.h + 2 * s };
         self.float_save(area);
-        self.canvas.panel(r, px(9.0), c.panel, c.edge);
-        let mut hits: Vec<(Rect, Do)> = Vec::new();
         let lit = card.lit.clone();
 
-        // Its head: what it is, its name and where, its details, the chevron.
-        let mid = r.y + head_h / 2;
-        let mut hx = r.x + pad;
-        if let (true, Some(t)) = (folded, &thumb) {
-            let d = Rect { x: hx, y: mid - px(9.0), w: px(28.0), h: px(18.0) };
-            let src = cover(t, d);
-            self.canvas.picture(&t.px, t.w, src, d, r);
-            hx += d.w + gap;
-        } else {
-            let ink = if card.icon == icons::FOLDER { 0x61AFEF } else { c.dim };
-            self.canvas.icon_in(card.icon, Rect { x: hx, y: mid - ih / 2, w: ih, h: ih }, ih, ink);
-            hx += ih + gap;
-        }
-        let chev_r = Rect { x: r.x + r.w - pad - chev + px(6.0), y: mid - chev / 2, w: chev, h: chev };
-        // Folded, the buttons sit before the chevron.
-        let mut right = chev_r.x - px(6.0);
-        if folded {
-            for &i in folded_btns.iter().rev() {
-                let b = &card.buttons[i];
-                let bw = btn_w(self, b, true);
-                let br = Rect { x: right - bw, y: mid - px(10.0), w: bw, h: px(20.0) };
-                self.draw_card_button(br, &label(b), b.hint, i == 0, lit.as_ref() == Some(&b.act), r);
-                hits.push((br, b.act.clone()));
-                right = br.x - px(4.0);
-            }
-            right -= px(6.0);
-        }
-        let meta_x = right - meta_w;
-        if !card.meta.is_empty() {
-            self.canvas.text(&mut self.fonts.small, &card.meta, meta_x as f32, mid - sh / 2, c.faint, r);
-        }
-        let name_end = self.canvas.text_fit(&mut self.fonts.ui, &card.name, hx, mid - uh / 2, (meta_x - px(12.0) - hx).max(0), c.text, r);
-        if !card.place.is_empty() {
-            let px0 = name_end + gap;
-            self.canvas.text_fit(&mut self.fonts.small, &card.place, px0, mid - sh / 2, (meta_x - px(12.0) - px0).max(0), c.dim, r);
-        }
-        if lit == Some(Do::Fold) {
-            self.canvas.round_fill(chev_r, px(5.0), c.hover, 255);
-        }
-        self.canvas.icon_in(if folded { icons::CHEVRON_DOWN } else { icons::CHEVRON_UP }, chev_r, px(12.0), c.dim);
-        hits.push((chev_r, Do::Fold));
-
-        if !folded {
-            // Its body.
-            let by = r.y + head_h;
-            let body = Rect { x: r.x + pad, y: by, w: inner, h: body_h };
+        if let Some(r) = peek {
+            self.canvas.panel(r, px(8.0), c.panel, c.edge);
+            let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
             match &card.body {
-                Body::None => {}
-                Body::Line(text) => {
-                    self.canvas.text_fit(&mut self.fonts.small, text, body.x, by + px(2.0), inner, c.faint, r);
+                Body::Picture { video } => {
+                    match &thumb {
+                        Some(t) => self.canvas.picture(&t.px, t.w, cover(t, inner), inner, r),
+                        None => self.canvas.fill(inner, bg),
+                    }
+                    if *video {
+                        let pr = px(20.0);
+                        let disc = Rect { x: inner.x + inner.w / 2 - pr, y: inner.y + inner.h / 2 - pr, w: 2 * pr, h: 2 * pr };
+                        self.canvas.round_fill(disc, pr, 0x000000, 115);
+                        self.canvas.icon_in(icons::PLAY, disc, px(16.0), 0xFFFFFF);
+                    }
+                    // Its length (a video) or its size (a picture), in a corner.
+                    let said = if *video { length_in(&card.meta) } else { card.meta.split_whitespace().find(|w| w.contains('×')) };
+                    if let Some(said) = said {
+                        let lw = self.fonts.small.width(said) + px(12.0);
+                        let badge = Rect { x: inner.x + inner.w - lw - px(6.0), y: inner.y + inner.h - px(24.0), w: lw, h: px(18.0) };
+                        self.canvas.round_fill(badge, px(4.0), 0x000000, 150);
+                        self.canvas.text(&mut self.fonts.small, said, (badge.x + px(6.0)) as f32, badge.y + (badge.h - sh) / 2, 0xF2F2F3, r);
+                    }
+                }
+                Body::Pictures(ps) => {
+                    let colw = (inner.w - 4 * px(6.0)) / 3;
+                    let size = self.thumb_size(GRID);
+                    for (i, p) in ps.iter().enumerate() {
+                        let d = Rect { x: inner.x + px(6.0) + (i as i32 % 3) * (colw + px(6.0)), y: inner.y + px(6.0) + (i as i32 / 3) * (px(84.0) + px(6.0)), w: colw, h: px(84.0) };
+                        match self.card_thumbs.get(&(p.clone(), size)) {
+                            Some(Thumb::Ready(t)) => {
+                                let t = t.clone();
+                                let src = cover(&t, d);
+                                self.canvas.picture(&t.px, t.w, src, d, r);
+                            }
+                            _ => self.canvas.round_fill(d, px(5.0), bg, 255),
+                        }
+                    }
                 }
                 Body::Lines { lines, at } => {
-                    let well = Rect { x: r.x + 1, y: by, w: r.w - 2, h: body_h };
+                    let well = Rect { x: inner.x, y: inner.y + px(4.0), w: inner.w, h: inner.h - px(8.0) };
                     self.canvas.fill(well, bg);
                     let numw = self.fonts.mono.width(&lines.last().map_or(1, |l| l.0).to_string());
-                    let mut ly = by + px(6.0);
+                    let lx = inner.x + px(10.0);
+                    let mut ly = inner.y + px(6.0);
                     for (n, text) in lines {
                         let here = Some(*n) == *at;
                         if here {
-                            self.canvas.round_fill(Rect { x: r.x + 1, y: ly - px(1.0), w: r.w - 2, h: mh + px(2.0) }, 0, 0x3E63DD, 40);
+                            self.canvas.round_fill(Rect { x: inner.x, y: ly - px(1.0), w: inner.w, h: mh + px(2.0) }, 0, 0x3E63DD, 40);
                         }
                         let num = n.to_string();
-                        let nx = body.x + numw - self.fonts.mono.width(&num);
+                        let nx = lx + numw - self.fonts.mono.width(&num);
                         self.canvas.text(&mut self.fonts.mono, &num, nx as f32, ly, if here { c.dim } else { mix(bg, c.faint, 160) }, r);
-                        let tx = body.x + numw + px(12.0);
-                        self.canvas.text_fit(&mut self.fonts.mono, text, tx, ly, (r.x + r.w - pad - tx).max(0), if here { c.text } else { c.dim }, r);
+                        let tx = lx + numw + px(12.0);
+                        self.canvas.text_fit(&mut self.fonts.mono, text, tx, ly, (inner.x + inner.w - px(10.0) - tx).max(0), if here { c.text } else { c.dim }, r);
                         ly += mh + px(2.0);
                     }
                 }
                 Body::Items { items, more } => {
-                    let well = Rect { x: r.x + 1, y: by, w: r.w - 2, h: body_h };
-                    self.canvas.fill(well, bg);
-                    let colw = inner / 3;
+                    let colw = (inner.w - px(20.0)) / 3;
                     let rowh = sh + px(6.0);
                     let small_ih = px(12.0);
                     let mut all: Vec<(String, Option<bool>)> = items.iter().map(|(n, d)| (n.clone(), Some(*d))).collect();
@@ -719,8 +624,8 @@ impl App {
                         all.push((format!("and {more} more"), None));
                     }
                     for (i, (name, dir)) in all.iter().enumerate() {
-                        let cx = body.x + (i as i32 % 3) * colw;
-                        let cy = by + px(6.0) + (i as i32 / 3) * rowh;
+                        let cx = inner.x + px(10.0) + (i as i32 % 3) * colw;
+                        let cy = inner.y + px(6.0) + (i as i32 / 3) * rowh;
                         let mut tx = cx;
                         if let Some(d) = dir {
                             self.canvas.icon_in(if *d { icons::FOLDER } else { icons::FILE }, Rect { x: cx, y: cy + (sh - small_ih) / 2, w: small_ih, h: small_ih }, small_ih, if *d { 0x61AFEF } else { c.faint });
@@ -734,82 +639,43 @@ impl App {
                         self.canvas.text_fit(&mut self.fonts.small, name, tx, cy, (cx + colw - px(6.0) - tx).max(0), ink, r);
                     }
                 }
-                Body::Picture { video, .. } => {
-                    let d = Rect { x: body.x, y: by, w: inner, h: body_h - px(4.0) };
-                    match &thumb {
-                        Some(t) => {
-                            // As it is, centered in its room: a tall one narrower.
-                            let k = (d.w as f32 / t.w as f32).min(d.h as f32 / t.h as f32);
-                            let (dw, dh) = ((t.w as f32 * k) as i32, (t.h as f32 * k) as i32);
-                            let dest = Rect { x: d.x + (d.w - dw) / 2, y: d.y + (d.h - dh) / 2, w: dw, h: dh };
-                            self.canvas.fill(d, bg);
-                            self.canvas.picture(&t.px, t.w, (0, 0, t.w, t.h), dest, r);
-                        }
-                        None => self.canvas.round_fill(d, px(6.0), bg, 255),
-                    }
-                    if *video {
-                        let pr = px(26.0);
-                        let disc = Rect { x: d.x + d.w / 2 - pr, y: d.y + d.h / 2 - pr, w: 2 * pr, h: 2 * pr };
-                        self.canvas.round_fill(disc, pr, 0x000000, 115);
-                        self.canvas.icon_in(icons::PLAY, disc, px(20.0), 0xFFFFFF);
-                        if let Some(len) = length_in(&card.meta) {
-                            let lw = self.fonts.small.width(len) + px(14.0);
-                            let badge = Rect { x: d.x + d.w - lw - px(8.0), y: d.y + d.h - px(28.0), w: lw, h: px(20.0) };
-                            self.canvas.round_fill(badge, px(4.0), 0x000000, 150);
-                            self.canvas.text(&mut self.fonts.small, len, (badge.x + px(7.0)) as f32, badge.y + (badge.h - sh) / 2, 0xF2F2F3, r);
-                        }
-                    }
-                }
-                Body::Pictures(ps) => {
-                    let colw = (inner - 2 * px(6.0)) / 3;
-                    let size = self.thumb_size(GRID);
-                    for (i, p) in ps.iter().enumerate() {
-                        let d = Rect { x: body.x + (i as i32 % 3) * (colw + px(6.0)), y: by + (i as i32 / 3) * (px(84.0) + px(6.0)), w: colw, h: px(84.0) };
-                        match self.card_thumbs.get(&(p.clone(), size)) {
-                            Some(Thumb::Ready(t)) => {
-                                let t = t.clone();
-                                let src = cover(&t, d);
-                                self.canvas.picture(&t.px, t.w, src, d, r);
-                            }
-                            _ => self.canvas.round_fill(d, px(5.0), bg, 255),
-                        }
-                    }
-                }
-            }
-            // Its buttons.
-            let fy = r.y + head_h + body_h + px(10.0);
-            let mut bx = r.x + pad;
-            for (i, b) in card.buttons.iter().enumerate() {
-                let bw = btn_w(self, b, true);
-                let br = Rect { x: bx, y: fy, w: bw, h: btn_h };
-                self.draw_card_button(br, &label(b), b.hint, i == 0, lit.as_ref() == Some(&b.act), r);
-                hits.push((br, b.act.clone()));
-                bx += bw + px(6.0);
+                Body::None => {}
             }
         }
-        card.rect = r;
+
+        // The strip's buttons: icons, Copy on a lighter step (it is what is
+        // most often wanted), the eye too while the peek is shown.
+        self.canvas.panel(strip, px(7.0), c.panel, c.edge);
+        let mut hits: Vec<(Rect, Do)> = Vec::new();
+        let mut bx = strip.x + inset;
+        for act in &card.buttons {
+            let br = Rect { x: bx, y: strip.y + inset, w: bw, h: bh };
+            let on = lit.as_ref() == Some(act);
+            let copied = card.copied.as_ref().is_some_and(|(d, _)| d == act);
+            let step = match act {
+                _ if on => 34,
+                Do::Copy(_) => 20,
+                Do::Peek if card.peek => 20,
+                _ => 0,
+            };
+            if step > 0 {
+                self.canvas.round_fill(br, px(5.0), mix(c.panel, c.text, step), 255);
+            }
+            let (icon, ink) = match act {
+                Do::Copy(_) if copied => (icons::CHECK, 0x8FD6A8),
+                Do::Copy(_) => (icons::COPY, c.text),
+                Do::Open => (icons::OPEN, if on { c.text } else { c.dim }),
+                Do::Peek => (icons::EYE, if on || card.peek { c.text } else { c.dim }),
+            };
+            self.canvas.icon_in(icon, br, px(14.0), ink);
+            hits.push((br, act.clone()));
+            bx += bw + px(1.0);
+        }
+        card.rect = strip;
+        card.peek_rect = peek;
         card.hits = hits;
         self.card = Some(card);
         self.damage.push(area);
-    }
-
-    fn draw_card_button(&mut self, br: Rect, label: &str, hint: &str, primary: bool, lit: bool, clip: Rect) {
-        let c = self.cur_theme.chrome();
-        let radius = (6.0 * self.scale) as i32;
-        if primary {
-            self.canvas.round_fill(br, radius, if lit { mix(c.hover, c.text, 30) } else { c.hover }, 255);
-        } else {
-            if lit {
-                self.canvas.round_fill(br, radius, c.field, 255);
-            }
-            self.canvas.ring(br, radius, 1, c.edge);
-        }
-        let sh = self.fonts.small.height;
-        let x0 = br.x + (9.0 * self.scale) as i32;
-        let end = self.canvas.text(&mut self.fonts.small, label, x0 as f32, br.y + (br.h - sh) / 2, c.text, clip);
-        if !hint.is_empty() {
-            self.canvas.text(&mut self.fonts.small, hint, (end + (8.0 * self.scale) as i32) as f32, br.y + (br.h - sh) / 2, c.faint, clip);
-        }
     }
 }
 
@@ -826,46 +692,9 @@ fn cover(t: &Pic, d: Rect) -> (u32, u32, u32, u32) {
     }
 }
 
-/// A picture put on the clipboard as a PNG (a picture of another kind made
-/// one by jog), by xclip or wl-copy, on a thread of its own.
-fn copy_image(path: PathBuf) {
-    std::thread::spawn(move || {
-        let png = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-            std::fs::read(&path).ok()
-        } else if jog() {
-            std::process::Command::new("jog").args(["--thumb", "8192x8192"]).arg(&path).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
-        } else {
-            None
-        };
-        let Some(png) = png else { return };
-        let mut cmd = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            let mut c = std::process::Command::new("wl-copy");
-            c.args(["--type", "image/png"]);
-            c
-        } else {
-            let mut c = std::process::Command::new("xclip");
-            c.args(["-selection", "clipboard", "-t", "image/png", "-i"]);
-            c
-        };
-        if let Ok(mut child) = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&png);
-            }
-            let _ = child.wait();
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_url_is_its_site_and_the_rest() {
-        assert_eq!(site_of("https://accounts.google.com/o/oauth2/auth?x=1"), ("accounts.google.com".into(), "/o/oauth2/auth?x=1".into()));
-        assert_eq!(site_of("https://example.com"), ("example.com".into(), String::new()));
-    }
 
     #[test]
     fn pictures_and_videos_are_known_by_their_names() {
@@ -898,15 +727,6 @@ mod tests {
         assert_eq!(count, 2);
         assert!(items.iter().any(|(n, _)| n == "t.rs") && media.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_change_is_said_as_a_person_would() {
-        let now = SystemTime::now();
-        assert_eq!(human_when(now - Duration::from_secs(5), now), "just now");
-        assert_eq!(human_when(now - Duration::from_secs(300), now), "5 min ago");
-        assert_eq!(human_size(92), "92 B");
-        assert_eq!(human_size(8 * 1024), "8 KB");
     }
 }
 
