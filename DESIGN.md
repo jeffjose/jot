@@ -123,13 +123,17 @@ time, and the reader always knows what it means.
   undoes the last layout change saved. Its name and look are not part of
   it: they change at once.
 - **A link's or path's card** (the "jot: link hover" canvas): the pointer
-  on a URL, a file or a folder underlines it at once; rested there 0.6 s,
+  on a URL, a file or a folder puts a chip (the text color, faint) behind
+  it at once and shows the hand, and a plain click opens it (the "jot:
+  link affordance" canvas, D); a drag from it still selects. In a program
+  that takes the mouse the click is the program's, and Ctrl click opens
+  it. Rested there 0.6 s,
   a card opens under it. A URL: its site, its path. A file: its name,
   folder, size and when it changed, its first lines (or those round the
   line it is named at, that one lit). A folder: what is in it, folders
   first; one mostly of pictures, a grid of them. A picture or a video:
   the picture, made by jog (`jog --thumb`), what jog says of it, a
-  video's play mark and length. Buttons a click away: Open (Ctrl click),
+  video's play mark and length. Buttons a click away: Open,
   Copy link or path, Copy name or contents, Copy image, Open in jog. The
   chevron folds it to one line, remembered for the cards after. A bare
   name (ls's `src`) is a path when it is there, in the folder `ls DIR`

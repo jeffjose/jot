@@ -375,10 +375,13 @@ pub struct App {
     pub(super) floats_under: Vec<(Rect, Vec<u32>)>,
     settings: Option<settings::Settings>,
     find: Option<find::Find>,
-    /// The link lit under the pointer, with Ctrl held.
+    /// The link lit under the pointer: a chip behind it.
     link: Option<links::Link>,
     /// The cell the link under the pointer was last looked for at.
     link_cell: Option<(PaneId, (u16, u16))>,
+    /// Where a plain click on a link was pressed: let go there, it opens
+    /// the link; dragged away, it selects, as any press does.
+    link_press: Option<((i32, i32), links::Link)>,
     /// The card of the link lit (card.rs), when it is due, and whether
     /// cards open folded; their pictures and what jog says of files, as
     /// they come from the threads that make them.
@@ -781,6 +784,7 @@ impl App {
             find: None,
             link: None,
             link_cell: None,
+            link_press: None,
             card: None,
             card_due: None,
             card_folded: std::fs::read_to_string(persist::state_dir().join("card")).is_ok_and(|t| t.trim() == "folded"),
@@ -2400,6 +2404,8 @@ impl App {
                 } else {
                     p.term.clear_selection();
                     self.drag = Some(Drag::Select { pane: id, from: cell });
+                    // On a link: let go here, and it opens.
+                    self.link_press = self.link.clone().filter(|l| l.pane == id).map(|l| ((x, y), l));
                 }
                 self.redraw();
             }
@@ -2587,7 +2593,7 @@ impl App {
                     w.set_cursor(match on_divider {
                         Some(d) if d.dir == Dir::Across => CursorIcon::ColResize,
                         Some(_) => CursorIcon::RowResize,
-                        None if on_caption => CursorIcon::Pointer,
+                        None if on_caption || self.link_clicks() => CursorIcon::Pointer,
                         None if on_space => CursorIcon::Default,
                         None => CursorIcon::Text,
                     });
@@ -2640,7 +2646,18 @@ impl App {
             return self.redraw();
         }
         self.settings_release();
+        let pressed = self.link_press.take();
         if let Some(Drag::Select { .. }) = self.drag.take() {
+            // A click on a link, let go where it was pressed: the link
+            // opens. Dragged away from it, the press selected.
+            // The link is the one pressed: the press, starting a selection,
+            // put out the lit one.
+            let reach = self.px(4.0);
+            if let Some((_, link)) = pressed.filter(|((px, py), _)| (self.pointer.0 - px).abs().max((self.pointer.1 - py).abs()) <= reach) {
+                self.link = Some(link);
+                self.open_link();
+                return;
+            }
             // What is selected is copied, to the clipboard and to the
             // selection a middle click pastes.
             self.copy(true);
@@ -3216,6 +3233,7 @@ impl App {
         let (rows, cols) = self.panes.get(&id).map_or((0, 0), |p| (p.rows, p.cols));
         let (hl_all, hl_pick) = self.find_spans(id, rows, cols);
         let (link_sp, link_color) = (self.link_spans(id), self.cur_accent);
+        let (chip_pad, chip_radius) = (self.px(2.0), self.px(4.0));
         let copy_cur = self.copy_cursor(id);
         let Some(p) = self.panes.get_mut(&id) else { return };
         let mut full = full || p.full;
@@ -3294,6 +3312,16 @@ impl App {
                     canvas.fill(Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch }, bg);
                 }
             }
+            // The link lit: a chip behind its cells on this row, the text's
+            // color faint, a little past them each side (the grid can't
+            // make room), kept in the pane.
+            for s in link_sp.iter().filter(|s| s.y == y) {
+                let x0 = (content.x + s.x0 as i32 * cw - chip_pad).max(left_edge);
+                let x1 = (content.x + (s.x1 as i32 + 1) * cw + chip_pad).min(rect.x + rect.w);
+                if x1 > x0 {
+                    canvas.round_fill(Rect { x: x0, y: top + 1, w: x1 - x0, h: ch - 2 }, chip_radius, tfg, 34);
+                }
+            }
             // Ligatures: each run of symbols, as => or !=, shaped, and the
             // cells whose glyph that changes drawn with the shaped one.
             let mut ligs: Vec<Option<u16>> = vec![None; cells.len()];
@@ -3331,6 +3359,10 @@ impl App {
                     continue;
                 }
                 let (mut fg, bg) = colors(c, x as u16, y);
+                // A link's text, on its chip, brighter.
+                if link_sp.iter().any(|s| s.y == y && (x as u16) >= s.x0 && (x as u16) <= s.x1) {
+                    fg = mix(fg, crate::canvas::on(dbg), 110);
+                }
                 let on_cursor = cursor.visible && focused && cursor.y == y && cursor.x as usize == x && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
                 if on_cursor {
                     canvas.fill(Rect { x: left, y: top, w: cw, h: ch }, cursor.color.unwrap_or(tfg));
@@ -3357,9 +3389,7 @@ impl App {
                         }
                     }
                 }
-                if link_sp.iter().any(|s| s.y == y && (x as u16) >= s.x0 && (x as u16) <= s.x1) {
-                    canvas.fill(Rect { x: left, y: top + ch - (ch / 10).max(2), w: cw, h: (ch / 16).max(1) }, link_color);
-                } else if c.underline() {
+                if c.underline() {
                     canvas.fill(Rect { x: left, y: top + ch - (ch / 10).max(2), w: cw, h: (ch / 16).max(1) }, fg);
                 }
                 if c.flags & vt::STRIKE != 0 {

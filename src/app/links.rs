@@ -1,7 +1,7 @@
-//! Links in what a pane shows: with Ctrl held, the URL under the pointer
-//! is underlined, and a Ctrl click opens it in the browser, as in VS
-//! Code's terminal. A URL that runs on past the end of a row, wrapped,
-//! is one link across the rows. A path that is there on disk is a link
+//! Links in what a pane shows: the URL under the pointer has a chip, a
+//! soft tint, behind it and the hand, and a click opens it in the browser
+//! (a Ctrl click in a program that takes the mouse). A URL that runs on
+//! past the end of a row, wrapped, is one link across the rows. A path that is there on disk is a link
 //! too: a file opens in your editor in a pane to the right, at the line
 //! after it (`src/app.rs:42`), and a folder opens a pane in it.
 
@@ -161,7 +161,7 @@ impl App {
     pub(super) fn link_at(&self, id: PaneId, x: u16, y: u16) -> Option<Link> {
         let p = self.panes.get(&id)?;
         // A link the program put on its text (OSC 8: "Click here", the URL
-        // hidden): all the cells of the row that have it, underlined.
+        // hidden): all the cells of the row that have it.
         if let Some(uri) = p.term.hyperlink(x, y) {
             let same = |c: u16| p.term.hyperlink(c, y).as_deref() == Some(uri.as_str());
             let (mut x0, mut x1) = (x, x);
@@ -203,9 +203,8 @@ impl App {
         self.pane_at(x, y).and_then(|(id, (cx, cy))| self.link_at(id, cx, cy))
     }
 
-    /// The link under the pointer is the one lit: underlined as the
-    /// pointer is on it, a tooltip saying how to open it (tooltip.rs);
-    /// with Ctrl held, the hand, and a click opens it.
+    /// The link under the pointer is the one lit: a chip behind it as the
+    /// pointer is on it, and the hand where a click opens it.
     pub(super) fn update_link(&mut self) {
         // On the link's card (card.rs): the link is that one still, whatever
         // asks again (a modifier said changed as the window takes a click).
@@ -231,9 +230,16 @@ impl App {
             self.link = found;
             self.redraw();
         }
-        if let (Some(w), Some(_), true) = (&self.window, &self.link, self.mods.control_key()) {
-            w.set_cursor(CursorIcon::Pointer);
+        if let (Some(w), Some(_)) = (&self.window, &self.link) {
+            w.set_cursor(if self.link_clicks() { CursorIcon::Pointer } else { CursorIcon::Text });
         }
+    }
+
+    /// Whether a click opens the link lit: a plain one does, but in a
+    /// program that takes the mouse (an editor, a pager), whose click it
+    /// is; there Ctrl click opens it.
+    pub(super) fn link_clicks(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| self.mods.control_key() || !self.mouse_to_program(l.pane))
     }
 
     /// Opens the link lit, in the browser. True when there was one.

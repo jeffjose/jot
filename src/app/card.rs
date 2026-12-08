@@ -311,6 +311,9 @@ impl App {
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
         let _ = px;
         let now = SystemTime::now();
+        // A plain click opens it, so Open needs no hint; in a program that
+        // takes the mouse, it is a Ctrl click.
+        let open_hint = if self.mouse_to_program(link.pane) { "Ctrl click" } else { "" };
         let b = |label: &str, hint: &'static str, act: Do| Button { label: label.into(), hint, act };
         let mut card = Card { link: link.clone(), anchor, icon: icons::FILE, name: String::new(), place: String::new(), meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), hits: Vec::new(), lit: None, copied: None };
         match &link.target {
@@ -319,7 +322,7 @@ impl App {
                 card.icon = icons::GLOBE;
                 card.name = site;
                 card.body = if rest.len() > 1 { Body::Line(rest) } else { Body::None };
-                card.buttons = vec![b("Open", "Ctrl click", Do::Open), b("Copy link", "", Do::Copy(url.clone()))];
+                card.buttons = vec![b("Open", open_hint, Do::Open), b("Copy link", "", Do::Copy(url.clone()))];
             }
             Target::Folder(dir) => {
                 let (items, count, media) = folder_items(dir, 12);
@@ -334,11 +337,11 @@ impl App {
                         self.card_ask(m, self.thumb_size(GRID));
                     }
                     card.body = Body::Pictures(shown);
-                    card.buttons = vec![b("Open a pane here", "Ctrl click", Do::Open), b("Open in jog", "", Do::Jog(dir.clone())), b("Copy path", "", Do::Copy(dir.display().to_string()))];
+                    card.buttons = vec![b("Open a pane here", open_hint, Do::Open), b("Open in jog", "", Do::Jog(dir.clone())), b("Copy path", "", Do::Copy(dir.display().to_string()))];
                 } else {
                     card.meta = format!("{count} item{}", if count == 1 { "" } else { "s" });
                     card.body = Body::Items { more: count.saturating_sub(items.len()), items };
-                    card.buttons = vec![b("Open a pane here", "Ctrl click", Do::Open), b("Copy path", "", Do::Copy(dir.display().to_string()))];
+                    card.buttons = vec![b("Open a pane here", open_hint, Do::Open), b("Copy path", "", Do::Copy(dir.display().to_string()))];
                 }
             }
             Target::File(path, line) => {
@@ -359,7 +362,7 @@ impl App {
                         card.meta = said.clone();
                     }
                     let open = if jog() { "Open in jog" } else { "Open" };
-                    card.buttons = vec![b(open, "Ctrl click", Do::Open), b("Copy path", "", Do::Copy(copy_path))];
+                    card.buttons = vec![b(open, open_hint, Do::Open), b("Copy path", "", Do::Copy(copy_path))];
                     if kind == Media::Picture {
                         card.buttons.push(b("Copy image", "", Do::CopyImage(path.clone())));
                     }
@@ -373,7 +376,7 @@ impl App {
                         card.meta = format!("line {n}  ·  {}", card.meta);
                     }
                     let open = line.map_or("Open".to_string(), |n| format!("Open at line {n}"));
-                    card.buttons = vec![b(&open, "Ctrl click", Do::Open), b("Copy path", "", Do::Copy(copy_path))];
+                    card.buttons = vec![b(&open, open_hint, Do::Open), b("Copy path", "", Do::Copy(copy_path))];
                     // Just written (a program said it saved it): its contents
                     // are the likelier thing to want; else its name.
                     let fresh = changed.is_some_and(|t| now.duration_since(t).unwrap_or_default() < Duration::from_secs(600));
