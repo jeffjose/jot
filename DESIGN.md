@@ -73,8 +73,9 @@ time, and the reader always knows what it means.
   tabs you are not in keep only their marks. A tab is clicked to go there,
   clicked twice to rename it in place, right-clicked for its menu, dragged
   to move it among the others (every window and the session keep the
-  order). With the pointer on a named tab, a × at its right (room kept for
-  it), while the machine has another workspace: it asks, in a one-row menu
+  order). With the pointer on a named tab, a × at its right, over the end
+  of its name (faded into it; no room kept), while the machine has another
+  workspace: it asks, in a one-row menu
   under it ("Close NAME · its N terminals run on"; a click elsewhere or Esc
   keeps it), then closes the workspace, its terminals running on. The
   window's buttons at the right. `workspace-tabs = false` puts the

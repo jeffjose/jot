@@ -415,9 +415,10 @@ impl App {
         let plus_w = px(24.0);
         let start = line_x + px(11.0);
         let room = (x1 - start - plus_w - gap).max(0);
-        // A × at a named tab's right, shown with the pointer on the tab
-        // (room kept for it, so the tab doesn't grow): a workspace of this
-        // window's, while the machine has another to go to.
+        // A × at a named tab's right, shown with the pointer on the tab,
+        // over the end of its name (no room kept for it: the tab stays as
+        // wide): a workspace of this window's, while the machine has another
+        // to go to.
         let mine = set.iter().filter(|(d, ..)| matches!(d, FootDot::Here(_))).count();
         let closes = |d: &FootDot| mine > 1 && matches!(d, FootDot::Here(_));
         let (xs, xpad) = (px(16.0), px(5.0));
@@ -442,9 +443,6 @@ impl App {
                 }
                 if draft {
                     full += px(12.0);
-                }
-                if closes(d) && renaming(self, d).is_none() {
-                    full += xs + xpad - px(4.0);
                 }
                 let (mut full, mut bare) = (full, bare);
                 if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
@@ -494,25 +492,35 @@ impl App {
                 }
             }
             let close = (closes(d) && named(i) && renaming(self, d).is_none()).then(|| Rect { x: tab.x + tab.w - xpad - xs, y: tab.y + (th - xs) / 2, w: xs, h: xs });
+            // One of its panes waiting on you: a ring at its right (the ×
+            // there in its place while the pointer is on the tab).
+            if !here && !(on_tab && close.is_some()) && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
+                let rd = px(7.0);
+                let rx = tab.x + tab.w - px(9.0) - rd;
+                let ry = (h - rd) / 2;
+                self.canvas.round_fill(Rect { x: rx, y: ry, w: rd, h: rd }, rd / 2, c.text, 255);
+                let inner = px(1.5).max(1);
+                self.canvas.round_fill(Rect { x: rx + inner, y: ry + inner, w: rd - 2 * inner, h: rd - 2 * inner }, (rd - 2 * inner) / 2, c.side, 255);
+            }
+            // The ×, over the end of the name: the tab's own ground under
+            // it, the name fading into that a few pixels before.
             if let Some(xr) = close {
                 let on_x = lit == Some(TitleHit::TabClose(*d));
                 if on_tab {
+                    let ground = if here { mix(c.side, c.text, 18) } else { hover };
+                    let (top, tall) = (tab.y + px(3.0), th - px(6.0));
+                    let cover = xr.x - px(4.0);
+                    let fade = px(10.0);
+                    for s in 0..fade {
+                        self.canvas.round_fill(Rect { x: cover - fade + s, y: top, w: 1, h: tall }, 0, ground, (255 * (s + 1) / (fade + 1)) as u32);
+                    }
+                    self.canvas.fill(Rect { x: cover, y: top, w: xr.x + xs - cover, h: tall }, ground);
                     if on_x {
                         self.canvas.round_fill(xr, px(4.0), mix(c.side, c.text, 24), 255);
                     }
                     self.canvas.icon_in(icons::CLOSE, xr, px(10.0), if on_x { c.text } else { c.dim });
                 }
                 self.title.hits.push((xr, TitleHit::TabClose(*d)));
-            }
-            let kept = if close.is_some() { xs + xpad - px(4.0) } else { 0 };
-            // One of its panes waiting on you: a ring at its right.
-            if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
-                let rd = px(7.0);
-                let rx = tab.x + tab.w - kept - px(9.0) - rd;
-                let ry = (h - rd) / 2;
-                self.canvas.round_fill(Rect { x: rx, y: ry, w: rd, h: rd }, rd / 2, c.text, 255);
-                let inner = px(1.5).max(1);
-                self.canvas.round_fill(Rect { x: rx + inner, y: ry + inner, w: rd - 2 * inner, h: rd - 2 * inner }, (rd - 2 * inner) / 2, c.side, 255);
             }
             self.title.hits.push((tab, hit));
             x += w + gap;
