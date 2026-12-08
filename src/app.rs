@@ -2347,7 +2347,9 @@ impl App {
             }
         }
         if let (Some((id, _)), Some(b)) = (self.pane_at(x, y), App::button_of(button)) {
-            if button != MouseButton::Right && self.mouse_to_program(id) && !self.mods.control_key() && self.caption_at(x, y).is_none() {
+            // (A left click on a link lit is the link's, as its chip and hand say.)
+            let on_link = button == MouseButton::Left && self.link.as_ref().is_some_and(|l| l.pane == id);
+            if button != MouseButton::Right && self.mouse_to_program(id) && !self.mods.control_key() && !on_link && self.caption_at(x, y).is_none() {
                 if !self.roam_shown {
                     self.set_focus(id);
                 }

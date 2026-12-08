@@ -311,9 +311,8 @@ impl App {
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
         let _ = px;
         let now = SystemTime::now();
-        // A plain click opens it, so Open needs no hint; in a program that
-        // takes the mouse, it is a Ctrl click.
-        let open_hint = if self.mouse_to_program(link.pane) { "Ctrl click" } else { "" };
+        // A click on the link opens it, so Open needs no hint.
+        let open_hint = "";
         let b = |label: &str, hint: &'static str, act: Do| Button { label: label.into(), hint, act };
         let mut card = Card { link: link.clone(), anchor, icon: icons::FILE, name: String::new(), place: String::new(), meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), hits: Vec::new(), lit: None, copied: None };
         match &link.target {

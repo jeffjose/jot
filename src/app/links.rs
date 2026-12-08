@@ -231,15 +231,15 @@ impl App {
             self.redraw();
         }
         if let (Some(w), Some(_)) = (&self.window, &self.link) {
-            w.set_cursor(if self.link_clicks() { CursorIcon::Pointer } else { CursorIcon::Text });
+            w.set_cursor(CursorIcon::Pointer);
         }
     }
 
-    /// Whether a click opens the link lit: a plain one does, but in a
-    /// program that takes the mouse (an editor, a pager), whose click it
-    /// is; there Ctrl click opens it.
+    /// Whether a click opens a link: one is lit (its chip shown). A click
+    /// on it is the link's even in a program that takes the mouse (Claude
+    /// Code, an editor, a pager): the chip and the hand say so.
     pub(super) fn link_clicks(&self) -> bool {
-        self.link.as_ref().is_some_and(|l| self.mods.control_key() || !self.mouse_to_program(l.pane))
+        self.link.is_some()
     }
 
     /// Opens the link lit, in the browser. True when there was one.

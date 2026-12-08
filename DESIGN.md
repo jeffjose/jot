@@ -131,8 +131,8 @@ time, and the reader always knows what it means.
   on a URL, a file or a folder puts a chip (the text color, faint) behind
   it at once and shows the hand, and a plain click opens it (the "jot:
   link affordance" canvas, D); a drag from it still selects. In a program
-  that takes the mouse the click is the program's, and Ctrl click opens
-  it. Rested there 0.6 s,
+  that takes the mouse (Claude Code, vim) too: a click on a link is the
+  link's, the rest of the pane the program's. Rested there 0.6 s,
   a card opens under it. A URL: its site, its path. A file: its name,
   folder, size and when it changed, its first lines (or those round the
   line it is named at, that one lit). A folder: what is in it, folders
