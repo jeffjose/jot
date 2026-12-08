@@ -1892,7 +1892,8 @@ impl App {
                     }
                 }
                 (KeyCode::KeyC, false, true, true) => self.copy(false),
-                (KeyCode::KeyV, false, true, true) => self.paste(false),
+                (KeyCode::KeyV, false, true, true) | (KeyCode::Insert, false, false, true) => self.paste(false),
+                (KeyCode::Insert, false, true, false) => self.copy(false),
                 _ => return false,
             }
             return true;
@@ -1969,6 +1970,16 @@ impl App {
         // last one run again. Under a full-screen program (vim's redo) the
         // key is the program's.
         if ctrl && !alt && code == KeyCode::KeyR && self.reload_key(shift) {
+            return true;
+        }
+        // Shift Insert pastes the clipboard and Ctrl Insert copies, as in
+        // most terminals and editors.
+        if code == KeyCode::Insert && !alt && !sup && shift != ctrl {
+            if shift {
+                self.paste(false);
+            } else {
+                self.copy(false);
+            }
             return true;
         }
         if ctrl && shift && !alt {
