@@ -700,7 +700,7 @@ impl App {
 
     /// The box for a new project's name.
     pub(super) fn new_project_prompt(&mut self) {
-        self.palette = Some(crate::palette::Palette { mode: crate::palette::Mode::NewProject, field: crate::field::TextField::default(), matches: Vec::new(), selected: 0, first: 0 });
+        self.palette = Some(crate::palette::Palette::with(crate::palette::Mode::NewProject, crate::field::TextField::default()));
         self.full = true;
         self.redraw();
     }

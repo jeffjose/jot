@@ -87,7 +87,7 @@ impl App {
         self.recent = text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
     }
 
-    fn remember(&mut self, label: &str) {
+    pub(super) fn remember(&mut self, label: &str) {
         self.recent.retain(|l| l != label);
         self.recent.insert(0, label.to_string());
         self.recent.truncate(30);
@@ -96,49 +96,6 @@ impl App {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, self.recent.join("\n"));
-    }
-
-    /// Everything the palette can find: the workspaces, the commands, and
-    /// the project folders not open as a workspace already.
-    fn palette_items(&self) -> Vec<Item> {
-        let mut items: Vec<Item> = self
-            .workspaces
-            .iter()
-            .enumerate()
-            .map(|(i, ws)| Item {
-                label: ws.name.clone(),
-                hint: if i == self.current { "current workspace".into() } else { format!("workspace · Alt {}", i + 1) },
-                action: Action::GoTo(i),
-            })
-            .collect();
-        // Every pane, by its caption, in every workspace.
-        for (wi, ws) in self.workspaces.iter().enumerate() {
-            let mut ids = Vec::new();
-            ws.root.panes(&mut ids);
-            for (n, id) in ids.iter().enumerate() {
-                if let Some(p) = self.panes.get(id) {
-                    items.push(Item { label: p.caption.clone(), hint: format!("{} · pane {}", ws.name, n + 1), action: Action::Pane(wi, *id) });
-                }
-            }
-        }
-        // Commands with a state named by what they do now: Start or Stop.
-        items.extend(palette::commands().into_iter().map(|mut i| {
-            if let Some(label) = self.state_label(&i.action) {
-                i.label = label.into();
-            }
-            i
-        }));
-        let roots: Vec<PathBuf> = self.config.projects.iter().map(|p| persist::expand(p)).collect();
-        let open: Vec<String> = self.workspaces.iter().map(|w| w.name.clone()).collect();
-        for dir in palette::projects(&roots) {
-            let name = folder_name(&dir);
-            if open.contains(&name) {
-                continue;
-            }
-            let hint = dir.parent().map(|p| persist::shorten(p)).unwrap_or_default();
-            items.push(Item { label: name, hint, action: Action::Open(dir) });
-        }
-        items
     }
 
     pub(super) fn open_palette(&mut self) {
@@ -151,7 +108,14 @@ impl App {
         self.menu = None;
         self.settings = None;
         let mut p = Palette::new();
-        p.field = TextField::new(typed);
+        // `>` (Ctrl P) and the like: the chip, not the character.
+        match typed.chars().next().and_then(palette::Scope::of) {
+            Some(scope) => {
+                p.scope = Some(scope);
+                p.field = TextField::new(typed[1..].trim_start());
+            }
+            None => p.field = TextField::new(typed),
+        }
         self.palette = Some(p);
         self.palette_changed();
     }
@@ -168,13 +132,7 @@ impl App {
             }
         }
         if mode == Mode::Find {
-            let typed = self.palette.as_ref().map(|p| p.typed()).unwrap_or_default();
-            let matches = palette::matching(self.palette_items(), &typed, &self.recent);
-            if let Some(p) = &mut self.palette {
-                p.matches = matches;
-                p.selected = 0;
-                p.first = 0;
-            }
+            self.finder_typed();
         }
         self.full = true;
         self.redraw();
@@ -190,7 +148,11 @@ impl App {
     /// A key while the palette is open: all keys go to it.
     pub(super) fn palette_key(&mut self, event: &winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
         let PhysicalKey::Code(code) = event.physical_key else { return };
-        let rows = self.palette_layout().map_or(1, |l| l.rows);
+        if self.finder_key(code, event_loop) {
+            return;
+        }
+        let find = self.palette.as_ref().is_some_and(|p| p.mode == Mode::Find);
+        let rows = if find { 8 } else { self.palette_layout().map_or(1, |l| l.rows) };
         let mods = self.mods;
         let ctrl = mods.control_key();
         // The clipboard, for Ctrl C, X and V in what is typed.
@@ -237,6 +199,7 @@ impl App {
         match outcome {
             Outcome::Changed => self.palette_changed(),
             Outcome::Moved => {
+                self.finder_moved();
                 self.full = true;
                 self.redraw();
             }
@@ -244,7 +207,10 @@ impl App {
         }
     }
 
-    fn palette_run(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn palette_run(&mut self, event_loop: &ActiveEventLoop) {
+        if self.finder_enter() {
+            return;
+        }
         let Some(p) = self.palette.take() else { return };
         self.full = true;
         if let Mode::RenameTerminal(k, sid) = p.mode {
@@ -368,7 +334,7 @@ impl App {
             }
             Action::Sidebar => self.toggle_sidebar(),
             Action::ConnectPrompt => {
-                self.palette = Some(Palette { mode: Mode::Machine, field: TextField::default(), matches: Vec::new(), selected: 0, first: 0 });
+                self.palette = Some(Palette::with(Mode::Machine, TextField::default()));
                 self.palette_changed();
             }
             Action::Connect(host) => self.connect_pane(&host),
@@ -379,7 +345,7 @@ impl App {
                 // The name is all selected, to type over or to change.
                 let mut field = TextField::new(&name);
                 field.anchor = Some(0);
-                self.palette = Some(Palette { mode: Mode::Rename, field, matches: Vec::new(), selected: 0, first: 0 });
+                self.palette = Some(Palette::with(Mode::Rename, field));
             }
             Action::ShowMachine(k) => self.show_machine(k),
             Action::WsAccent(name) => {
@@ -532,6 +498,21 @@ impl App {
             Action::FieldCut | Action::FieldCopy | Action::FieldPaste | Action::FieldSelectAll if self.editor().is_some() => self.editor_menu_do(&action),
             Action::FieldCut | Action::FieldCopy | Action::FieldPaste | Action::FieldSelectAll => self.bar_field_do(&action),
             Action::Palette => self.open_palette(),
+            a @ (Action::Scope(_)
+            | Action::Unfold(_)
+            | Action::Fill(_)
+            | Action::CopyText(_)
+            | Action::PaneAt(_)
+            | Action::OpenUrl(_)
+            | Action::RunBeside(_)
+            | Action::RunHere(_)
+            | Action::RestartPane(_)
+            | Action::CopyLastOutput(_)
+            | Action::NotifyPane(_)
+            | Action::OutputAt(..)
+            | Action::ThemeStep
+            | Action::Theme(_)
+            | Action::Confirmed(_)) => return self.finder_run(a, event_loop),
             Action::Submenu(_) => {}
             Action::StatusLine => {
                 self.config.status_line = !self.config.status_line;
@@ -557,6 +538,9 @@ impl App {
     }
 
     pub(super) fn draw_palette(&mut self) {
+        if self.palette.as_ref().is_some_and(|p| p.mode == Mode::Find) {
+            return self.draw_finder();
+        }
         let c = self.cur_theme.chrome();
         let Some(l) = self.palette_layout() else { return };
         let Some(p) = self.palette.as_ref() else { return };
@@ -922,6 +906,14 @@ impl App {
             }
             return true;
         }
+        if self.palette.as_ref().is_some_and(|p| p.mode == Mode::Find) {
+            if button == MouseButton::Left {
+                self.finder_click(event_loop);
+            } else {
+                self.close_overlay();
+            }
+            return true;
+        }
         if self.palette.is_some() {
             match self.palette_row_at(x, y) {
                 Some(row) if button == MouseButton::Left => {
@@ -983,6 +975,10 @@ impl App {
                 m.open = open;
                 self.redraw();
             }
+            return true;
+        }
+        if self.palette.as_ref().is_some_and(|p| p.mode == Mode::Find) {
+            self.finder_hover(x, y);
             return true;
         }
         if self.palette.is_some() {
@@ -1122,7 +1118,7 @@ fn machine_items(typed: &str, add: bool) -> Vec<Item> {
 impl App {
     /// The box for a machine to add to the sidebar.
     pub(super) fn add_machine_prompt(&mut self) {
-        self.palette = Some(Palette { mode: Mode::AddMachine, field: TextField::default(), matches: Vec::new(), selected: 0, first: 0 });
+        self.palette = Some(Palette::with(Mode::AddMachine, TextField::default()));
         self.palette_changed();
     }
 }

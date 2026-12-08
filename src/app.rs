@@ -66,6 +66,7 @@ mod toast;
 mod watch;
 mod activity;
 mod clips;
+mod finder;
 mod looks;
 
 // Colors from Radix, as the screen setup has them.
@@ -456,6 +457,11 @@ pub struct App {
     menu_at: (i32, i32),
     /// What was run from the palette lately, the latest first.
     recent: Vec<String>,
+    /// The panes you were in, the last first (Ctrl K's Recent).
+    pane_recent: Vec<PaneId>,
+    /// Where Ctrl K was drawn, for the pointer; what of it is lit.
+    pal_hits: Vec<(Rect, finder::PalHit)>,
+    pal_lit: Option<finder::PalHit>,
     /// Panes closed, the last last, for Ctrl Shift T.
     closed: Vec<Closed>,
     /// What jot last put on the clipboard and the selection.
@@ -843,6 +849,9 @@ impl App {
             title: Default::default(),
             menu_at: (0, 0),
             recent: Vec::new(),
+            pane_recent: Vec::new(),
+            pal_hits: Vec::new(),
+            pal_lit: None,
             closed: Vec::new(),
             copied: (None, None),
             saved_at: Instant::now(),
@@ -3202,6 +3211,7 @@ impl App {
         self.retint();
         self.refresh_captions();
         self.number_terminals();
+        self.note_focus();
         // Toasts and the tooltip float: taken off at the start of each
         // frame (what they covered put back) and drawn again at its end,
         // over whatever changed, so that one up does not have every frame
@@ -4520,7 +4530,7 @@ impl ApplicationHandler<()> for App {
                     }
                     MouseScrollDelta::PixelDelta(p) => -(p.y / self.fonts.cell_h as f64) as isize,
                 };
-                if lines != 0 && !self.settings_scroll(lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
+                if lines != 0 && !self.finder_wheel(lines) && !self.settings_scroll(lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
                     self.scroll(lines);
                 }
             }

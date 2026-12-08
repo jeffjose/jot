@@ -994,6 +994,34 @@ impl Terminal {
 }
 
 impl Terminal {
+    /// All the terminal holds, scrollback and screen, as plain text, a
+    /// line wrapped across rows as one: what Ctrl K's # searches.
+    pub fn plain_lines(&self) -> Vec<String> {
+        unsafe {
+            let mut sel: GhosttySelection = std::mem::zeroed();
+            if ghostty_terminal_select_all(self.raw, &mut sel) != GHOSTTY_SUCCESS {
+                return Vec::new();
+            }
+            let mut f = null_mut();
+            ghostty_formatter_terminal_new(null(), &mut f, self.raw);
+            let emit: GhosttyFormatterFormat = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+            ghostty_formatter_set(f, GHOSTTY_FORMATTER_OPT_EMIT, &emit as *const _ as *const c_void);
+            let unwrap = true;
+            ghostty_formatter_set(f, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap as *const bool as *const c_void);
+            ghostty_formatter_set(f, GHOSTTY_FORMATTER_OPT_SELECTION, &sel as *const _ as *const c_void);
+            let (mut ptr, mut len) = (null_mut(), 0usize);
+            let ok = ghostty_formatter_format_alloc(f, null(), &mut ptr, &mut len) == GHOSTTY_SUCCESS && !ptr.is_null();
+            let text = ok.then(|| String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned());
+            if !ptr.is_null() {
+                ghostty_free(null(), ptr, len);
+            }
+            ghostty_formatter_free(f);
+            text.map(|t| t.lines().map(|l| l.trim_end().to_string()).collect()).unwrap_or_default()
+        }
+    }
+}
+
+impl Terminal {
     /// Whether a full-screen program (vim, less, htop) has the alternate
     /// screen up.
     pub fn alt_screen(&self) -> bool {

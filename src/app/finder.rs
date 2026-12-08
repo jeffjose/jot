@@ -1,0 +1,1479 @@
+//! Ctrl K, as the "jot: Ctrl K and > rework" canvas has it (P1 to P5):
+//! one palette that, opened with nothing typed, is a map of where to go
+//! (what waits on you, the panes you were in last, the workspaces,
+//! terminals no pane shows, folders not open yet), the pane picked shown
+//! at its right as it is now. Typed, it finds in all of that, in what the
+//! panes printed, in the clipboard and in the commands, each in its
+//! section. A first `>` `@` `#` or `$` (or Tab on a section) narrows it to
+//! one, its chip in the field: Commands, Workspaces, Output, Run;
+//! Backspace on an empty field takes the chip off.
+
+use super::*;
+use crate::canvas::{icons, mix, on};
+use crate::palette::{self, Action, Item, Look, Mark, Scope, Step};
+use crate::theme::THEMES;
+
+/// A section shows its first few until opened (▸ N more), or narrowed to.
+const FEW: usize = 5;
+/// The most lines of output listed, all panes together, and from one.
+const OUTPUT_MAX: usize = 60;
+const OUTPUT_FEW: usize = 3;
+
+/// Where a click in Ctrl K lands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PalHit {
+    Row(usize),
+    Scope(Scope),
+    Do(Action),
+    Panel,
+}
+
+/// The rows of Ctrl K as they are made: each match with its look.
+#[derive(Default)]
+struct Rows {
+    items: Vec<Item>,
+    looks: Vec<Look>,
+}
+
+impl Rows {
+    fn push(&mut self, group: &str, label: impl Into<String>, hint: impl Into<String>, action: Action, mut look: Look) {
+        look.group = group.to_string();
+        self.items.push(Item { label: label.into(), hint: hint.into(), action });
+        self.looks.push(look);
+    }
+
+    /// The section's first `few`, and a row to open the rest.
+    fn fold(&mut self, group: &str, from: usize, few: usize, open: bool, what: &str) {
+        let n = self.items.len() - from;
+        if open || n <= few + 1 {
+            return;
+        }
+        self.items.truncate(from + few);
+        self.looks.truncate(from + few);
+        self.push(group, format!("{} more {what}", n - few), "", Action::Unfold(group.to_string()), Look { mark: Mark::Icon(icons::CHEVRON_RIGHT), ..Default::default() });
+    }
+
+    fn note(&mut self, from: usize, note: String) {
+        if let Some(l) = self.looks.get_mut(from) {
+            l.note = note;
+        }
+    }
+}
+
+/// The section a scope's chip names, as the rows have it.
+fn scope_of_group(group: &str) -> Option<Scope> {
+    Some(match group {
+        "Commands" | "This pane" | "Switches" | "Look" | "Panes" | "Workspace" | "Window" | "Session" => Scope::Commands,
+        "Output" => Scope::Output,
+        "Run" | "History" => Scope::Run,
+        "Recent" | "Waiting" | "Workspaces" | "Folders" | "Open" => Scope::Places,
+        _ => Scope::Places,
+    })
+}
+
+/// Where each command is listed under `>`.
+fn command_group(a: &Action) -> &'static str {
+    match a {
+        Action::Split(_) | Action::SplitBefore(_) | Action::NewPane | Action::Close | Action::EndPane | Action::PickTerminal | Action::NewTerminalHere | Action::NextTerminal | Action::PrevTerminal | Action::PopOut | Action::Reopen | Action::Zoom | Action::Minimize | Action::Equalize | Action::Only | Action::Clear | Action::CommandLine | Action::Broadcast => "Panes",
+        Action::NewWorkspace | Action::Rename | Action::WorkspaceSave(_) | Action::WorkspaceRevert(_) | Action::WorkspaceUndo(_) | Action::CloseWorkspace | Action::Roam => "Workspace",
+        Action::NewWindow | Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::StatusLine | Action::Sidebar | Action::Settings | Action::Copy | Action::Paste | Action::ClipboardHistory | Action::Palette => "Window",
+        _ => "Session",
+    }
+}
+
+/// Where `q` is in `text`, case aside: its bytes.
+fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
+    let (t, q) = (text.to_lowercase(), q.to_lowercase());
+    // Lowercasing keeps ASCII where it was; a match is lit only when it
+    // keeps every byte where it was.
+    if t.len() != text.len() {
+        return text.find(&q).map(|at| (at, at + q.len()));
+    }
+    t.find(&q).map(|at| (at, at + q.len()))
+}
+
+/// How many times `q` is in `text`, case aside.
+fn count_in(text: &str, q: &str) -> usize {
+    text.to_lowercase().matches(&q.to_lowercase()).count()
+}
+
+impl App {
+    /// The pane you are in noted, the last first: Ctrl K's Recent.
+    pub(super) fn note_focus(&mut self) {
+        let Some(f) = self.focused() else { return };
+        if self.pane_recent.first() != Some(&f) {
+            self.pane_recent.retain(|p| *p != f);
+            self.pane_recent.insert(0, f);
+            self.pane_recent.truncate(64);
+        }
+    }
+
+    /// A pane's row: its program's mark (else its project's), its project,
+    /// the rest of its name dim, what it runs and for how long, its
+    /// workspace's mark and name at the right.
+    fn pane_row(&self, wi: usize, id: PaneId) -> Option<(String, Action, Look)> {
+        let p = self.panes.get(&id)?;
+        let label = self.terminal_label(id);
+        let project = self.badge_of(id).map(|(b, _)| b);
+        let running = terminals::pane_running(p);
+        let mark = match (running.as_deref().and_then(icons::program_mark), &project) {
+            (Some(m), _) => Mark::Icon(m),
+            (None, Some(pr)) => Mark::Icon(pr.icon),
+            _ => Mark::Text("$".into()),
+        };
+        let (name, mut detail) = match &project {
+            Some(pr) => {
+                let rest = super::projects::without_project(&label, &pr.name);
+                (pr.name.clone(), if rest == pr.name { String::new() } else { rest.to_string() })
+            }
+            None => (label.clone(), String::new()),
+        };
+        if detail.is_empty() {
+            detail = p.pty.cwd().map(|c| persist::shorten(&c)).unwrap_or_default();
+        }
+        let since = p.shell.running.as_ref().filter(|_| running.is_some()).map(|(at, ..)| super::commands::short_time(at.elapsed())).unwrap_or_default();
+        let cmd = running.filter(|r| r.split_whitespace().next() != Some(name.as_str()) || r.contains(' ')).unwrap_or_default();
+        // Its name says what it runs already: its folder instead.
+        if !cmd.is_empty() && commands::program_word(&cmd).as_deref() == Some(detail.as_str()) {
+            detail = p.pty.cwd().map(|c| persist::shorten(&c)).unwrap_or_default();
+        }
+        let ws = self.workspaces.get(wi)?;
+        let color = self.ws_accents().get(wi).map_or(self.accent, |a| a.0);
+        let here = self.focused() == Some(id);
+        let (k, sid) = crate::mux::split_id(id);
+        let look = Look {
+            mark,
+            detail,
+            run: commands::without_cd(&cmd).to_string(),
+            since,
+            tile: Some((color, self.ws_mark(wi))),
+            right: if here { format!("{} · here", ws.name) } else { ws.name.clone() },
+            ctrl: Some(Action::SplitTerminal(k, sid)),
+            alt: (!here).then_some(Action::ShowTerminal(k, sid)),
+            copy: p.pty.cwd().map(|c| c.display().to_string()),
+            ..Default::default()
+        };
+        Some((name, Action::Pane(wi, id), look))
+    }
+
+    /// Every pane, a pane once though it shows in two workspaces: the ones
+    /// you were in last first.
+    fn all_panes(&self) -> Vec<(usize, PaneId)> {
+        let mut all: Vec<(usize, PaneId)> = Vec::new();
+        for (wi, ws) in self.workspaces.iter().enumerate() {
+            let mut ids = Vec::new();
+            ws.root.panes(&mut ids);
+            for id in ids {
+                if ws.spaces.contains(&id) || all.iter().any(|(_, o)| crate::mux::base_id(*o) == crate::mux::base_id(id)) {
+                    continue;
+                }
+                all.push((wi, id));
+            }
+        }
+        let rank = |id: &PaneId| self.pane_recent.iter().position(|r| r == id).unwrap_or(usize::MAX);
+        all.sort_by_key(|(_, id)| rank(id));
+        all
+    }
+
+    fn ws_row(&self, wi: usize) -> (String, Action, Look) {
+        let ws = &self.workspaces[wi];
+        let mut ids = Vec::new();
+        ws.root.panes(&mut ids);
+        let n = ids.len();
+        let color = self.ws_accents().get(wi).map_or(self.accent, |a| a.0);
+        let detail = format!("{n} pane{}{}", if n == 1 { "" } else { "s" }, if wi == self.current { " · here" } else { "" });
+        let hint = if wi < 9 { format!("Alt {}", wi + 1) } else { String::new() };
+        (ws.name.clone(), Action::GoTo(wi), Look { mark: Mark::Tile(color, self.ws_mark(wi)), detail, right: hint, ..Default::default() })
+    }
+
+    /// The project folders not open as a workspace.
+    fn folders(&self) -> Vec<PathBuf> {
+        let roots: Vec<PathBuf> = self.config.projects.iter().map(|p| persist::expand(p)).collect();
+        let open: Vec<String> = self.workspaces.iter().map(|w| w.name.clone()).collect();
+        palette::projects(&roots).into_iter().filter(|d| !open.contains(&super::folder_name(d))).collect()
+    }
+
+    fn folder_row(dir: &std::path::Path) -> (String, Action, Look) {
+        let detail = dir.parent().map(persist::shorten).unwrap_or_default();
+        let look = Look { mark: Mark::Icon(icons::FOLDER), detail, right: "open as a workspace".into(), ctrl: Some(Action::PaneAt(dir.to_path_buf())), copy: Some(dir.display().to_string()), ..Default::default() };
+        (super::folder_name(dir), Action::Open(dir.to_path_buf()), look)
+    }
+
+    /// The commands, as `>` lists them: each named by what it does now,
+    /// with its key.
+    fn command_items(&self) -> Vec<Item> {
+        palette::commands()
+            .into_iter()
+            .map(|mut i| {
+                if let Some(label) = self.state_label(&i.action) {
+                    i.label = label.into();
+                }
+                i
+            })
+            .collect()
+    }
+
+    /// The pane you are in's own commands, named for what it runs.
+    fn this_pane(&self, rows: &mut Rows) {
+        let Some(id) = self.focused() else { return };
+        let Some(p) = self.panes.get(&id) else { return };
+        let running = terminals::pane_running(p);
+        let last = p.shell.blocks.iter().rev().find(|b| !b.command.trim().is_empty()).map(|b| b.command.clone());
+        let cmd = running.clone().or(last.clone());
+        if let Some(cmd) = &cmd {
+            let short = commands::without_cd(cmd).to_string();
+            rows.push("This pane", format!("Restart {short}"), "", Action::RestartPane(id), Look::default());
+        }
+        if last.is_some() {
+            rows.push("This pane", "Copy its last output", "", Action::CopyLastOutput(id), Look::default());
+            if let Some(c) = &last {
+                rows.push("This pane", "Copy the command", "", Action::CopyText(c.clone()), Look::default());
+            }
+        }
+        if running.is_some() && !p.shell.notify {
+            rows.push("This pane", "Tell me when it ends", "", Action::NotifyPane(id), Look::default());
+        }
+        let zoomed = self.ws().zoom.is_some();
+        rows.push("This pane", if zoomed { "All the panes again" } else { "This pane alone" }, "Alt Shift F", Action::Zoom, Look::default());
+    }
+
+    fn switches(&self, rows: &mut Rows) {
+        let toggles = [
+            ("Status line", self.config.status_line, Action::StatusLine),
+            ("Sidebar", self.sidebar_open, Action::Sidebar),
+            ("Type into all panes", self.ws().broadcast, Action::Broadcast),
+        ];
+        for (label, on, action) in toggles {
+            rows.push("Switches", label, "", action, Look { toggle: Some(on), ..Default::default() });
+        }
+    }
+
+    fn look_rows(&self, rows: &mut Rows) {
+        rows.push("Look", "Theme", "", Action::ThemeStep, Look { detail: self.theme.name.to_string(), mark: Mark::None, right: "›".into(), ..Default::default() });
+        rows.push("Look", "Font size", "Ctrl = −", Action::FontLarger, Look { detail: format!("{}", self.font_size), ..Default::default() });
+    }
+
+    /// Every pane's text, read once for this opening of Ctrl K.
+    fn output_texts(&mut self) {
+        if self.palette.as_ref().is_none_or(|p| p.texts.is_some()) {
+            return;
+        }
+        let texts: Vec<(u64, Vec<String>)> = self.all_panes().into_iter().filter_map(|(_, id)| Some((id, self.panes.get(&id)?.term.plain_lines()))).collect();
+        if let Some(p) = &mut self.palette {
+            p.texts = Some(texts);
+        }
+    }
+
+    /// The lines the panes printed with `q` in them, newest first, under
+    /// each pane's name; `few` of a pane's unless it is opened.
+    fn output_rows(&mut self, rows: &mut Rows, q: &str, group_each: bool, few: usize) {
+        if q.chars().count() < 2 {
+            return;
+        }
+        self.output_texts();
+        let texts = self.palette.as_mut().and_then(|p| p.texts.take()).unwrap_or_default();
+        let unfolded = self.palette.as_ref().map(|p| p.unfolded.clone()).unwrap_or_default();
+        let from_all = rows.items.len();
+        let (mut total, mut panes) = (0, 0);
+        for (id, lines) in &texts {
+            let Some(wi) = self.all_panes().iter().find(|(_, p)| p == id).map(|(w, _)| *w) else { continue };
+            let name = self.terminal_label(*id);
+            let group = if group_each { name.clone() } else { "Output".to_string() };
+            let from = rows.items.len();
+            // Counted from the newest: the n-th match the pane's find picks.
+            let mut nth = 0;
+            let mut found = 0;
+            let typed: Vec<String> = self.panes.get(id).map(|p| p.shell.blocks.iter().map(|b| b.command.trim().to_string()).chain(p.shell.history.iter().map(|h| h.trim().to_string())).filter(|c| c.len() >= 3).collect()).unwrap_or_default();
+            for line in lines.iter().rev() {
+                let n = count_in(line, q);
+                if n == 0 {
+                    continue;
+                }
+                // A command line typed is not what the pane printed (its
+                // matches still counted, as the pane's find counts them).
+                let line_end = line.trim_end();
+                if typed.iter().any(|t| line_end.ends_with(t.as_str())) {
+                    nth += n;
+                    continue;
+                }
+                found += 1;
+                if rows.items.len() - from_all < OUTPUT_MAX {
+                    let text = line.trim_start();
+                    let cut = line.len() - text.len();
+                    let lit = find_in(line, q).map(|(a, b)| (a.saturating_sub(cut), b.saturating_sub(cut)));
+                    let program = self.panes.get(id).and_then(terminals::pane_running).unwrap_or_default();
+                    let mark = icons::program_mark(&program).map(Mark::Icon).unwrap_or(Mark::Text("$".into()));
+                    let look = Look { mark, mono: true, lit, right: if group_each { String::new() } else { name.clone() }, copy: Some(text.to_string()), ..Default::default() };
+                    // The last match on the line is the nearest to the newest.
+                    rows.push(&group, text.to_string(), "", Action::OutputAt(*id, q.to_string(), nth + n - 1), look);
+                }
+                nth += n;
+            }
+            let _ = wi;
+            if found > 0 {
+                panes += 1;
+                total += found;
+                if group_each {
+                    rows.note(from, format!("{found}"));
+                    rows.fold(&group, from, few, unfolded.contains(&group), "lines");
+                }
+            }
+        }
+        if !group_each && rows.items.len() > from_all {
+            rows.note(from_all, format!("{total} in {panes} pane{}", if panes == 1 { "" } else { "s" }));
+            rows.items.truncate(from_all + few);
+            rows.looks.truncate(from_all + few);
+        }
+        if let Some(p) = &mut self.palette {
+            p.texts = Some(texts);
+        }
+    }
+
+    /// Every command run in a pane, the newest once, with how it ended.
+    fn history(&self) -> Vec<(String, Option<bool>, String)> {
+        let mut all: Vec<(std::time::Instant, String, Option<bool>, String)> = Vec::new();
+        let now = std::time::Instant::now();
+        for (_, id) in self.all_panes() {
+            let Some(p) = self.panes.get(&id) else { continue };
+            let name = self.terminal_label(id);
+            let n = p.shell.blocks.len();
+            for (i, b) in p.shell.blocks.iter().enumerate() {
+                let c = commands::without_cd(b.command.trim()).to_string();
+                if c.is_empty() {
+                    continue;
+                }
+                // Not when each ran: their order, the latest last.
+                let at = now.checked_sub(Duration::from_millis((n - i) as u64)).unwrap_or(now);
+                all.push((at, c, b.exit.map(|e| e == 0), name.clone()));
+            }
+            for h in &p.shell.history {
+                if !all.iter().any(|a| a.1 == *h) {
+                    all.push((now.checked_sub(Duration::from_secs(1)).unwrap_or(now), h.clone(), None, name.clone()));
+                }
+            }
+        }
+        all.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut out: Vec<(String, Option<bool>, String)> = Vec::new();
+        for (_, c, ok, name) in all {
+            if !out.iter().any(|o| o.0 == c) {
+                out.push((c, ok, name));
+            }
+        }
+        out
+    }
+
+    /// Ctrl K's rows for what is typed and the chip it has.
+    pub(super) fn finder_rows(&mut self) {
+        let Some(p) = &self.palette else { return };
+        let (q, scope, step, unfolded) = (p.typed().trim().to_string(), p.scope, p.step.clone(), p.unfolded.clone());
+        let mut rows = Rows::default();
+        let open = |g: &str| unfolded.iter().any(|u| u == g) || !q.is_empty();
+        match (step, scope) {
+            (Some(Step::Theme { was }), _) => {
+                for dark in [true, false] {
+                    for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark) {
+                        if palette::score(t.name, &q, true).is_none() {
+                            continue;
+                        }
+                        let look = Look { mark: Mark::Theme([t.bg, t.ansi[4], t.ansi[2], t.ansi[1]]), right: if t.name == was { "now".into() } else { String::new() }, ..Default::default() };
+                        rows.push(if dark { "Dark" } else { "Light" }, t.name, "", Action::Theme(i), look);
+                    }
+                }
+            }
+            (Some(Step::Confirm(action, what)), _) => {
+                let mut ids = Vec::new();
+                self.ws().root.panes(&mut ids);
+                rows.push("Closing", what, "Enter", Action::Confirmed(action), Look { mark: Mark::Icon(icons::DANGER), tone: Some(0xE5484D), ..Default::default() });
+                for id in ids {
+                    if let Some((name, _, mut look)) = self.pane_row(self.current, id) {
+                        let busy = self.panes.get(&id).and_then(terminals::pane_running).is_some();
+                        look.right = if busy { "running".into() } else { "idle".into() };
+                        look.tone = busy.then_some(0xE5C07B);
+                        look.tile = None;
+                        look.ctrl = None;
+                        look.alt = None;
+                        rows.push("Closing", name, "", Action::Unfold(String::new()), look);
+                    }
+                }
+            }
+            (None, Some(Scope::Commands)) => {
+                let mut all = Rows::default();
+                self.this_pane(&mut all);
+                self.switches(&mut all);
+                self.look_rows(&mut all);
+                let mine: Vec<Action> = all.items.iter().map(|i| i.action.clone()).collect();
+                for i in self.command_items() {
+                    if mine.contains(&i.action) {
+                        continue;
+                    }
+                    let g = command_group(&i.action);
+                    all.push(g, i.label, i.hint, i.action, Look::default());
+                }
+                if q.is_empty() {
+                    // The groups past the pane's own, each its first few.
+                    let mut out = Rows::default();
+                    let mut groups: Vec<String> = Vec::new();
+                    for l in &all.looks {
+                        if !groups.contains(&l.group) {
+                            groups.push(l.group.clone());
+                        }
+                    }
+                    for g in groups {
+                        let from = out.items.len();
+                        for (i, l) in all.items.iter().zip(&all.looks).filter(|(_, l)| l.group == g) {
+                            out.push(&g, i.label.clone(), i.hint.clone(), i.action.clone(), l.clone());
+                        }
+                        if !matches!(g.as_str(), "This pane" | "Switches" | "Look") {
+                            out.fold(&g, from, 0, open(&g), "commands");
+                        }
+                    }
+                    rows = out;
+                } else {
+                    // The best first, each in its group: groups in the order
+                    // of their best.
+                    let mut scored: Vec<(i32, usize)> = Vec::new();
+                    for loose in [false, true] {
+                        scored = all.items.iter().enumerate().filter_map(|(n, i)| Some((palette::score(&i.label, &q, loose)?, n))).collect();
+                        if !scored.is_empty() {
+                            break;
+                        }
+                    }
+                    scored.sort_by_key(|(s, n)| (-s, self.recent.iter().position(|r| *r == all.items[*n].label).unwrap_or(usize::MAX)));
+                    let mut groups: Vec<String> = Vec::new();
+                    for (_, n) in &scored {
+                        if !groups.contains(&all.looks[*n].group) {
+                            groups.push(all.looks[*n].group.clone());
+                        }
+                    }
+                    for g in groups {
+                        for (_, n) in scored.iter().filter(|(_, n)| all.looks[*n].group == g) {
+                            let (i, l) = (&all.items[*n], &all.looks[*n]);
+                            rows.push(&g, i.label.clone(), i.hint.clone(), i.action.clone(), l.clone());
+                        }
+                    }
+                }
+            }
+            (None, Some(Scope::Places)) => {
+                let fits = |label: &str, detail: &str| palette::score(label, &q, true).or_else(|| palette::score(detail, &q, false)).is_some();
+                for wi in 0..self.workspaces.len() {
+                    let (l, a, look) = self.ws_row(wi);
+                    if fits(&l, "") {
+                        rows.push("Workspaces", l, "", a, look);
+                    }
+                }
+                let from = rows.items.len();
+                for (wi, id) in self.all_panes() {
+                    if let Some((l, a, look)) = self.pane_row(wi, id) {
+                        if fits(&l, &format!("{} {}", look.detail, look.run)) {
+                            rows.push("Panes", l, "", a, look);
+                        }
+                    }
+                }
+                rows.fold("Panes", from, 8, open("Panes"), "panes");
+                self.free_rows(&mut rows, &q);
+                let from = rows.items.len();
+                for dir in self.folders() {
+                    let (l, a, look) = Self::folder_row(&dir);
+                    if fits(&l, &look.detail) {
+                        rows.push("Folders", l, "", a, look);
+                    }
+                }
+                rows.fold("Folders", from, FEW, open("Folders"), "folders");
+                if q.is_empty() {
+                    rows.push("New", "Empty workspace", "Ctrl N", Action::NewWorkspace, Look { mark: Mark::Icon(icons::PLUS), ..Default::default() });
+                }
+            }
+            (None, Some(Scope::Output)) => {
+                self.output_rows(&mut rows, &q, true, OUTPUT_FEW * 2);
+            }
+            (None, Some(Scope::Run)) => {
+                if !q.is_empty() {
+                    let cwd = self.focused().and_then(|f| self.panes.get(&f)).and_then(|p| p.pty.cwd()).map(|c| persist::shorten(&c)).unwrap_or_default();
+                    rows.push("Run", "In a new pane beside", "Enter", Action::RunBeside(q.clone()), Look { mark: Mark::Icon(icons::PLAY), detail: cwd, ctrl: Some(Action::RunHere(q.clone())), ..Default::default() });
+                    let here = self.focused().and_then(|f| self.panes.get(&f).map(|p| (f, p)));
+                    if let Some((f, p)) = here {
+                        let busy = terminals::pane_running(p);
+                        let full_screen = p.term.alt_screen();
+                        let detail = match (&busy, full_screen) {
+                            (Some(b), true) => format!("{} is open", commands::program_word(b).unwrap_or_default()),
+                            (Some(b), false) if p.shell.marked => format!("after {}", commands::without_cd(b)),
+                            (Some(_), false) => "while it runs".into(),
+                            (None, _) => "at its prompt".into(),
+                        };
+                        let _ = f;
+                        rows.push("Run", "In this pane", "Ctrl Enter", Action::RunHere(q.clone()), Look { mark: Mark::Icon(icons::PLAY), detail, off: full_screen && busy.is_some(), ..Default::default() });
+                    }
+                }
+                let from = rows.items.len();
+                for (c, ok, name) in self.history() {
+                    if !q.is_empty() && palette::score(&c, &q, false).is_none() {
+                        continue;
+                    }
+                    if c == q {
+                        continue;
+                    }
+                    rows.push("History", c.clone(), "", Action::Fill(c.clone()), Look { mono: true, ok, right: name, copy: Some(c.clone()), ctrl: Some(Action::RunHere(c.clone())), ..Default::default() });
+                }
+                rows.fold("History", from, 12, open("History"), "commands");
+            }
+            (None, None) if q.is_empty() => {
+                // Waiting on you.
+                for d in self.activity().into_iter().filter(|d| d.state == 3) {
+                    if let Some((l, a, mut look)) = self.pane_row(d.wi, d.id) {
+                        look.detail = if d.what.is_empty() { "wants you".into() } else { d.what.clone() };
+                        look.tone = Some(0xE5C07B);
+                        look.run.clear();
+                        rows.push("Waiting", l, "", a, look);
+                    }
+                }
+                let from = rows.items.len();
+                let me = self.focused();
+                for (wi, id) in self.all_panes() {
+                    if Some(id) == me {
+                        continue;
+                    }
+                    if let Some((l, a, look)) = self.pane_row(wi, id) {
+                        rows.push("Recent", l, "", a, look);
+                    }
+                }
+                rows.fold("Recent", from, FEW, open("Recent"), "panes");
+                let from = rows.items.len();
+                for wi in 0..self.workspaces.len() {
+                    let (l, a, look) = self.ws_row(wi);
+                    rows.push("Workspaces", l, "", a, look);
+                }
+                rows.fold("Workspaces", from, FEW, open("Workspaces"), "workspaces");
+                self.free_rows(&mut rows, "");
+                let from = rows.items.len();
+                for dir in self.folders() {
+                    let (l, a, look) = Self::folder_row(&dir);
+                    rows.push("Folders", l, "", a, look);
+                }
+                rows.fold("Folders", from, 3, open("Folders"), "folders");
+            }
+            (None, None) => {
+                self.typed_rows(&mut rows, &q);
+            }
+        }
+        if let Some(p) = &mut self.palette {
+            p.matches = rows.items;
+            p.looks = rows.looks;
+            p.selected = p.matches.iter().position(|i| !matches!(i.action, Action::Unfold(ref g) if g.is_empty())).unwrap_or(0);
+            if let Some(Step::Theme { was }) = &p.step {
+                if q.is_empty() {
+                    p.selected = p.matches.iter().position(|i| i.label == *was).unwrap_or(0);
+                }
+            }
+            p.scroll = 0;
+            p.follow = true;
+        }
+    }
+
+    /// The terminals no pane here shows, under their machine's name.
+    fn free_rows(&self, rows: &mut Rows, q: &str) {
+        let mut by_machine: Vec<(usize, Vec<terminals::Free>)> = Vec::new();
+        for f in self.free_terminals() {
+            if !q.is_empty() && palette::score(&f.label, q, true).is_none() {
+                continue;
+            }
+            match by_machine.iter_mut().find(|(k, _)| *k == f.k) {
+                Some((_, v)) => v.push(f),
+                None => by_machine.push((f.k, vec![f])),
+            }
+        }
+        for (k, frees) in by_machine {
+            let up = self.machines.get(k).is_some_and(|m| m.client.connected());
+            let group = if self.machines.get(k).is_some_and(|m| m.host.is_some()) { self.machine_name(k) } else { "Not shown".to_string() };
+            let from = rows.items.len();
+            for f in frees {
+                let mark = icons::program_mark(&f.label).map(Mark::Icon).unwrap_or(Mark::Text("$".into()));
+                let look = Look { mark, right: if up { "not shown".into() } else { "as it was".into() }, off: !up, ctrl: Some(Action::ShowTerminal(f.k, f.sid)), ..Default::default() };
+                rows.push(&group, f.label, "", Action::SplitTerminal(f.k, f.sid), look);
+            }
+            if !up {
+                rows.note(from, "offline".into());
+                rows.push(&group, format!("Reconnect {}", self.machine_name(k)), "", Action::Reconnect(k), Look { mark: Mark::Icon(icons::RESTART), ..Default::default() });
+            }
+            rows.fold(&group, from, 4, false, "terminals");
+        }
+    }
+
+    /// Words typed with no chip: what they are when they are something (a
+    /// path, a link), then each section's best few.
+    fn typed_rows(&mut self, rows: &mut Rows, q: &str) {
+        // A folder or a file typed.
+        let path = if q.starts_with('~') || q.starts_with('/') || q.starts_with("./") { Some(persist::expand(q)) } else { None };
+        if let Some(path) = path.filter(|p| p.exists()) {
+            let dir = if path.is_dir() { path.clone() } else { path.parent().map(|p| p.to_path_buf()).unwrap_or_else(pty::home) };
+            let icon = Mark::Icon(if path.is_dir() { icons::FOLDER } else { icons::FILE });
+            rows.push("Open", "In a new pane", "Enter", Action::PaneAt(dir.clone()), Look { mark: icon.clone(), copy: Some(path.display().to_string()), ..Default::default() });
+            if path.is_dir() {
+                rows.push("Open", "As a workspace", "Ctrl Enter", Action::Open(dir), Look { mark: icon.clone(), ..Default::default() });
+            } else {
+                rows.push("Open", "With what opens it", "", Action::OpenUrl(path.display().to_string()), Look { mark: Mark::Icon(icons::OPEN), ..Default::default() });
+            }
+            rows.push("Open", "Copy the path", "Ctrl C", Action::CopyText(path.display().to_string()), Look { mark: Mark::Icon(icons::COPY), ..Default::default() });
+        }
+        if q.starts_with("http://") || q.starts_with("https://") {
+            rows.push("Open", "Open the link", "Enter", Action::OpenUrl(q.to_string()), Look { mark: Mark::Icon(icons::OPEN), ..Default::default() });
+            rows.push("Open", "Copy it", "Ctrl C", Action::CopyText(q.to_string()), Look { mark: Mark::Icon(icons::COPY), ..Default::default() });
+        }
+        // Places: panes, workspaces, folders, terminals no pane shows.
+        let mut places: Vec<(i32, String, String, Action, Look)> = Vec::new();
+        for (wi, id) in self.all_panes() {
+            if let Some((l, a, look)) = self.pane_row(wi, id) {
+                let s = palette::score(&l, q, false).or_else(|| palette::score(&format!("{} {}", look.detail, look.run), q, false).map(|s| s - 300));
+                if let Some(s) = s {
+                    places.push((s, "Panes".into(), l, a, look));
+                }
+            }
+        }
+        for wi in 0..self.workspaces.len() {
+            let (l, a, look) = self.ws_row(wi);
+            if let Some(s) = palette::score(&l, q, false) {
+                places.push((s, "Workspaces".into(), l, a, look));
+            }
+        }
+        for dir in self.folders() {
+            let (l, a, look) = Self::folder_row(&dir);
+            if let Some(s) = palette::score(&l, q, false) {
+                places.push((s - 100, "Folders".into(), l, a, look));
+            }
+        }
+        if places.is_empty() {
+            for (wi, id) in self.all_panes() {
+                if let Some((l, a, look)) = self.pane_row(wi, id) {
+                    if let Some(s) = palette::score(&l, q, true) {
+                        places.push((s, "Panes".into(), l, a, look));
+                    }
+                }
+            }
+        }
+        places.sort_by_key(|p| -p.0);
+        for g in ["Panes", "Workspaces", "Folders"] {
+            for (_, _, l, a, look) in places.iter().filter(|p| p.1 == g).take(3) {
+                rows.push(g, l.clone(), "", a.clone(), look.clone());
+            }
+        }
+        self.free_rows(rows, q);
+        // What the panes printed.
+        let from = rows.items.len();
+        self.output_rows(rows, q, false, OUTPUT_FEW);
+        if rows.items.len() > from && rows.items.len() - from >= OUTPUT_FEW {
+            rows.push("Output", "All of it", "Tab", Action::Scope(Scope::Output), Look { mark: Mark::Icon(icons::CHEVRON_RIGHT), ..Default::default() });
+        }
+        // The clipboard.
+        let clips: Vec<String> = self.clips.as_ref().map(|s| s.clips.iter().filter(|c| find_in(&c.text, q).is_some()).take(2).map(|c| c.text.clone()).collect()).unwrap_or_default();
+        for text in clips {
+            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            let more = text.lines().count().saturating_sub(1);
+            let lit = find_in(&first, q);
+            rows.push("Clipboard", first, "", Action::CopyText(text.clone()), Look { mark: Mark::Icon(icons::COPY), mono: true, lit, right: if more > 0 { format!("+{more} lines") } else { String::new() }, copy: Some(text), ..Default::default() });
+        }
+        // Commands.
+        let mut cmds: Vec<(i32, Item)> = self.command_items().into_iter().filter_map(|i| Some((palette::score(&i.label, q, false)?, i))).collect();
+        cmds.sort_by_key(|c| -c.0);
+        for (_, i) in cmds.into_iter().take(3) {
+            rows.push("Commands", i.label, i.hint, i.action, Look::default());
+        }
+        if rows.items.is_empty() {
+            rows.push("Nothing found", format!("Run {q}"), "Enter", Action::RunBeside(q.to_string()), Look { mark: Mark::Icon(icons::PLAY), detail: "in a new pane".into(), ..Default::default() });
+            rows.push("Nothing found", "Search the output only", "", Action::Scope(Scope::Output), Look { mark: Mark::Text("#".into()), ..Default::default() });
+        }
+    }
+
+    /// The scope set (or taken off), what is typed kept.
+    pub(super) fn set_scope(&mut self, scope: Option<Scope>) {
+        if let Some(p) = &mut self.palette {
+            p.scope = scope;
+            p.unfolded.clear();
+        }
+        self.finder_rows();
+        self.full = true;
+        self.redraw();
+    }
+
+    /// The pick moved: a theme picked shown at once.
+    pub(super) fn finder_moved(&mut self) {
+        let Some(p) = &self.palette else { return };
+        if let (Some(Step::Theme { .. }), Some(Item { action: Action::Theme(i), .. })) = (&p.step, p.matches.get(p.selected)) {
+            if let Some(t) = THEMES.get(*i) {
+                if !std::ptr::eq(self.theme, t) {
+                    self.theme = t;
+                    self.retint();
+                    self.full = true;
+                }
+            }
+        }
+    }
+
+    /// The step taken off: a theme shown put back.
+    pub(super) fn drop_step(&mut self) {
+        let Some(p) = &mut self.palette else { return };
+        if let Some(Step::Theme { was }) = p.step.take() {
+            self.theme = crate::theme::Theme::by_name(&was);
+            self.retint();
+        }
+        if let Some(p) = &mut self.palette {
+            p.field = crate::field::TextField::default();
+        }
+        self.finder_rows();
+        self.full = true;
+        self.redraw();
+    }
+
+    /// Ctrl K's own keys, before the field has them: true when taken.
+    pub(super) fn finder_key(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) -> bool {
+        let Some(p) = &self.palette else { return false };
+        if p.mode != palette::Mode::Find {
+            return false;
+        }
+        let (ctrl, alt, shift) = (self.mods.control_key(), self.mods.alt_key(), self.mods.shift_key());
+        let empty = p.field.text.is_empty();
+        let picked = p.matches.get(p.selected).cloned();
+        let look = p.look(p.selected).cloned();
+        match code {
+            KeyCode::Escape => {
+                if !empty {
+                    if let Some(p) = &mut self.palette {
+                        p.field = crate::field::TextField::default();
+                    }
+                    self.finder_rows();
+                    self.full = true;
+                    self.redraw();
+                } else if p.step.is_some() {
+                    self.drop_step();
+                } else {
+                    self.close_overlay();
+                }
+                true
+            }
+            KeyCode::Backspace if empty && !ctrl => {
+                if p.step.is_some() {
+                    self.drop_step();
+                } else if p.scope.is_some() {
+                    self.set_scope(None);
+                }
+                true
+            }
+            KeyCode::Tab if !shift && p.scope.is_none() && p.step.is_none() => {
+                let scope = look.as_ref().and_then(|l| scope_of_group(&l.group)).unwrap_or(Scope::Commands);
+                self.set_scope(Some(scope));
+                true
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter if ctrl || alt => {
+                let action = look.and_then(|l| if ctrl { l.ctrl } else { l.alt });
+                if let Some(a) = action {
+                    if let Some(i) = picked {
+                        self.remember(&i.label);
+                    }
+                    self.close_overlay();
+                    self.run(a, event_loop);
+                }
+                true
+            }
+            KeyCode::KeyC if ctrl && !shift && p.field.anchor.is_none_or(|a| a == p.field.cursor) => {
+                if let Some(text) = look.and_then(|l| l.copy).or_else(|| match picked.map(|i| i.action) {
+                    Some(Action::CopyText(t)) => Some(t),
+                    _ => None,
+                }) {
+                    self.clip_set(text, false);
+                    self.close_overlay();
+                    self.toast("Copied", "", None, None);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What was typed went in: a first `>` `@` `#` or `$` is a chip.
+    pub(super) fn finder_typed(&mut self) {
+        let Some(p) = &mut self.palette else { return };
+        if p.mode == palette::Mode::Find && p.scope.is_none() && p.step.is_none() {
+            if let Some(scope) = p.field.text.first().copied().and_then(Scope::of) {
+                let rest: String = p.field.text[1..].iter().collect();
+                p.field = crate::field::TextField::new(rest.trim_start());
+                p.scope = Some(scope);
+            }
+        }
+        self.finder_rows();
+    }
+
+    /// Enter on Ctrl K's own rows: true when done here.
+    pub(super) fn finder_enter(&mut self) -> bool {
+        let Some(p) = &self.palette else { return false };
+        if p.mode != palette::Mode::Find {
+            return false;
+        }
+        let Some(item) = p.matches.get(p.selected).cloned() else { return true };
+        if p.look(p.selected).is_some_and(|l| l.off) {
+            return true;
+        }
+        match item.action {
+            Action::Unfold(g) if g.is_empty() => {}
+            Action::Unfold(g) => {
+                // A fold in a section: the chip it belongs to, or it opened.
+                if let Some(p) = &mut self.palette {
+                    p.unfolded.push(g);
+                }
+                let sel = self.palette.as_ref().map_or(0, |p| p.selected);
+                self.finder_rows();
+                if let Some(p) = &mut self.palette {
+                    p.selected = sel.min(p.matches.len().saturating_sub(1));
+                }
+                self.full = true;
+                self.redraw();
+            }
+            Action::Scope(s) => self.set_scope(Some(s)),
+            Action::Fill(cmd) => {
+                if let Some(p) = &mut self.palette {
+                    p.field = crate::field::TextField::new(&cmd);
+                }
+                self.finder_rows();
+                self.full = true;
+                self.redraw();
+            }
+            Action::ThemeStep => {
+                if let Some(p) = &mut self.palette {
+                    p.step = Some(Step::Theme { was: self.theme.name.to_string() });
+                    p.field = crate::field::TextField::default();
+                }
+                self.finder_rows();
+                self.finder_moved();
+                self.full = true;
+                self.redraw();
+            }
+            Action::Theme(i) => {
+                if let Some(p) = &mut self.palette {
+                    p.step = None;
+                }
+                self.set_theme(i);
+                self.retint();
+                self.close_overlay();
+            }
+            Action::CloseWorkspace | Action::QuitAll if self.at_stake(&item.action) => {
+                let what = match item.action {
+                    Action::QuitAll => "End every pane and quit".to_string(),
+                    _ => {
+                        let mut ids = Vec::new();
+                        self.ws().root.panes(&mut ids);
+                        format!("Close {} pane{}", ids.len(), if ids.len() == 1 { "" } else { "s" })
+                    }
+                };
+                if let Some(p) = &mut self.palette {
+                    p.step = Some(Step::Confirm(Box::new(item.action.clone()), what));
+                    p.field = crate::field::TextField::default();
+                }
+                self.finder_rows();
+                self.full = true;
+                self.redraw();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Whether something runs that closing would end.
+    fn at_stake(&self, action: &Action) -> bool {
+        let ids: Vec<PaneId> = match action {
+            Action::QuitAll => self.panes.keys().copied().collect(),
+            _ => {
+                let mut ids = Vec::new();
+                self.ws().root.panes(&mut ids);
+                ids
+            }
+        };
+        ids.iter().any(|id| self.panes.get(id).and_then(terminals::pane_running).is_some())
+    }
+
+    /// Ctrl K's actions, as run() does them.
+    pub(super) fn finder_run(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        match action {
+            Action::Scope(s) => {
+                self.open_palette();
+                self.set_scope(Some(s));
+            }
+            Action::Unfold(_) | Action::Fill(_) | Action::ThemeStep => {}
+            Action::Theme(i) => self.set_theme(i),
+            Action::CopyText(t) => {
+                self.clip_set(t, false);
+                self.toast("Copied", "", None, None);
+            }
+            Action::PaneAt(dir) => {
+                let start = Start { cmd: String::new(), cwd: dir, pane: None, host: None, key: None };
+                self.split_with(Dir::Across, start);
+            }
+            Action::OpenUrl(u) => {
+                automate::run_detached(&format!("xdg-open '{}'", u.replace('\'', "")), &pty::home(), &[]);
+            }
+            Action::RunBeside(cmd) => {
+                let cwd = self.focused().and_then(|f| self.panes.get(&f)).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home);
+                let start = Start { cmd: String::new(), cwd, pane: None, host: None, key: None };
+                self.split_with(Dir::Across, start);
+                // Its shell not started yet: typed ahead, it reads it once it is.
+                if let Some(p) = self.focused().and_then(|id| self.panes.get_mut(&id)) {
+                    p.pty.write(format!("{}\r", cmd.trim()).as_bytes());
+                    p.shell.history.push(cmd.trim().to_string());
+                }
+            }
+            Action::RunHere(cmd) => {
+                if let Some(id) = self.focused() {
+                    self.run_in(id, &cmd);
+                }
+            }
+            Action::RestartPane(id) => self.restart(id),
+            Action::NotifyPane(id) => self.set_notify(id, true),
+            Action::CopyLastOutput(id) => self.copy_last_output(id),
+            Action::OutputAt(id, q, nth) => {
+                self.go_pane(id);
+                self.find_text(id, &q);
+                if let Some(f) = &mut self.find {
+                    for _ in 0..nth {
+                        f.search.step(true);
+                    }
+                }
+            }
+            Action::Confirmed(a) => self.run(*a, event_loop),
+            _ => {}
+        }
+        self.full = true;
+        self.redraw();
+    }
+
+    /// A command run in pane `id`: typed at its prompt, or queued behind
+    /// what it runs.
+    pub(super) fn run_in(&mut self, id: PaneId, cmd: &str) {
+        let cmd = cmd.trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        let waiting = self.pane_waiting(id);
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        p.shell.history.retain(|h| *h != cmd);
+        p.shell.history.push(cmd.clone());
+        if waiting || !p.shell.marked {
+            // Whatever was half typed at the prompt goes first (Ctrl U).
+            p.pty.write(format!("\x15{cmd}\r").as_bytes());
+            p.shell.entered = Some(cmd);
+        } else {
+            // Busy: run once what it runs ends.
+            p.shell.queue.push(cmd);
+            self.sync_queue(id);
+        }
+        self.redraw();
+    }
+
+    /// The output of the last command a pane ran, copied.
+    fn copy_last_output(&mut self, id: PaneId) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let Some(b) = p.shell.blocks.iter().rev().find(|b| b.end > b.row).cloned() else { return };
+        p.term.select_rows((0, b.row + 1), (p.cols.saturating_sub(1), b.end));
+        let text = p.term.selection_text().unwrap_or_default();
+        p.term.clear_selection();
+        p.full = true;
+        if !text.trim().is_empty() {
+            self.clip_set(text, false);
+            self.toast("Copied", &format!("the output of {}", commands::without_cd(&b.command)), None, None);
+        }
+    }
+
+    /// A pane's last lines with anything on them, read afresh.
+    pub(super) fn pane_tail(&mut self, id: PaneId, keep: usize) -> Vec<String> {
+        if let Some(p) = self.panes.get_mut(&id) {
+            let (term, lines, rows, cols) = (&mut p.term, &mut p.lines, p.rows as usize, p.cols as usize);
+            term.update();
+            lines.resize(rows, Vec::new());
+            let mut row = Vec::new();
+            term.rows(true, &[], &mut row, |y, cells, _| {
+                if let Some(l) = lines.get_mut(y as usize) {
+                    l.clear();
+                    l.extend(cells.iter().take(cols).map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
+                }
+            });
+        }
+        let Some(p) = self.panes.get(&id) else { return Vec::new() };
+        let mut lines: Vec<String> = p.lines.iter().map(|l| l.iter().collect::<String>().trim_end().to_string()).collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        let keep = keep.min(lines.len());
+        lines.split_off(lines.len() - keep)
+    }
+
+    /// The panel's place.
+    pub(super) fn finder_rect(&self) -> Rect {
+        let w = self.px(1000.0).min(self.canvas.width - self.px(32.0));
+        let h = self.px(600.0).min(self.canvas.height - self.px(48.0));
+        let top = (self.canvas.height / 8).min((self.canvas.height - h) / 2).max(self.px(8.0));
+        Rect { x: (self.canvas.width - w) / 2, y: top, w, h }
+    }
+
+    /// Ctrl K drawn: the field with its chip, the list in its sections at
+    /// the left, what is picked shown at the right, the chips at the foot.
+    pub(super) fn draw_finder(&mut self) {
+        let Some(p) = self.palette.as_ref() else { return };
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
+        let (uh, sh, mh) = (self.fonts.ui.height, self.fonts.small.height, self.fonts.mono.height);
+        let r = self.finder_rect();
+        let s = px(24.0);
+        let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
+        let (field, scope, step) = (p.field.clone(), p.scope, p.step.clone());
+        let items = p.matches.clone();
+        let looks = p.looks.clone();
+        let (selected, mut scroll, follow) = (p.selected, p.scroll, p.follow);
+        self.float_save(area);
+        self.canvas.panel(r, px(12.0), c.panel, c.edge);
+        let mut hits: Vec<(Rect, PalHit)> = vec![(r, PalHit::Panel)];
+        let pad = px(14.0);
+
+        // The field: its chip, what is typed.
+        let head_h = px(48.0);
+        let mut x = r.x + pad;
+        let mid = r.y + head_h / 2;
+        let chip = |app: &mut App, x: i32, text: &str, key: Option<char>, tone: u32, ink: u32| -> i32 {
+            let kw = key.map_or(0, |k| app.fonts.small.width(&k.to_string()) + px(6.0));
+            let w = app.fonts.small.width(text) + kw + px(16.0);
+            let ch = sh + px(8.0);
+            let rr = Rect { x, y: mid - ch / 2, w, h: ch };
+            app.canvas.round_fill(rr, px(6.0), tone, 255);
+            let mut tx = x + px(8.0);
+            if let Some(k) = key {
+                tx = app.canvas.text(&mut app.fonts.small, &k.to_string(), tx as f32, rr.y + px(4.0), mix(tone, ink, 150), rr) + px(6.0);
+            }
+            app.canvas.text(&mut app.fonts.small, text, tx as f32, rr.y + px(4.0), ink, rr);
+            x + w
+        };
+        let accent_chip = mix(c.panel, self.cur_accent, 90);
+        match (&step, scope) {
+            (Some(Step::Theme { .. }), _) => x = chip(self, x, "Theme", None, accent_chip, c.text) + px(10.0),
+            (Some(Step::Confirm(..)), _) => x = chip(self, x, "Close", None, mix(c.panel, 0xE5484D, 90), c.text) + px(10.0),
+            (None, Some(sc)) => x = chip(self, x, sc.name(), Some(sc.key()), accent_chip, c.text) + px(10.0),
+            (None, None) => {
+                let ib = px(15.0);
+                self.canvas.icon_in(icons::SEARCH, Rect { x, y: mid - ib / 2, w: ib, h: ib }, ib, c.faint);
+                x += ib + px(10.0);
+            }
+        }
+        if field.text.is_empty() {
+            let hint = match (&step, scope) {
+                (Some(Step::Theme { .. }), _) => "Moving shows it · Enter keeps it · Esc puts it back",
+                (Some(Step::Confirm(..)), _) => "Enter to close · Esc to keep",
+                (None, Some(Scope::Commands)) => "A command",
+                (None, Some(Scope::Places)) => "A workspace, a pane, a folder",
+                (None, Some(Scope::Output)) => "Words a pane printed",
+                (None, Some(Scope::Run)) => "A command to run",
+                (None, None) => "Go to anything",
+            };
+            self.canvas.text(&mut self.fonts.ui, hint, (x + px(2.0)) as f32, mid - uh / 2, c.faint, r);
+        }
+        let field_clip = Rect { x, y: r.y, w: r.x + r.w - pad - x, h: head_h };
+        field.draw(&mut self.canvas, &mut self.fonts.ui, x, mid - uh / 2, c.text, mix(self.cur_accent, c.panel, 140), true, field_clip);
+        self.canvas.fill(Rect { x: r.x + 1, y: r.y + head_h, w: r.w - 2, h: 1 }, c.edge);
+
+        // The foot: the chips, the keys.
+        let foot_h = px(38.0);
+        let fy = r.y + r.h - foot_h;
+        self.canvas.fill(Rect { x: r.x + 1, y: fy, w: r.w - 2, h: 1 }, c.edge);
+        let mut fx = r.x + pad;
+        for sc in Scope::ALL {
+            let w = self.fonts.small.width(sc.name()) + self.fonts.small.width(&sc.key().to_string()) + px(22.0);
+            let ch = sh + px(8.0);
+            let rr = Rect { x: fx, y: fy + (foot_h - ch) / 2, w, h: ch };
+            let on_it = scope == Some(sc);
+            let lit = rr.contains(self.pointer.0, self.pointer.1);
+            self.canvas.round_fill(rr, px(6.0), if on_it { accent_chip } else if lit { mix(c.panel, c.text, 34) } else { mix(c.panel, c.text, 18) }, 255);
+            let kx = self.canvas.text(&mut self.fonts.small, &sc.key().to_string(), (rr.x + px(8.0)) as f32, rr.y + px(4.0), c.faint, rr);
+            self.canvas.text(&mut self.fonts.small, sc.name(), (kx + px(6.0)) as f32, rr.y + px(4.0), if on_it { c.text } else { c.dim }, rr);
+            hits.push((rr, PalHit::Scope(sc)));
+            fx += w + px(8.0);
+        }
+        let look = looks.get(selected).cloned().unwrap_or_default();
+        let keys = match (&step, scope) {
+            (Some(_), _) => String::new(),
+            _ if look.ctrl.is_some() && matches!(items.get(selected).map(|i| &i.action), Some(Action::Fill(_))) => "Enter edit · Ctrl Enter run here".to_string(),
+            (None, None) => "Tab to narrow".to_string(),
+            _ => String::new(),
+        };
+        let kw = self.fonts.small.width(&keys);
+        self.canvas.text(&mut self.fonts.small, &keys, (r.x + r.w - pad - kw) as f32, fy + (foot_h - sh) / 2, c.faint, r);
+
+        // The picked one shown at the right, when there is something to show.
+        let picked = items.get(selected).cloned();
+        let side = match picked.as_ref().map(|i| &i.action) {
+            Some(Action::Pane(..)) | Some(Action::OutputAt(..)) | Some(Action::GoTo(_)) => true,
+            Some(Action::CopyText(t)) => t.contains('\n'),
+            _ => false,
+        };
+        let body = Rect { x: r.x, y: r.y + head_h + 1, w: r.w, h: fy - (r.y + head_h + 1) };
+        let lw = if side { r.w * 56 / 100 } else { r.w };
+        let list = Rect { x: body.x, y: body.y, w: lw, h: body.h };
+
+        // The rows, each section under its name.
+        let (row_h, grp_h) = (px(32.0), px(30.0));
+        let mut lines: Vec<(i32, i32, Option<usize>, usize)> = Vec::new();
+        let mut y = px(6.0);
+        for (n, l) in looks.iter().enumerate() {
+            if n == 0 || looks[n - 1].group != l.group {
+                lines.push((y, grp_h, None, n));
+                y += grp_h;
+            }
+            lines.push((y, row_h, Some(n), n));
+            y += row_h;
+        }
+        let content = y + px(6.0);
+        if follow {
+            if let Some(&(sy, sh2, _, _)) = lines.iter().find(|(_, _, i, _)| *i == Some(selected)) {
+                // Its section's name in view with it, at the top.
+                let top = lines.iter().find(|(_, _, i, n)| i.is_none() && *n == selected).map_or(sy, |g| g.0);
+                if top < scroll {
+                    scroll = top - px(6.0);
+                } else if sy + sh2 > scroll + list.h {
+                    scroll = sy + sh2 - list.h + px(6.0);
+                }
+            }
+        }
+        scroll = scroll.clamp(0, (content - list.h).max(0));
+        if let Some(p) = &mut self.palette {
+            p.scroll = scroll;
+            p.follow = false;
+        }
+        for (ly, lh, item, n) in lines {
+            let top = list.y + ly - scroll;
+            if top + lh < list.y || top > list.y + list.h {
+                continue;
+            }
+            let l = &looks[n];
+            match item {
+                None => {
+                    let ty = top + lh - sh - px(6.0);
+                    let end = self.canvas.text(&mut self.fonts.small, &l.group.to_uppercase(), (list.x + pad) as f32, ty, c.faint, list);
+                    if !l.note.is_empty() {
+                        let tone = if l.note == "offline" { 0xE5C07B } else { c.faint };
+                        self.canvas.text(&mut self.fonts.small, &l.note, (end + px(8.0)) as f32, ty, tone, list);
+                    }
+                }
+                Some(i) => {
+                    let it = &items[i];
+                    let row = Rect { x: list.x + px(6.0), y: top, w: list.w - px(12.0), h: lh };
+                    let picked = i == selected;
+                    if picked {
+                        self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 26), 255);
+                    }
+                    hits.push((row, PalHit::Row(i)));
+                    let ink = if l.off { c.faint } else if picked { c.text } else { mix(c.dim, c.text, 150) };
+                    let mut x = row.x + px(10.0);
+                    let ib = px(14.0);
+                    let mr = Rect { x, y: top + (lh - ib) / 2, w: ib, h: ib };
+                    match &l.mark {
+                        Mark::None => {}
+                        Mark::Icon(m) => self.canvas.icon_in(*m, mr, px(13.0), if l.off { c.faint } else { c.dim }),
+                        Mark::Text(t) => {
+                            self.canvas.round_fill(mr, px(3.0), mix(c.panel, c.text, 22), 255);
+                            let tw = self.fonts.small.width(t);
+                            self.canvas.text(&mut self.fonts.small, t, (mr.x + (ib - tw) / 2) as f32, mr.y + (ib - sh) / 2, c.dim, row);
+                        }
+                        Mark::Tile(color, m) => self.glass_tile(mr, *color, *m),
+                        Mark::Theme(cols) => {
+                            let sw = px(8.0);
+                            for (k, col) in cols.iter().enumerate() {
+                                self.canvas.round_fill(Rect { x: x + k as i32 * (sw + px(2.0)), y: top + (lh - px(14.0)) / 2, w: sw, h: px(14.0) }, px(2.0), *col, 255);
+                            }
+                            x += 3 * (sw + px(2.0));
+                        }
+                    }
+                    if l.mark != Mark::None {
+                        x += ib + px(10.0);
+                    }
+                    // At the right: the switch, ✓ ✗, the key, the workspace.
+                    let mut right = row.x + row.w - px(10.0);
+                    if let Some(on_) = l.toggle {
+                        let (tw, th) = (px(28.0), px(16.0));
+                        let tr = Rect { x: right - tw, y: top + (lh - th) / 2, w: tw, h: th };
+                        self.canvas.round_fill(tr, th / 2, if on_ { self.cur_accent } else { mix(c.panel, c.text, 50) }, 255);
+                        let k = th - px(4.0);
+                        let kx = if on_ { tr.x + tw - k - px(2.0) } else { tr.x + px(2.0) };
+                        self.canvas.round_fill(Rect { x: kx, y: tr.y + px(2.0), w: k, h: k }, k / 2, if on_ { on(self.cur_accent) } else { c.dim }, 255);
+                        right = tr.x - px(10.0);
+                    }
+                    if !it.hint.is_empty() {
+                        let hw = self.fonts.small.width(&it.hint) + px(10.0);
+                        let hr = Rect { x: right - hw, y: top + (lh - sh - px(4.0)) / 2, w: hw, h: sh + px(4.0) };
+                        self.canvas.ring(hr, px(4.0), 1, mix(c.panel, c.text, 50));
+                        self.canvas.text(&mut self.fonts.small, &it.hint, (hr.x + px(5.0)) as f32, hr.y + px(2.0), c.faint, row);
+                        right = hr.x - px(10.0);
+                    }
+                    if !l.right.is_empty() {
+                        let rw = self.fonts.small.width(&l.right).min(px(180.0));
+                        let tone = l.tone.filter(|_| l.right == "running").unwrap_or(c.faint);
+                        self.canvas.text_fit(&mut self.fonts.small, &l.right, right - rw, top + (lh - sh) / 2, rw, tone, row);
+                        right -= rw + px(6.0);
+                    }
+                    if let Some((color, m)) = l.tile {
+                        let t = px(11.0);
+                        self.glass_tile(Rect { x: right - t, y: top + (lh - t) / 2, w: t, h: t }, color, m);
+                        right -= t + px(10.0);
+                    }
+                    if let Some(ok) = l.ok {
+                        let (g, col) = if ok { ("✓", 0x30A66D) } else { ("✗", 0xE5484D) };
+                        let gw = self.fonts.small.width(g);
+                        self.canvas.text(&mut self.fonts.small, g, (right - gw) as f32, top + (lh - sh) / 2, col, row);
+                        right -= gw + px(10.0);
+                    }
+                    // The label (a match lit), then the detail, the command.
+                    let room = (right - x).max(0);
+                    let (font_h, label) = (if l.mono { mh } else { uh }, it.label.clone());
+                    let ly = top + (lh - font_h) / 2;
+                    if let Some((a, b)) = l.lit.filter(|(a, b)| a < b && *b <= label.len() && label.is_char_boundary(*a) && label.is_char_boundary(*b)) {
+                        let font = if l.mono { &mut self.fonts.mono } else { &mut self.fonts.ui };
+                        let (pre, hit) = (&label[..a], &label[a..b]);
+                        let hx = x + font.width(pre);
+                        let hw = font.width(hit);
+                        if hx < x + room {
+                            self.canvas.round_fill(Rect { x: hx - px(1.0), y: ly - px(1.0), w: (hw + px(2.0)).min(x + room - hx), h: font_h + px(2.0) }, px(3.0), mix(c.panel, 0xFFC53D, 70), 255);
+                        }
+                    }
+                    let font = if l.mono { &mut self.fonts.mono } else { &mut self.fonts.ui };
+                    let lwid = font.width(&label).min(room);
+                    let after = self.canvas.text_fit(font, &label, x, ly, lwid, ink, row);
+                    let mut dx = after + px(8.0);
+                    if !l.detail.is_empty() && dx < right {
+                        let tone = l.tone.filter(|_| l.right != "running").unwrap_or(c.faint);
+                        dx = self.canvas.text_fit(&mut self.fonts.small, &l.detail, dx, top + (lh - sh) / 2, (right - dx).max(0), tone, row) + px(8.0);
+                    }
+                    if !l.run.is_empty() && dx + px(30.0) < right {
+                        let rw = (self.fonts.mono.width(&l.run) + px(10.0)).min(right - dx - px(40.0)).max(px(20.0));
+                        let rr = Rect { x: dx, y: top + (lh - mh - px(4.0)) / 2, w: rw, h: mh + px(4.0) };
+                        self.canvas.round_fill(rr, px(4.0), mix(c.panel, c.text, 16), 255);
+                        self.canvas.text_fit(&mut self.fonts.mono, &l.run, rr.x + px(5.0), rr.y + px(2.0), rw - px(10.0), c.dim, row);
+                        dx = rr.x + rr.w + px(6.0);
+                        if !l.since.is_empty() && dx < right {
+                            self.canvas.text_fit(&mut self.fonts.small, &l.since, dx, top + (lh - sh) / 2, (right - dx).max(0), c.faint, row);
+                        }
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            let msg = match (scope, field.text.is_empty()) {
+                (Some(Scope::Output), true) => "Type to search what every pane printed",
+                (Some(Scope::Run), true) => "Type a command; Enter runs it beside",
+                _ => "Nothing found",
+            };
+            self.canvas.text(&mut self.fonts.ui, msg, (list.x + pad) as f32, list.y + px(18.0), c.faint, list);
+        }
+        if let (true, Some(picked)) = (side, picked) {
+            self.canvas.fill(Rect { x: r.x + lw, y: body.y, w: 1, h: body.h }, c.edge);
+            let pv = Rect { x: r.x + lw + 1, y: body.y, w: r.w - lw - 2, h: body.h };
+            self.draw_finder_side(pv, picked, &look, &mut hits);
+        }
+        self.pal_hits = hits;
+        self.damage.push(area);
+    }
+
+    /// What is picked, shown at the right: a pane's last lines; a line
+    /// printed among those around it.
+    fn draw_finder_side(&mut self, pv: Rect, item: Item, look: &Look, hits: &mut Vec<(Rect, PalHit)>) {
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
+        let (sh, mh) = (self.fonts.small.height, self.fonts.mono.height);
+        let pad = px(14.0);
+        let mut y = pv.y + px(12.0);
+        let (title, sub, lines, lit, buttons): (String, String, Vec<String>, Option<usize>, Vec<(&str, &str, Action)>) = match &item.action {
+            Action::Pane(_, id) => {
+                let id = *id;
+                let tail = self.pane_tail(id, 40);
+                let mut b = vec![("Go", "Enter", item.action.clone())];
+                if let Some(a) = &look.ctrl {
+                    b.push(("Beside", "Ctrl Enter", a.clone()));
+                }
+                if let Some(a) = &look.alt {
+                    b.push(("Here", "Alt Enter", a.clone()));
+                }
+                let sub = if look.run.is_empty() { look.detail.clone() } else { format!("{} · {}", look.run, look.since) };
+                (format!("{} · {}", item.label, look.right), sub, tail, None, b)
+            }
+            Action::GoTo(wi) => {
+                let wi = *wi;
+                let mut ids = Vec::new();
+                if let Some(ws) = self.workspaces.get(wi) {
+                    ws.root.panes(&mut ids);
+                }
+                let names: Vec<String> = ids.iter().map(|id| self.terminal_label(*id)).collect();
+                (item.label.clone(), look.detail.clone(), names, None, vec![("Go", "Enter", item.action.clone())])
+            }
+            Action::OutputAt(id, q, _) => {
+                // The line among those around it.
+                let texts = self.palette.as_ref().and_then(|p| p.texts.clone()).unwrap_or_default();
+                let lines = texts.iter().find(|(i, _)| i == id).map(|(_, l)| l.clone()).unwrap_or_default();
+                let at = lines.iter().rposition(|l| l.trim_start() == item.label).unwrap_or(0);
+                let from = at.saturating_sub(8);
+                let to = (at + 12).min(lines.len());
+                let around: Vec<String> = lines[from..to].to_vec();
+                let name = self.terminal_label(*id);
+                let _ = q;
+                (name, format!("line {} of {}", at + 1, lines.len()), around, Some(at - from), vec![("Show", "Enter", item.action.clone()), ("Copy", "Ctrl C", Action::CopyText(item.label.clone()))])
+            }
+            Action::CopyText(t) => ("Clipboard".into(), String::new(), t.lines().take(30).map(str::to_string).collect(), None, vec![("Copy", "Enter", item.action.clone())]),
+            _ => return,
+        };
+        let w = pv.w - 2 * pad;
+        self.canvas.text_fit(&mut self.fonts.ui, &title, pv.x + pad, y, w, c.text, pv);
+        y += self.fonts.ui.height + px(4.0);
+        if !sub.is_empty() {
+            self.canvas.text_fit(&mut self.fonts.small, &sub, pv.x + pad, y, w, c.faint, pv);
+            y += sh + px(8.0);
+        }
+        let bh = px(28.0);
+        let box_r = Rect { x: pv.x + pad, y, w, h: (pv.y + pv.h - px(12.0) - bh - px(10.0)) - y };
+        let ground = mix(c.panel, 0x000000, 70);
+        self.canvas.round_fill(box_r, px(8.0), ground, 255);
+        let fits = ((box_r.h - px(16.0)) / mh).max(0) as usize;
+        // A pane's last lines; a line printed in the middle of its own.
+        let shown: Vec<(usize, String)> = match lit {
+            Some(at) => {
+                let start = at.saturating_sub(fits / 2).min(lines.len().saturating_sub(fits));
+                lines.iter().cloned().enumerate().skip(start).take(fits).collect()
+            }
+            None if matches!(item.action, Action::Pane(..)) => {
+                let skip = lines.len().saturating_sub(fits);
+                lines.iter().cloned().enumerate().skip(skip).collect()
+            }
+            None => lines.iter().cloned().enumerate().take(fits).collect(),
+        };
+        let mut ly = box_r.y + px(8.0);
+        let clip = Rect { x: box_r.x + px(10.0), y: box_r.y, w: box_r.w - px(20.0), h: box_r.h };
+        for (n, line) in shown {
+            let tone = if lit == Some(n) { c.text } else if lit.is_some() { c.faint } else { c.dim };
+            if lit == Some(n) {
+                self.canvas.round_fill(Rect { x: box_r.x + px(4.0), y: ly - px(1.0), w: box_r.w - px(8.0), h: mh + px(2.0) }, px(3.0), mix(ground, 0xFFC53D, 40), 255);
+            }
+            self.canvas.text_fit(&mut self.fonts.mono, &line, clip.x, ly, clip.w, tone, clip);
+            ly += mh;
+        }
+        // Its buttons.
+        let mut bx = pv.x + pad;
+        let by = pv.y + pv.h - px(12.0) - bh;
+        for (k, (label, key, action)) in buttons.into_iter().enumerate() {
+            let w = self.fonts.small.width(label) + self.fonts.small.width(key) + px(26.0);
+            let br = Rect { x: bx, y: by, w, h: bh };
+            if k == 0 {
+                self.canvas.round_fill(br, px(6.0), self.cur_accent, 255);
+            } else {
+                self.canvas.round_fill(br, px(6.0), if br.contains(self.pointer.0, self.pointer.1) { mix(c.panel, c.text, 30) } else { mix(c.panel, c.text, 14) }, 255);
+            }
+            let ink = if k == 0 { on(self.cur_accent) } else { c.text };
+            let tx = self.canvas.text(&mut self.fonts.small, label, (br.x + px(10.0)) as f32, br.y + (bh - sh) / 2, ink, br);
+            self.canvas.text(&mut self.fonts.small, key, (tx + px(6.0)) as f32, br.y + (bh - sh) / 2, mix(if k == 0 { self.cur_accent } else { c.panel }, ink, 170), br);
+            hits.push((br, PalHit::Do(action)));
+            bx += w + px(8.0);
+        }
+    }
+
+    /// A click in Ctrl K.
+    pub(super) fn finder_click(&mut self, event_loop: &ActiveEventLoop) {
+        let (x, y) = self.pointer;
+        let hit = self.pal_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone());
+        match hit {
+            Some(PalHit::Row(i)) => {
+                if let Some(p) = &mut self.palette {
+                    p.selected = i;
+                }
+                self.palette_run(event_loop);
+            }
+            Some(PalHit::Scope(s)) => {
+                let now = self.palette.as_ref().and_then(|p| p.scope);
+                self.set_scope(if now == Some(s) { None } else { Some(s) });
+            }
+            Some(PalHit::Do(a)) => {
+                if let Some(i) = self.palette.as_ref().and_then(|p| p.matches.get(p.selected)).map(|i| i.label.clone()) {
+                    self.remember(&i);
+                }
+                self.close_overlay();
+                self.run(a, event_loop);
+            }
+            Some(PalHit::Panel) => {}
+            None => self.close_overlay(),
+        }
+    }
+
+    /// The pointer over Ctrl K: the row under it picked.
+    pub(super) fn finder_hover(&mut self, x: i32, y: i32) {
+        let hit = self.pal_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone());
+        let lit_was = self.pal_lit.clone();
+        self.pal_lit = hit.clone().filter(|h| matches!(h, PalHit::Scope(_) | PalHit::Do(_)));
+        if let Some(PalHit::Row(i)) = hit {
+            if let Some(p) = &mut self.palette {
+                if p.selected != i {
+                    p.selected = i;
+                    self.finder_moved();
+                    self.full = true;
+                    return self.redraw();
+                }
+            }
+        }
+        if lit_was != self.pal_lit {
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// The wheel over Ctrl K: its list scrolled. True when it was over it.
+    pub(super) fn finder_wheel(&mut self, lines: isize) -> bool {
+        let in_find = self.palette.as_ref().is_some_and(|p| p.mode == palette::Mode::Find);
+        if !in_find || !self.finder_rect().contains(self.pointer.0, self.pointer.1) {
+            return in_find;
+        }
+        let step = self.px(32.0);
+        if let Some(p) = &mut self.palette {
+            p.scroll = (p.scroll + lines as i32 * step / 2).max(0);
+            p.follow = false;
+        }
+        self.full = true;
+        self.redraw();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_is_lit_where_it_is_case_aside() {
+        assert_eq!(find_in("Error[E0308]: mismatched", "error"), Some((0, 5)));
+        assert_eq!(find_in("could not compile, 1 ERROR", "error"), Some((21, 26)));
+        assert_eq!(find_in("nothing here", "error"), None);
+        assert_eq!(count_in("error error Error", "error"), 3);
+    }
+
+    #[test]
+    fn a_section_names_its_chip() {
+        assert_eq!(scope_of_group("Output"), Some(Scope::Output));
+        assert_eq!(scope_of_group("History"), Some(Scope::Run));
+        assert_eq!(scope_of_group("Recent"), Some(Scope::Places));
+        assert_eq!(scope_of_group("This pane"), Some(Scope::Commands));
+    }
+
+    #[test]
+    fn a_long_section_shows_its_first_few_and_a_fold() {
+        let mut rows = Rows::default();
+        for i in 0..9 {
+            rows.push("Recent", format!("p{i}"), "", Action::GoTo(i), Look::default());
+        }
+        rows.fold("Recent", 0, 5, false, "panes");
+        assert_eq!(rows.items.len(), 6);
+        assert_eq!(rows.items[5].label, "4 more panes");
+        assert_eq!(rows.items[5].action, Action::Unfold("Recent".into()));
+        // One more than the few is shown whole, not folded.
+        let mut rows = Rows::default();
+        for i in 0..6 {
+            rows.push("Recent", format!("p{i}"), "", Action::GoTo(i), Look::default());
+        }
+        rows.fold("Recent", 0, 5, false, "panes");
+        assert_eq!(rows.items.len(), 6);
+    }
+}

@@ -178,6 +178,31 @@ pub enum Action {
     /// The project bar shows this machine's workspaces: the one you were
     /// in last there.
     ShowMachine(usize),
+    /// Ctrl K's own: narrowed to a chip; a section opened past its first
+    /// few; a command put in the field to run; text copied; a folder in a
+    /// new pane; a link opened.
+    Scope(Scope),
+    Unfold(String),
+    Fill(String),
+    CopyText(String),
+    PaneAt(PathBuf),
+    OpenUrl(String),
+    /// A command run: in a new pane beside the one you are in, or in that
+    /// pane (after what it runs, if it is busy).
+    RunBeside(String),
+    RunHere(String),
+    /// A pane's command again; its last output copied; told when it ends.
+    RestartPane(u64),
+    CopyLastOutput(u64),
+    NotifyPane(u64),
+    /// A line a pane printed: the pane gone to, its find open on the word,
+    /// the `n`-th match from the newest picked.
+    OutputAt(u64, String, usize),
+    /// The themes, to pick one from (shown as moved over); one picked.
+    ThemeStep,
+    Theme(usize),
+    /// Asked first in Ctrl K: done.
+    Confirmed(Box<Action>),
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +229,98 @@ pub enum Mode {
     NewProject,
 }
 
+/// What Ctrl K is narrowed to, by its chip in the field ("jot: Ctrl K and
+/// > rework" canvas, P3): typed as the first character, or Tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scope {
+    Commands,
+    Places,
+    Output,
+    Run,
+}
+
+impl Scope {
+    pub const ALL: [Scope; 4] = [Scope::Commands, Scope::Places, Scope::Output, Scope::Run];
+
+    pub fn key(self) -> char {
+        match self {
+            Scope::Commands => '>',
+            Scope::Places => '@',
+            Scope::Output => '#',
+            Scope::Run => '$',
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Scope::Commands => "Commands",
+            Scope::Places => "Workspaces",
+            Scope::Output => "Output",
+            Scope::Run => "Run",
+        }
+    }
+
+    pub fn of(c: char) -> Option<Scope> {
+        Scope::ALL.into_iter().find(|s| s.key() == c)
+    }
+}
+
+/// What a row of Ctrl K shows at its left.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Mark {
+    #[default]
+    None,
+    /// An icon of jot's font, gray.
+    Icon(char),
+    /// A character or two, gray, on a small square.
+    Text(String),
+    /// A workspace's mark in its color.
+    Tile(u32, Option<char>),
+    /// A theme's ground and three of its colors.
+    Theme([u32; 4]),
+}
+
+/// How a row of Ctrl K is shown, besides its label and hint: the
+/// section it is in, its mark, a dim word after its name, the command it
+/// runs, and at its right its workspace; a switch, a ✓ or ✗.
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub group: String,
+    /// Said after the section's name, on its first row.
+    pub note: String,
+    pub mark: Mark,
+    pub detail: String,
+    /// The detail's own color (amber for one waiting on you).
+    pub tone: Option<u32>,
+    pub run: String,
+    /// Said dim after the command: how long it has run.
+    pub since: String,
+    pub tile: Option<(u32, Option<char>)>,
+    pub right: String,
+    pub toggle: Option<bool>,
+    pub ok: Option<bool>,
+    /// The label in the terminal's font: a line printed, a command.
+    pub mono: bool,
+    /// The part of the label to light: a match.
+    pub lit: Option<(usize, usize)>,
+    /// Ctrl Enter and Alt Enter: beside, here.
+    pub ctrl: Option<Action>,
+    pub alt: Option<Action>,
+    /// What Ctrl C copies.
+    pub copy: Option<String>,
+    /// Greyed: there, but cannot be done now.
+    pub off: bool,
+}
+
+/// A step after a command, in the field as its chip ("P4 · Steps"): a
+/// theme to pick, shown as it is moved over; a yes to something that
+/// loses work.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Theme { was: String },
+    Confirm(Box<Action>, String),
+}
+
 pub struct Palette {
     pub mode: Mode,
     pub field: crate::field::TextField,
@@ -211,11 +328,31 @@ pub struct Palette {
     pub selected: usize,
     /// The first row shown, when there are more than fit.
     pub first: usize,
+    pub scope: Option<Scope>,
+    pub step: Option<Step>,
+    /// Each match's look, in Find (else empty).
+    pub looks: Vec<Look>,
+    /// Sections opened past their first few.
+    pub unfolded: Vec<String>,
+    /// How far the list is scrolled, and whether it should be brought to
+    /// the row picked when next drawn.
+    pub scroll: i32,
+    pub follow: bool,
+    /// Every pane's text, read once a search of the output needs it.
+    pub texts: Option<Vec<(u64, Vec<String>)>>,
 }
 
 impl Palette {
     pub fn new() -> Palette {
-        Palette { mode: Mode::Find, field: crate::field::TextField::default(), matches: Vec::new(), selected: 0, first: 0 }
+        Palette::with(Mode::Find, crate::field::TextField::default())
+    }
+
+    pub fn with(mode: Mode, field: crate::field::TextField) -> Palette {
+        Palette { mode, field, matches: Vec::new(), selected: 0, first: 0, scope: None, step: None, looks: Vec::new(), unfolded: Vec::new(), scroll: 0, follow: true, texts: None }
+    }
+
+    pub fn look(&self, i: usize) -> Option<&Look> {
+        self.looks.get(i)
     }
 
     pub fn typed(&self) -> String {
@@ -242,6 +379,7 @@ impl Palette {
         }
         let n = self.matches.len() as isize;
         self.selected = (self.selected as isize + by).clamp(0, n - 1) as usize;
+        self.follow = true;
         self.show_selected(rows);
     }
 
@@ -287,32 +425,6 @@ pub fn score(name: &str, query: &str, loose: bool) -> Option<i32> {
         }
     }
     Some(100 - gaps - name.len() as i32)
-}
-
-/// The items matching what is typed, the closest first; with nothing
-/// typed, those run lately first and the rest in their order.
-pub fn matching(all: Vec<Item>, typed: &str, recent: &[String]) -> Vec<Item> {
-    let (query, filter): (&str, Box<dyn Fn(&Item) -> bool>) = match typed.chars().next() {
-        Some('>') => (typed[1..].trim_start(), Box::new(|i: &Item| !matches!(i.action, Action::GoTo(_) | Action::Open(_) | Action::Pane(..)))),
-        Some('@') => (typed[1..].trim_start(), Box::new(|i: &Item| matches!(i.action, Action::GoTo(_)))),
-        // Plain words find places: workspaces, panes, project folders.
-        _ => (typed, Box::new(|i: &Item| matches!(i.action, Action::GoTo(_) | Action::Open(_) | Action::Pane(..)))),
-    };
-    let all: Vec<Item> = all.into_iter().filter(|i| filter(i)).collect();
-    let lately = |label: &str| recent.iter().position(|r| r == label).unwrap_or(usize::MAX);
-    if query.trim().is_empty() {
-        let mut all = all;
-        all.sort_by_key(|i| lately(&i.label));
-        return all;
-    }
-    for loose in [false, true] {
-        let mut scored: Vec<(i32, Item)> = all.iter().filter_map(|i| Some((score(&i.label, query, loose)?, i.clone()))).collect();
-        if !scored.is_empty() {
-            scored.sort_by_key(|(s, i)| (-s, lately(&i.label)));
-            return scored.into_iter().map(|(_, i)| i).collect();
-        }
-    }
-    Vec::new()
 }
 
 /// The commands, each with its key.
@@ -387,15 +499,18 @@ mod tests {
 
     #[test]
     fn closest_first() {
-        let items = commands();
-        let found = matching(items.clone(), ">split", &[]);
-        assert!(found[0].label.starts_with("Split"));
-        let found = matching(items.clone(), ">splr", &[]);
-        assert_eq!(found[0].label, "Split right");
-        let found = matching(items.clone(), ">", &["Paste".to_string()]);
-        assert_eq!(found[0].label, "Paste");
-        assert!(matching(items, ">zzzz", &[]).is_empty());
-        // Plain words find places, not commands.
-        assert!(matching(commands(), "split", &[]).is_empty());
+        // A word at the start beats one inside; the letters in order count
+        // only when nothing else matches.
+        assert!(score("Split right", "split", false) > score("Close other splits", "split", false));
+        assert!(score("Split right", "splr", false).is_none());
+        assert!(score("Split right", "splr", true).is_some());
+        assert!(score("Paste", "zzzz", true).is_none());
+    }
+
+    #[test]
+    fn a_first_character_is_a_chip() {
+        assert_eq!(Scope::of('>'), Some(Scope::Commands));
+        assert_eq!(Scope::of('$'), Some(Scope::Run));
+        assert_eq!(Scope::of('a'), None);
     }
 }

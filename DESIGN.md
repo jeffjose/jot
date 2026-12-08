@@ -168,6 +168,30 @@ time, and the reader always knows what it means.
   each a click to copy (the one written lit).
   A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
+- **Ctrl K** (the "jot: Ctrl K and > rework" canvas, P1 to P5): one
+  palette. Opened empty it is a map of where to go: Waiting (a program
+  waiting on you), Recent (the panes you were in last), Workspaces,
+  terminals no pane shows under their machine (grey, "Reconnect", when it
+  is gone), Folders not open yet; a section's first few, "N more" for the
+  rest. A pane reads as the sidebar has it (its mark, project, folder,
+  what it runs and how long, its workspace's mark); the one picked shown
+  at the right as it is now, with Go (Enter), Beside (Ctrl Enter) and Here
+  (Alt Enter). Typed, it finds in all of it, the lines the panes printed
+  (their own command lines not), the clipboard and the commands, a few of
+  each in its section; a path or a link typed comes first with what to do
+  with it; nothing found offers to run it. One chip in the field narrows
+  it, typed as the first character, clicked at the foot, or Tab on a
+  section: `>` Commands (the pane's own first, named for what it runs:
+  "Restart cargo test", Copy its last output, Tell me when it ends; then
+  switches drawn as switches; Theme and Font size; the rest folded by
+  group), `@` Workspaces (workspaces, panes, folders, New), `#` Output
+  (each pane's matching lines, newest first, the line shown among its
+  neighbours; Enter goes there, the pane's find on it), `$` Run (in a new
+  pane beside, in this pane: after what it runs; the commands run before
+  with ✓ or ✗, one picked put in the field). Backspace on an empty field
+  takes the chip off; Esc clears the field, then shuts. Don't overdo
+  chips: one in the field, and only Theme (shown as moved over, Esc puts
+  it back) and an inline confirm (closing what still runs) as a step.
 - **The clipboard history** (Ctrl Shift H, or Clipboard history in the
   palette; the "jot: clipboard history" canvas): all jot copies, newest
   first, kept across restarts (500, 30 days; pinned ones always), in a

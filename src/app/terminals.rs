@@ -367,7 +367,7 @@ impl App {
         let now = self.given_name(k, sid).or_else(|| self.side_terminals().into_iter().find(|t| t.k == k && t.sid == sid).map(|t| t.label)).unwrap_or_default();
         let mut field = crate::field::TextField::new(&now);
         field.anchor = Some(0);
-        self.palette = Some(crate::palette::Palette { mode: crate::palette::Mode::RenameTerminal(k, sid), field, matches: Vec::new(), selected: 0, first: 0 });
+        self.palette = Some(crate::palette::Palette::with(crate::palette::Mode::RenameTerminal(k, sid), field));
         self.full = true;
         self.redraw();
     }
