@@ -129,7 +129,9 @@ time, and the reader always knows what it means.
   undoes the last layout change saved. Its name and look are not part of
   it: they change at once.
 - **A link's or path's card** (the "jot: link hover" canvas): the pointer
-  on a URL, a file or a folder puts a chip (the text color, faint) behind
+  on a URL, an address a server printed (192.168.1.20:8080,
+  localhost:5173, [::1]:8080: opened over http), a file or a folder puts
+  a chip (the text color, faint) behind
   it at once and shows the hand, and a plain click opens it (the "jot:
   link affordance" canvas, D); a drag from it still selects. In a program
   that takes the mouse (Claude Code, vim) too: a click on a link is the

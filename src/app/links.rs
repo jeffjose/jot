@@ -71,6 +71,88 @@ pub fn urls(line: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Addresses with no scheme a server prints ("listening on
+/// 192.168.1.20:8080"): an IPv4 address (with a port or not), localhost or
+/// an IPv6 one in brackets with a port, and a path after either: where
+/// each starts and ends, and the URL it opens (http://). Not one inside a
+/// URL `urls` found, nor a version (v1.2.3.4, 10.0.19041.1).
+pub fn hosts(line: &[char]) -> Vec<(usize, usize, String)> {
+    let taken = urls(line);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        // Begins a word: nothing of a name, a number or a path before it.
+        let fresh = i == 0 || !(line[i - 1].is_alphanumeric() || "._-/:@[".contains(line[i - 1]));
+        let found = if fresh && !taken.iter().any(|(s, e)| i >= *s && i < *e) { host_at(line, i) } else { None };
+        match found {
+            Some(end) => {
+                let text: String = line[i..end].iter().collect();
+                out.push((i, end, format!("http://{text}")));
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// Where an address that begins at `i` ends, if one does (see hosts).
+fn host_at(line: &[char], i: usize) -> Option<usize> {
+    let digits = |mut j: usize| {
+        let from = j;
+        while j < line.len() && line[j].is_ascii_digit() {
+            j += 1;
+        }
+        (j > from).then_some(j)
+    };
+    let starts = |j: usize, s: &str| s.chars().enumerate().all(|(k, c)| line.get(j + k) == Some(&c));
+    // The host, and whether a port must follow (no address is a bare word).
+    let (mut end, needs_port) = if starts(i, "localhost") {
+        (i + "localhost".len(), true)
+    } else if line[i] == '[' {
+        let close = (i + 1..line.len()).take_while(|&j| line[j].is_ascii_hexdigit() || line[j] == ':' || line[j] == ']').find(|&j| line[j] == ']')?;
+        (close > i + 2 && line[i + 1..close].contains(&':')).then_some((close + 1, true))?
+    } else {
+        let mut j = i;
+        for part in 0..4 {
+            if part > 0 {
+                (line.get(j) == Some(&'.')).then_some(())?;
+                j += 1;
+            }
+            let e = digits(j)?;
+            let n: String = line[j..e].iter().collect();
+            (e - j <= 3 && n.parse::<u32>().ok()? <= 255).then_some(())?;
+            j = e;
+        }
+        (j, false)
+    };
+    // Not a fifth part, nor a name going on (10.0.19041.1, 1.2.3.4a).
+    if line.get(end).is_some_and(|c| c.is_alphanumeric() || *c == '_') || (line.get(end) == Some(&'.') && line.get(end + 1).is_some_and(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    if line.get(end) == Some(&':') {
+        match digits(end + 1) {
+            Some(e) if e - end - 1 <= 5 && !line.get(e).is_some_and(|c| c.is_alphanumeric() || *c == '.' && line.get(e + 1).is_some_and(|c| c.is_ascii_digit())) => end = e,
+            _ if needs_port => return None,
+            _ => {}
+        }
+    } else if needs_port {
+        return None;
+    }
+    // A path after it, as a URL's goes (its last full stop or unopened
+    // bracket not its own).
+    if line.get(end) == Some(&'/') {
+        let start = end;
+        while end < line.len() && !line[end].is_whitespace() && !"<>\"'`|".contains(line[end]) {
+            end += 1;
+        }
+        while end > start + 1 && ".,;:!?)]}".contains(line[end - 1]) {
+            end -= 1;
+        }
+    }
+    Some(end)
+}
+
 /// The folder a listing command (`ls media`, `eza -l src`, `ll ~/x`)
 /// lists, when it names one: the names it prints are in it.
 pub fn listing_dir(command: &str, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -175,8 +257,11 @@ impl App {
         }
         let rows: Vec<Vec<char>> = p.lines.iter().map(|r| r.iter().take(p.cols as usize).copied().collect()).collect();
         let (joined, at, cells) = joined_line(&rows, p.cols as usize, y as usize, x as usize)?;
-        let (start, end, target) = match urls(&joined).into_iter().find(|(s, e)| at >= *s && at < *e) {
-            Some((s, e)) => (s, e, Target::Url(joined[s..e].iter().collect())),
+        let url = urls(&joined).into_iter().find(|(s, e)| at >= *s && at < *e).map(|(s, e)| (s, e, joined[s..e].iter().collect::<String>()));
+        // Else an address a server printed, with no scheme (opened over http).
+        let url = url.or_else(|| hosts(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e));
+        let (start, end, target) = match url {
+            Some((s, e, u)) => (s, e, Target::Url(u)),
             None => {
                 let cwd = p.pty.cwd()?;
                 // A name in what `ls media` printed is in media: looked for
@@ -281,7 +366,29 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{joined_line, urls};
+    use super::{hosts, joined_line, urls};
+
+    /// The addresses in a line, as their text and the URL each opens.
+    fn addrs(line: &str) -> Vec<(String, String)> {
+        let c: Vec<char> = line.chars().collect();
+        hosts(&c).into_iter().map(|(s, e, u)| (c[s..e].iter().collect(), u)).collect()
+    }
+
+    #[test]
+    fn an_ip_address_a_server_prints_is_a_link() {
+        assert_eq!(addrs("listening on 192.168.1.20:8080, ok"), [("192.168.1.20:8080".into(), "http://192.168.1.20:8080".into())]);
+        assert_eq!(addrs("ping 10.0.0.1."), [("10.0.0.1".into(), "http://10.0.0.1".into())]);
+        assert_eq!(addrs("(127.0.0.1:3000/api/v1)"), [("127.0.0.1:3000/api/v1".into(), "http://127.0.0.1:3000/api/v1".into())]);
+        assert_eq!(addrs("Local: localhost:5173/"), [("localhost:5173/".into(), "http://localhost:5173/".into())]);
+        assert_eq!(addrs("bound [::1]:8080"), [("[::1]:8080".into(), "http://[::1]:8080".into())]);
+    }
+
+    #[test]
+    fn what_only_looks_like_an_address_is_not() {
+        for line in ["v1.2.3.4", "build 10.0.19041.1", "999.1.1.1", "1.2.3", "on localhost here", "a1.2.3.4", "1.2.3.4a", "x/1.2.3.4", "see https://10.0.0.1:80/x"] {
+            assert!(addrs(line).is_empty(), "{line}: {:?}", addrs(line));
+        }
+    }
 
     /// Rows as a screen 237 wide has them, each `cols` wide.
     fn screen(lines: &[&str], cols: usize) -> Vec<Vec<char>> {
