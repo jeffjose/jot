@@ -183,7 +183,7 @@ impl App {
             }
         };
         let saved = ws.saved.as_ref().map(|n| persist::spec(n, &describe));
-        WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &describe)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), saved, ..Default::default() }
+        WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &describe)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), saved, mark: ws.mark, tint: ws.tint.clone(), ..Default::default() }
     }
 
     /// Remembered as said to the session: told back, it is this window's.
@@ -209,7 +209,7 @@ impl App {
         let name = if spec.name.is_empty() { sidebar::random_name() } else { spec.name.clone() };
         // As saved where it was made (a draft there is one here), else as it is.
         let saved = spec.saved.as_ref().and_then(|s| self.saved_from_spec(s, k)).or_else(|| Some(super::draft::base_node(&root)));
-        self.workspaces.push(Workspace { id, rev: spec.rev.unwrap_or(0), home: k, name, focus: ids[0], root, zoom: None, accent: spec.accent.clone(), theme: spec.theme.clone(), on_open: spec.on_open.clone(), on_focus: spec.on_focus.clone(), broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved });
+        self.workspaces.push(Workspace { id, rev: spec.rev.unwrap_or(0), home: k, name, focus: ids[0], root, zoom: None, accent: spec.accent.clone(), theme: spec.theme.clone(), on_open: spec.on_open.clone(), on_focus: spec.on_focus.clone(), broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved, mark: spec.mark, tint: spec.tint.clone() });
         self.infer_peeks(self.workspaces.len() - 1);
     }
 
@@ -223,6 +223,14 @@ impl App {
             ws.name = if spec.name.is_empty() { ws.name.clone() } else { spec.name.clone() };
             ws.accent = spec.accent.clone();
             ws.theme = spec.theme.clone();
+            // Its mark and color as given where it was made (a session from
+            // before them has none: this window's kept).
+            if spec.mark.is_some() {
+                ws.mark = spec.mark;
+            }
+            if spec.tint.is_some() {
+                ws.tint = spec.tint.clone();
+            }
         }
         // Saved in another window: saved here too.
         if let Some(saved) = spec.saved.as_ref().and_then(|s| self.saved_from_spec(s, k)) {

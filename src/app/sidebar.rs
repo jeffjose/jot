@@ -343,8 +343,7 @@ impl App {
             let mut look: HashMap<usize, (u32, Option<char>)> = HashMap::new();
             for k in 0..self.machines.len() {
                 let set = self.machine_set(k);
-                let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
-                let marks = super::projects::workspace_marks(&names);
+                let marks = self.set_marks(&set);
                 for (i, (d, _, color)) in set.iter().enumerate() {
                     if let super::foot::FootDot::Here(wi) = d {
                         look.insert(*wi, (*color, marks.get(i).copied()));
@@ -716,8 +715,7 @@ impl App {
         self.side_hits.push((plus, SideHit::NewWorkspace));
         let rows_top = top + head_h;
         let set = self.machine_set(self.foot_machine());
-        let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
-        let marks = super::projects::workspace_marks(&names);
+        let marks = self.set_marks(&set);
         let row_h = nh + px(12.0);
         let step = row_h + px(2.0);
         // The room for both: down to `bottom`, less the line and the

@@ -56,9 +56,8 @@ impl App {
     /// The mark of the workspace you are in, as the foot bar has it.
     pub(super) fn cur_mark(&self) -> Option<char> {
         let set = self.machine_set(self.foot_machine());
-        let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
         let place = set.iter().position(|(d, ..)| *d == FootDot::Here(self.current))?;
-        super::projects::workspace_marks(&names).get(place).copied()
+        self.set_marks(&set).get(place).copied()
     }
 
     /// Machine `k`'s workspaces as the bar shows them, each with its name
@@ -280,8 +279,7 @@ impl App {
         let dots: Vec<(FootDot, u32)> = set.iter().map(|(d, _, c)| (*d, *c)).collect();
         // Each workspace's own mark, from its name (not its project's: several
         // in one repository are each their own).
-        let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
-        let marks: Vec<Option<char>> = super::projects::workspace_marks(&names).into_iter().map(Some).collect();
+        let marks: Vec<Option<char>> = self.set_marks(&set).into_iter().map(Some).collect();
         let hot = self.foot_lit;
         let lit = hot == FootHot::Machine;
         let said = format!("{name}\0{folder}\0{machine}\0{accent}\0{dots:?}{marks:?}\0{}\0{clock}\0{}\0{}\0{hot:?}", self.current, self.canvas.width, self.cur_theme.bg);

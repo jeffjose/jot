@@ -408,8 +408,7 @@ impl App {
         self.canvas.fill(Rect { x: line_x, y: (h - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
         // The tabs.
         let set = self.machine_set(k);
-        let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
-        let marks = super::projects::workspace_marks(&names);
+        let marks = self.set_marks(&set);
         let th = px(26.0).min(h - px(4.0));
         let ts = px(16.0);
         let gap = px(6.0);

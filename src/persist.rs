@@ -98,6 +98,14 @@ pub struct WorkspaceSpec {
     /// the two differ. None from a jot before drafts: its layout is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Spec>,
+    /// Its mark (which of the workspace glyphs) and its color when it has
+    /// none of its own (an accent's name; "default" for the settings'),
+    /// given once, as it is made, and kept: moving or closing the others
+    /// does not change them. None from a jot before: given as it opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<String>,
 }
 
 /// A pane to be started: its command and folder.

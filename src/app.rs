@@ -65,6 +65,7 @@ mod recent;
 mod toast;
 mod watch;
 mod activity;
+mod looks;
 
 // Colors from Radix, as the screen setup has them.
 const STATUS_BG: u32 = 0x111111;
@@ -188,6 +189,10 @@ pub struct Workspace {
     /// shows them) and how they are split; sizes are each window's own.
     /// What Revert brings back (see draft.rs). None until it is first set.
     saved: Option<Node>,
+    /// Its mark and its color (with none of its own), given once and kept
+    /// (WorkspaceSpec::mark, tint; looks.rs).
+    mark: Option<u32>,
+    tint: Option<String>,
 }
 
 enum Drag {
@@ -1151,7 +1156,7 @@ impl App {
         };
         // Saved as it opens: a new one, one from before drafts, one as saved.
         let saved = Some(draft::base_node(&root));
-        self.workspaces.push(Workspace { id, rev: spec.rev.unwrap_or(0), home, name, root, focus, zoom: None, accent: spec.accent.clone(), theme: spec.theme.clone(), on_open: spec.on_open.clone(), on_focus: spec.on_focus.clone(), broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces, open: true, saved });
+        self.workspaces.push(Workspace { id, rev: spec.rev.unwrap_or(0), home, name, root, focus, zoom: None, accent: spec.accent.clone(), theme: spec.theme.clone(), on_open: spec.on_open.clone(), on_focus: spec.on_focus.clone(), broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces, open: true, saved, mark: spec.mark, tint: spec.tint.clone() });
         self.run_hook(self.workspaces.len() - 1, true);
     }
 
@@ -1293,6 +1298,8 @@ impl App {
     /// Lays out every workspace, so panes not shown are the right size
     /// too, and resizes the terminals whose size changed.
     fn relayout(&mut self) {
+        // A workspace new here: its mark and color given (looks.rs).
+        self.give_looks();
         self.lay_out();
         self.redraw();
     }
@@ -1552,7 +1559,7 @@ impl App {
             }
             // Its workspace was closed with it: it comes back as one.
             None => {
-                self.workspaces.push(Workspace { id: new_ws_id(), rev: 0, home: self.machine_of(id), name: c.workspace, root: Node::Pane(id), focus: id, zoom: None, accent: None, theme: None, on_open: None, on_focus: None, broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved: Some(Node::Pane(crate::mux::base_id(id))) });
+                self.workspaces.push(Workspace { id: new_ws_id(), rev: 0, home: self.machine_of(id), name: c.workspace, root: Node::Pane(id), focus: id, zoom: None, accent: None, theme: None, on_open: None, on_focus: None, broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved: Some(Node::Pane(crate::mux::base_id(id))), mark: None, tint: None });
                 self.go_to(self.workspaces.len() - 1);
             }
         }
@@ -3003,7 +3010,17 @@ impl App {
     /// choosing it.
     pub(super) fn ws_accents(&self) -> Vec<(u32, bool)> {
         let named: Vec<(&str, Option<&str>)> = self.workspaces.iter().map(|w| (w.name.as_str(), w.accent.as_deref())).collect();
-        crate::theme::workspace_accents(&named, self.accent, self.config.workspace_colors)
+        let by_place = crate::theme::workspace_accents(&named, self.accent, self.config.workspace_colors);
+        // The color given it and kept (looks.rs), unless it chose one or
+        // workspaces are not colored.
+        self.workspaces
+            .iter()
+            .zip(by_place)
+            .map(|(w, placed)| match w.tint.as_deref() {
+                Some(t) if w.accent.is_none() && self.config.workspace_colors => (self.tint_color(t), t != "default"),
+                _ => placed,
+            })
+            .collect()
     }
 
     pub(super) fn retint(&mut self) {
@@ -3899,7 +3916,7 @@ impl App {
             }
         };
         let describe = describe_for(0);
-        let spec_of = |ws: &Workspace, d: &dyn Fn(PaneId) -> (String, Option<PathBuf>, Vec<String>, bool, Option<String>)| WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &d)), saved: ws.saved.as_ref().map(|n| persist::spec(n, &d)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), ..Default::default() };
+        let spec_of = |ws: &Workspace, d: &dyn Fn(PaneId) -> (String, Option<PathBuf>, Vec<String>, bool, Option<String>)| WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &d)), saved: ws.saved.as_ref().map(|n| persist::spec(n, &d)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), mark: ws.mark, tint: ws.tint.clone(), ..Default::default() };
         // Every one, to be brought back; each marked with its home when it is
         // not this machine (its home's session shares it, not this one).
         let mut workspaces: Vec<WorkspaceSpec> = self

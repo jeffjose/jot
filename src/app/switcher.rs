@@ -46,8 +46,7 @@ struct Row {
 impl App {
     fn switcher_rows(&self) -> Vec<Row> {
         let set = self.machine_set(self.foot_machine());
-        let names: Vec<&str> = set.iter().map(|(_, n, _)| n.as_str()).collect();
-        let marks = super::projects::workspace_marks(&names);
+        let marks = self.set_marks(&set);
         set.iter()
             .enumerate()
             .map(|(i, (d, name, color))| {

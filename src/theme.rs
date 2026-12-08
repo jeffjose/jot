@@ -197,6 +197,14 @@ impl Theme {
 /// workspaces are given them.
 pub static AUTO: [&str; 11] = ["orange", "jade", "crimson", "amber", "violet", "cyan", "tomato", "grass", "plum", "teal", "pink"];
 
+/// The accent of AUTO a workspace named `name` is given, the colors in
+/// `used` taken: as workspace_accents picks them.
+pub fn give_tint(name: &str, used: &[u32]) -> &'static str {
+    let h = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let start = (h % AUTO.len() as u64) as usize;
+    (0..AUTO.len()).map(|k| AUTO[(start + k) % AUTO.len()]).find(|a| !used.contains(&accent(a))).unwrap_or(AUTO[start])
+}
+
 /// Each workspace's accent, and whether it was given one rather than
 /// choosing it. The first has the default; each other without one of its
 /// own gets one of AUTO, picked by its name so it keeps the same one from

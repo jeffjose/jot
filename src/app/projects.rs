@@ -832,6 +832,15 @@ impl App {
 /// and no two of a machine's workspaces the same while there are marks
 /// left. A workspace is not its project: several in one repository each
 /// have their own.
+/// The mark (its place among the workspace glyphs) a workspace named
+/// `name` is given, those in `used` taken: the one its name starts at, else
+/// the next free, as workspace_marks gives them.
+pub fn give_mark(name: &str, used: &[u32]) -> u32 {
+    let n = crate::canvas::icons::WORKSPACE.len() as u32;
+    let start = (stable_hash(name) % n as u64) as u32;
+    (0..n).map(|k| (start + k) % n).find(|m| !used.contains(m)).unwrap_or(start)
+}
+
 pub fn workspace_marks(names: &[&str]) -> Vec<char> {
     let marks = crate::canvas::icons::WORKSPACE;
     let mut used: Vec<char> = Vec::new();
