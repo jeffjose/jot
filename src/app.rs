@@ -549,6 +549,8 @@ pub struct App {
     /// Each pane's scrollbar as last drawn, and the one under the pointer.
     scrollbars: HashMap<PaneId, scrollbar::Bar>,
     scroll_lit: Option<PaneId>,
+    /// The pane whose ↓ (scrolled back, scrollbar.rs) is under the pointer.
+    down_lit: Option<PaneId>,
     /// A name being edited where it is drawn (see inline.rs); the last
     /// name clicked, for a double click.
     inline: Option<inline::Inline>,
@@ -873,6 +875,7 @@ impl App {
             filling: Vec::new(),
             scrollbars: HashMap::new(),
             scroll_lit: None,
+            down_lit: None,
             inline: None,
             inline_clicked: None,
             quake_side_lit: None,
@@ -2277,6 +2280,10 @@ impl App {
                 return;
             }
             // A pane's scrollbar.
+            // A pane's ↓, scrolled back: to the bottom.
+            if self.scroll_down_press() {
+                return;
+            }
             if self.scroll_press() {
                 return;
             }
@@ -2785,8 +2792,12 @@ impl App {
                     for (n, id) in self.views(id).into_iter().enumerate() {
                         let watched = self.panes.get(&id).is_some_and(|p| p.tee.is_some() || p.filter.is_some());
                         let bytes = if watched { self.watch_output(id, bytes.clone()) } else { bytes.clone() };
+                        // Printed below a view scrolled back: the pane drawn
+                        // again once, for the dot on its ↓ (scrollbar.rs).
+                        let news = self.scrollbars.get(&id).is_some_and(|b| !b.news_seen()) && self.scrolled_back(id);
                         if let Some(p) = self.panes.get_mut(&id) {
                             p.term.write(&bytes);
+                            p.full |= news;
                             search_again |= searched == Some(id);
                             if !p.has_images && bytes.windows(3).any(|w| w == b"\x1b_G") {
                                 p.has_images = true;
@@ -3312,7 +3323,11 @@ impl App {
         let rect = p.rect;
         let view = p.view;
         if full {
-            self.canvas.fill(Rect { x: rect.x, y: rect.y + cap_h, w: rect.w, h: rect.h - cap_h }, dbg);
+            let whole = Rect { x: rect.x, y: rect.y + cap_h, w: rect.w, h: rect.h - cap_h };
+            self.canvas.fill(whole, dbg);
+            // On screen too, past its rows (the bit under the last row,
+            // where a scrollbar's foot or its ↓ was drawn).
+            self.damage.push(whole);
         }
         let mut extra = Vec::new();
         extra.extend(p.cursor_was.map(|(_, y)| y));

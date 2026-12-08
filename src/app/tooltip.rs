@@ -13,6 +13,10 @@ impl App {
             return None;
         }
         let (x, y) = self.pointer;
+        // A pane's ↓, scrolled back (scrollbar.rs).
+        if let Some(tip) = self.down_tip() {
+            return Some(tip);
+        }
         // A link's buttons (card.rs): what Copy copies, where Open opens it.
         if let Some(card) = &self.card {
             if let Some((r, act)) = card.hits.iter().find(|(r, _)| r.contains(x, y)) {

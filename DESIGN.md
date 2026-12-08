@@ -152,6 +152,13 @@ time, and the reader always knows what it means.
   has none. No names, details or words on
   any of it. A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
+- **A pane scrolled back** ("2" and "5" on the "jot: scrolled back"
+  canvas): with the keys (Alt Shift K J U D, G back down) or the wheel,
+  off the bottom, its scrollbar stays up (where it is in what it holds)
+  and a round ↓ sits at its foot, by the scrollbar; output printed below
+  meanwhile puts a dot on the ↓ and a tick at the scrollbar's foot (no
+  count). The ↓ clicked, Alt Shift G, or a key typed into the pane: back
+  to the bottom, and both go.
 - **Menus**: words only, keys dim at the right, `›` for a submenu, `✓` for
   what is in use, hairlines between groups. Right click gives one wherever
   something can be acted on (a bar, a pin, a tag). Verbs as Chrome and

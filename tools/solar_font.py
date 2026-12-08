@@ -44,6 +44,8 @@ PICKS = {
     "BELL": "bell", "SEARCH": "magnifier",
     # A link's buttons, at its end (app::card): copy it, open it, peek.
     "COPY": "copy", "OPEN": "arrow-right-up", "EYE": "eye",
+    # A pane scrolled back: to the bottom (app::scrollbar).
+    "ARROW_DOWN": "arrow-down",
     # Projects' marks, in Solar's bold (its line reads badly at 14):
     # one picked by its name, as its color is.
     "PROJ_PEN": "pen-bold", "PROJ_MOON": "moon-bold", "PROJ_SERVER": "server-bold", "PROJ_CODE": "code-bold",

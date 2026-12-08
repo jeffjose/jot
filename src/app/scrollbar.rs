@@ -19,6 +19,20 @@ pub(super) struct Bar {
     shown: Option<Rect>,
     /// Whether the view was at the bottom, following what is printed.
     bottom: bool,
+    /// The rows it held when last drawn, and whether more have come since
+    /// the view left the bottom: printed out of sight.
+    total: u64,
+    news: bool,
+    /// The ↓ at its foot while scrolled back, as drawn: clicked, to the
+    /// bottom.
+    down: Option<Rect>,
+}
+
+impl Bar {
+    /// Whether the dot for what was printed below is up already.
+    pub(super) fn news_seen(&self) -> bool {
+        self.news
+    }
 }
 
 /// Where a pane's pill is: its track (the edge it runs along) and itself.
@@ -57,13 +71,48 @@ impl App {
         Some(Geometry { track, thumb: Rect { x: track.x, y, w: track.w, h: thumb_h }, span })
     }
 
-    /// Whether pane `id`'s bar is up: held, pointed at, or the pane
-    /// scrolled a moment ago.
+    /// Whether pane `id`'s bar is up: held, pointed at, the pane scrolled
+    /// a moment ago, or scrolled back (it stays while the view is off the
+    /// bottom: where it is in what the pane holds).
     fn scroll_up(&self, id: PaneId) -> bool {
         let held = matches!(self.drag, Some(Drag::Scroll { pane, .. }) if pane == id);
         let near = self.scroll_geometry(id).is_some_and(|g| g.track.contains(self.pointer.0, self.pointer.1));
         let recent = self.scrollbars.get(&id).and_then(|b| b.moved).is_some_and(|t| t.elapsed() < LINGER);
-        held || near || recent
+        held || near || recent || self.scrolled_back(id)
+    }
+
+    /// Whether pane `id`'s view is off the bottom (a program on the whole
+    /// screen has nothing to scroll back to).
+    pub(super) fn scrolled_back(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_some_and(|p| {
+            let (total, offset, len) = p.term.scrollbar();
+            total > len && offset + len < total
+        })
+    }
+
+    /// The ↓ of a pane scrolled back under the pointer, if any.
+    fn down_at(&self, x: i32, y: i32) -> Option<PaneId> {
+        self.scrollbars.iter().find(|(id, b)| b.down.is_some_and(|r| r.contains(x, y)) && self.visible_pane(**id)).map(|(id, _)| *id)
+    }
+
+    /// A click on a pane's ↓: to the bottom. True when it was on one.
+    pub(super) fn scroll_down_press(&mut self) -> bool {
+        let (x, y) = self.pointer;
+        let Some(id) = self.down_at(x, y) else { return false };
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.term.scroll_to_bottom();
+            p.full = true;
+        }
+        self.redraw();
+        true
+    }
+
+    /// The tooltip of the ↓ under the pointer.
+    pub(super) fn down_tip(&self) -> Option<(Rect, String)> {
+        let (x, y) = self.pointer;
+        let id = self.down_at(x, y)?;
+        let r = self.scrollbars.get(&id)?.down?;
+        Some((r, "To the bottom  ·  Alt Shift G".to_string()))
     }
 
     /// Pane `id`'s pill drawn over it, after its text (see draw_pane); one
@@ -79,6 +128,14 @@ impl App {
         }
         bar.offset = offset;
         bar.bottom = bottom;
+        // Printed while scrolled back: news below, till it is at the bottom.
+        if bottom {
+            bar.news = false;
+        } else if total > bar.total && bar.total > 0 {
+            bar.news = true;
+        }
+        bar.total = total;
+        self.draw_down(id);
         let geometry = self.scroll_geometry(id).filter(|_| self.scroll_up(id));
         let Some(g) = geometry else {
             if self.scrollbars.get_mut(&id).and_then(|b| b.shown.take()).is_some() {
@@ -106,8 +163,52 @@ impl App {
         let fg = self.cur_theme.fg;
         self.canvas.round_fill(pill, w / 2, fg, if near { 150 } else { 80 });
         self.damage.push(pill);
+        // Printed below while scrolled back: a tick at the track's foot.
+        if self.scrollbars.get(&id).is_some_and(|b| b.news) {
+            let tick = Rect { x: pill.x + pill.w - self.px(8.0), y: g.track.y + g.track.h - self.px(3.0), w: self.px(8.0), h: self.px(3.0) };
+            self.canvas.round_fill(tick, self.px(1.5), self.cur_accent, 255);
+            self.damage.push(tick);
+        }
         if let Some(b) = self.scrollbars.get_mut(&id) {
             b.shown = Some(pill);
+        }
+    }
+
+    /// A pane scrolled back: a round ↓ at its foot, by its scrollbar ("2"
+    /// on the "jot: scrolled back" canvas), a dot on it when more has been
+    /// printed below meanwhile. At the bottom it goes.
+    fn draw_down(&mut self, id: PaneId) {
+        let back = self.scrolled_back(id) && self.visible_pane(id);
+        let Some(p) = self.panes.get(&id) else { return };
+        let d = self.px(28.0);
+        let bottom = p.view.y + p.view.h.min(p.rect.y + p.rect.h - p.view.y);
+        let r = Rect { x: p.rect.x + p.rect.w - self.scroll_reach() - self.px(4.0) - d, y: bottom - self.px(10.0) - d, w: d, h: d };
+        if !back {
+            if self.scrollbars.get_mut(&id).and_then(|b| b.down.take()).is_some() {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.full = true;
+                }
+                self.redraw();
+            }
+            return;
+        }
+        let c = self.cur_theme.chrome();
+        let lit = self.down_at(self.pointer.0, self.pointer.1) == Some(id);
+        self.canvas.round_fill(r, d / 2, if lit { mix(c.panel, c.text, 30) } else { c.panel }, 255);
+        self.canvas.ring(r, d / 2, 1, c.edge);
+        self.canvas.icon_in(crate::canvas::icons::ARROW_DOWN, r, self.px(14.0), c.text);
+        let news = self.scrollbars.get(&id).is_some_and(|b| b.news);
+        if news {
+            let dd = self.px(9.0);
+            let dot = Rect { x: r.x + r.w - dd + self.px(1.0), y: r.y - self.px(1.0), w: dd, h: dd };
+            self.canvas.round_fill(dot, dd / 2, self.cur_theme.bg, 255);
+            let inner = Rect { x: dot.x + self.px(1.5), y: dot.y + self.px(1.5), w: dd - 2 * self.px(1.5), h: dd - 2 * self.px(1.5) };
+            self.canvas.round_fill(inner, inner.w / 2, self.cur_accent, 255);
+        }
+        let area = Rect { x: r.x - self.px(2.0), y: r.y - self.px(3.0), w: r.w + self.px(5.0), h: r.h + self.px(5.0) };
+        self.damage.push(area);
+        if let Some(b) = self.scrollbars.get_mut(&id) {
+            b.down = Some(r);
         }
     }
 
@@ -137,6 +238,23 @@ impl App {
 
     /// The pointer moved: a pane's bar it came to or left drawn again.
     pub(super) fn scroll_hover(&mut self, x: i32, y: i32) -> bool {
+        // On a pane's ↓: the hand, and it lit.
+        let on_down = self.down_at(x, y);
+        if on_down != self.down_lit {
+            for id in [self.down_lit, on_down].into_iter().flatten() {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.full = true;
+                }
+            }
+            self.down_lit = on_down;
+            self.redraw();
+        }
+        if on_down.is_some() {
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::Pointer);
+            }
+            return true;
+        }
         let over = self.panes.keys().copied().find(|id| self.scroll_geometry(*id).is_some_and(|g| g.track.contains(x, y)) && self.visible_pane(*id));
         if over != self.scroll_lit {
             for id in [self.scroll_lit, over].into_iter().flatten() {
