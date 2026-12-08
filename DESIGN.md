@@ -138,7 +138,9 @@ time, and the reader always knows what it means.
   that takes the mouse (Claude Code, vim) too: a click on a link is the
   link's, the rest of the pane the program's. Rested there 0.6 s, a strip
   of buttons at the end of its row ("B" on the "jot: link card rework"
-  canvas): Copy (lit: the URL, the path with its line), Open (↗), and the
+  canvas): Copy (lit: the URL, the path with its line), Open (↗), each
+  with its tooltip (Copy link, Copy path; Open in browser, Open at line N,
+  Open in jog, Open a pane here), and the
   eye for a file, a folder, a picture or a video. Its goals are two: copy
   it, or see it. On the eye, or rested a second longer, the peek: a
   picture or a video above the link (jog's picture, a video's play mark

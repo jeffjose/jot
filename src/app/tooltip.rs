@@ -13,6 +13,24 @@ impl App {
             return None;
         }
         let (x, y) = self.pointer;
+        // A link's buttons (card.rs): what Copy copies, where Open opens it.
+        if let Some(card) = &self.card {
+            if let Some((r, act)) = card.hits.iter().find(|(r, _)| r.contains(x, y)) {
+                use super::card::Do;
+                use super::links::Target;
+                let words = match (act, &card.link.target) {
+                    (Do::Copy(_), Target::Url(_)) => "Copy link".to_string(),
+                    (Do::Copy(_), _) => "Copy path".to_string(),
+                    (Do::Open, Target::Url(_)) => "Open in browser".to_string(),
+                    (Do::Open, Target::Folder(_)) => "Open a pane here".to_string(),
+                    (Do::Open, Target::File(..)) if card.media.is_some() => if super::card::jog() { "Open in jog" } else { "Open" }.to_string(),
+                    (Do::Open, Target::File(_, Some(n))) => format!("Open at line {n}"),
+                    (Do::Open, Target::File(..)) => "Open in editor".to_string(),
+                    (Do::Peek, _) => return None,
+                };
+                return Some((*r, words));
+            }
+        }
         // A pane's caption: its buttons and its tags.
         if let Some((r, id, kind)) = self.multi_tags.iter().find(|(r, _, _)| r.contains(x, y)) {
             let zoomed = self.ws().zoom.is_some();
