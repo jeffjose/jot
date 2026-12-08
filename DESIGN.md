@@ -137,16 +137,19 @@ time, and the reader always knows what it means.
   link affordance" canvas, D); a drag from it still selects. In a program
   that takes the mouse (Claude Code, vim) too: a click on a link is the
   link's, the rest of the pane the program's. Rested there 0.6 s, a strip
-  of buttons at the end of its row ("B" on the "jot: link card rework"
-  canvas): Copy (lit: the URL, the path with its line), Open (↗), each
+  of buttons right over the pointer ("B" on the "jot: link card rework"
+  canvas; placed as its "B, placed" board: Copy's middle over where the
+  pointer was, above the link's first row, under its last with no room
+  above; only the window's edges slide it): Copy (lit: the URL, the path with its line), Open (↗), each
   with its tooltip (Copy link, Copy path; Open in browser, Open at line N,
   Open in jog, Open a pane here), and the eye (Preview, Show its lines,
   Show what is in it; over the strip where under it is the peek) for
   a file, a folder, a picture or a video. Its goals are two: copy
-  it, or see it. On the eye, or rested a second longer, the peek: a
-  picture or a video above the link (jog's picture, a video's play mark
-  and length, a picture's size in its corner), a file's lines or a
-  folder's names under it; a URL has none. No names, details or words on
+  it, or see it. On the eye, or rested a second longer, the peek, on top
+  of the strip from its left edge (its right edge near the window's): a
+  picture or a video (jog's picture, a video's play mark and length, a
+  picture's size in its corner), a file's lines, a folder's names; a URL
+  has none. No names, details or words on
   any of it. A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
 - **Menus**: words only, keys dim at the right, `›` for a submenu, `✓` for

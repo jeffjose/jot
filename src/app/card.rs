@@ -1,13 +1,14 @@
 
 
 //! A link's or a path's card ("B" on the "jot: link card rework" canvas):
-//! rested on a moment (CARD_AFTER), a link gets a strip of buttons at the
-//! end of its row: Copy (the URL, the path with its line), Open, and for a
-//! file, a folder, a picture or a video the eye, Peek. On the eye, or
-//! rested on PEEK_AFTER longer, the peek: a picture or a video above the
-//! link (made by jog, `jog --thumb`; a video's play mark and length, a
-//! picture's size, as `jog --info` says them), a file's lines under it (or
-//! those round the line it is named at, that line lit), a folder's names
+//! rested on a moment (CARD_AFTER), a link gets a strip of buttons right
+//! over the pointer, above the link (under it with no room above): Copy
+//! (the URL, the path with its line), Open, and for a file, a folder, a
+//! picture or a video the eye, Peek. On the eye, or rested on PEEK_AFTER
+//! longer, the peek, on top of the strip: a picture or a video (made by
+//! jog, `jog --thumb`; a video's play mark and length, a picture's size,
+//! as `jog --info` says them), a file's lines (or those round the line it
+//! is named at, that line lit), a folder's names
 //! (one mostly of pictures, a grid of them). A URL has no peek. Without
 //! jog, a PNG is read here and the rest have no picture.
 //!
@@ -98,6 +99,12 @@ pub(super) struct Card {
     pub link: Link,
     /// The row of the link the pointer is on, in the window.
     pub anchor: Rect,
+    /// Where the pointer was as it opened (its x), and the link's first
+    /// and last rows: the strip opens over the pointer, above the first
+    /// row (under the last when there is no room above).
+    pub at_x: i32,
+    pub first: Rect,
+    pub last: Rect,
     /// What jog says of a picture or a video (its size, a video's length).
     pub meta: String,
     /// A picture's or video's, whose details jog gives.
@@ -255,11 +262,11 @@ impl App {
         let rows: Vec<Rect> = link.spans.iter().map(|s| Rect { x: p.content.x + s.x0 as i32 * cw, y: p.content.y + s.y as i32 * ch, w: (s.x1 - s.x0 + 1) as i32 * cw, h: ch }).collect();
         let (px, py) = self.pointer;
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
-        let _ = px;
         // Copy (the URL, the path with its line) and Open, and Peek when
         // there is something to peek at ("B" on the "jot: link card
         // rework" canvas).
-        let mut card = Card { link: link.clone(), anchor, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Copy(link.target.text()), Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
+        let (first, last) = (*rows.first()?, *rows.last()?);
+        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Copy(link.target.text()), Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
             // A URL's peek would be its own text: none.
             Target::Url(_) => {}
@@ -483,10 +490,9 @@ impl App {
     }
 
     /// The card, over all else but the toasts and tooltips ("B" on the
-    /// "jot: link card rework" canvas): its buttons in a strip at the end
-    /// of the link's row (Copy lit, Open, the eye), and, peeked, what is
-    /// in it: a picture or a video above the link, a file's lines or a
-    /// folder's names under it.
+    /// "jot: link card rework" canvas): its buttons in a strip over the
+    /// pointer (Copy lit, Open, the eye), and, peeked, what is in it on top
+    /// of the strip: a picture or a video, a file's lines, a folder's names.
     pub(super) fn draw_card(&mut self) {
         let Some(mut card) = self.card.take() else { return };
         let c = self.cur_theme.chrome();
@@ -496,53 +502,71 @@ impl App {
         let (sh, mh) = (self.fonts.small.height, self.fonts.mono.height);
         let margin = px(6.0);
         let (cw, ch) = (self.canvas.width, self.canvas.height);
-        let a = card.anchor;
 
-        // The strip: at the end of the link's row, kept in the window.
+        // One anchor, the pointer (the "B, placed" board on the "jot: link
+        // card rework" canvas): Copy's middle right over where it was as the
+        // strip opened, Open and the eye after it; the peek on top of the
+        // strip, from its left edge. Above the link's first row; under its
+        // last when there is no room above for them. Only the window's
+        // edges move them sideways.
         let (bw, bh, inset) = (px(28.0), px(24.0), px(3.0));
         let n = card.buttons.len() as i32;
         let sw = n * bw + (n - 1) * px(1.0) + 2 * inset;
         let shh = bh + 2 * inset;
-        let sx = (a.x + a.w + px(4.0)).min(cw - sw - margin).max(margin);
-        let sy = (a.y + (a.h - shh) / 2).clamp(margin, (ch - shh - margin).max(margin));
-        let strip = Rect { x: sx, y: sy, w: sw, h: shh };
+        let gap = px(3.0);
+        let sx = (card.at_x - inset - bw / 2).min(cw - sw - margin).max(margin);
 
-        // The peek: its size, then above the link (a picture, a video) or
-        // under it (lines, names), on the other side when there is no room.
+        // The peek's size: what it will be when shown, so the strip need not
+        // move when it comes (a picture as tall as it may be until its own
+        // comes).
         let thumb = card.media.as_ref().and_then(|(p, _)| match self.card_thumbs.get(&(p.clone(), self.thumb_size(BIG))) {
             Some(Thumb::Ready(pic)) => Some(pic.clone()),
             _ => None,
         });
-        let gap = px(3.0);
-        let peek = if card.peek {
-            let (w, h, up) = match &card.body {
-                Body::Picture { .. } => {
-                    let w = px(BIG.0);
-                    let h = match &thumb {
-                        Some(t) => ((w as f32 * t.h as f32 / t.w.max(1) as f32) as i32).clamp(px(60.0), px(BIG.1)),
-                        None => w * 9 / 16,
-                    };
-                    // A tall picture narrower, as it is.
-                    let w = match &thumb {
-                        Some(t) if (w as f32 * t.h as f32 / t.w.max(1) as f32) as i32 > h => ((h as f32 * t.w as f32 / t.h.max(1) as f32) as i32).max(px(60.0)),
-                        _ => w,
-                    };
-                    (w + 2, h + 2, true)
-                }
-                Body::Pictures(ps) => (px(380.0), ps.len().div_ceil(3) as i32 * (px(84.0) + px(6.0)) + px(6.0), false),
-                Body::Lines { lines, .. } => (px(460.0), lines.len() as i32 * (mh + px(2.0)) + px(12.0), false),
-                Body::Items { items, more } => (px(380.0), (items.len() + usize::from(*more > 0)).div_ceil(3) as i32 * (sh + px(6.0)) + px(12.0), false),
-                Body::None => (0, 0, false),
-            };
-            let above = a.y - gap - h;
-            let below = a.y + a.h + gap;
-            let room_below = below + h + margin <= ch;
-            let y = if (up && above >= margin) || !room_below { above.max(margin) } else { below };
-            let x = a.x.min(cw - w - margin).max(margin);
-            (w > 0).then_some(Rect { x, y, w, h })
-        } else {
-            None
+        let (pw, ph, planned) = match &card.body {
+            Body::Picture { .. } => {
+                let w = px(BIG.0);
+                let h = match &thumb {
+                    Some(t) => ((w as f32 * t.h as f32 / t.w.max(1) as f32) as i32).clamp(px(60.0), px(BIG.1)),
+                    None => w * 9 / 16,
+                };
+                // A tall picture narrower, as it is.
+                let w = match &thumb {
+                    Some(t) if (w as f32 * t.h as f32 / t.w.max(1) as f32) as i32 > h => ((h as f32 * t.w as f32 / t.h.max(1) as f32) as i32).max(px(60.0)),
+                    _ => w,
+                };
+                (w + 2, h + 2, px(BIG.1) + 2)
+            }
+            Body::Pictures(ps) => {
+                let h = ps.len().div_ceil(3) as i32 * (px(84.0) + px(6.0)) + px(6.0);
+                (px(380.0), h, h)
+            }
+            Body::Lines { lines, .. } => {
+                let h = lines.len() as i32 * (mh + px(2.0)) + px(12.0);
+                (px(460.0), h, h)
+            }
+            Body::Items { items, more } => {
+                let h = (items.len() + usize::from(*more > 0)).div_ceil(3) as i32 * (sh + px(6.0)) + px(12.0);
+                (px(380.0), h, h)
+            }
+            Body::None => (0, 0, 0),
         };
+        let pw = pw.min(cw - 2 * margin);
+        let tall = shh + if planned > 0 { gap + planned } else { 0 };
+        let room_above = card.first.y - gap - margin;
+        let room_below = ch - margin - (card.last.y + card.last.h + gap);
+        let up = room_above >= tall || (room_below < tall && room_above >= room_below);
+        let sy = if up { card.first.y - gap - shh } else { card.last.y + card.last.h + gap };
+        let sy = sy.clamp(margin, (ch - shh - margin).max(margin));
+        let strip = Rect { x: sx, y: sy, w: sw, h: shh };
+        let peek = (card.peek && pw > 0).then(|| {
+            // From the strip's left edge; near the window's right edge, to
+            // its right edge.
+            let x = if sx + pw <= cw - margin { sx } else { (sx + sw - pw).max(margin) };
+            let y = if up { (sy - gap - ph).max(margin) } else { (sy + shh + gap).min((ch - ph - margin).max(margin)) };
+            Rect { x, y, w: pw, h: ph }
+        });
+
 
         let s = px(16.0);
         let both = match peek {
