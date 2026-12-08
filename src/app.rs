@@ -1898,6 +1898,10 @@ impl App {
         }
         if alt && !ctrl && !sup {
             match (code, shift) {
+                // The pane you are in scrolled, the hand on its keys: Alt h j
+                // k l go to another pane, Alt Shift K and J scroll this one a
+                // line, U and D half its height, G back to the bottom.
+                (KeyCode::KeyK | KeyCode::KeyJ | KeyCode::KeyU | KeyCode::KeyD | KeyCode::KeyG, true) => self.scroll_keys(code),
                 (KeyCode::KeyS, false) => self.split(Dir::Down),
                 (KeyCode::KeyV, false) => self.split(Dir::Across),
                 (KeyCode::KeyS, true) => self.split_side(Dir::Down, true),
@@ -2688,6 +2692,22 @@ impl App {
             self.copy(true);
             self.copy(false);
         }
+    }
+
+    /// Alt Shift K J U D G: the pane you are in scrolled back a line, on a
+    /// line, up or down half its height, or to the bottom. (A program on
+    /// the whole screen, vim's, has nothing to scroll back to.)
+    fn scroll_keys(&mut self, code: KeyCode) {
+        let Some(p) = self.focused().and_then(|f| self.panes.get_mut(&f)) else { return };
+        let half = (p.rows as isize / 2).max(1);
+        match code {
+            KeyCode::KeyK => p.term.scroll(-1),
+            KeyCode::KeyJ => p.term.scroll(1),
+            KeyCode::KeyU => p.term.scroll(-half),
+            KeyCode::KeyD => p.term.scroll(half),
+            _ => p.term.scroll_to_bottom(),
+        }
+        self.redraw();
     }
 
     fn scroll(&mut self, lines: isize) {
