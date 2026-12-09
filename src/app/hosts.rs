@@ -1,16 +1,25 @@
-//! The machine chip's panel ("jot: host switcher" canvas, H2): two
+//! The machine chip's panel ("jot: host switcher" canvas, H2 and H4): two
 //! columns, the machines at the left, each with a dot for how it is
-//! (green up, amber connecting, red can't, grey when used), and at the
-//! right the one under the pointer. Up: its workspaces, a click goes
-//! straight to one, and its terminals no pane shows. Down: why, its test's
-//! steps as they go, and the fix when it is yours to make. A red dot on the
-//! chip while any machine cannot be reached.
+//! (green up, amber connecting or trying again, red can't, grey when
+//! used) and at its row's right what it holds, or why not in two words;
+//! at the right the one under the pointer or the arrows. Up: its
+//! workspaces, a click goes straight to one, and its terminals no pane
+//! shows. Down: why, its test's steps as they go, and the fix when it is
+//! yours to make (a changed key's in red). Trying again: when, Try now,
+//! Stop trying. Lost with its panes open: its workspaces greyed, as they
+//! were. Add a machine in place: a field, ~/.ssh/config's hosts with
+//! where they go, tested before it is added. Past eight machines a field
+//! to find one, and those connected when used folded.
 
 use super::*;
 use crate::canvas::{icons, mix, on};
+use crate::field::{Outcome, TextField};
 use crate::palette::Action;
 use super::foot::FootDot;
 use super::machines::Fix;
+
+/// How many machines before the list gets a field to find one.
+const MANY: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum HostHit {
@@ -19,7 +28,27 @@ pub(super) enum HostHit {
     Workspace(FootDot),
     Fix(String),
     Test(String),
+    TryNow(usize),
+    StopTrying(usize),
+    /// Add a machine: opened; a host picked (tested); added; given up.
+    AddOpen,
+    AddPick(String),
+    Add(String),
+    AddCancel,
+    /// Those connected when used, shown.
+    Unfold,
+    /// One config.toml names that connects when used: reached now.
+    Use(String),
+    Settings,
     Panel,
+}
+
+/// Adding a machine, in the panel: what is typed, ~/.ssh/config's hosts
+/// with where each goes (user@name:port), the one picked.
+pub(super) struct Adding {
+    pub field: TextField,
+    pub known: Vec<(String, String)>,
+    pub picked: Option<String>,
 }
 
 pub(super) struct HostPanel {
@@ -30,13 +59,25 @@ pub(super) struct HostPanel {
     pub hits: Vec<(Rect, HostHit)>,
     /// Machines tested since it opened (a down one is, once lit).
     pub tested: Vec<String>,
+    /// The right column's buttons and rows, in order, and the one the
+    /// arrows are on (→ goes in, ← back).
+    pub right: Vec<HostHit>,
+    pub col: Option<usize>,
+    pub adding: Option<Adding>,
+    /// Past eight machines: what is typed to find one; those connected
+    /// when used shown.
+    pub find: TextField,
+    pub unfolded: bool,
 }
 
 /// How a machine is, for its dot.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Health {
     Up,
     Connecting,
+    /// Not reached, and jot keeps trying (amber).
+    Retrying,
+    /// Not reached, and jot has stopped (red).
     Down,
     /// Connected when first used, and not yet.
     Idle,
@@ -46,10 +87,29 @@ impl Health {
     fn color(self) -> u32 {
         match self {
             Health::Up => 0x3DBB7E,
-            Health::Connecting => 0xF0B43C,
+            Health::Connecting | Health::Retrying => 0xF0B43C,
             Health::Down => 0xE5484D,
             Health::Idle => 0x6B7078,
         }
+    }
+
+    /// Its place in the list: reached, then those that need you, then the rest.
+    fn rank(self) -> u8 {
+        match self {
+            Health::Up => 0,
+            Health::Down => 1,
+            Health::Retrying => 2,
+            Health::Connecting => 3,
+            Health::Idle => 4,
+        }
+    }
+}
+
+/// "in 20s", "now".
+fn when(at: Option<std::time::Instant>) -> String {
+    match at.map(|a| a.saturating_duration_since(std::time::Instant::now()).as_secs()) {
+        Some(0) | None => "now".into(),
+        Some(s) => format!("in {s}s"),
     }
 }
 
@@ -59,20 +119,68 @@ impl App {
             return Health::Up;
         }
         let Some(m) = self.machines.get(k) else { return Health::Idle };
+        let trying = m.client.trying();
         if m.client.connected() {
             Health::Up
         } else if m.why.is_some() {
-            Health::Down
-        } else if self.spec_of(k).is_some_and(|s| !s.on_start()) && !self.panes.keys().any(|id| crate::mux::split_id(*id).0 == k) {
+            if trying {
+                Health::Retrying
+            } else {
+                Health::Down
+            }
+        } else if self.spec_of(k).is_some_and(|s| !s.on_start()) && !self.has_panes_on(k) && !trying {
             Health::Idle
         } else {
             Health::Connecting
         }
     }
 
+    fn has_panes_on(&self, k: usize) -> bool {
+        self.panes.keys().any(|id| crate::mux::split_id(*id).0 == k)
+    }
+
     /// Whether any machine the chip lists cannot be reached.
     pub(super) fn any_down(&self) -> bool {
-        self.foot_machines().into_iter().any(|k| self.health(k) == Health::Down)
+        self.foot_machines().into_iter().any(|k| matches!(self.health(k), Health::Down | Health::Retrying))
+    }
+
+
+    /// The machines in the panel's order: this computer, then reached, then
+    /// those failing, then the rest; then those config.toml names that
+    /// connect when used and are not reached yet (by host). Past eight, as
+    /// found, and those connecting when used folded unless shown: how many.
+    fn host_list(&self) -> (Vec<usize>, Vec<String>, usize) {
+        let mut all = self.foot_machines();
+        all.sort_by_key(|&k| (k != 0, self.health(k).rank(), k));
+        let made: Vec<String> = self.machines.iter().filter_map(|m| m.host.clone()).collect();
+        let mut later: Vec<String> = self.config.machine.iter().map(|s| s.host.clone()).filter(|h| !made.contains(h)).collect();
+        let Some(p) = &self.hosts else { return (all, later, 0) };
+        if all.len() + later.len() <= MANY {
+            return (all, later, 0);
+        }
+        let q = p.find.string().to_lowercase();
+        let q = q.trim();
+        if !q.is_empty() {
+            all.retain(|&k| self.machine_name(k).to_lowercase().contains(q));
+            later.retain(|h| h.to_lowercase().contains(q));
+            return (all, later, 0);
+        }
+        if p.unfolded {
+            return (all, later, 0);
+        }
+        let idle = all.iter().filter(|&&k| self.health(k) == Health::Idle).count() + later.len();
+        all.retain(|&k| self.health(k) != Health::Idle);
+        (all, Vec::new(), idle)
+    }
+    /// Past eight machines (those connecting when used too).
+    fn many(&self) -> bool {
+        let made: Vec<&str> = self.machines.iter().filter_map(|m| m.host.as_deref()).collect();
+        self.foot_machines().len() + self.config.machine.iter().filter(|s| !made.contains(&s.host.as_str())).count() > MANY
+    }
+
+    /// How many workspaces machine `k` holds.
+    fn workspaces_on(&self, k: usize) -> usize {
+        self.machine_set(k).len()
     }
 
     /// The panel opened from the chip at `anchor` (or shut, when open).
@@ -80,7 +188,7 @@ impl App {
         if self.hosts.take().is_none() {
             self.menu = None;
             let lit = self.foot_machine();
-            self.hosts = Some(HostPanel { anchor, lit, hits: Vec::new(), tested: Vec::new() });
+            self.hosts = Some(HostPanel { anchor, lit, hits: Vec::new(), tested: Vec::new(), right: Vec::new(), col: None, adding: None, find: TextField::default(), unfolded: false });
             self.host_lit(lit);
         }
         self.full = true;
@@ -94,13 +202,15 @@ impl App {
         }
     }
 
-    /// Machine `k` shown at the right: a down one tested, once.
+    /// Machine `k` shown at the right: one not reached tested, once.
     fn host_lit(&mut self, k: usize) {
-        let down = self.health(k) == Health::Down;
+        let failing = matches!(self.health(k), Health::Down | Health::Retrying);
         let host = self.machines.get(k).and_then(|m| m.host.clone());
         let Some(p) = &mut self.hosts else { return };
         p.lit = k;
-        if let (true, Some(host)) = (down, host) {
+        p.adding = None;
+        p.col = None;
+        if let (true, Some(host)) = (failing, host) {
             if !p.tested.contains(&host) {
                 p.tested.push(host.clone());
                 self.start_test(host);
@@ -116,23 +226,133 @@ impl App {
         }
     }
 
+    /// Add a machine opened in the panel: ~/.ssh/config's hosts not added
+    /// yet, each with where it goes.
+    fn open_adding(&mut self) {
+        let added: Vec<String> = self.machines.iter().filter_map(|m| m.host.clone()).collect();
+        let known: Vec<(String, String)> = super::machines::ssh_hosts()
+            .into_iter()
+            .filter(|h| !added.contains(h))
+            .take(12)
+            .map(|h| {
+                let (name, port, user) = super::machines::ssh_where(&h);
+                let at = format!("{}{name}{}", user.map(|u| format!("{u}@")).unwrap_or_default(), if port == 22 { String::new() } else { format!(":{port}") });
+                (h, at)
+            })
+            .collect();
+        if let Some(p) = &mut self.hosts {
+            p.adding = Some(Adding { field: TextField::default(), known, picked: None });
+            p.col = None;
+        }
+    }
+
+    /// The hosts Add a machine offers for what is typed.
+    fn add_matches(a: &Adding) -> Vec<(String, String)> {
+        let q = a.field.string().to_lowercase();
+        a.known.iter().filter(|(h, at)| q.is_empty() || h.to_lowercase().contains(&q) || at.to_lowercase().contains(&q)).cloned().collect()
+    }
+
     /// A key while it is open: all keys are its.
-    pub(super) fn hosts_key(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) {
-        let list = self.foot_machines();
-        let Some(lit) = self.hosts.as_ref().map(|p| p.lit) else { return };
+    pub(super) fn hosts_key(&mut self, event: &winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
+        let PhysicalKey::Code(code) = event.physical_key else { return };
+        let mods = self.mods;
+        // Adding: the field has the keys, but for the arrows, Enter and Esc.
+        if self.hosts.as_ref().is_some_and(|p| p.adding.is_some()) {
+            match code {
+                KeyCode::Escape => self.host_do(HostHit::AddCancel, event_loop),
+                KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                    if let Some(a) = self.hosts.as_mut().and_then(|p| p.adding.as_mut()) {
+                        let m = Self::add_matches(a);
+                        if !m.is_empty() {
+                            let at = a.picked.as_ref().and_then(|p| m.iter().position(|(h, _)| h == p));
+                            let n = m.len();
+                            let to = match (at, code) {
+                                (None, KeyCode::ArrowUp) => n - 1,
+                                (None, _) => 0,
+                                (Some(i), KeyCode::ArrowUp) => (i + n - 1) % n,
+                                (Some(i), _) => (i + 1) % n,
+                            };
+                            let h = m[to].0.clone();
+                            self.host_do(HostHit::AddPick(h), event_loop);
+                        }
+                    }
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    let pick = self.hosts.as_ref().and_then(|p| p.adding.as_ref()).and_then(|a| a.picked.clone().or_else(|| Some(a.field.string().trim().to_string()).filter(|s| !s.is_empty())));
+                    let tested = pick.as_ref().is_some_and(|h| self.machine_tests.lock().ok().is_some_and(|t| t.contains_key(h)));
+                    match pick {
+                        // Tested: added. Not yet: tested first.
+                        Some(h) if tested => self.host_do(HostHit::Add(h), event_loop),
+                        Some(h) => self.host_do(HostHit::AddPick(h), event_loop),
+                        None => {}
+                    }
+                }
+                _ => {
+                    let pasted = if mods.control_key() && code == KeyCode::KeyV { self.clip_get(false) } else { None };
+                    if let Some(a) = self.hosts.as_mut().and_then(|p| p.adding.as_mut()) {
+                        if a.field.key(code, mods, event.text.as_deref(), &mut || pasted.clone(), &mut |_| {}) == Outcome::Changed {
+                            a.picked = None;
+                        }
+                    }
+                    self.full = true;
+                    self.redraw();
+                }
+            }
+            return;
+        }
+        let (list, _, _) = self.host_list();
+        let Some((lit, col, n_right)) = self.hosts.as_ref().map(|p| (p.lit, p.col, p.right.len())) else { return };
         let at = list.iter().position(|&k| k == lit).unwrap_or(0);
         match code {
             KeyCode::Escape => self.close_hosts(),
-            KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                let n = list.len().max(1);
-                let to = if code == KeyCode::ArrowUp { (at + n - 1) % n } else { (at + 1) % n };
-                self.host_lit(list[to]);
-                self.full = true;
-                self.redraw();
+            KeyCode::ArrowRight if n_right > 0 => {
+                if let Some(p) = &mut self.hosts {
+                    p.col = Some(0);
+                }
             }
-            KeyCode::Enter | KeyCode::NumpadEnter => self.host_do(HostHit::Machine(lit), event_loop),
+            KeyCode::ArrowLeft => {
+                if let Some(p) = &mut self.hosts {
+                    p.col = None;
+                }
+            }
+            KeyCode::ArrowUp | KeyCode::ArrowDown => match col {
+                Some(i) => {
+                    let n = n_right.max(1);
+                    if let Some(p) = &mut self.hosts {
+                        p.col = Some(if code == KeyCode::ArrowUp { (i + n - 1) % n } else { (i + 1) % n });
+                    }
+                }
+                None if !list.is_empty() => {
+                    let n = list.len();
+                    let to = if code == KeyCode::ArrowUp { (at + n - 1) % n } else { (at + 1) % n };
+                    self.host_lit(list[to]);
+                }
+                None => {}
+            },
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                let hit = match col {
+                    Some(i) => self.hosts.as_ref().and_then(|p| p.right.get(i).cloned()),
+                    None => Some(HostHit::Machine(lit)),
+                };
+                if let Some(h) = hit {
+                    return self.host_do(h, event_loop);
+                }
+            }
+            // Past eight machines, typing finds one.
+            _ if self.many() && col.is_none() => {
+                let pasted = if mods.control_key() && code == KeyCode::KeyV { self.clip_get(false) } else { None };
+                let changed = self.hosts.as_mut().is_some_and(|p| p.find.key(code, mods, event.text.as_deref(), &mut || pasted.clone(), &mut |_| {}) == Outcome::Changed);
+                if changed {
+                    let (list, _, _) = self.host_list();
+                    if let Some(&k) = list.first() {
+                        self.host_lit(k);
+                    }
+                }
+            }
             _ => {}
         }
+        self.full = true;
+        self.redraw();
     }
 
     fn host_do(&mut self, hit: HostHit, event_loop: &ActiveEventLoop) {
@@ -145,8 +365,6 @@ impl App {
                     self.show_machine(k);
                 } else {
                     self.host_lit(k);
-                    self.full = true;
-                    self.redraw();
                 }
             }
             HostHit::Workspace(d) => {
@@ -169,13 +387,63 @@ impl App {
                     p.pty.write(format!("{cmd}\r").as_bytes());
                 }
             }
-            HostHit::Test(host) => {
-                self.start_test(host);
-                self.full = true;
-                self.redraw();
+            HostHit::Test(host) => self.start_test(host),
+            HostHit::TryNow(k) => {
+                if let Some(m) = self.machines.get_mut(k) {
+                    m.client.try_now();
+                }
+            }
+            HostHit::StopTrying(k) => {
+                if let Some(m) = self.machines.get(k) {
+                    m.client.give_up();
+                }
+            }
+            HostHit::AddOpen => self.open_adding(),
+            HostHit::AddPick(h) => {
+                if let Some(a) = self.hosts.as_mut().and_then(|p| p.adding.as_mut()) {
+                    a.picked = Some(h.clone());
+                }
+                if let Ok(mut t) = self.machine_tests.lock() {
+                    t.remove(&h);
+                }
+                self.start_test(h);
+            }
+            HostHit::Add(h) => {
+                self.add_machine(&h);
+                let k = self.machines.iter().position(|m| m.host.as_deref() == Some(h.as_str()));
+                if let Some(p) = &mut self.hosts {
+                    p.adding = None;
+                }
+                if let Some(k) = k {
+                    self.host_lit(k);
+                }
+            }
+            HostHit::AddCancel => {
+                if let Some(p) = &mut self.hosts {
+                    p.adding = None;
+                }
+            }
+            HostHit::Use(h) => {
+                let k = self.machine(&h);
+                self.machines[k].added = true;
+                self.host_lit(k);
+            }
+            HostHit::Unfold => {
+                if let Some(p) = &mut self.hosts {
+                    p.unfolded = true;
+                }
+            }
+            HostHit::Settings => {
+                self.close_hosts();
+                self.open_settings();
+                if let Some(s) = &mut self.settings {
+                    s.section = super::settings::MACHINES;
+                }
             }
             HostHit::Panel => {}
         }
+        self.full = true;
+        self.redraw();
     }
 
     pub(super) fn hosts_click(&mut self, event_loop: &ActiveEventLoop) {
@@ -190,7 +458,7 @@ impl App {
     pub(super) fn hosts_hover(&mut self, x: i32, y: i32) {
         let hit = self.hosts.as_ref().and_then(|p| p.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone()));
         if let Some(HostHit::Machine(k)) = hit {
-            if self.hosts.as_ref().is_some_and(|p| p.lit != k) {
+            if self.hosts.as_ref().is_some_and(|p| p.lit != k && p.adding.is_none()) {
                 self.host_lit(k);
             }
         }
@@ -202,36 +470,46 @@ impl App {
     /// The panel drawn, down from its chip.
     pub(super) fn draw_hosts(&mut self) {
         let Some(p) = self.hosts.as_ref() else { return };
-        let (anchor, lit) = (p.anchor, p.lit);
+        let (anchor, lit, col) = (p.anchor, p.lit, p.col);
+        let adding = p.adding.as_ref().map(|a| (a.field.clone(), Self::add_matches(a), a.picked.clone()));
+        let find = p.find.clone();
         let c = self.cur_theme.chrome();
         let scale = self.scale;
         let px = move |v: f32| (v * scale).round() as i32;
         let (uh, sh) = (self.fonts.ui.height, self.fonts.small.height);
         let row_h = px(32.0);
         let head_h = px(30.0);
-        let machines = self.foot_machines();
-        let lw = px(230.0);
-        let rw = px(380.0);
+        let (machines, later, folded) = self.host_list();
+        let many = self.many();
+        let lw = px(250.0);
+        let rw = px(400.0);
         let w = (lw + rw).min(self.canvas.width - anchor.x - px(8.0));
-        let pt = self.pointer;
         let mut hits: Vec<(Rect, HostHit)> = Vec::new();
+        let mut right_hits: Vec<(Rect, HostHit)> = Vec::new();
 
-        // The right column's rows, worked out first: its height is the
-        // taller of the two.
+        // The right column's state, and its height worked out first: the
+        // panel is the taller of the two.
         let health = self.health(lit);
         let host = self.machines.get(lit).and_then(|m| m.host.clone());
         let name = self.machine_name(lit);
         let steps = host.as_ref().and_then(|h| self.machine_tests.lock().ok().and_then(|t| t.get(h).cloned()));
-        let set = if health == Health::Up { self.machine_set(lit) } else { Vec::new() };
+        let dropped = health != Health::Up && self.has_panes_on(lit);
+        let set = if health == Health::Up || dropped { self.machine_set(lit) } else { Vec::new() };
         let marks = self.set_marks(&set);
         let free: Vec<terminals::Free> = if health == Health::Up { self.free_terminals().into_iter().filter(|f| f.k == lit && !f.elsewhere).take(6).collect() } else { Vec::new() };
         let why = self.machines.get(lit).and_then(|m| m.why.clone());
-        let right_rows = match health {
-            Health::Up => 1 + set.len().max(1) + if free.is_empty() { 0 } else { 1 + free.len() },
-            _ => 1 + steps.as_ref().map_or(3, |s| s.len() + 3),
+        let next = self.machines.get(lit).and_then(|m| m.client.next_try());
+        let add_test = adding.as_ref().and_then(|(f, _, picked)| picked.clone().or_else(|| Some(f.string().trim().to_string()).filter(|s| !s.is_empty()))).and_then(|h| self.machine_tests.lock().ok().and_then(|t| t.get(&h).cloned()));
+        let fix_lines = steps.as_ref().and_then(|s| s.iter().find(|st| st.ok == Some(false))).map_or(0, |st| st.said.lines().count().saturating_sub(1) * 3);
+        let right_rows = match (&adding, health) {
+            (Some((_, m, _)), _) => 4 + m.len().min(6) + 2,
+            (None, Health::Up) => 2 + set.len().max(1) + if free.is_empty() { 0 } else { 1 + free.len() },
+            (None, _) if dropped => 4 + set.len(),
+            _ => 3 + steps.as_ref().map_or(3, |s| s.len() + 2) + fix_lines,
         };
-        let left_h = head_h + machines.len() as i32 * row_h + px(10.0) + row_h + px(6.0);
-        let right_h = right_rows as i32 * row_h + px(56.0);
+        let left_rows = machines.len() + later.len() + usize::from(folded > 0) + 2 + usize::from(many);
+        let left_h = head_h + left_rows as i32 * row_h + px(16.0);
+        let right_h = head_h + right_rows as i32 * row_h * 3 / 4 + px(70.0);
         let h = left_h.max(right_h).min(self.canvas.height - anchor.y - anchor.h - px(12.0));
         let r = Rect { x: anchor.x, y: anchor.y + anchor.h + px(4.0), w, h };
         let s = px(20.0);
@@ -246,83 +524,225 @@ impl App {
             let d = px(7.0);
             app.canvas.round_fill(Rect { x, y: y + (row_h - d) / 2, w: d, h: d }, d / 2, color, 255);
         };
+        let lift = |app: &mut App, row: Rect| {
+            if row.contains(app.pointer.0, app.pointer.1) {
+                app.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 16), 255);
+            }
+        };
 
         // The machines.
         let left = Rect { x: r.x, y: r.y, w: lw, h: r.h };
         self.canvas.fill(Rect { x: r.x + lw, y: r.y + 1, w: 1, h: r.h - 2 }, c.edge);
-        grp(self, "Machines", left.x + px(12.0), left.y, left);
-        let mut y = left.y + head_h;
-        let terms = self.side_terminals();
+        let mut y = left.y;
+        if many {
+            // A field to find one, past eight.
+            let f = Rect { x: left.x + px(8.0), y: y + px(8.0), w: left.w - px(16.0), h: row_h - px(4.0) };
+            self.canvas.round_fill(f, px(6.0), mix(c.panel, 0x000000, 60), 255);
+            self.canvas.ring(f, px(6.0), 1, c.edge);
+            let ib = px(12.0);
+            self.canvas.icon_in(icons::SEARCH, Rect { x: f.x + px(8.0), y: f.y + (f.h - ib) / 2, w: ib, h: ib }, ib, c.faint);
+            let tx = f.x + px(26.0);
+            if find.text.is_empty() {
+                self.canvas.text(&mut self.fonts.small, "Find a machine", tx as f32, f.y + (f.h - sh) / 2, c.faint, f);
+            } else {
+                find.draw(&mut self.canvas, &mut self.fonts.ui, tx, f.y + (f.h - uh) / 2, c.text, mix(self.cur_accent, c.panel, 140), true, f);
+            }
+            y += row_h + px(8.0);
+        } else {
+            grp(self, "Machines", left.x + px(12.0), y, left);
+            y += head_h;
+        }
         for &k in &machines {
             let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
-            if k == lit {
-                self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 22), 255);
+            if k == lit && adding.is_none() {
+                self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, if col.is_none() { 26 } else { 16 }), 255);
             }
             let hl = self.health(k);
-            dot(self, row.x + px(8.0), y, hl.color());
+            let tx = row.x + px(24.0);
+            if k == 0 {
+                let ib = px(13.0);
+                self.canvas.icon_in(icons::MONITOR, Rect { x: row.x + px(5.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, c.dim);
+            } else {
+                dot(self, row.x + px(8.0), y, hl.color());
+            }
             let n = self.machine_name(k);
             let shown = k == self.foot_machine();
-            let tx = row.x + px(24.0);
-            let right = if k == 0 {
-                "here".to_string()
-            } else {
-                match hl {
-                    Health::Up => terms.iter().filter(|t| t.k == k).count().to_string(),
-                    Health::Down => "can't connect".into(),
-                    Health::Connecting => "connecting…".into(),
-                    Health::Idle => "when used".into(),
-                }
+            let count = self.workspaces_on(k);
+            let why_k = self.machines.get(k).and_then(|m| m.why.clone()).unwrap_or_default();
+            let (right, tone) = match hl {
+                _ if k == 0 => (if count > 0 { format!("here · {count}") } else { "here".into() }, c.faint),
+                Health::Up => (if count > 0 { count.to_string() } else { String::new() }, c.faint),
+                Health::Down => (super::machines::short_why(&why_k).to_string(), 0xFF8B8F),
+                Health::Retrying if self.has_panes_on(k) => ("reconnecting…".into(), 0xE5C07B),
+                Health::Retrying => (format!("again {}", when(self.machines.get(k).and_then(|m| m.client.next_try()))), 0xE5C07B),
+                Health::Connecting if self.has_panes_on(k) => ("reconnecting…".into(), 0xE5C07B),
+                Health::Connecting => ("connecting…".into(), 0xE5C07B),
+                Health::Idle => ("when used".into(), c.faint),
             };
             let rw2 = self.fonts.small.width(&right);
-            let tone = if hl == Health::Down { mix(c.faint, 0xE5484D, 160) } else { c.faint };
             self.canvas.text(&mut self.fonts.small, &right, (row.x + row.w - px(8.0) - rw2) as f32, y + (row_h - sh) / 2, tone, row);
             self.canvas.text_fit(&mut self.fonts.ui, &n, tx, y + (row_h - uh) / 2, (row.x + row.w - px(16.0) - rw2 - tx).max(0), if shown || k == lit { c.text } else { c.dim }, row);
             hits.push((row, HostHit::Machine(k)));
             y += row_h;
         }
+        // Those that connect when used, not reached yet: a click reaches it.
+        for h in &later {
+            let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
+            lift(self, row);
+            dot(self, row.x + px(8.0), y, Health::Idle.color());
+            let rt = "when used";
+            let rw2 = self.fonts.small.width(rt);
+            self.canvas.text(&mut self.fonts.small, rt, (row.x + row.w - px(8.0) - rw2) as f32, y + (row_h - sh) / 2, c.faint, row);
+            let tx = row.x + px(24.0);
+            self.canvas.text_fit(&mut self.fonts.ui, h, tx, y + (row_h - uh) / 2, (row.x + row.w - px(16.0) - rw2 - tx).max(0), c.dim, row);
+            hits.push((row, HostHit::Use(h.clone())));
+            y += row_h;
+        }
+        if folded > 0 {
+            let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
+            lift(self, row);
+            self.canvas.text(&mut self.fonts.small, &format!("{folded} more, when used"), (row.x + px(24.0)) as f32, y + (row_h - sh) / 2, c.faint, row);
+            hits.push((row, HostHit::Unfold));
+            y += row_h;
+        }
         self.canvas.fill(Rect { x: left.x + px(10.0), y: y + px(4.0), w: left.w - px(20.0), h: 1 }, c.edge);
         y += px(10.0);
         let add = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
-        if add.contains(pt.0, pt.1) {
-            self.canvas.round_fill(add, px(6.0), mix(c.panel, c.text, 16), 255);
+        if adding.is_some() {
+            self.canvas.round_fill(add, px(6.0), mix(c.panel, c.text, 26), 255);
+        } else {
+            lift(self, add);
         }
         let pi = px(12.0);
         self.canvas.icon_in(icons::PLUS, Rect { x: add.x + px(6.0), y: y + (row_h - pi) / 2, w: pi, h: pi }, pi, c.dim);
         self.canvas.text(&mut self.fonts.ui, "Add a machine", (add.x + px(24.0)) as f32, y + (row_h - uh) / 2, c.dim, add);
-        hits.push((add, HostHit::Do(Action::AddMachinePrompt)));
+        hits.push((add, HostHit::AddOpen));
+        y += row_h;
+        let set_row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
+        lift(self, set_row);
+        self.canvas.text(&mut self.fonts.ui, "Machines…", (set_row.x + px(24.0)) as f32, y + (row_h - uh) / 2, c.dim, set_row);
+        let sw = self.fonts.small.width("Settings");
+        self.canvas.text(&mut self.fonts.small, "Settings", (set_row.x + set_row.w - px(8.0) - sw) as f32, y + (row_h - sh) / 2, c.faint, set_row);
+        hits.push((set_row, HostHit::Settings));
 
-        // The one lit.
+        // The right column.
         let right = Rect { x: r.x + lw + 1, y: r.y, w: r.w - lw - 1, h: r.h };
         let x0 = right.x + px(12.0);
-        let state = match health {
-            Health::Up if set.is_empty() && free.is_empty() => "nothing open yet",
-            Health::Up => "workspaces",
-            Health::Down => "can't connect",
-            Health::Connecting => "connecting…",
-            Health::Idle => "connects when used",
-        };
-        grp(self, &format!("{name} · {state}"), x0, right.y, right);
-        let mut y = right.y + head_h;
-        let button = |app: &mut App, hits: &mut Vec<(Rect, HostHit)>, x: i32, y: i32, label: &str, hit: HostHit, filled: bool| -> i32 {
+        let button = |app: &mut App, hits: &mut Vec<(Rect, HostHit)>, x: i32, y: i32, label: &str, hit: HostHit, fill: Option<u32>| -> i32 {
             let bw = app.fonts.small.width(label) + px(18.0);
             let b = Rect { x, y, w: bw, h: sh + px(10.0) };
             let lit_b = b.contains(app.pointer.0, app.pointer.1);
-            let fill = if filled { app.cur_accent } else if lit_b { mix(c.panel, c.text, 34) } else { mix(c.panel, c.text, 18) };
-            app.canvas.round_fill(b, px(6.0), fill, 255);
-            app.canvas.text(&mut app.fonts.small, label, (b.x + px(9.0)) as f32, b.y + px(5.0), if filled { on(app.cur_accent) } else { c.text }, b);
+            let ground = fill.unwrap_or(if lit_b { mix(c.panel, c.text, 34) } else { mix(c.panel, c.text, 18) });
+            app.canvas.round_fill(b, px(6.0), ground, 255);
+            app.canvas.text(&mut app.fonts.small, label, (b.x + px(9.0)) as f32, b.y + px(5.0), if fill.is_some() { on(ground) } else { c.text }, b);
             hits.push((b, hit));
             x + bw + px(8.0)
         };
-        match health {
-            Health::Up => {
+        // A step of a test: ✓ or ✗ (… while it runs), its name, what it found.
+        let step_line = |app: &mut App, st: &super::machines::Step, y: i32| {
+            let (mark, tone) = match st.ok {
+                Some(true) => ("✓", 0x30A66D),
+                Some(false) => ("✗", 0xE5484D),
+                None => ("…", c.dim),
+            };
+            let ty = y + (row_h - sh) / 2;
+            app.canvas.text(&mut app.fonts.small, mark, x0 as f32, ty, tone, right);
+            app.canvas.text(&mut app.fonts.small, st.name, (x0 + px(18.0)) as f32, ty, c.text, right);
+            let first = st.said.lines().next().unwrap_or("");
+            let shown = if st.ok.is_none() { "testing…" } else { first };
+            let vx = x0 + px(70.0);
+            app.canvas.text_fit(&mut app.fonts.small, shown, vx, ty, right.x + right.w - px(12.0) - vx, if st.ok == Some(false) { c.text } else { c.faint }, right);
+        };
+        // Words wrapped to the column, from `x`.
+        let say = |app: &mut App, text: &str, x: i32, mut y: i32, tone: u32| -> i32 {
+            let room = right.x + right.w - px(14.0) - x;
+            for para in text.lines() {
+                let mut cur = String::new();
+                for wd in para.split(' ') {
+                    let t = if cur.is_empty() { wd.to_string() } else { format!("{cur} {wd}") };
+                    if app.fonts.small.width(&t) > room && !cur.is_empty() {
+                        app.canvas.text(&mut app.fonts.small, &cur, x as f32, y, tone, right);
+                        y += sh + px(5.0);
+                        cur = wd.to_string();
+                    } else {
+                        cur = t;
+                    }
+                }
+                app.canvas.text(&mut app.fonts.small, &cur, x as f32, y, tone, right);
+                y += sh + px(9.0);
+            }
+            y
+        };
+        let mut y = right.y;
+        if let Some((field, matches, picked)) = &adding {
+            // Add a machine: typed, or one of ~/.ssh/config's; tested
+            // before it is added.
+            grp(self, "Add a machine", x0, y, right);
+            y += head_h;
+            let f = Rect { x: x0, y, w: right.w - px(24.0), h: row_h };
+            self.canvas.round_fill(f, px(7.0), mix(c.panel, 0x000000, 60), 255);
+            self.canvas.ring(f, px(7.0), 1, self.cur_accent);
+            if field.text.is_empty() {
+                self.canvas.text(&mut self.fonts.ui, "A name, user@host or an address", (f.x + px(10.0)) as f32, f.y + (f.h - uh) / 2, c.faint, f);
+            }
+            field.draw(&mut self.canvas, &mut self.fonts.ui, f.x + px(10.0), f.y + (f.h - uh) / 2, c.text, mix(self.cur_accent, c.panel, 140), true, f);
+            y += row_h + px(6.0);
+            if !matches.is_empty() {
+                grp(self, "In ~/.ssh/config", x0, y - px(6.0), right);
+                y += head_h - px(6.0);
+                for (h, at) in matches.iter().take(6) {
+                    let row = Rect { x: right.x + px(4.0), y, w: right.w - px(8.0), h: row_h };
+                    if picked.as_deref() == Some(h.as_str()) {
+                        self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 26), 255);
+                    } else {
+                        lift(self, row);
+                    }
+                    let after = self.canvas.text(&mut self.fonts.ui, h, (row.x + px(8.0)) as f32, y + (row_h - uh) / 2, c.text, row);
+                    let mh = self.fonts.mono.height;
+                    self.canvas.text_fit(&mut self.fonts.mono, at, after + px(10.0), y + (row_h - mh) / 2, (row.x + row.w - px(8.0) - after - px(10.0)).max(0), c.faint, row);
+                    hits.push((row, HostHit::AddPick(h.clone())));
+                    y += row_h;
+                }
+            }
+            if let Some(steps) = &add_test {
+                y += px(4.0);
+                for st in steps {
+                    step_line(self, st, y);
+                    y += row_h * 3 / 4;
+                }
+            }
+            let chosen = picked.clone().or_else(|| Some(field.string().trim().to_string()).filter(|s| !s.is_empty()));
+            let by = (right.y + right.h - px(12.0) - sh - px(10.0)).max(y + px(8.0));
+            let mut bx = right.x + right.w - px(12.0);
+            if let Some(h) = &chosen {
+                let label = format!("Add {h}");
+                let bw = self.fonts.small.width(&label) + px(18.0);
+                bx -= bw;
+                button(self, &mut right_hits, bx, by, &label, HostHit::Add(h.clone()), Some(self.cur_accent));
+            }
+            let cw = self.fonts.small.width("Cancel") + px(18.0);
+            button(self, &mut right_hits, bx - px(8.0) - cw, by, "Cancel", HostHit::AddCancel, None);
+        } else {
+            let state = match health {
+                Health::Up if set.is_empty() && free.is_empty() => "nothing open yet".to_string(),
+                Health::Up => "workspaces".into(),
+                _ if dropped => format!("reconnecting… {}", when(next)),
+                Health::Down if why.as_deref().is_some_and(|w| w.contains("has changed since")) => "key changed".into(),
+                Health::Down => "can't connect".into(),
+                Health::Retrying => "trying again".into(),
+                Health::Connecting => "connecting…".into(),
+                Health::Idle => "connects when used".into(),
+            };
+            grp(self, &format!("{name} · {state}"), x0, y, right);
+            y += head_h;
+            if health == Health::Up || dropped {
+                // Its workspaces: as they are, or greyed as they were.
                 for ((d, wname, color), mark) in set.iter().zip(marks.iter()) {
                     let row = Rect { x: right.x + px(4.0), y, w: right.w - px(8.0), h: row_h };
-                    if row.contains(pt.0, pt.1) {
-                        self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 16), 255);
-                    }
+                    lift(self, row);
                     let t = px(12.0);
-                    self.glass_tile(Rect { x: row.x + px(8.0), y: y + (row_h - t) / 2, w: t, h: t }, *color, Some(*mark));
-                    let after = self.canvas.text(&mut self.fonts.ui, wname, (row.x + px(28.0)) as f32, y + (row_h - uh) / 2, c.text, row);
+                    self.glass_tile(Rect { x: row.x + px(8.0), y: y + (row_h - t) / 2, w: t, h: t }, if dropped { mix(*color, c.panel, 140) } else { *color }, Some(*mark));
+                    let after = self.canvas.text(&mut self.fonts.ui, wname, (row.x + px(28.0)) as f32, y + (row_h - uh) / 2, if dropped { c.dim } else { c.text }, row);
                     let what = match d {
                         FootDot::Here(wi) => {
                             let mut ids = Vec::new();
@@ -333,77 +753,65 @@ impl App {
                         FootDot::There(..) => "not open here".to_string(),
                     };
                     self.canvas.text(&mut self.fonts.small, &what, (after + px(8.0)) as f32, y + (row_h - sh) / 2, c.faint, row);
-                    hits.push((row, HostHit::Workspace(*d)));
+                    if dropped {
+                        let aw = self.fonts.small.width("as it was");
+                        self.canvas.text(&mut self.fonts.small, "as it was", (row.x + row.w - px(8.0) - aw) as f32, y + (row_h - sh) / 2, c.faint, row);
+                    }
+                    right_hits.push((row, HostHit::Workspace(*d)));
                     y += row_h;
                 }
-                if set.is_empty() {
-                    self.canvas.text(&mut self.fonts.small, "No workspaces there yet.", (x0) as f32, y + (row_h - sh) / 2, c.faint, right);
-                    y += row_h;
-                }
-                if !free.is_empty() {
-                    grp(self, "Not shown", x0, y, right);
-                    y += head_h;
-                    for f in &free {
-                        let row = Rect { x: right.x + px(4.0), y, w: right.w - px(8.0), h: row_h };
-                        if row.contains(pt.0, pt.1) {
-                            self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 16), 255);
-                        }
-                        let ti = px(12.0);
-                        self.canvas.icon_in(icons::program_mark(&f.label).unwrap_or(icons::SERVER), Rect { x: row.x + px(8.0), y: y + (row_h - ti) / 2, w: ti, h: ti }, ti, c.dim);
-                        self.canvas.text(&mut self.fonts.ui, &f.label, (row.x + px(28.0)) as f32, y + (row_h - uh) / 2, c.dim, row);
-                        hits.push((row, HostHit::Do(Action::SplitTerminal(f.k, f.sid))));
+                if dropped {
+                    y = say(self, "Its terminals run on there; their panes show their last screen and come back as they were.", x0, y + px(6.0), c.dim);
+                    let bx = button(self, &mut right_hits, x0, y, "Try now", HostHit::TryNow(lit), Some(self.cur_accent));
+                    if let Some(h) = &host {
+                        button(self, &mut right_hits, bx, y, "Test", HostHit::Test(h.clone()), None);
+                    }
+                } else {
+                    if set.is_empty() {
+                        self.canvas.text(&mut self.fonts.small, "No workspaces there yet.", x0 as f32, y + (row_h - sh) / 2, c.faint, right);
                         y += row_h;
                     }
+                    if !free.is_empty() {
+                        grp(self, "Not shown", x0, y, right);
+                        y += head_h;
+                        for f in &free {
+                            let row = Rect { x: right.x + px(4.0), y, w: right.w - px(8.0), h: row_h };
+                            lift(self, row);
+                            let ti = px(12.0);
+                            self.canvas.icon_in(icons::program_mark(&f.label).unwrap_or(icons::SERVER), Rect { x: row.x + px(8.0), y: y + (row_h - ti) / 2, w: ti, h: ti }, ti, c.dim);
+                            self.canvas.text(&mut self.fonts.ui, &f.label, (row.x + px(28.0)) as f32, y + (row_h - uh) / 2, c.dim, row);
+                            right_hits.push((row, HostHit::Do(Action::SplitTerminal(f.k, f.sid))));
+                            y += row_h;
+                        }
+                    }
+                    let by = (right.y + right.h - px(12.0) - sh - px(10.0)).max(y + px(8.0));
+                    let label = format!("+ Terminal on {name}");
+                    button(self, &mut right_hits, x0, by, &label, HostHit::Do(Action::NewTerminalOn(lit)), None);
+                    if let Some(h) = &host {
+                        let tw = self.fonts.small.width("Test") + px(18.0);
+                        button(self, &mut right_hits, right.x + right.w - px(12.0) - tw, by, "Test", HostHit::Test(h.clone()), None);
+                    }
                 }
-                let by = (right.y + right.h - px(12.0) - sh - px(10.0)).max(y + px(8.0));
-                let label = format!("+ Terminal on {name}");
-                let bx = button(self, &mut hits, x0, by, &label, HostHit::Do(Action::NewTerminalOn(lit)), false);
-                let _ = bx;
-            }
-            _ => {
+            } else {
                 // Why, as the test finds it, step by step; until it has, what
-                // the connection last said.
+                // the connection last said. The fix when it is yours, a
+                // changed key's in red (the one that can hurt).
                 let vx = x0 + px(70.0);
                 match &steps {
                     Some(steps) => {
                         for st in steps {
-                            let (mark, tone) = match st.ok {
-                                Some(true) => ("✓", 0x30A66D),
-                                Some(false) => ("✗", 0xE5484D),
-                                None => ("…", c.dim),
-                            };
-                            let ty = y + (row_h - sh) / 2;
-                            self.canvas.text(&mut self.fonts.small, mark, x0 as f32, ty, tone, right);
-                            self.canvas.text(&mut self.fonts.small, st.name, (x0 + px(18.0)) as f32, ty, c.text, right);
-                            let first = st.said.lines().next().unwrap_or("");
-                            let shown = if st.ok.is_none() { "testing…" } else { first };
-                            self.canvas.text_fit(&mut self.fonts.small, shown, vx, ty, right.x + right.w - px(12.0) - vx, if st.ok == Some(false) { c.text } else { c.faint }, right);
+                            step_line(self, st, y);
                             y += row_h;
                             if st.ok == Some(false) {
-                                // How to fix it, a line or two.
-                                for line in st.said.lines().skip(1).take(1) {
-                                    let words: Vec<&str> = line.split(' ').collect();
-                                    let mut cur = String::new();
-                                    let room = right.x + right.w - px(14.0) - vx;
-                                    for wd in words {
-                                        let t = if cur.is_empty() { wd.to_string() } else { format!("{cur} {wd}") };
-                                        if self.fonts.small.width(&t) > room && !cur.is_empty() {
-                                            self.canvas.text(&mut self.fonts.small, &cur, vx as f32, y, c.dim, right);
-                                            y += sh + px(5.0);
-                                            cur = wd.to_string();
-                                        } else {
-                                            cur = t;
-                                        }
-                                    }
-                                    self.canvas.text(&mut self.fonts.small, &cur, vx as f32, y, c.dim, right);
-                                    y += sh + px(10.0);
-                                }
+                                let rest: Vec<&str> = st.said.lines().skip(1).collect();
+                                y = say(self, &rest.join("\n"), vx, y, c.dim);
                                 let mut bx = vx;
                                 if let Some(Fix::Run(label, cmd)) = &st.fix {
-                                    bx = button(self, &mut hits, bx, y, label, HostHit::Fix(cmd.clone()), true);
+                                    let tone = if label.starts_with("Replace") { 0xB3363B } else { self.cur_accent };
+                                    bx = button(self, &mut right_hits, bx, y, label, HostHit::Fix(cmd.clone()), Some(tone));
                                 }
                                 if let Some(h) = &host {
-                                    button(self, &mut hits, bx, y, "Test again", HostHit::Test(h.clone()), false);
+                                    button(self, &mut right_hits, bx, y, "Test again", HostHit::Test(h.clone()), None);
                                 }
                                 y += sh + px(18.0);
                             }
@@ -414,21 +822,55 @@ impl App {
                             Health::Idle => "jot connects to it the first time you use it.",
                             _ => "Reaching it…",
                         });
-                        self.canvas.text_fit(&mut self.fonts.small, said.lines().next().unwrap_or(""), x0, y + (row_h - sh) / 2, right.w - px(24.0), c.dim, right);
-                        y += row_h;
+                        y = say(self, said, x0, y + px(6.0), c.dim);
                         if let Some(h) = &host {
-                            let bx = button(self, &mut hits, x0, y, "Test", HostHit::Test(h.clone()), false);
+                            let bx = button(self, &mut right_hits, x0, y, "Test", HostHit::Test(h.clone()), None);
                             if health == Health::Idle {
-                                button(self, &mut hits, bx, y, "Connect now", HostHit::Do(Action::Reconnect(lit)), true);
+                                button(self, &mut right_hits, bx, y, "Connect now", HostHit::TryNow(lit), Some(self.cur_accent));
                             }
                         }
+                        y += sh + px(18.0);
                     }
+                }
+                // Trying again: when, and the say over it.
+                if health == Health::Retrying {
+                    let line = format!("Trying again {}, longer each time.", when(next));
+                    y = say(self, &line, x0, y + px(4.0), c.dim);
+                    let bx = button(self, &mut right_hits, x0, y, "Try now", HostHit::TryNow(lit), Some(self.cur_accent));
+                    button(self, &mut right_hits, bx, y, "Stop trying", HostHit::StopTrying(lit), None);
+                } else if health == Health::Down && host.is_some() && steps.is_some() {
+                    let _ = y;
                 }
             }
         }
+        // The one the arrows are on, in the right column: ringed.
+        if let Some(i) = col {
+            if let Some((rr, _)) = right_hits.get(i) {
+                let o = px(2.0);
+                self.canvas.ring(Rect { x: rr.x - o, y: rr.y - o, w: rr.w + 2 * o, h: rr.h + 2 * o }, px(8.0), px(1.5).max(1), c.text);
+            }
+        }
+        let right_list: Vec<HostHit> = right_hits.iter().map(|(_, h)| h.clone()).collect();
+        hits.extend(right_hits);
         if let Some(p) = &mut self.hosts {
             p.hits = hits;
+            p.right = right_list;
+            if p.col.is_some_and(|i| i >= p.right.len()) {
+                p.col = None;
+            }
         }
         self.damage.push(area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reached_first_then_those_that_need_you() {
+        let mut v = [Health::Idle, Health::Connecting, Health::Down, Health::Up, Health::Retrying];
+        v.sort_by_key(|h| h.rank());
+        assert_eq!(v, [Health::Up, Health::Down, Health::Retrying, Health::Connecting, Health::Idle]);
     }
 }

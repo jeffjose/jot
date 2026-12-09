@@ -541,3 +541,65 @@ mod explain_tests {
         assert_eq!(explain("something odd\nmore", "x", "x", 22).0, "something odd");
     }
 }
+
+/// Why a machine can't be reached, in two words, for its row in the
+/// machine chip's panel: from what explain() made of ssh's words.
+pub(super) fn short_why(why: &str) -> &'static str {
+    let s = why.to_lowercase();
+    if s.contains("has changed since") {
+        "key changed"
+    } else if s.contains("not trusted yet") {
+        "key not trusted"
+    } else if s.contains("does not know the name") {
+        "name not known"
+    } else if s.contains("turned down the keys") {
+        "keys refused"
+    } else if s.contains("nothing listens") {
+        "no ssh there"
+    } else if s.starts_with("no answer") {
+        "no answer"
+    } else if s.contains("cannot be reached from this network") {
+        "no route"
+    } else if s.contains("jot is not installed") {
+        "jot missing"
+    } else if s.contains("another version of jot") {
+        "other jot"
+    } else {
+        "can't connect"
+    }
+}
+
+#[cfg(test)]
+mod short_tests {
+    use super::*;
+
+    #[test]
+    fn each_reason_in_two_words() {
+        let cases = [
+            ("Host key verification failed.", "key not trusted"),
+            ("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", "key changed"),
+            ("ssh: Could not resolve hostname x: Name or service not known", "name not known"),
+            ("x: Permission denied (publickey).", "keys refused"),
+            ("Connection refused", "no ssh there"),
+            ("Connection timed out", "no answer"),
+            ("No route to host", "no route"),
+            ("exec: jot: not found", "jot missing"),
+            ("x runs another version of jot", "other jot"),
+            ("something odd", "can't connect"),
+        ];
+        for (said, short) in cases {
+            assert_eq!(short_why(&explain(said, "x", "x", 22).0), short, "{said}");
+        }
+    }
+}
+
+/// Where `host` goes, as ~/.ssh/config makes it: the machine's name, its
+/// port, and the user, when one is set.
+pub(super) fn ssh_where(host: &str) -> (String, u16, Option<String>) {
+    let out = std::process::Command::new("ssh").args(["-G", host]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
+    let me = std::env::var("USER").unwrap_or_default();
+    let user = get("user ").filter(|u| *u != me);
+    (get("hostname ").unwrap_or_else(|| host.to_string()), get("port ").and_then(|p| p.parse().ok()).unwrap_or(22), user)
+}

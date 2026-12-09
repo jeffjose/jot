@@ -2257,9 +2257,7 @@ impl App {
         // The machine chip's panel up: the keys are its.
         if self.hosts.is_some() {
             if event.state == ElementState::Pressed {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    self.hosts_key(code, event_loop);
-                }
+                self.hosts_key(&event, event_loop);
             }
             return;
         }

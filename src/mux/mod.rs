@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bumped when the messages change: a window and a session that differ
 /// do not talk. (Hello and Refused keep their shape across versions, so
@@ -691,6 +691,9 @@ pub struct Client {
     hear: Arc<dyn Fn(Heard) + Send + Sync>,
     /// A background attempt to reach it is going.
     trying: AtomicBool,
+    /// When it is tried next, while it waits between tries; and "try now".
+    next: Mutex<Option<Instant>>,
+    hurry: AtomicBool,
     /// Its panes this window has, by the session's names: asked for by
     /// name on reaching it, as none were this window's yet.
     want: Mutex<Vec<u64>>,
@@ -734,7 +737,7 @@ impl Client {
         let reader = stream.try_clone()?;
         let h = hear.clone();
         std::thread::Builder::new().name("mux".into()).spawn(move || listen(Box::new(reader), tx, h))?;
-        let client = Client { writer: Mutex::new(Box::new(stream)), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: None, ssh: Mutex::new(None), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
+        let client = Client { writer: Mutex::new(Box::new(stream)), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: None, ssh: Mutex::new(None), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
         Ok(Attached { client: Arc::new(client), layout, panes, notes, fresh })
     }
 
@@ -1158,7 +1161,7 @@ impl Client {
         let (tx, rx) = channel();
         let h = hear.clone();
         std::thread::Builder::new().name("mux".into()).spawn(move || listen(Box::new(r), tx, h))?;
-        let client = Client { writer: Mutex::new(Box::new(w)), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(Some(child)), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
+        let client = Client { writer: Mutex::new(Box::new(w)), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(Some(child)), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
         Ok(Attached { client: Arc::new(client), layout, panes, notes: Vec::new(), fresh: false })
     }
 
@@ -1181,7 +1184,7 @@ impl Client {
     /// or (Heard::Failed) why not, the first time it is not.
     pub fn lazy(host: &str, hear: impl Fn(Heard) + Send + Sync + 'static) -> Arc<Client> {
         let (_tx, rx) = channel();
-        let me = Arc::new(Client { writer: Mutex::new(Box::new(io::sink())), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(None), connected: AtomicBool::new(false), waiting: Mutex::new(Vec::new()), hear: Arc::new(hear), trying: AtomicBool::new(false), want: Mutex::new(Vec::new()) });
+        let me = Arc::new(Client { writer: Mutex::new(Box::new(io::sink())), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(None), connected: AtomicBool::new(false), waiting: Mutex::new(Vec::new()), hear: Arc::new(hear), trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) });
         me.retry(true, Duration::ZERO);
         me
     }
@@ -1203,9 +1206,10 @@ impl Client {
         }
     }
 
-    /// Stops trying to reach it.
+    /// Stops trying to reach it (at once, not after its wait).
     pub fn give_up(&self) {
         self.detached.store(true, Ordering::Release);
+        self.hurry.store(true, Ordering::Release);
     }
 
     /// Reached in the background: after `first`, then waits doubling to
@@ -1225,7 +1229,21 @@ impl Client {
                     me.trying.store(false, Ordering::Release);
                     return;
                 }
-                std::thread::sleep(wait);
+                // Waited out, a moment at a time: "try now" cuts it short.
+                let at = Instant::now() + wait;
+                if let Ok(mut n) = me.next.lock() {
+                    *n = Some(at);
+                }
+                while Instant::now() < at && !me.hurry.swap(false, Ordering::AcqRel) {
+                    std::thread::sleep(Duration::from_millis(100).min(at.saturating_duration_since(Instant::now())));
+                }
+                if let Ok(mut n) = me.next.lock() {
+                    *n = None;
+                }
+                if me.detached.load(Ordering::Acquire) {
+                    me.trying.store(false, Ordering::Release);
+                    return;
+                }
                 let want = me.want.lock().map(|w| w.clone()).unwrap_or_default();
                 // Another machine by ssh; this one's by its socket (its server
                 // swapped for a newer one, `jot restart`).
@@ -1273,6 +1291,24 @@ impl Client {
                 }
             }
         });
+    }
+
+    /// Whether it is still being tried (not given up), and when next.
+    pub fn trying(&self) -> bool {
+        self.trying.load(Ordering::Acquire)
+    }
+
+    pub fn next_try(&self) -> Option<Instant> {
+        self.next.lock().ok().and_then(|n| *n)
+    }
+
+    /// Tried now, not when its wait is out; started again if given up.
+    pub fn try_now(self: &Arc<Self>) {
+        if self.trying() {
+            self.hurry.store(true, Ordering::Release);
+        } else {
+            self.try_again();
+        }
     }
 
     /// Whether the session can be reached now.
