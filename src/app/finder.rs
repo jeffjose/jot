@@ -1142,7 +1142,11 @@ impl App {
         }
         for (ly, lh, item, n) in lines {
             let top = list.y + ly - scroll;
-            if top + lh < list.y || top > list.y + list.h {
+            // Only the rows whole in the list: one cut off would be drawn
+            // over the field or the chips at the foot.
+            // A section's name only with its first row under it.
+            let need = if item.is_none() { lh + row_h } else { lh };
+            if top < list.y || top + need > list.y + list.h {
                 continue;
             }
             let l = &looks[n];
