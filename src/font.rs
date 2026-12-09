@@ -825,27 +825,28 @@ impl UiFont {
                 height: r.height,
                 advance_width: adv,
             };
-            let lifted = crate::canvas::apply_text_lift(&r.coverage);
-            UiGlyph { metrics: m, coverage: r.coverage, lifted }
+            let mut coverage = r.coverage;
+            let mut lifted = crate::canvas::apply_text_lift(&coverage);
+            // Append 32 zero bytes so AVX2 8-pixel masked loads never read past
+            // the end of the buffer on the last row of narrow (< 8px) glyphs.
+            if !coverage.is_empty() {
+                coverage.resize(coverage.len() + 32, 0);
+                lifted.resize(lifted.len() + 32, 0);
+            }
+            UiGlyph { metrics: m, coverage, lifted }
         } else {
             UiGlyph { metrics: UiMetrics::default(), coverage: Vec::new(), lifted: Vec::new() }
         }
     }
 
-    /// A character's coverage, hinted as the terminal's are, with the
-    /// font's own advance so words keep their width. A character the
-    /// interface's font lacks (a program's title often has symbols: a
-    /// spinner, a star, an emoji) is drawn from a font that has it, as
-    /// fontconfig finds; none has it, it is left out, not drawn as the
-    /// font's box for a missing letter.
-    pub fn glyph(&mut self, c: char) -> &UiGlyph {
+    #[cold]
+    #[inline(never)]
+    fn glyph_miss(&mut self, c: char) -> &UiGlyph {
         let u = c as u32;
         if (0x20..0x80).contains(&u) {
             let idx = (u - 0x20) as usize;
-            if self.ascii_cache[idx].is_none() {
-                let made = self.make_glyph(c);
-                self.ascii_cache[idx] = Some(made);
-            }
+            let made = self.make_glyph(c);
+            self.ascii_cache[idx] = Some(made);
             return self.ascii_cache[idx].as_ref().unwrap();
         }
         if !self.cache.contains_key(&c) {
@@ -855,11 +856,30 @@ impl UiFont {
         &self.cache[&c]
     }
 
+    /// A character's coverage, hinted as the terminal's are, with the
+    /// font's own advance so words keep their width. A character the
+    /// interface's font lacks (a program's title often has symbols: a
+    /// spinner, a star, an emoji) is drawn from a font that has it, as
+    /// fontconfig finds; none has it, it is left out, not drawn as the
+    /// font's box for a missing letter.
+    #[inline(always)]
+    pub fn glyph(&mut self, c: char) -> &UiGlyph {
+        let u = c as u32;
+        if u >= 0x20 && u < 0x80 {
+            let idx = (u - 0x20) as usize;
+            if self.ascii_cache[idx].is_some() {
+                return self.ascii_cache[idx].as_ref().unwrap();
+            }
+        }
+        self.glyph_miss(c)
+    }
+
     pub fn width(&mut self, text: &str) -> i32 {
         text.chars().map(|c| self.glyph(c).metrics.advance_width).sum::<f32>().round() as i32
     }
 
     /// Zero-alloc width measurement for a `&[char]` slice (e.g. `TextField`).
+    #[allow(dead_code)]
     pub fn width_chars(&mut self, chars: &[char]) -> i32 {
         chars.iter().map(|&c| self.glyph(c).metrics.advance_width).sum::<f32>().round() as i32
     }

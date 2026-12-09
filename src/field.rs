@@ -282,13 +282,34 @@ impl TextField {
     /// at the cursor. Returns where the text ends.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&self, canvas: &mut Canvas, font: &mut UiFont, x: i32, y: i32, color: u32, selection: u32, caret: bool, clip: Rect) -> i32 {
-        if let Some((a, b)) = self.selection() {
-            let (sx, ex) = (x + font.width_chars(&self.text[..a]), x + font.width_chars(&self.text[..b]));
+        let sel = self.selection();
+        let need_upto = sel.map_or(0, |(_, b)| b).max(if caret { self.cursor } else { 0 });
+        let mut sx = x;
+        let mut ex = x;
+        let mut cx = x;
+        if need_upto > 0 {
+            let mut acc = 0.0f32;
+            for (idx, &ch) in self.text[..need_upto].iter().enumerate() {
+                acc += font.glyph(ch).metrics.advance_width;
+                let pos = idx + 1;
+                if let Some((a, b)) = sel {
+                    if pos == a {
+                        sx = x + acc.round() as i32;
+                    }
+                    if pos == b {
+                        ex = x + acc.round() as i32;
+                    }
+                }
+                if caret && pos == self.cursor {
+                    cx = x + acc.round() as i32;
+                }
+            }
+        }
+        if sel.is_some() {
             canvas.round_fill(Rect { x: sx, y: y - 1, w: (ex - sx).max(1), h: font.height + 2 }, 3, selection, 255);
         }
         let end = canvas.text_chars(font, &self.text, x as f32, y, color, clip);
         if caret {
-            let cx = x + font.width_chars(&self.text[..self.cursor]);
             canvas.fill(Rect { x: cx, y, w: 2, h: font.height }, color);
         }
         end
