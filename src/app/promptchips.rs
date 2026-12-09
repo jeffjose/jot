@@ -1346,10 +1346,23 @@ impl App {
     /// after a folder's whole name goes into it.
     fn at_typed(&mut self, text: &str) {
         let Some(at) = self.pchips.at.clone() else { return };
-        if text == "/" && !at.typed.is_empty() {
-            let into = format!("{}/", at.typed);
-            if self.at_offers().iter().any(|o| o.kind == ChipKind::Folder && o.text == into) {
-                return self.at_into(format!("{}{}", at.dir, into));
+        // A / after a folder there: its whole name from the list, or any
+        // written as you like it (./, ../, ~/, /tmp/), kept as typed.
+        if text == "/" {
+            let into = format!("{}{}/", at.dir, at.typed);
+            let listed = !at.typed.is_empty() && self.at_offers().iter().any(|o| o.kind == ChipKind::Folder && o.text == format!("{}/", at.typed));
+            let remote = crate::mux::split_id(at.pane).0 != 0 || self.panes.get(&at.pane).is_some_and(|p| p.pty.remote());
+            let there = !remote
+                && self.panes.get(&at.pane).and_then(|p| p.pty.cwd()).is_some_and(|cwd| {
+                    match into.strip_prefix("~/") {
+                        Some(rest) => crate::pty::home().join(rest),
+                        None if into == "~/" => crate::pty::home(),
+                        None => cwd.join(&into),
+                    }
+                    .is_dir()
+                });
+            if listed || there {
+                return self.at_into(into);
             }
         }
         if let Some(a) = &mut self.pchips.at {
