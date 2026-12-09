@@ -35,8 +35,11 @@ pub struct MenuHead {
 }
 
 /// The widest a value at the right of a row is drawn (a path, a link),
-/// cut with … where it would be wider.
-const HINT_ROOM: f32 = 260.0;
+/// cut with … where it would be wider: enough to tell what it is, not all
+/// of it, so a menu stays as wide as a menu.
+const HINT_ROOM: f32 = 120.0;
+/// The widest a chip menu's head row's name is drawn.
+const HEAD_ROOM: f32 = 200.0;
 
 thread_local! {
     /// Whether the pointer was on a menu row's cog, last it moved.
@@ -54,6 +57,11 @@ fn hint_glyph(hint: &str) -> Option<char> {
 /// A value at the right of a row, cut to `room` with …: a path from its
 /// front, so its name stays, anything else at its end.
 fn fit_hint(ui: &mut crate::font::UiFont, s: &str, room: i32) -> String {
+    if ui.width(s) <= room {
+        return s.to_string();
+    }
+    // A link without its scheme: its host is what tells it apart.
+    let s = s.split_once("://").filter(|(p, _)| p.len() <= 5 && !p.contains('/')).map_or(s, |(_, r)| r);
     if ui.width(s) <= room {
         return s.to_string();
     }
@@ -715,7 +723,7 @@ impl App {
         let ui = &mut self.fonts.ui;
         let widest = items.iter().flatten().map(|i| ui.width(&i.label) + if i.hint.is_empty() { 0 } else { (if hint_glyph(&i.hint).is_some() { glyph_w } else { ui.width(&i.hint).min(room) }) + 3 * pad }).max().unwrap_or(0);
         let (head_w, head_h) = match head {
-            Some(h) => (ui.width(&h.title).min(room * 3 / 2) + if h.sub.is_empty() { 0 } else { pad + ui.width(&h.sub).min(room) } + if h.swatch.is_some() { ui.height + pad } else { 0 }, row_h + sep_h),
+            Some(h) => (ui.width(&h.title).min((self.scale * HEAD_ROOM).round() as i32) + if h.sub.is_empty() { 0 } else { pad + ui.width(&h.sub).min(room) } + if h.swatch.is_some() { ui.height + pad } else { 0 }, row_h + sep_h),
             None => (0, 0),
         };
         let w = widest.max(head_w) + 4 * pad + extra;
