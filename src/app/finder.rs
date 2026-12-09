@@ -1221,9 +1221,9 @@ impl App {
                         right -= t + px(10.0);
                     }
                     if let Some(ok) = l.ok {
-                        let (g, col) = if ok { ("✓", 0x30A66D) } else { ("✗", 0xE5484D) };
-                        let gw = self.fonts.small.width(g);
-                        self.canvas.text(&mut self.fonts.small, g, (right - gw) as f32, top + (lh - sh) / 2, col, row);
+                        let (g, col) = if ok { (crate::canvas::icons::CHECK, 0x30A66D) } else { (crate::canvas::icons::DANGER, 0xE5484D) };
+                        let gw = px(12.0);
+                        self.canvas.icon_in(g, Rect { x: right - gw, y: top + (lh - gw) / 2, w: gw, h: gw }, gw, col);
                         right -= gw + px(10.0);
                     }
                     // The label (a match lit), then the detail, the command.

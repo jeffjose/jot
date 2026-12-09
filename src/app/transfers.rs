@@ -504,12 +504,14 @@ impl App {
             }
             let ty = row.y + pad;
             let lx = row.x + pad;
-            let glyph = match t.state {
-                XState::Going => if t.down { "↓" } else { "↑" },
-                XState::Done => "✓",
-                _ => "✗",
-            };
-            let mut cx = self.canvas.text(&mut self.fonts.ui, glyph, lx as f32, ty, c.dim, row) + px(8.0);
+            let mut cx = match t.state {
+                XState::Going => self.canvas.text(&mut self.fonts.ui, if t.down { "↓" } else { "↑" }, lx as f32, ty, c.dim, row),
+                _ => {
+                    let s = px(13.0);
+                    self.canvas.icon_in(if t.state == XState::Done { crate::canvas::icons::CHECK } else { crate::canvas::icons::DANGER }, Rect { x: lx, y: ty + (self.fonts.ui.height - s) / 2, w: s, h: s }, s, c.dim);
+                    lx + s
+                }
+            } + px(8.0);
             let towards = if t.down { format!("from {}", t.peer) } else { format!("to {}", t.peer) };
             // Right of the first line: how far, or how big and when.
             let right_words = match &t.state {

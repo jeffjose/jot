@@ -661,11 +661,20 @@ impl App {
         // Files going or come (transfers.rs): ↑ or ↓, how far, how many;
         // a click lists them.
         let Some(say) = self.transfers_said() else { return act.x };
-        let tw = px(9.0) + self.fonts.ui.width(&say) + px(9.0);
+        // Done or failed: its icon after the arrow, not a letter.
+        let (say, mark) = match say.strip_suffix(" ✓").map(|s| (s, icons::CHECK)).or_else(|| say.strip_suffix(" ✗").map(|s| (s, icons::DANGER))) {
+            Some((s, m)) => (s.to_string(), Some(m)),
+            None => (say, None),
+        };
+        let mw = if mark.is_some() { px(5.0) + ih } else { 0 };
+        let tw = px(9.0) + self.fonts.ui.width(&say) + mw + px(9.0);
         let tr = Rect { x: act.x - px(6.0) - tw, y: (h - bh) / 2, w: tw, h: bh };
         let on = lit == Some(TitleHit::Transfers) || self.transfers.open;
         self.canvas.round_fill(tr, px(6.0), mix(c.side, c.text, if on { 24 } else { 16 }), 255);
-        self.canvas.text(&mut self.fonts.ui, &say, (tr.x + px(9.0)) as f32, (h - uh) / 2, c.text, bar);
+        let end = self.canvas.text(&mut self.fonts.ui, &say, (tr.x + px(9.0)) as f32, (h - uh) / 2, c.text, bar);
+        if let Some(m) = mark {
+            self.canvas.icon_in(m, Rect { x: end + px(5.0), y: tr.y + (bh - ih) / 2, w: ih, h: ih }, ih, c.text);
+        }
         self.title.hits.push((tr, TitleHit::Transfers));
         tr.x
     }

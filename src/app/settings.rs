@@ -1868,12 +1868,13 @@ impl App {
                     let nx = x0 + px(20.0);
                     let vx = nx + px(56.0);
                     for s in steps {
-                        let (mark, tone) = match s.ok {
-                            Some(true) => ("✓", 0x30A66D),
-                            Some(false) => ("✗", 0xE5484D),
-                            None => ("…", c.dim),
-                        };
-                        canvas.text(&mut fonts.small, mark, x0 as f32, sy, tone, view);
+                        let m = px(12.0);
+                        match s.ok {
+                            Some(ok) => canvas.icon_in(if ok { crate::canvas::icons::CHECK } else { crate::canvas::icons::DANGER }, Rect { x: x0, y: sy + (fonts.small.height - m) / 2, w: m, h: m }, m, if ok { 0x30A66D } else { 0xE5484D }),
+                            None => {
+                                canvas.text(&mut fonts.small, "…", x0 as f32, sy, c.dim, view);
+                            }
+                        }
                         canvas.text(&mut fonts.small, s.name, nx as f32, sy, c.text, view);
                         match s.ok {
                             Some(false) => {

@@ -84,18 +84,25 @@ impl App {
         };
         all.sort_by_key(|d| (rank(d.state), std::cmp::Reverse(d.since)));
         let mut items: Vec<Option<Item>> = Vec::new();
+        let mut marks: Vec<Option<(char, u32)>> = Vec::new();
+        let dim = self.cur_theme.chrome().dim;
         let mut last = None;
         for d in &all {
             if last.is_some_and(|l| l != rank(d.state)) {
                 items.push(None);
+                marks.push(None);
             }
             last = Some(rank(d.state));
-            let glyph = match d.state {
-                3 => "○",
-                4 => "✗",
-                2 => "✓",
-                _ => "◐",
-            };
+            use crate::canvas::icons;
+            marks.push(Some((
+                match d.state {
+                    3 => icons::BELL,
+                    4 => icons::DANGER,
+                    2 => icons::CHECK,
+                    _ => icons::PLAY,
+                },
+                dim,
+            )));
             let ws = self.workspaces.get(d.wi).map(|w| w.name.clone()).unwrap_or_default();
             let what = if d.what.is_empty() {
                 match d.state {
@@ -108,10 +115,13 @@ impl App {
             } else {
                 d.what.clone()
             };
-            let label = format!("{glyph}  {ws} · {} · {what}", d.program);
+            let label = format!("{ws} · {} · {what}", d.program);
             items.push(Some(Item { label, hint: super::commands::human(d.since.elapsed()), action: Action::GoPane(d.id) }));
         }
         self.open_items_menu(items);
+        if let Some(m) = &mut self.menu {
+            m.icons = marks;
+        }
         let at = ((anchor.x + anchor.w - self.px(360.0)).max(0), anchor.y + anchor.h + self.px(4.0));
         if let Some(m) = &mut self.menu {
             m.at = at;

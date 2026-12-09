@@ -640,13 +640,14 @@ impl App {
         };
         // A step of a test: ✓ or ✗ (… while it runs), its name, what it found.
         let step_line = |app: &mut App, st: &super::machines::Step, y: i32| {
-            let (mark, tone) = match st.ok {
-                Some(true) => ("✓", 0x30A66D),
-                Some(false) => ("✗", 0xE5484D),
-                None => ("…", c.dim),
-            };
             let ty = y + (row_h - sh) / 2;
-            app.canvas.text(&mut app.fonts.small, mark, x0 as f32, ty, tone, right);
+            let s = px(12.0);
+            match st.ok {
+                Some(ok) => app.canvas.icon_in(if ok { icons::CHECK } else { icons::DANGER }, Rect { x: x0, y: y + (row_h - s) / 2, w: s, h: s }, s, if ok { 0x30A66D } else { 0xE5484D }),
+                None => {
+                    app.canvas.text(&mut app.fonts.small, "…", x0 as f32, ty, c.dim, right);
+                }
+            }
             app.canvas.text(&mut app.fonts.small, st.name, (x0 + px(18.0)) as f32, ty, c.text, right);
             let first = st.said.lines().next().unwrap_or("");
             let shown = if st.ok.is_none() { "testing…" } else { first };
