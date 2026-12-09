@@ -168,6 +168,14 @@ time, and the reader always knows what it means.
   each a click to copy (the one written lit).
   A bare name (ls's `src`) is a path when it is there, in the
   folder `ls DIR` listed.
+- **The machine chip** (top left; the "jot: host switcher" canvas, H2)
+  opens two columns: the machines at the left, a dot each (green up,
+  amber connecting, red can't, grey connects when used), the one under
+  the pointer at the right. Up: its workspaces (a click goes there) and
+  its terminals no pane shows, "+ Terminal on it". Down: its test, step by
+  step (Name, Port, Login, jot), why in words and the fix when it is
+  yours ("Check the key in a pane"). A red dot on the chip while any
+  machine cannot be reached. The arrows move, Enter goes, Esc shuts.
 - **Ctrl K** (the "jot: Ctrl K and > rework" canvas, P1 to P5): one
   palette. Opened empty it is a map of where to go: Waiting (a program
   waiting on you), Recent (the panes you were in last), Workspaces,

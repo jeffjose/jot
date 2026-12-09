@@ -317,8 +317,7 @@ impl App {
             }
             Some(TitleHit::Machine) => {
                 let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Machine).map(|(r, _)| *r).unwrap_or_default();
-                self.machine_menu_at(r, false);
-                self.redraw();
+                self.toggle_hosts(r);
                 return true;
             }
             // A tab: gone to; its name clicked twice, renamed there.
@@ -428,6 +427,11 @@ impl App {
         let mx = chip.x + px(9.0) + ih + px(7.0);
         let after = self.canvas.text_fit(&mut self.fonts.ui, &machine, mx, ty, (chip.x + chip.w - mx - cih - px(14.0)).max(0), c.text, bar);
         self.canvas.icon_in(icons::CHEVRON_DOWN, Rect { x: after + px(6.0), y: chip.y + (ch - cih) / 2, w: cih, h: cih }, cih, c.dim);
+        // A machine that cannot be reached: a red dot on the chip.
+        if self.any_down() {
+            let d = px(6.0);
+            self.canvas.round_fill(Rect { x: chip.x + chip.w - d - px(3.0), y: chip.y + px(3.0), w: d, h: d }, d / 2, 0xE5484D, 255);
+        }
         self.title.hits.push((chip, TitleHit::Machine));
         let line_x = chip.x + chip.w + px(10.0);
         self.canvas.fill(Rect { x: line_x, y: (h - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);

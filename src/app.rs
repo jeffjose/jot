@@ -73,6 +73,7 @@ mod agent;
 mod ports;
 mod clips;
 mod finder;
+mod hosts;
 mod looks;
 
 // Colors from Radix, as the screen setup has them.
@@ -280,6 +281,8 @@ pub struct App {
     /// The clipboard history, and its panel when it is up (clips.rs).
     clips: Option<clips::Store>,
     clips_panel: Option<clips::Panel>,
+    /// The machine chip's panel (hosts.rs).
+    hosts: Option<hosts::HostPanel>,
     /// The pane whose caption the pointer is on: its pencil and cog shown.
     caption_hover: Option<PaneId>,
     /// A theme hovered in a Theme submenu: shown on that pane while the
@@ -783,6 +786,7 @@ impl App {
             switcher: None,
             clips: None,
             clips_panel: None,
+            hosts: None,
             caption_hover: None,
             theme_preview: None,
             full: true,
@@ -2232,6 +2236,15 @@ impl App {
         if self.switcher.is_some() && event.state == ElementState::Pressed && self.switcher_key(code) {
             return;
         }
+        // The machine chip's panel up: the keys are its.
+        if self.hosts.is_some() {
+            if event.state == ElementState::Pressed {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.hosts_key(code, event_loop);
+                }
+            }
+            return;
+        }
         // The clipboard history up: the keys are its.
         if self.clips_panel.is_some() {
             if event.state == ElementState::Pressed {
@@ -2352,6 +2365,16 @@ impl App {
         self.tip_quiet = Some(self.pointer);
         // A chip menu's QR code or picture up: a press puts it away.
         if self.close_chip_panel() {
+            return;
+        }
+        // The machine chip's panel up: a press is its (outside it, it shuts;
+        // on the chip again, it shuts too).
+        if self.hosts.is_some() {
+            if button == MouseButton::Left {
+                self.hosts_click(event_loop);
+            } else {
+                self.close_hosts();
+            }
             return;
         }
         // The clipboard history up: a press is its (outside it, it shuts).
@@ -2617,7 +2640,7 @@ impl App {
         match &self.drag {
             Some(Drag::Divider(d)) => self.dividers.iter().find(|e| e.path == d.path && e.gap == d.gap).map(|e| e.rect),
             Some(_) => None,
-            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.clips_panel.is_some() => None,
+            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.clips_panel.is_some() || self.hosts.is_some() => None,
             None => self.divider_at(x, y).map(|d| d.rect),
         }
     }
@@ -2678,6 +2701,9 @@ impl App {
         // The workspace switcher up: the pointer is its.
         if self.clips_panel.is_some() {
             return self.clips_hover(x, y);
+        }
+        if self.hosts.is_some() {
+            return self.hosts_hover(x, y);
         }
         if self.switcher.is_some() {
             return self.switcher_hover(x, y);
@@ -3449,6 +3475,7 @@ impl App {
         self.draw_sel_copy();
         self.draw_switcher();
         self.draw_clips();
+        self.draw_hosts();
         self.draw_tooltip();
         let drawn = t0.elapsed();
         // How much is sent to the screen (each rect damaged, overlaps counted twice).

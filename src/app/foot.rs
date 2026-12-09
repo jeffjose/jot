@@ -158,7 +158,7 @@ impl App {
 
     /// The machines the bar's list offers: this one, and each added in the
     /// sidebar or holding a workspace.
-    fn foot_machines(&self) -> Vec<usize> {
+    pub(super) fn foot_machines(&self) -> Vec<usize> {
         (0..self.machines.len())
             .filter(|&k| k == 0 || self.machines[k].added || self.machines[k].listing.iter().any(|l| l.label.is_empty()) || (0..self.workspaces.len()).any(|wi| self.ws_machine(wi) == k))
             .collect()
