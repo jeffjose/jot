@@ -38,6 +38,9 @@ mod titlebar;
 mod info;
 mod dnd;
 mod find;
+#[cfg(test)]
+pub(crate) mod links;
+#[cfg(not(test))]
 mod links;
 pub(crate) mod quake;
 mod float;

@@ -18,6 +18,8 @@ mod remote;
 mod resume;
 mod theme;
 mod vt;
+#[cfg(test)]
+mod bench_tests;
 
 use winit::event_loop::EventLoop;
 
