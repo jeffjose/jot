@@ -92,25 +92,59 @@ fn token_ends(line: &[char], j: usize) -> bool {
     }
 }
 
+#[inline]
+fn is_non_fresh_prev(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || matches!(c as u8, b'.' | b'_' | b'-' | b'/' | b'@' | b'#')
+    } else {
+        c.is_alphanumeric()
+    }
+}
+
 pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
     let mut out = Vec::new();
+    let n = line.len();
+    if n == 0 {
+        return out;
+    }
+    let has_at = line.contains(&'@');
     let mut i = 0;
-    while i < line.len() {
+    while i < n {
+        let c = line[i];
+        // Fast skip characters that can never start any token.
+        let can_start = if c.is_ascii() {
+            c.is_ascii_alphanumeric() || c == '#' || (has_at && matches!(c as u8, b'.' | b'_' | b'%' | b'+' | b'-'))
+        } else {
+            false
+        };
+        if !can_start {
+            i += 1;
+            continue;
+        }
         // A colour may follow a colon (color:#3E63DD); nothing else may
         // (a port, a time).
-        let c = line[i];
-        let colour = c == '#' || starts_ascii_ci(&line[i..], b"rgb") || starts_ascii_ci(&line[i..], b"hsl");
-        let fresh = i == 0
-            || !(line[i - 1].is_alphanumeric()
-                || matches!(line[i - 1], '.' | '_' | '-' | '/' | '@' | '#')
-                || (line[i - 1] == ':' && !colour));
-        let found = if fresh { token_at(line, i) } else { None };
-        match found {
-            Some((end, kind)) => {
+        let fresh = if i == 0 {
+            true
+        } else {
+            let prev = line[i - 1];
+            if prev == ':' {
+                c == '#' || starts_ascii_ci(&line[i..], b"rgb") || starts_ascii_ci(&line[i..], b"hsl")
+            } else {
+                !is_non_fresh_prev(prev)
+            }
+        };
+        if fresh {
+            if let Some((end, kind)) = token_at(line, i, has_at) {
                 out.push((i, end, kind));
                 i = end;
+                continue;
             }
-            None => i += 1,
+        }
+        // Advance past the current non-fresh run: any char where `is_non_fresh_prev`
+        // is true guarantees the next position cannot be `fresh`.
+        i += 1;
+        while i < n && is_non_fresh_prev(line[i - 1]) {
+            i += 1;
         }
     }
     out
@@ -233,13 +267,18 @@ pub enum ColorMarks {
 
 impl From<&str> for ColorMarks {
     fn from(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "soft background" | "soft" => ColorMarks::Soft,
-            "underline" => ColorMarks::Underline,
-            "square" => ColorMarks::Square,
-            "mixed" => ColorMarks::Mixed,
-            "off" | "none" => ColorMarks::Off,
-            _ => ColorMarks::Background,
+        if s.eq_ignore_ascii_case("soft background") || s.eq_ignore_ascii_case("soft") {
+            ColorMarks::Soft
+        } else if s.eq_ignore_ascii_case("underline") {
+            ColorMarks::Underline
+        } else if s.eq_ignore_ascii_case("square") {
+            ColorMarks::Square
+        } else if s.eq_ignore_ascii_case("mixed") {
+            ColorMarks::Mixed
+        } else if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+            ColorMarks::Off
+        } else {
+            ColorMarks::Background
         }
     }
 }
@@ -374,25 +413,38 @@ pub fn color_forms(rgb: u32, alpha: u8) -> [String; 3] {
     }
 }
 
+#[inline]
+fn scan_run(line: &[char], mut j: usize, ok: impl Fn(char) -> bool) -> usize {
+    let n = line.len();
+    while j < n && ok(line[j]) {
+        j += 1;
+    }
+    j
+}
+
+#[inline]
+fn eq_chars_ascii_ci(slice: &[char], s: &str) -> bool {
+    slice.len() == s.len() && slice.iter().zip(s.bytes()).all(|(&c, b)| c.is_ascii() && (c as u8).eq_ignore_ascii_case(&b))
+}
+
+#[inline]
+fn eq_chars_exact(slice: &[char], s: &str) -> bool {
+    slice.len() == s.len() && slice.iter().zip(s.bytes()).all(|(&c, b)| c as u32 == b as u32)
+}
+
 /// The token that begins at `i`, if one does: where it ends, and what.
-fn token_at(line: &[char], i: usize) -> Option<(usize, Token)> {
+fn token_at(line: &[char], i: usize, has_at: bool) -> Option<(usize, Token)> {
+    let n = line.len();
+    let c0 = *line.get(i)?;
     let at = |j: usize| line.get(j).copied();
-    let run = |mut j: usize, ok: &dyn Fn(char) -> bool| {
-        while at(j).is_some_and(ok) {
-            j += 1;
-        }
-        j
-    };
-    // Where a token may end: not in the middle of a word or a number.
-    let ends = |j: usize| !at(j).is_some_and(|c| c.is_alphanumeric() || c == '_' || (c == '.' && at(j + 1).is_some_and(|d| d.is_alphanumeric())));
-    let hex = |c: char| c.is_ascii_hexdigit();
+    let ends = |j: usize| token_ends(line, j);
     // #RGB, #RGBA, #RRGGBB, #RRGGBBAA.
-    if at(i) == Some('#') {
-        let e = run(i + 1, &hex);
+    if c0 == '#' {
+        let e = scan_run(line, i + 1, |c| c.is_ascii_hexdigit());
         return ([3, 4, 6, 8].contains(&(e - i - 1)) && ends(e)).then_some((e, Token::Color));
     }
     // rgb(), rgba(), hsl(), hsla(): to their ")", a colour in between.
-    if matches!(at(i), Some('r' | 'R' | 'h' | 'H')) {
+    if matches!(c0, 'r' | 'R' | 'h' | 'H') {
         let prefix_len = if starts_ascii_ci(&line[i..], b"rgb(") || starts_ascii_ci(&line[i..], b"hsl(") {
             3
         } else if starts_ascii_ci(&line[i..], b"rgba(") || starts_ascii_ci(&line[i..], b"hsla(") {
@@ -401,137 +453,168 @@ fn token_at(line: &[char], i: usize) -> Option<(usize, Token)> {
             0
         };
         if prefix_len > 0 {
-            let close = (i + prefix_len..line.len().min(i + 48)).find(|&j| line[j] == ')')?;
+            let close = (i + prefix_len..n.min(i + 48)).find(|&j| line[j] == ')')?;
+            let mut buf = [0u8; 49];
+            let len = close + 1 - i;
+            if len <= buf.len() && line[i..=close].iter().all(|c| c.is_ascii()) {
+                for (k, &ch) in line[i..=close].iter().enumerate() {
+                    buf[k] = ch as u8;
+                }
+                let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+                return color_of(text).is_some().then_some((close + 1, Token::Color));
+            }
             let text: String = line[i..=close].iter().collect();
             return color_of(&text).is_some().then_some((close + 1, Token::Color));
         }
     }
-    // A UUID: 8-4-4-4-12.
-    let mut j = i;
-    let mut groups = 0;
-    for (n, want) in [8, 4, 4, 4, 12].iter().enumerate() {
-        let e = run(j, &hex);
-        if e - j != *want {
-            break;
-        }
-        groups += 1;
-        j = e;
-        if n < 4 {
-            if at(j) != Some('-') {
+    // A UUID: 8-4-4-4-12 (only possible when starting with hex digit and 36 chars remain).
+    if c0.is_ascii_hexdigit() && i + 36 <= n && line[i + 8] == '-' && line[i + 13] == '-' && line[i + 18] == '-' && line[i + 23] == '-' {
+        let mut j = i;
+        let mut ok = true;
+        for (idx, want) in [8usize, 4, 4, 4, 12].iter().enumerate() {
+            let e = scan_run(line, j, |c| c.is_ascii_hexdigit());
+            if e - j != *want {
+                ok = false;
                 break;
             }
-            j += 1;
-        }
-    }
-    if groups == 5 && ends(j) {
-        return Some((j, Token::Uuid));
-    }
-    // An email address.
-    let local = run(i, &|c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c));
-    if local > i && at(local) == Some('@') {
-        let host = run(local + 1, &|c: char| c.is_ascii_alphanumeric() || ".-".contains(c));
-        let host = (local + 1..host).rev().find(|&k| line[k].is_ascii_alphanumeric()).map_or(local + 1, |k| k + 1);
-        let tld = line[local + 1..host].iter().collect::<String>();
-        if tld.rsplit('.').next().is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic())) && tld.contains('.') {
-            return Some((host, Token::Email));
-        }
-    }
-    // A date (2026-12-07), a time after it or not (T22:45, 22:45:05.123,
-    // Z or +05:30), or a time of day alone with its seconds (23:47:05).
-    let two = |j: usize| at(j).is_some_and(|c| c.is_ascii_digit()) && at(j + 1).is_some_and(|c| c.is_ascii_digit());
-    let time_at = |j: usize| -> Option<usize> {
-        (two(j) && at(j + 2) == Some(':') && two(j + 3)).then_some(())?;
-        let mut e = j + 5;
-        if at(e) == Some(':') && two(e + 1) {
-            e += 3;
-            if at(e) == Some('.') && at(e + 1).is_some_and(|c| c.is_ascii_digit()) {
-                e = run(e + 1, &|c: char| c.is_ascii_digit());
-            }
-        }
-        if at(e) == Some('Z') {
-            e += 1;
-        } else if matches!(at(e), Some('+' | '-')) && two(e + 1) && at(e + 3) == Some(':') && two(e + 4) {
-            e += 6;
-        }
-        Some(e)
-    };
-    if run(i, &|c: char| c.is_ascii_digit()) == i + 4 && at(i + 4) == Some('-') && two(i + 5) && at(i + 7) == Some('-') && two(i + 8) {
-        let mut e = i + 10;
-        if matches!(at(e), Some('T' | ' ')) {
-            if let Some(t) = time_at(e + 1) {
-                e = t;
-            }
-        }
-        if ends(e) {
-            return Some((e, Token::Time));
-        }
-    }
-    if let Some(e) = time_at(i).filter(|&e| e >= i + 8 && ends(e)) {
-        return Some((e, Token::Time));
-    }
-    // A number: a size after it, or a version's parts.
-    let v = usize::from(matches!(at(i), Some('v' | 'V')) && at(i + 1).is_some_and(|c| c.is_ascii_digit()));
-    let digits = run(i + v, &|c: char| c.is_ascii_digit());
-    if digits > i + v {
-        // A version: three parts or more, a pre-release after them.
-        let mut e = digits;
-        let mut parts = 1;
-        while at(e) == Some('.') && at(e + 1).is_some_and(|c| c.is_ascii_digit()) {
-            e = run(e + 1, &|c: char| c.is_ascii_digit());
-            parts += 1;
-        }
-        if parts >= 3 && parts <= 4 {
-            if at(e) == Some('-') && at(e + 1).is_some_and(|c| c.is_ascii_alphanumeric()) {
-                e = run(e + 1, &|c: char| c.is_ascii_alphanumeric() || c == '.');
-            }
-            if ends(e) {
-                return Some((e, Token::Version));
-            }
-        }
-        if v == 0 && parts <= 2 {
-            // A size: the number (one decimal part at most), a space or
-            // none, its unit.
-            let mut e = digits;
-            if parts == 2 {
-                e = run(digits + 1, &|c: char| c.is_ascii_digit());
-            }
-            let after = if at(e) == Some(' ') { e + 1 } else { e };
-            let word: String = line[after..run(after, &|c: char| c.is_ascii_alphabetic())].iter().collect();
-            let long = ["B", "KB", "MB", "GB", "TB", "PB", "KiB", "MiB", "GiB", "TiB", "PiB", "kB", "bytes"];
-            // ls -h's: one capital letter, right after the number, which
-            // has a decimal under 10 (5.0G, 12M; 3G is a network).
-            let short = after == e && ["K", "M", "G", "T", "P"].contains(&word.as_str()) && (parts == 2 || digits - i >= 2);
-            let unit = long.iter().any(|u| u.eq_ignore_ascii_case(&word)) && word != "b" || short;
-            if unit && ends(after + word.chars().count()) {
-                return Some((after + word.chars().count(), Token::Size));
-            }
-            // A duration: a number and its unit, or several (2m30s, 1h30m),
-            // the units small letters (12M is a size).
-            let mut e = i;
-            let mut found = false;
-            loop {
-                let d = run(e, &|c: char| c.is_ascii_digit());
-                if d == e {
+            j = e;
+            if idx < 4 {
+                if at(j) != Some('-') {
+                    ok = false;
                     break;
                 }
-                let mut n = d;
-                if at(n) == Some('.') && at(n + 1).is_some_and(|c| c.is_ascii_digit()) {
-                    n = run(n + 1, &|c: char| c.is_ascii_digit());
-                }
-                let Some(u) = ["min", "ms", "µs", "us", "ns", "h", "m", "s", "d"].iter().find(|u| u.chars().enumerate().all(|(k, c)| at(n + k) == Some(c))) else { break };
-                e = n + u.chars().count();
-                found = true;
+                j += 1;
             }
-            if found && ends(e) {
-                return Some((e, Token::Duration));
+        }
+        if ok && ends(j) {
+            return Some((j, Token::Uuid));
+        }
+    }
+    // An email address (only check when the line contains '@' and starts with an email-local char).
+    if has_at && (c0.is_ascii_alphanumeric() || matches!(c0, '.' | '_' | '%' | '+' | '-')) {
+        let local = scan_run(line, i, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'));
+        if local > i && at(local) == Some('@') {
+            let host_end = scan_run(line, local + 1, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+            let host = (local + 1..host_end).rev().find(|&k| line[k].is_ascii_alphanumeric()).map_or(local + 1, |k| k + 1);
+            let hslice = &line[local + 1..host];
+            if let Some(dot) = hslice.iter().rposition(|&c| c == '.') {
+                let tld = &hslice[dot + 1..];
+                if tld.len() >= 2 && tld.iter().all(|c| c.is_ascii_alphabetic()) {
+                    return Some((host, Token::Email));
+                }
             }
         }
     }
-    // A commit's hash.
-    let e = run(i, &|c: char| c.is_ascii_digit() || ('a'..='f').contains(&c));
-    let n = e - i;
-    if (7..=40).contains(&n) && ends(e) && line[i..e].iter().any(|c| c.is_ascii_digit()) && line[i..e].iter().any(|c| c.is_ascii_alphabetic()) {
-        return Some((e, Token::Hash));
+    // Date / Time / Number / Version / Size / Duration: only start with a digit or v/V+digit.
+    let is_digit0 = c0.is_ascii_digit();
+    if is_digit0 {
+        let two = |j: usize| at(j).is_some_and(|c| c.is_ascii_digit()) && at(j + 1).is_some_and(|c| c.is_ascii_digit());
+        let time_at = |j: usize| -> Option<usize> {
+            (two(j) && at(j + 2) == Some(':') && two(j + 3)).then_some(())?;
+            let mut e = j + 5;
+            if at(e) == Some(':') && two(e + 1) {
+                e += 3;
+                if at(e) == Some('.') && at(e + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    e = scan_run(line, e + 1, |c| c.is_ascii_digit());
+                }
+            }
+            if at(e) == Some('Z') {
+                e += 1;
+            } else if matches!(at(e), Some('+' | '-')) && two(e + 1) && at(e + 3) == Some(':') && two(e + 4) {
+                e += 6;
+            }
+            Some(e)
+        };
+        if i + 10 <= n && line[i + 4] == '-' && line[i + 7] == '-' && scan_run(line, i, |c| c.is_ascii_digit()) == i + 4 && two(i + 5) && two(i + 8) {
+            let mut e = i + 10;
+            if matches!(at(e), Some('T' | ' ')) {
+                if let Some(t) = time_at(e + 1) {
+                    e = t;
+                }
+            }
+            if ends(e) {
+                return Some((e, Token::Time));
+            }
+        }
+        if at(i + 2) == Some(':') {
+            if let Some(e) = time_at(i).filter(|&e| e >= i + 8 && ends(e)) {
+                return Some((e, Token::Time));
+            }
+        }
+    }
+    let v = usize::from(matches!(c0, 'v' | 'V') && at(i + 1).is_some_and(|c| c.is_ascii_digit()));
+    if is_digit0 || v == 1 {
+        let digits = scan_run(line, i + v, |c| c.is_ascii_digit());
+        if digits > i + v {
+            // A version: three parts or more, a pre-release after them.
+            let mut e = digits;
+            let mut parts = 1;
+            while at(e) == Some('.') && at(e + 1).is_some_and(|c| c.is_ascii_digit()) {
+                e = scan_run(line, e + 1, |c| c.is_ascii_digit());
+                parts += 1;
+            }
+            if (3..=4).contains(&parts) {
+                if at(e) == Some('-') && at(e + 1).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                    e = scan_run(line, e + 1, |c| c.is_ascii_alphanumeric() || c == '.');
+                }
+                if ends(e) {
+                    return Some((e, Token::Version));
+                }
+            }
+            if v == 0 && parts <= 2 {
+                // A size: the number (one decimal part at most), a space or
+                // none, its unit.
+                let mut e = digits;
+                if parts == 2 {
+                    e = scan_run(line, digits + 1, |c| c.is_ascii_digit());
+                }
+                let after = if at(e) == Some(' ') { e + 1 } else { e };
+                let word_end = scan_run(line, after, |c| c.is_ascii_alphabetic());
+                let wslice = &line[after..word_end];
+                if !wslice.is_empty() && wslice.len() <= 5 {
+                    const LONG: [&str; 13] = ["B", "KB", "MB", "GB", "TB", "PB", "KiB", "MiB", "GiB", "TiB", "PiB", "kB", "bytes"];
+                    let short = after == e && wslice.len() == 1 && matches!(wslice[0], 'K' | 'M' | 'G' | 'T' | 'P') && (parts == 2 || digits - i >= 2);
+                    let unit = (LONG.iter().any(|&u| eq_chars_ascii_ci(wslice, u)) && !eq_chars_exact(wslice, "b")) || short;
+                    if unit && ends(word_end) {
+                        return Some((word_end, Token::Size));
+                    }
+                }
+                // A duration: a number and its unit, or several (2m30s, 1h30m),
+                // the units small letters (12M is a size).
+                let mut e = i;
+                let mut found = false;
+                loop {
+                    let d = scan_run(line, e, |c| c.is_ascii_digit());
+                    if d == e {
+                        break;
+                    }
+                    let mut m = d;
+                    if at(m) == Some('.') && at(m + 1).is_some_and(|c| c.is_ascii_digit()) {
+                        m = scan_run(line, m + 1, |c| c.is_ascii_digit());
+                    }
+                    let ulen = match at(m) {
+                        Some('m') if at(m + 1) == Some('i') && at(m + 2) == Some('n') => 3,
+                        Some('m') if at(m + 1) == Some('s') => 2,
+                        Some('µ' | 'u' | 'n') if at(m + 1) == Some('s') => 2,
+                        Some('h' | 'm' | 's' | 'd') => 1,
+                        _ => break,
+                    };
+                    e = m + ulen;
+                    found = true;
+                }
+                if found && ends(e) {
+                    return Some((e, Token::Duration));
+                }
+            }
+        }
+    }
+    // A commit's hash (lowercase hex 7..=40 chars with both digit and a-f).
+    if c0.is_ascii_digit() || ('a'..='f').contains(&c0) {
+        let e = scan_run(line, i, |c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+        let len = e - i;
+        if (7..=40).contains(&len) && ends(e) && line[i..e].iter().any(|c| c.is_ascii_digit()) && line[i..e].iter().any(|c| c.is_ascii_alphabetic()) {
+            return Some((e, Token::Hash));
+        }
     }
     None
 }
@@ -592,27 +675,47 @@ pub fn urls(line: &[char]) -> Vec<(usize, usize)> {
 /// each starts and ends, and the URL it opens (http://). Not one inside a
 /// URL `urls` found, nor a version (v1.2.3.4, 10.0.19041.1).
 pub fn hosts(line: &[char]) -> Vec<(usize, usize, String)> {
-    let taken = urls(line);
+    let mut taken: Option<Vec<(usize, usize)>> = None;
     let mut out = Vec::new();
+    let n = line.len();
     let mut i = 0;
-    while i < line.len() {
-        // Begins a word: nothing of a name, a number or a path before it.
-        let fresh = i == 0 || !(line[i - 1].is_alphanumeric() || "._-/:@[".contains(line[i - 1]));
-        let found = if fresh && !taken.iter().any(|(s, e)| i >= *s && i < *e) { host_at(line, i) } else { None };
-        match found {
-            Some(end) => {
-                let text: String = line[i..end].iter().collect();
-                out.push((i, end, format!("http://{text}")));
-                i = end;
-            }
-            None => i += 1,
+    while i < n {
+        let c = line[i];
+        if !matches!(c, 'l' | '[' | '0'..='9') {
+            i += 1;
+            continue;
         }
+        // Begins a word: nothing of a name, a number or a path before it.
+        let fresh = i == 0 || {
+            let prev = line[i - 1];
+            !(if prev.is_ascii() {
+                prev.is_ascii_alphanumeric() || matches!(prev as u8, b'.' | b'_' | b'-' | b'/' | b':' | b'@' | b'[')
+            } else {
+                prev.is_alphanumeric()
+            })
+        };
+        if fresh {
+            if let Some(end) = host_at(line, i) {
+                let urls_taken = taken.get_or_insert_with(|| urls(line));
+                if !urls_taken.iter().any(|(s, e)| i >= *s && i < *e) {
+                    let text: String = line[i..end].iter().collect();
+                    out.push((i, end, format!("http://{text}")));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
     }
     out
 }
 
 /// Where an address that begins at `i` ends, if one does (see hosts).
 fn host_at(line: &[char], i: usize) -> Option<usize> {
+    let c0 = line[i];
+    if !matches!(c0, 'l' | '[' | '0'..='9') {
+        return None;
+    }
     let digits = |mut j: usize| {
         let from = j;
         while j < line.len() && line[j].is_ascii_digit() {
@@ -620,14 +723,14 @@ fn host_at(line: &[char], i: usize) -> Option<usize> {
         }
         (j > from).then_some(j)
     };
-    let starts = |j: usize, s: &str| s.chars().enumerate().all(|(k, c)| line.get(j + k) == Some(&c));
+    const LOCALHOST: [char; 9] = ['l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'];
     // The host, and whether a port must follow (no address is a bare word).
-    let (mut end, needs_port) = if starts(i, "localhost") {
-        (i + "localhost".len(), true)
-    } else if line[i] == '[' {
+    let (mut end, needs_port) = if c0 == 'l' && line[i..].starts_with(&LOCALHOST) {
+        (i + LOCALHOST.len(), true)
+    } else if c0 == '[' {
         let close = (i + 1..line.len()).take_while(|&j| line[j].is_ascii_hexdigit() || line[j] == ':' || line[j] == ']').find(|&j| line[j] == ']')?;
         (close > i + 2 && line[i + 1..close].contains(&':')).then_some((close + 1, true))?
-    } else {
+    } else if c0.is_ascii_digit() {
         let mut j = i;
         for part in 0..4 {
             if part > 0 {
@@ -635,11 +738,21 @@ fn host_at(line: &[char], i: usize) -> Option<usize> {
                 j += 1;
             }
             let e = digits(j)?;
-            let n: String = line[j..e].iter().collect();
-            (e - j <= 3 && n.parse::<u32>().ok()? <= 255).then_some(())?;
+            if e - j > 3 {
+                return None;
+            }
+            let mut val = 0u32;
+            for &ch in &line[j..e] {
+                val = val * 10 + (ch as u32 - '0' as u32);
+            }
+            if val > 255 {
+                return None;
+            }
             j = e;
         }
         (j, false)
+    } else {
+        return None;
     };
     // Not a fifth part, nor a name going on (10.0.19041.1, 1.2.3.4a).
     if line.get(end).is_some_and(|c| c.is_alphanumeric() || *c == '_') || (line.get(end) == Some(&'.') && line.get(end + 1).is_some_and(|c| c.is_ascii_digit())) {

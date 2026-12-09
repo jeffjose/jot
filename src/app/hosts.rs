@@ -161,8 +161,16 @@ impl App {
         let q = p.find.string().to_lowercase();
         let q = q.trim();
         if !q.is_empty() {
-            all.retain(|&k| self.machine_name(k).to_lowercase().contains(q));
-            later.retain(|h| h.to_lowercase().contains(q));
+            let contains_ci = |hay: &str, needle: &str| {
+                if hay.is_ascii() && needle.is_ascii() {
+                    let nb = needle.as_bytes();
+                    hay.as_bytes().windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+                } else {
+                    hay.to_lowercase().contains(needle)
+                }
+            };
+            all.retain(|&k| contains_ci(&self.machine_name(k), q));
+            later.retain(|h| contains_ci(h, q));
             return (all, later, 0);
         }
         if p.unfolded {
@@ -249,7 +257,15 @@ impl App {
     /// The hosts Add a machine offers for what is typed.
     fn add_matches(a: &Adding) -> Vec<(String, String)> {
         let q = a.field.string().to_lowercase();
-        a.known.iter().filter(|(h, at)| q.is_empty() || h.to_lowercase().contains(&q) || at.to_lowercase().contains(&q)).cloned().collect()
+        let contains_ci = |hay: &str, needle: &str| {
+            if hay.is_ascii() && needle.is_ascii() {
+                let nb = needle.as_bytes();
+                hay.as_bytes().windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+            } else {
+                hay.to_lowercase().contains(needle)
+            }
+        };
+        a.known.iter().filter(|(h, at)| q.is_empty() || contains_ci(h, &q) || contains_ci(at, &q)).cloned().collect()
     }
 
     /// A key while it is open: all keys are its.

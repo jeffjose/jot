@@ -33,14 +33,18 @@ pub(super) enum Media {
     Video,
 }
 
-/// A picture or a video, by its name.
+/// A picture or a video, by its name (zero allocation).
 pub(super) fn media_of(path: &Path) -> Option<Media> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" | "jxl" | "ico" | "tga" | "qoi" | "exr" | "hdr" | "dng" | "cr2" | "nef" | "arw" => Some(Media::Picture),
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" | "flv" | "mpg" | "mpeg" | "ts" | "3gp" | "ogv" => Some(Media::Video),
-        _ => None,
+    let ext = path.extension()?.to_str()?;
+    const PICS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "jxl", "ico", "tga", "qoi", "exr", "hdr", "dng", "cr2", "nef", "arw"];
+    if PICS.iter().any(|p| ext.eq_ignore_ascii_case(p)) {
+        return Some(Media::Picture);
     }
+    const VIDS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "3gp", "ogv"];
+    if VIDS.iter().any(|v| ext.eq_ignore_ascii_case(v)) {
+        return Some(Media::Video);
+    }
+    None
 }
 
 /// Whether jog, the picture and video viewer, is there: it makes the
@@ -154,29 +158,88 @@ const GRID: (f32, f32) = (150.0, 90.0);
 
 /// The lines a file's card shows: round line `at` (two before, two after)
 /// or its first six; None for one that is not text.
-pub(super) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, String)>> {
-    use std::io::{BufRead, Read};
-    let mut head = Vec::new();
-    std::fs::File::open(path).ok()?.take(8192).read_to_end(&mut head).ok()?;
-    if head.contains(&0) {
+/// Single-open zero-copy buffered newline skip + single reused line buffer.
+pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, String)>> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let head = reader.fill_buf().ok()?;
+    if head[..head.len().min(8192)].contains(&0) {
         return None;
     }
     let (from, to) = match at {
         Some(n) => (n.saturating_sub(2).max(1), n + 2),
         None => (1, 6),
     };
-    let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let mut out = Vec::new();
-    for (i, line) in reader.split(b'\n').enumerate() {
-        let n = i as u32 + 1;
-        if n > to || i > 200_000 {
-            break;
+    const MAX_LINE: u32 = 200_001;
+    let mut out = Vec::with_capacity((to.saturating_sub(from) + 1) as usize);
+    if from > MAX_LINE {
+        return Some(out);
+    }
+    // Fast-skip lines 1..from directly in the BufReader's buffer with zero copies.
+    // Counting newlines per 64 KB chunk lets LLVM auto-vectorize (vpcmpeqb) when
+    // the target line isn't in this chunk, falling back to exact offset only once.
+    let mut cur_line = 1u32;
+    while cur_line < from {
+        let buf = match reader.fill_buf() {
+            Ok([]) | Err(_) => return Some(out),
+            Ok(b) => b,
+        };
+        let need = (from - cur_line) as usize;
+        let nl = buf.iter().filter(|&&b| b == b'\n').count();
+        if nl < need {
+            cur_line += nl as u32;
+            let n = buf.len();
+            reader.consume(n);
+        } else {
+            let mut seen = 0usize;
+            let mut consumed = buf.len();
+            for (idx, &b) in buf.iter().enumerate() {
+                if b == b'\n' {
+                    seen += 1;
+                    if seen == need {
+                        consumed = idx + 1;
+                        break;
+                    }
+                }
+            }
+            cur_line = from;
+            reader.consume(consumed);
         }
-        let Ok(line) = line else { break };
-        if n >= from {
-            let text = String::from_utf8_lossy(&line).replace('\t', "    ").trim_end_matches('\r').to_string();
-            out.push((n, text.chars().take(160).collect()));
+    }
+    let mut line = Vec::with_capacity(256);
+    let end = to.min(MAX_LINE);
+    while cur_line <= end {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let text = String::from_utf8_lossy(&line);
+        let mut s = String::with_capacity(text.len().min(160));
+        let mut count = 0usize;
+        for ch in text.chars() {
+            if ch == '\t' {
+                for _ in 0..4.min(160 - count) {
+                    s.push(' ');
+                    count += 1;
+                }
+            } else {
+                s.push(ch);
+                count += 1;
+            }
+            if count >= 160 {
+                break;
+            }
+        }
+        out.push((cur_line, s));
+        cur_line += 1;
     }
     Some(out)
 }
@@ -184,20 +247,51 @@ pub(super) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, Strin
 /// What is in a folder, folders first, each by name (hidden ones left
 /// out): the first `keep`, how many there are, and the pictures and
 /// videos among them.
-pub(super) fn folder_items(dir: &Path, keep: usize) -> (Vec<(String, bool)>, usize, Vec<PathBuf>) {
-    let mut all: Vec<(String, bool)> = Vec::new();
+pub(crate) fn folder_items(dir: &Path, keep: usize) -> (Vec<(String, bool)>, usize, Vec<PathBuf>) {
+    let mut all: Vec<(String, bool)> = Vec::with_capacity(64);
+    let mut media_names: Vec<String> = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten().take(5000) {
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = match e.file_name().into_string() {
+            Ok(s) => s,
+            Err(os) => os.to_string_lossy().into_owned(),
+        };
         if name.starts_with('.') {
             continue;
         }
-        let is_dir = e.file_type().is_ok_and(|t| t.is_dir()) || e.path().is_dir();
+        // Only stat symlinks (or unknown d_type); regular files don't need stat().
+        let is_dir = match e.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => e.path().is_dir(),
+            Ok(_) => false,
+            Err(_) => e.path().is_dir(),
+        };
+        if !is_dir && media_of(Path::new(&name)).is_some() {
+            media_names.push(name.clone());
+        }
         all.push((name, is_dir));
     }
-    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-    let media: Vec<PathBuf> = all.iter().filter(|(n, d)| !d && media_of(Path::new(n)).is_some()).map(|(n, _)| dir.join(n)).collect();
+    let cmp_name = |a: &str, b: &str| {
+        if a.is_ascii() && b.is_ascii() {
+            a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+        } else {
+            a.to_lowercase().cmp(&b.to_lowercase())
+        }
+    };
+    let cmp_entry = |a: &(String, bool), b: &(String, bool)| b.1.cmp(&a.1).then_with(|| cmp_name(&a.0, &b.0));
     let count = all.len();
-    all.truncate(keep);
+    if keep == 0 {
+        all.clear();
+    } else if all.len() > keep {
+        all.select_nth_unstable_by(keep - 1, cmp_entry);
+        all.truncate(keep);
+        all.sort_by(cmp_entry);
+    } else {
+        all.sort_by(cmp_entry);
+    }
+    if media_names.len() > 1 {
+        media_names.sort_by(|a, b| cmp_name(a, b));
+    }
+    let media: Vec<PathBuf> = media_names.into_iter().map(|n| dir.join(n)).collect();
     (all, count, media)
 }
 
@@ -209,31 +303,57 @@ pub(super) fn decode_png(bytes: &[u8], fit: (u32, u32)) -> Option<Pic> {
     let mut buf = vec![0u8; r.output_buffer_size()?];
     let info = r.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
     let ch = match info.color_type {
-        png::ColorType::Rgba => 4,
+        png::ColorType::Rgba => 4usize,
         png::ColorType::Rgb => 3,
         png::ColorType::GrayscaleAlpha => 2,
         png::ColorType::Grayscale => 1,
         _ => return None,
     };
-    let px_at = |x: u32, y: u32| -> u32 {
-        let i = ((y * w + x) * ch) as usize;
-        let (r, g, b, a) = match ch {
-            4 => (buf[i], buf[i + 1], buf[i + 2], buf[i + 3]),
-            3 => (buf[i], buf[i + 1], buf[i + 2], 255),
-            2 => (buf[i], buf[i], buf[i], buf[i + 1]),
-            _ => (buf[i], buf[i], buf[i], 255),
-        };
-        // Transparent parts over the card's dark.
-        let over = |c: u8| (c as u32 * a as u32 + 0x20 * (255 - a as u32)) / 255;
-        0xFF00_0000 | (over(r) << 16) | (over(g) << 8) | over(b)
-    };
     let k = (w as f32 / fit.0 as f32).max(h as f32 / fit.1 as f32).max(1.0);
     let (tw, th) = (((w as f32 / k) as u32).max(1), ((h as f32 / k) as u32).max(1));
+    let sx_lut: Vec<usize> = (0..tw).map(|x| (((x as f32 + 0.5) * k) as u32 % w) as usize * ch).collect();
     let mut px = Vec::with_capacity((tw * th) as usize);
+    let row_stride = w as usize * ch;
+    #[inline(always)]
+    fn over255(c: u32, a: u32) -> u32 {
+        let t = c * a + 0x20 * (255 - a) + 128;
+        (t + (t >> 8)) >> 8
+    }
     for y in 0..th {
-        for x in 0..tw {
-            px.push(px_at(((x as f32 + 0.5) * k) as u32 % w.max(1), ((y as f32 + 0.5) * k) as u32 % h.max(1)));
+        let sy = (((y as f32 + 0.5) * k) as u32 % h) as usize;
+        let row = &buf[sy * row_stride..(sy + 1) * row_stride];
+        match ch {
+            4 => {
+                for &sx in &sx_lut {
+                    let a = row[sx + 3] as u32;
+                    if a == 255 {
+                        px.push(0xFF00_0000 | ((row[sx] as u32) << 16) | ((row[sx + 1] as u32) << 8) | row[sx + 2] as u32);
+                    } else {
+                        px.push(0xFF00_0000 | (over255(row[sx] as u32, a) << 16) | (over255(row[sx + 1] as u32, a) << 8) | over255(row[sx + 2] as u32, a));
+                    }
+                }
+            }
+            3 => {
+                for &sx in &sx_lut {
+                    px.push(0xFF00_0000 | ((row[sx] as u32) << 16) | ((row[sx + 1] as u32) << 8) | row[sx + 2] as u32);
+                }
+            }
+            2 => {
+                for &sx in &sx_lut {
+                    let v = over255(row[sx] as u32, row[sx + 1] as u32);
+                    px.push(0xFF00_0000 | (v << 16) | (v << 8) | v);
+                }
+            }
+            _ => {
+                for &sx in &sx_lut {
+                    let v = row[sx] as u32;
+                    px.push(0xFF00_0000 | (v << 16) | (v << 8) | v);
+                }
+            }
         }
     }
     Some(Pic { w: tw, h: th, px })
