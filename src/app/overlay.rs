@@ -464,11 +464,6 @@ impl App {
                 }
             }
             Action::EditCommand => self.edit_command_at(self.menu_at),
-            Action::Restart => {
-                if let Some((id, _)) = self.pane_at(self.menu_at.0, self.menu_at.1) {
-                    self.restart(id);
-                }
-            }
             Action::CommandLine => self.toggle_bar(),
             Action::Minimize => {
                 if let Some(id) = self.focused() {
@@ -599,7 +594,7 @@ impl App {
         // The pane's themes, hovered shown on it (Theme ›).
         let theme_items = self.focused().map(|f| self.pane_theme_items(f)).unwrap_or_default();
         let has_command = self.command_at(self.pointer).is_some();
-        // The pane under the pointer running a command: it can be restarted.
+        // The pane under the pointer running a command: not one to rerun.
         let busy = self.pane_at(self.pointer.0, self.pointer.1).and_then(|(id, _)| self.panes.get(&id)).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
         let mut items = Vec::new();
         // A link or path under the pointer: opened, or copied, first.
@@ -621,7 +616,6 @@ impl App {
             if has_command { c("Copy output", "", Action::CopyOutput) } else { None },
             if has_command { c("Copy command", "", Action::CopyCommand) } else { None },
             None,
-            if busy { c("Restart", "Ctrl R", Action::Restart) } else { None },
             if has_command && !busy { c("Rerun", "", Action::Rerun) } else { None },
             if has_command { c("Edit command", "", Action::EditCommand) } else { None },
             if has_command { c("Pin", "", Action::Pin) } else { None },

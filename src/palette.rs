@@ -145,8 +145,6 @@ pub enum Action {
     SpaceToTerminal(u64),
     SpaceRemove(u64),
     EditCommand,
-    /// The pane's running command, stopped and run again.
-    Restart,
     CommandLine,
     /// The pane shrunk to a row at the top of its workspace.
     Minimize,
