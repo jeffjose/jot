@@ -432,14 +432,80 @@ impl Palette {
     }
 }
 
+#[inline]
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let first_alpha = first.is_ascii_lowercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        let matched = if first_alpha { (b | 0x20) == first } else { b == first };
+        if matched && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// How well `name` matches `query`, or None: whole words first, then the
 /// start of a word, then anywhere; with `loose`, the letters in order
 /// with others between.
 pub fn score(name: &str, query: &str, loose: bool) -> Option<i32> {
-    let (name, query) = (name.to_lowercase(), query.trim().to_lowercase());
-    if query.is_empty() {
+    let qtrim = query.trim();
+    if qtrim.is_empty() {
         return Some(0);
     }
+    // Safe on UTF-8 names (e.g. containing `—` or `·`) whenever `query` is ASCII.
+    if qtrim.is_ascii() {
+        let nb = name.as_bytes();
+        let qb = qtrim.as_bytes();
+        if let Some(at) = find_ascii_ci(nb, qb) {
+            let word_start = at == 0 || !name[..at].ends_with(|c: char| c.is_alphanumeric());
+            return Some(1000 - at as i32 + if word_start { 500 } else { 0 } - nb.len() as i32);
+        }
+        // Every word typed found somewhere, in any order (zero alloc).
+        let mut word_count = 0usize;
+        let mut all_found = true;
+        for w in qtrim.split_ascii_whitespace() {
+            word_count += 1;
+            if find_ascii_ci(nb, w.as_bytes()).is_none() {
+                all_found = false;
+                break;
+            }
+        }
+        if word_count > 1 && all_found {
+            return Some(400 - nb.len() as i32);
+        }
+        if !loose {
+            return None;
+        }
+        let mut chars = name.chars();
+        let mut gaps = 0i32;
+        for &qc in qb {
+            if qc.is_ascii_whitespace() {
+                continue;
+            }
+            let ql = qc.to_ascii_lowercase() as char;
+            loop {
+                match chars.next() {
+                    Some(c) if c.to_ascii_lowercase() == ql => break,
+                    Some(_) => gaps += 1,
+                    None => return None,
+                }
+            }
+        }
+        return Some(100 - gaps - nb.len() as i32);
+    }
+    let (name, query) = (name.to_lowercase(), qtrim.to_lowercase());
     if let Some(at) = name.find(&query) {
         let word_start = at == 0 || !name[..at].ends_with(|c: char| c.is_alphanumeric());
         return Some(1000 - at as i32 + if word_start { 500 } else { 0 } - name.len() as i32);

@@ -711,6 +711,11 @@ impl UiFont {
     pub fn width(&mut self, text: &str) -> i32 {
         text.chars().map(|c| self.glyph(c).metrics.advance_width).sum::<f32>().round() as i32
     }
+
+    /// Zero-alloc width measurement for a `&[char]` slice (e.g. `TextField`).
+    pub fn width_chars(&mut self, chars: &[char]) -> i32 {
+        chars.iter().map(|&c| self.glyph(c).metrics.advance_width).sum::<f32>().round() as i32
+    }
 }
 
 

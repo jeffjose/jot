@@ -81,8 +81,116 @@ fn command_group(a: &Action) -> &'static str {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = is_x86_feature_detected!("avx2");
+            CACHED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+/// AVX2-accelerated ASCII case-insensitive substring search (safe on UTF-8
+/// haystacks whenever `needle` is ASCII, because `(b | 0x20)` for `b >= 0x80`
+/// always has bit 7 set and never equals an ASCII byte).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_ascii_ci_avx2(haystack: &[u8], needle: &[u8], first: u8, first_alpha: bool) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let nlen = needle.len();
+    let end = haystack.len() - nlen;
+    let ptr = haystack.as_ptr();
+    let vfirst = _mm256_set1_epi8(first as i8);
+    let vcase = _mm256_set1_epi8(0x20);
+    let last_off = nlen - 1;
+    let last = needle[last_off].to_ascii_lowercase();
+    let last_alpha = last.is_ascii_lowercase();
+    let vlast = _mm256_set1_epi8(last as i8);
+    let mut i = 0usize;
+    while i + 32 <= end + 1 {
+        let chunk_f = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let cmp_f = if first_alpha {
+            _mm256_cmpeq_epi8(_mm256_or_si256(chunk_f, vcase), vfirst)
+        } else {
+            _mm256_cmpeq_epi8(chunk_f, vfirst)
+        };
+        let cmp = if last_off > 0 {
+            let chunk_l = _mm256_loadu_si256(ptr.add(i + last_off) as *const __m256i);
+            let cmp_l = if last_alpha {
+                _mm256_cmpeq_epi8(_mm256_or_si256(chunk_l, vcase), vlast)
+            } else {
+                _mm256_cmpeq_epi8(chunk_l, vlast)
+            };
+            _mm256_and_si256(cmp_f, cmp_l)
+        } else {
+            cmp_f
+        };
+        let mut mask = _mm256_movemask_epi8(cmp) as u32;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let at = i + bit;
+            if nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off]) {
+                return Some(at);
+            }
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    while i <= end {
+        let b = *ptr.add(i);
+        let matched = if first_alpha { (b | 0x20) == first } else { b == first };
+        if matched && (nlen == 1 || haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-alloc ASCII case-insensitive substring search (safe on any UTF-8 haystack
+/// when `needle` is ASCII).
+#[inline]
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let first_alpha = first.is_ascii_lowercase();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if haystack.len() - nlen + 1 >= 32 && has_avx2() {
+            return unsafe { find_ascii_ci_avx2(haystack, needle, first, first_alpha) };
+        }
+    }
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        let matched = if first_alpha { (b | 0x20) == first } else { b == first };
+        if matched && (nlen == 1 || haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Where `q` is in `text`, case aside: its bytes.
 pub(crate) fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
+    if q.is_ascii() {
+        return find_ascii_ci(text.as_bytes(), q.as_bytes()).map(|at| (at, at + q.len()));
+    }
     let (t, q) = (text.to_lowercase(), q.to_lowercase());
     // Lowercasing keeps ASCII where it was; a match is lit only when it
     // keeps every byte where it was.
@@ -94,6 +202,21 @@ pub(crate) fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
 
 /// How many times `q` is in `text`, case aside.
 pub(crate) fn count_in(text: &str, q: &str) -> usize {
+    if q.is_ascii() {
+        let hb = text.as_bytes();
+        let nb = q.as_bytes();
+        if nb.is_empty() {
+            return text.len() + 1;
+        }
+        let mut count = 0;
+        let mut pos = 0;
+        while pos + nb.len() <= hb.len() {
+            let Some(rel) = find_ascii_ci(&hb[pos..], nb) else { break };
+            count += 1;
+            pos += rel + nb.len();
+        }
+        return count;
+    }
     text.to_lowercase().matches(&q.to_lowercase()).count()
 }
 
@@ -276,7 +399,9 @@ impl App {
         let from_all = rows.items.len();
         let (mut total, mut panes) = (0, 0);
         for (id, lines) in &texts {
-            let Some(wi) = self.all_panes().iter().find(|(_, p)| p == id).map(|(w, _)| *w) else { continue };
+            if !self.panes.contains_key(id) {
+                continue;
+            }
             let name = self.terminal_label(*id);
             let group = if group_each { name.clone() } else { "Output".to_string() };
             let from = rows.items.len();
@@ -309,7 +434,6 @@ impl App {
                 }
                 nth += n;
             }
-            let _ = wi;
             if found > 0 {
                 panes += 1;
                 total += found;

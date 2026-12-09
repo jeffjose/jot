@@ -27,17 +27,17 @@ fn now() -> u64 {
 /// with those on file, each counted as the more of the two (not added,
 /// so starting again counts none twice), and written down.
 pub fn seed_from_history() {
-    let mut all = load();
+    let mut map: std::collections::HashMap<PathBuf, (u32, u64)> = load().into_iter().map(|(n, w, p)| (p, (n, w))).collect();
     for (n, w, p) in seed(&pty::home()) {
-        match all.iter_mut().find(|(_, _, q)| *q == p) {
-            Some(e) => {
+        map.entry(p)
+            .and_modify(|e| {
                 e.0 = e.0.max(n);
                 e.1 = e.1.max(w);
-            }
-            None => all.push((n, w, p)),
-        }
+            })
+            .or_insert((n, w));
     }
-    write(&all);
+    let all: Vec<(u32, u64, PathBuf)> = map.into_iter().map(|(p, (n, w))| (n, w, p)).collect();
+    write(&all, true);
 }
 
 /// The folders on file: (times, when, path).
@@ -82,17 +82,25 @@ pub fn visit(dir: &Path) {
         }
         None => all.push((1, t, dir.to_path_buf())),
     }
-    write(&all);
+    write(&all, all.len() > KEPT);
 }
 
-/// The folders written down, those that count most kept, those gone left
-/// out.
-fn write(all: &[(u32, u64, PathBuf)]) {
+/// The folders written down, those that count most kept; when `prune` is set
+/// (at startup or when over `KEPT`), folders that no longer exist are removed.
+fn write(all: &[(u32, u64, PathBuf)], prune: bool) {
     let t = now();
-    let mut all: Vec<(u32, u64, PathBuf)> = all.iter().filter(|(_, _, p)| p.is_dir()).cloned().collect();
+    let mut all: Vec<(u32, u64, PathBuf)> = if prune {
+        all.iter().filter(|(_, _, p)| p.is_dir()).cloned().collect()
+    } else {
+        all.to_vec()
+    };
     all.sort_by(|a, b| frecency(b.0, b.1, t).total_cmp(&frecency(a.0, a.1, t)));
     all.truncate(KEPT);
-    let text: String = all.iter().map(|(n, w, p)| format!("{n}\t{w}\t{}\n", p.display())).collect();
+    let mut text = String::with_capacity(all.len() * 48);
+    use std::fmt::Write as _;
+    for (n, w, p) in &all {
+        let _ = writeln!(text, "{n}\t{w}\t{}", p.display());
+    }
     let file = path();
     if let Some(d) = file.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -139,13 +147,16 @@ fn history_lines(text: &str) -> Vec<(Option<u64>, String)> {
 /// with how many times and when last.
 pub fn seed(home: &Path) -> Vec<(u32, u64, PathBuf)> {
     let files = [".history", ".bash_history", ".zsh_history", ".local/share/fish/fish_history"];
-    let mut seen: Vec<(u32, u64, PathBuf)> = Vec::new();
-    let mut add = |p: PathBuf, when: u64| match seen.iter_mut().find(|(_, _, q)| *q == p) {
-        Some(e) => {
-            e.0 += 1;
-            e.1 = e.1.max(when);
-        }
-        None => seen.push((1, when, p)),
+    let mut seen: std::collections::HashMap<PathBuf, (u32, u64)> = std::collections::HashMap::new();
+    let mut canon_cache: std::collections::HashMap<PathBuf, Option<PathBuf>> = std::collections::HashMap::new();
+    let mut dir_cache: std::collections::HashMap<PathBuf, Option<PathBuf>> = std::collections::HashMap::new();
+    let mut add = |p: PathBuf, when: u64| {
+        seen.entry(p)
+            .and_modify(|e| {
+                e.0 += 1;
+                e.1 = e.1.max(when);
+            })
+            .or_insert((1, when));
     };
     let expand = |w: &str, cur: &Path| -> PathBuf {
         let w = w.trim_matches(|c| c == '"' || c == '\'');
@@ -163,27 +174,34 @@ pub fn seed(home: &Path) -> Vec<(u32, u64, PathBuf)> {
         for (when, line) in history_lines(&text) {
             let when = when.unwrap_or(mtime);
             for part in line.split([';', '|', '&']) {
-                let words: Vec<&str> = part.split_whitespace().collect();
-                match words.as_slice() {
-                    ["cd" | "pushd" | "z"] => cur = home.to_path_buf(),
-                    ["cd" | "pushd", arg, ..] if *arg != "-" && !arg.starts_with('-') && !arg.contains('$') => {
-                        if let Ok(p) = expand(arg, &cur).canonicalize() {
-                            if p.is_dir() {
-                                cur = p.clone();
-                                if p != home {
-                                    add(p, when);
-                                }
+                let mut words = part.split_whitespace();
+                let Some(first) = words.next() else { continue };
+                match (first, words.next()) {
+                    ("cd" | "pushd" | "z", None) => cur = home.to_path_buf(),
+                    ("cd" | "pushd", Some(arg)) if arg != "-" && !arg.starts_with('-') && !arg.contains('$') => {
+                        let raw = expand(arg, &cur);
+                        let resolved = canon_cache.entry(raw).or_insert_with_key(|k| k.canonicalize().ok().filter(|p| p.is_dir())).clone();
+                        if let Some(p) = resolved {
+                            cur = p.clone();
+                            if p != home {
+                                add(p, when);
                             }
                         }
                     }
-                    _ => {
-                        for w in words.iter().skip(1) {
+                    (_, second) => {
+                        for w in second.into_iter().chain(words) {
                             let w = w.trim_matches(|c| c == '"' || c == '\'');
                             if !(w.starts_with('/') || w.starts_with("~/")) || w.contains('$') || w.contains('*') {
                                 continue;
                             }
                             let p = expand(w, &cur);
-                            let dir = if p.is_dir() { Some(p) } else if p.is_file() { p.parent().map(Path::to_path_buf) } else { None };
+                            let dir = dir_cache
+                                .entry(p)
+                                .or_insert_with_key(|k| {
+                                    let m = std::fs::metadata(k).ok()?;
+                                    if m.is_dir() { Some(k.clone()) } else if m.is_file() { k.parent().map(Path::to_path_buf) } else { None }
+                                })
+                                .clone();
                             if let Some(d) = dir.filter(|d| d != home && d != Path::new("/") && !d.starts_with("/tmp") && !d.starts_with("/proc") && !d.starts_with("/dev")) {
                                 add(d, when);
                             }
@@ -193,7 +211,7 @@ pub fn seed(home: &Path) -> Vec<(u32, u64, PathBuf)> {
             }
         }
     }
-    seen
+    seen.into_iter().map(|(p, (n, w))| (n, w, p)).collect()
 }
 
 impl App {

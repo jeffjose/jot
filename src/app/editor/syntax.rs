@@ -98,17 +98,20 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
             i = j;
             continue;
         }
-        // Operators: the longest first.
-        let two: String = [Some(c), at(i + 1)].iter().flatten().collect();
-        if ["&&", "||"].contains(&two.as_str()) {
+        // Operators: the longest first (no heap allocation).
+        if matches!((c, at(i + 1)), ('&', Some('&')) | ('|', Some('|'))) {
             push(i, i + 2, Kind::Op, &mut out);
             i += 2;
             command = true;
             continue;
         }
-        // Redirections: a digit or & before > or <, then >, >>, <, <<,
-        // >&N.
-        let redirect_len = redirect(&chars[i..].iter().map(|c| c.0).take(5).collect::<Vec<_>>());
+        // Redirections: a digit or & before > or <, then >, >>, <, <<, >&N.
+        let mut rbuf = ['\0'; 5];
+        let rlen = (n - i).min(5);
+        for k in 0..rlen {
+            rbuf[k] = chars[i + k].0;
+        }
+        let redirect_len = redirect(&rbuf[..rlen]);
         if redirect_len > 0 {
             push(i, i + redirect_len, Kind::Redirect, &mut out);
             i += redirect_len;
@@ -171,16 +174,20 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
         if plain_from < i {
             parts.push((plain_from, i, Kind::Arg));
         }
-        let word: String = chars[start..i].iter().map(|c| c.0).collect();
-        // What the word is, for its plain parts.
-        let kind = if command && is_assignment(&word) {
+        let word = &chars[start..i];
+        // What the word is, for its plain parts (zero allocation).
+        let kind = if command && is_assignment_chars(word) {
             Kind::Assign
         } else if command {
             command = false;
             Kind::Command
-        } else if word.starts_with('-') && word.len() > 1 {
+        } else if word.len() > 1 && word[0].0 == '-' {
             Kind::Flag
-        } else if word.contains('/') || word.starts_with('~') || word.starts_with("./") || word == "." || word == ".." {
+        } else if word.iter().any(|w| w.0 == '/')
+            || word.first().is_some_and(|w| w.0 == '~')
+            || (word.len() == 1 && word[0].0 == '.')
+            || (word.len() == 2 && word[0].0 == '.' && word[1].0 == '.')
+        {
             Kind::Path
         } else {
             Kind::Arg
@@ -253,9 +260,9 @@ fn variable_end(chars: &[(char, usize, usize)], i: usize) -> usize {
 
 /// NAME=value, NAME made of letters, digits and _, not starting with a
 /// digit.
-fn is_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else { return false };
-    !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+fn is_assignment_chars(word: &[(char, usize, usize)]) -> bool {
+    let Some(eq) = word.iter().position(|w| w.0 == '=') else { return false };
+    eq > 0 && !word[0].0.is_ascii_digit() && word[..eq].iter().all(|w| w.0.is_alphanumeric() || w.0 == '_')
 }
 
 /// The editor's colors: its ground and plain text, and a color for each

@@ -25,8 +25,106 @@ pub struct Filter {
 }
 
 /// Where in `bytes` a shell mark starts, if it is there.
+/// Anchored on the first byte (typically `0x1b`) for fast skipping.
 fn mark(bytes: &[u8], which: &[u8]) -> Option<usize> {
-    bytes.windows(which.len()).position(|w| w == which)
+    let first = *which.first()?;
+    if bytes.len() < which.len() {
+        return None;
+    }
+    let end = bytes.len() - which.len();
+    let mut i = 0;
+    while i <= end {
+        let Some(rel) = bytes[i..=end].iter().position(|&b| b == first) else { return None };
+        let at = i + rel;
+        if &bytes[at..at + which.len()] == which {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Zero-alloc ASCII case-insensitive substring check (`needle_lower` must be
+/// already ASCII-lowercased and non-empty).
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        let matched = if first_is_alpha { (b | 0x20) == first } else { b == first };
+        if matched && haystack[i + 1..i + nlen].iter().zip(&needle_lower[1..]).all(|(&h, &n)| h.to_ascii_lowercase() == n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strips ANSI CSI/OSC escapes, `\r`, and `\x08` into `buf` without allocating.
+fn plain_into(bytes: &[u8], buf: &mut String) {
+    buf.clear();
+    let text = String::from_utf8_lossy(bytes);
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == 0x1b {
+            i += 1;
+            if i < b.len() {
+                match b[i] {
+                    b'[' => {
+                        i += 1;
+                        while i < b.len() {
+                            let n = b[i];
+                            i += 1;
+                            if (b'@'..=b'~').contains(&n) {
+                                break;
+                            }
+                        }
+                    }
+                    b']' => {
+                        i += 1;
+                        while i < b.len() {
+                            let n = b[i];
+                            i += 1;
+                            if n == 0x07 || (n == 0x1b && b.get(i) == Some(&b'\\')) {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+        } else if c == 0x08 {
+            if !buf.ends_with('\n') {
+                buf.pop();
+            }
+            i += 1;
+        } else if c == b'\r' {
+            i += 1;
+        } else {
+            // Copy contiguous run of plain bytes at once (UTF-8 safe since all
+            // special bytes 0x1b, 0x08, 0x0d are < 0x80).
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != 0x1b && b[i] != 0x08 && b[i] != b'\r' {
+                i += 1;
+            }
+            buf.push_str(&text[start..i]);
+        }
+    }
 }
 
 impl Filter {
@@ -35,13 +133,14 @@ impl Filter {
         Self { text: text.to_string(), armed: false, partial: Vec::new(), hidden: 0 }
     }
 
-    /// Whether a line of plain text is one to show: case aside, unless
-    /// the text asked for has capitals (as a smart case search).
-    fn keeps(&self, line: &str) -> bool {
-        if self.text.chars().any(char::is_uppercase) {
-            line.contains(&self.text)
+    #[inline]
+    fn keeps_prepared(line: &str, needle: &str, needle_lower: &str, case_sensitive: bool, ascii: bool) -> bool {
+        if case_sensitive {
+            line.contains(needle)
+        } else if ascii && line.is_ascii() {
+            contains_ascii_ci(line.as_bytes(), needle_lower.as_bytes())
         } else {
-            line.to_lowercase().contains(&self.text)
+            line.to_lowercase().contains(needle_lower)
         }
     }
 
@@ -69,20 +168,47 @@ impl Filter {
             Some(at) => (&rest[..at], Some(&rest[at..])),
             None => (rest, None),
         };
-        self.partial.extend_from_slice(body);
-        while let Some(nl) = self.partial.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=nl).collect();
-            if self.keeps(&automate::plain(&line)) {
-                out.extend_from_slice(&line);
+        let case_sensitive = self.text.chars().any(char::is_uppercase);
+        let ascii = self.text.is_ascii();
+        let needle_lower = if case_sensitive { String::new() } else { self.text.to_lowercase() };
+        let mut plain_buf = String::with_capacity(256);
+
+        let mut check_line = |line: &[u8], out: &mut Vec<u8>, hidden: &mut usize| {
+            let needs_strip = line.iter().any(|&b| b == 0x1b || b == 0x08 || b == b'\r');
+            let matched = if !needs_strip {
+                if let Ok(s) = std::str::from_utf8(line) {
+                    Self::keeps_prepared(s, &self.text, &needle_lower, case_sensitive, ascii)
+                } else {
+                    plain_into(line, &mut plain_buf);
+                    Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, ascii)
+                }
             } else {
-                self.hidden += 1;
+                plain_into(line, &mut plain_buf);
+                Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, ascii)
+            };
+            if matched {
+                out.extend_from_slice(line);
+            } else {
+                *hidden += 1;
             }
+        };
+
+        self.partial.extend_from_slice(body);
+        let mut pos = 0usize;
+        while let Some(rel) = self.partial[pos..].iter().position(|&b| b == b'\n') {
+            let end = pos + rel + 1;
+            check_line(&self.partial[pos..end], &mut out, &mut self.hidden);
+            pos = end;
+        }
+        if pos > 0 {
+            self.partial.drain(..pos);
         }
         match tail {
             Some(tail) => {
                 let held = std::mem::take(&mut self.partial);
-                if !held.is_empty() && self.keeps(&automate::plain(&held)) {
-                    out.extend_from_slice(&held);
+                if !held.is_empty() {
+                    let mut dummy_hidden = 0;
+                    check_line(&held, &mut out, &mut dummy_hidden);
                 }
                 out.extend_from_slice(tail);
                 (out, true)
@@ -148,7 +274,15 @@ impl App {
             .map(|w| w.rsplit('/').next().unwrap_or(&w).chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect::<String>())
             .filter(|w| !w.is_empty())
             .unwrap_or_else(|| "output".into());
-        let stamp = std::process::Command::new("date").arg("+%Y%m%d-%H%M%S").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let stamp = unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if !libc::localtime_r(&t, &mut tm).is_null() {
+                format!("{:04}{:02}{:02}-{:02}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+            } else {
+                String::new()
+            }
+        };
         std::env::temp_dir().join("jot").join(format!("{word}-{stamp}.log"))
     }
 

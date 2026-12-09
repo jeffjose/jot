@@ -783,6 +783,25 @@ impl Canvas {
         x.round() as i32
     }
 
+    /// Zero-alloc text drawing for a `&[char]` slice (e.g. `TextField`).
+    pub fn text_chars(&mut self, font: &mut UiFont, chars: &[char], mut x: f32, y: i32, color: u32, clip: Rect) -> i32 {
+        let (ascent, lcd) = (font.ascent, font.lcd.is_some());
+        let (lin, _) = tables();
+        let color = color & 0x00FF_FFFF;
+        let text_l = luminance_fast(lin, color);
+        let lift = text_lift_fast();
+        for &c in chars {
+            let g = font.glyph(c);
+            let m = g.metrics;
+            if m.width > 0 && m.height > 0 {
+                let (gx, gy) = (x.round() as i32 + m.xmin, y + ascent - (m.height as i32 + m.ymin));
+                self.coverage_precomputed(&g.coverage, &g.lifted, m.width, m.height, gx, gy, color, text_l, lin, lift, clip, lcd);
+            }
+            x += m.advance_width;
+        }
+        x.round() as i32
+    }
+
     /// Text cut to `room` pixels wide, with … where it was cut.
     pub fn text_fit(&mut self, font: &mut UiFont, text: &str, x: i32, y: i32, room: i32, color: u32, clip: Rect) -> i32 {
         let mut total = 0.0f32;

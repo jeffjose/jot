@@ -282,14 +282,13 @@ impl TextField {
     /// at the cursor. Returns where the text ends.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&self, canvas: &mut Canvas, font: &mut UiFont, x: i32, y: i32, color: u32, selection: u32, caret: bool, clip: Rect) -> i32 {
-        let width = |font: &mut UiFont, upto: usize| font.width(&self.text[..upto].iter().collect::<String>());
         if let Some((a, b)) = self.selection() {
-            let (sx, ex) = (x + width(font, a), x + width(font, b));
+            let (sx, ex) = (x + font.width_chars(&self.text[..a]), x + font.width_chars(&self.text[..b]));
             canvas.round_fill(Rect { x: sx, y: y - 1, w: (ex - sx).max(1), h: font.height + 2 }, 3, selection, 255);
         }
-        let end = canvas.text(font, &self.string(), x as f32, y, color, clip);
+        let end = canvas.text_chars(font, &self.text, x as f32, y, color, clip);
         if caret {
-            let cx = x + width(font, self.cursor);
+            let cx = x + font.width_chars(&self.text[..self.cursor]);
             canvas.fill(Rect { x: cx, y, w: 2, h: font.height }, color);
         }
         end

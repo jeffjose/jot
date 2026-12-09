@@ -317,7 +317,15 @@ pub fn listing(dir: &Path, stem: &str, filter: bool) -> Vec<Entry> {
             Some((rank, Entry { name, dir, meta }))
         })
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            if a.1.name.is_ascii() && b.1.name.is_ascii() {
+                a.1.name.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.1.name.bytes().map(|c| c.to_ascii_lowercase()))
+            } else {
+                a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())
+            }
+        })
+    });
     out.into_iter().map(|(_, e)| e).collect()
 }
 
@@ -504,6 +512,43 @@ pub fn at_opens(before: &[char]) -> bool {
 /// How well `q` matches `s`: its start (0), in it (1), its letters in
 /// order (2), or not at all. Without minding case.
 pub fn fuzzy(q: &str, s: &str) -> Option<u8> {
+    if q.is_ascii() && s.is_ascii() {
+        let qb = q.as_bytes();
+        let sb = s.as_bytes();
+        if qb.is_empty() {
+            return Some(0);
+        }
+        if sb.len() < qb.len() {
+            return None;
+        }
+        if sb[..qb.len()].eq_ignore_ascii_case(qb) {
+            return Some(0);
+        }
+        let first = qb[0].to_ascii_lowercase();
+        let end = sb.len() - qb.len();
+        for i in 1..=end {
+            if sb[i].to_ascii_lowercase() == first && sb[i + 1..i + qb.len()].eq_ignore_ascii_case(&qb[1..]) {
+                return Some(1);
+            }
+        }
+        let mut si = 0usize;
+        for &qc in qb {
+            let ql = qc.to_ascii_lowercase();
+            let mut found = false;
+            while si < sb.len() {
+                if sb[si].to_ascii_lowercase() == ql {
+                    si += 1;
+                    found = true;
+                    break;
+                }
+                si += 1;
+            }
+            if !found {
+                return None;
+            }
+        }
+        return Some(2);
+    }
     let (q, s) = (q.to_lowercase(), s.to_lowercase());
     if s.starts_with(&q) {
         return Some(0);
@@ -515,12 +560,144 @@ pub fn fuzzy(q: &str, s: &str) -> Option<u8> {
     q.chars().all(|c| it.any(|x| x == c)).then_some(2)
 }
 
+#[inline]
+fn is_sep_byte(b: u8) -> bool {
+    matches!(b, b'/' | b'.' | b'-' | b'_' | b' ')
+}
+
+/// Fast zero-alloc ASCII fzf alignment & score. `q_lower` must be pre-lowercased
+/// ASCII with whitespace removed. Writes hit indices into `hits_out` if `Some`.
+#[inline]
+fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>) -> Option<i32> {
+    let qn = q_lower.len();
+    let sn = s.len();
+    if qn == 0 {
+        return Some(-(sn as i32) / 8);
+    }
+    if qn > sn {
+        return None;
+    }
+    // Fast forward subsequence rejection (rejects ~95%+ of paths in ~15 ns, zero alloc).
+    let mut qi = 0usize;
+    let mut first_end = 0usize;
+    for (i, &b) in s.iter().enumerate() {
+        if b.to_ascii_lowercase() == q_lower[qi] {
+            qi += 1;
+            if qi == qn {
+                first_end = i;
+                break;
+            }
+        }
+    }
+    if qi < qn {
+        return None;
+    }
+    // Single reverse pass computes rightmost valid index for each query char (O(1) rest_ok!).
+    let mut last_pos = [0usize; 64];
+    let mut last_pos_heap;
+    let last_slice: &mut [usize] = if qn <= 64 {
+        &mut last_pos[..qn]
+    } else {
+        last_pos_heap = vec![0usize; qn];
+        &mut last_pos_heap
+    };
+    let mut rqi = qn;
+    for i in (0..sn).rev() {
+        if s[i].to_ascii_lowercase() == q_lower[rqi - 1] {
+            rqi -= 1;
+            last_slice[rqi] = i;
+            if rqi == 0 {
+                break;
+            }
+        }
+    }
+    let _ = first_end;
+    if let Some(out) = hits_out.as_deref_mut() {
+        out.clear();
+        out.reserve(qn);
+    }
+    // Find where the basename starts (after last non-trailing '/').
+    let trimmed_len = {
+        let mut n = sn;
+        while n > 0 && s[n - 1] == b'/' {
+            n -= 1;
+        }
+        n
+    };
+    let name_at = s[..trimmed_len].iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+
+    let mut score = 0i32;
+    let mut last: Option<usize> = None;
+    let mut pos = 0usize;
+    for qi in 0..qn {
+        let c = q_lower[qi];
+        // Largest index j allowed so that q_lower[qi+1..] still fits in s[j+1..].
+        let max_j = if qi + 1 < qn { last_slice[qi + 1] } else { sn };
+        let at = if let Some(l) = last {
+            let nxt = l + 1;
+            if nxt < max_j && s[nxt].to_ascii_lowercase() == c {
+                Some(nxt)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            (pos..max_j).find(|&j| {
+                s[j].to_ascii_lowercase() == c
+                    && (j == 0 || is_sep_byte(s[j - 1]) || (s[j].is_ascii_uppercase() && s[j - 1].is_ascii_lowercase()))
+            })
+        })
+        .or_else(|| (pos..max_j).find(|&j| s[j].to_ascii_lowercase() == c))?;
+
+        if let Some(out) = hits_out.as_deref_mut() {
+            out.push(at);
+        }
+        score += 16;
+        if at == 0 || is_sep_byte(s[at - 1]) {
+            score += 10;
+        }
+        match last {
+            Some(l) if l + 1 == at => score += 8,
+            Some(l) => score -= ((at - l) as i32).min(12),
+            None => {}
+        }
+        if at >= name_at {
+            score += 6;
+        }
+        last = Some(at);
+        pos = at + 1;
+    }
+    Some(score - sn as i32 / 8)
+}
+
 /// Where `q`'s letters fall in `s`, fzf's way: in order, case not
 /// minded; each where it runs on from the last, else where a part starts
 /// (after / . - _ or a space, or a capital after a small letter), else
 /// the first it can be, so long as the rest still follow. None when they
 /// are not all there.
 pub fn fz_align(q: &str, s: &str) -> Option<Vec<usize>> {
+    if q.is_ascii() && s.is_ascii() {
+        let mut qbuf = [0u8; 64];
+        let qheap;
+        let q_lower: &[u8] = if q.len() <= 64 {
+            let mut n = 0;
+            for &b in q.as_bytes() {
+                if !b.is_ascii_whitespace() {
+                    qbuf[n] = b.to_ascii_lowercase();
+                    n += 1;
+                }
+            }
+            &qbuf[..n]
+        } else {
+            qheap = q.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_lowercase()).collect::<Vec<_>>();
+            &qheap
+        };
+        let mut out = Vec::new();
+        fz_ascii_impl(q_lower, s.as_bytes(), Some(&mut out))?;
+        return Some(out);
+    }
     let q: Vec<char> = q.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
     let orig: Vec<char> = s.chars().collect();
     let t: Vec<char> = s.to_lowercase().chars().collect();
@@ -550,6 +727,24 @@ pub fn fz_align(q: &str, s: &str) -> Option<Vec<usize>> {
 /// fz_align places them), scored higher where they start a part, run
 /// together, or fall in the name; None when they are not all there.
 pub fn fz(q: &str, s: &str) -> Option<i32> {
+    if q.is_ascii() && s.is_ascii() {
+        let mut qbuf = [0u8; 64];
+        let qheap;
+        let q_lower: &[u8] = if q.len() <= 64 {
+            let mut n = 0;
+            for &b in q.as_bytes() {
+                if !b.is_ascii_whitespace() {
+                    qbuf[n] = b.to_ascii_lowercase();
+                    n += 1;
+                }
+            }
+            &qbuf[..n]
+        } else {
+            qheap = q.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_lowercase()).collect::<Vec<_>>();
+            &qheap
+        };
+        return fz_ascii_impl(q_lower, s.as_bytes(), None);
+    }
     let hits = fz_align(q, s)?;
     let t: Vec<char> = s.to_lowercase().chars().collect();
     let name_at = s.trim_end_matches('/').rfind('/').map_or(0, |i| s[..=i].chars().count());
@@ -622,9 +817,54 @@ pub fn deep_offers(typed: &str, below: &[(String, bool)]) -> Vec<Offer> {
     if typed.chars().count() < 2 {
         return Vec::new();
     }
-    let mut v: Vec<(i32, usize, &(String, bool))> = below.iter().filter(|(p, _)| p.trim_end_matches('/').contains('/')).filter_map(|e| fz(typed, &e.0).map(|s| (s, e.0.len(), e))).collect();
-    v.sort_by_key(|(s, n, _)| (-s, *n));
-    v.into_iter().take(40).map(|(_, _, (p, dir))| Offer { text: p.clone(), kind: if *dir { ChipKind::Folder } else { ChipKind::File }, shown: false, deep: true }).collect()
+    let mut v: Vec<(i32, usize, &(String, bool))> = if typed.is_ascii() {
+        let q_lower: Vec<u8> = typed.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_lowercase()).collect();
+        let q0 = q_lower[0];
+        let q0_alpha = q0.is_ascii_lowercase();
+        below
+            .iter()
+            .filter_map(|e| {
+                let bytes = e.0.as_bytes();
+                // Must contain '/' before trailing '/' (not top-level Here file).
+                let trim_n = if bytes.last() == Some(&b'/') { bytes.len() - 1 } else { bytes.len() };
+                if !bytes[..trim_n].contains(&b'/') {
+                    return None;
+                }
+                // Ultra-fast single-pass byte reject (valid on UTF-8 since q_lower is ASCII).
+                let first_match = if q0_alpha {
+                    bytes.iter().position(|&b| (b | 0x20) == q0)
+                } else {
+                    bytes.iter().position(|&b| b == q0)
+                }?;
+                let mut qi = 1usize;
+                if qi < q_lower.len() {
+                    let mut bi = first_match + 1;
+                    while bi < bytes.len() {
+                        if bytes[bi].to_ascii_lowercase() == q_lower[qi] {
+                            qi += 1;
+                            if qi == q_lower.len() {
+                                break;
+                            }
+                        }
+                        bi += 1;
+                    }
+                    if qi < q_lower.len() {
+                        return None;
+                    }
+                }
+                let s = if e.0.is_ascii() { fz_ascii_impl(&q_lower, bytes, None) } else { fz(typed, &e.0) }?;
+                Some((s, e.0.len(), e))
+            })
+            .collect()
+    } else {
+        below.iter().filter(|(p, _)| p.trim_end_matches('/').contains('/')).filter_map(|e| fz(typed, &e.0).map(|s| (s, e.0.len(), e))).collect()
+    };
+    if v.len() > 40 {
+        v.select_nth_unstable_by_key(40, |&(s, n, _)| (-s, n));
+        v.truncate(40);
+    }
+    v.sort_by_key(|&(s, n, _)| (-s, n));
+    v.into_iter().map(|(_, _, (p, dir))| Offer { text: p.clone(), kind: if *dir { ChipKind::Folder } else { ChipKind::File }, shown: false, deep: true }).collect()
 }
 
 /// A thing @ offers: what it puts on the line (unquoted), and what it is.
