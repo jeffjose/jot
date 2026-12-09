@@ -1290,16 +1290,136 @@ impl Terminal {
                 return None;
             }
             let bytes = std::slice::from_raw_parts(s.ptr, s.len);
-            let argb = |r: u8, g: u8, b: u8, a: u8| (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-            let pixels: Vec<u32> = match format {
-                GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => bytes.chunks_exact(4).map(|p| argb(p[0], p[1], p[2], p[3])).collect(),
-                GHOSTTY_KITTY_IMAGE_FORMAT_RGB => bytes.chunks_exact(3).map(|p| argb(p[0], p[1], p[2], 255)).collect(),
-                GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA => bytes.chunks_exact(2).map(|p| argb(p[0], p[0], p[0], p[1])).collect(),
-                GHOSTTY_KITTY_IMAGE_FORMAT_GRAY => bytes.iter().map(|&g| argb(g, g, g, 255)).collect(),
-                _ => return None,
-            };
+            let pixels = unpack_kitty_pixels(bytes, format)?;
             (pixels.len() == (w * h) as usize).then_some(Picture { width: w, height: h, pixels })
         }
+    }
+}
+
+/// Unpacks Kitty graphics raw pixel bytes (RGBA / RGB / GrayAlpha / Gray) into
+/// `0xAARRGGBB` `u32` pixels for `Canvas::picture`. Uses AVX2 byte-shuffle
+/// (`vpshufb`) when available (8 pixels per instruction) with portable fallback.
+pub(crate) fn unpack_kitty_pixels(bytes: &[u8], format: GhosttyKittyImageFormat) -> Option<Vec<u32>> {
+    match format {
+        GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => {
+            let n = bytes.len() / 4;
+            let mut out: Vec<u32> = Vec::with_capacity(n);
+            #[cfg(target_arch = "x86_64")]
+            if n >= 8 && is_x86_feature_detected!("avx2") {
+                // SAFETY: `out` has capacity `n`, `bytes.len() >= n * 4`, AVX2 checked.
+                unsafe {
+                    out.set_len(n);
+                    unpack_rgba_to_argb_avx2(bytes.as_ptr(), out.as_mut_ptr(), n);
+                }
+                return Some(out);
+            }
+            // SAFETY: `out` has capacity `n`, writes every element `0..n`.
+            unsafe {
+                out.set_len(n);
+                let src = bytes.as_ptr();
+                let dst = out.as_mut_ptr();
+                for i in 0..n {
+                    let o = i * 4;
+                    let r = *src.add(o) as u32;
+                    let g = *src.add(o + 1) as u32;
+                    let b = *src.add(o + 2) as u32;
+                    let a = *src.add(o + 3) as u32;
+                    *dst.add(i) = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+            Some(out)
+        }
+        GHOSTTY_KITTY_IMAGE_FORMAT_RGB => {
+            let n = bytes.len() / 3;
+            let mut out: Vec<u32> = Vec::with_capacity(n);
+            unsafe {
+                out.set_len(n);
+                let mut s = bytes.as_ptr();
+                let dst = out.as_mut_ptr();
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    *dst.add(i) = 0xFF00_0000 | ((*s as u32) << 16) | ((*s.add(1) as u32) << 8) | (*s.add(2) as u32);
+                    *dst.add(i + 1) = 0xFF00_0000 | ((*s.add(3) as u32) << 16) | ((*s.add(4) as u32) << 8) | (*s.add(5) as u32);
+                    *dst.add(i + 2) = 0xFF00_0000 | ((*s.add(6) as u32) << 16) | ((*s.add(7) as u32) << 8) | (*s.add(8) as u32);
+                    *dst.add(i + 3) = 0xFF00_0000 | ((*s.add(9) as u32) << 16) | ((*s.add(10) as u32) << 8) | (*s.add(11) as u32);
+                    s = s.add(12);
+                    i += 4;
+                }
+                while i < n {
+                    *dst.add(i) = 0xFF00_0000 | ((*s as u32) << 16) | ((*s.add(1) as u32) << 8) | (*s.add(2) as u32);
+                    s = s.add(3);
+                    i += 1;
+                }
+            }
+            Some(out)
+        }
+        GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA => {
+            let n = bytes.len() / 2;
+            let mut out: Vec<u32> = Vec::with_capacity(n);
+            unsafe {
+                out.set_len(n);
+                let src = bytes.as_ptr();
+                let dst = out.as_mut_ptr();
+                for i in 0..n {
+                    let g = *src.add(i * 2) as u32;
+                    let a = *src.add(i * 2 + 1) as u32;
+                    *dst.add(i) = (a << 24) | (g * 0x0001_0101);
+                }
+            }
+            Some(out)
+        }
+        GHOSTTY_KITTY_IMAGE_FORMAT_GRAY => {
+            let n = bytes.len();
+            let mut out: Vec<u32> = Vec::with_capacity(n);
+            unsafe {
+                out.set_len(n);
+                let src = bytes.as_ptr();
+                let dst = out.as_mut_ptr();
+                for i in 0..n {
+                    let g = *src.add(i) as u32;
+                    *dst.add(i) = 0xFF00_0000 | (g * 0x0001_0101);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Swaps R and B bytes across 8 RGBA pixels per AVX2 instruction (`[R,G,B,A]` -> `[B,G,R,A]` LE = `0xAARRGGBB`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_rgba_to_argb_avx2(src: *const u8, dst: *mut u32, n: usize) {
+    use std::arch::x86_64::*;
+    let shuf = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    );
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v0 = _mm256_loadu_si256(src.add(i * 4) as *const __m256i);
+        let v1 = _mm256_loadu_si256(src.add((i + 8) * 4) as *const __m256i);
+        let v2 = _mm256_loadu_si256(src.add((i + 16) * 4) as *const __m256i);
+        let v3 = _mm256_loadu_si256(src.add((i + 24) * 4) as *const __m256i);
+        _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_shuffle_epi8(v0, shuf));
+        _mm256_storeu_si256(dst.add(i + 8) as *mut __m256i, _mm256_shuffle_epi8(v1, shuf));
+        _mm256_storeu_si256(dst.add(i + 16) as *mut __m256i, _mm256_shuffle_epi8(v2, shuf));
+        _mm256_storeu_si256(dst.add(i + 24) as *mut __m256i, _mm256_shuffle_epi8(v3, shuf));
+        i += 32;
+    }
+    while i + 8 <= n {
+        let v = _mm256_loadu_si256(src.add(i * 4) as *const __m256i);
+        _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_shuffle_epi8(v, shuf));
+        i += 8;
+    }
+    while i < n {
+        let o = i * 4;
+        let r = *src.add(o) as u32;
+        let g = *src.add(o + 1) as u32;
+        let b = *src.add(o + 2) as u32;
+        let a = *src.add(o + 3) as u32;
+        *dst.add(i) = (a << 24) | (r << 16) | (g << 8) | b;
+        i += 1;
     }
 }
 
@@ -1754,5 +1874,31 @@ mod tests {
         });
         assert_eq!(got_delta3, -3, "expected scroll down by 3 rows");
         assert_eq!(drawn_scroll3, vec![0, 1, 2], "expected only top 3 rows drawn");
+    }
+
+    #[test]
+    fn unpack_kitty_pixels_matches_scalar_reference_bit_for_bit() {
+        let argb = |r: u8, g: u8, b: u8, a: u8| (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+        for len in [0usize, 1, 3, 7, 8, 9, 31, 32, 33, 137] {
+            let rgba: Vec<u8> = (0..len * 4).map(|i| ((i * 53 + 11) & 0xFF) as u8).collect();
+            let got = unpack_kitty_pixels(&rgba, GHOSTTY_KITTY_IMAGE_FORMAT_RGBA).unwrap();
+            let exp: Vec<u32> = rgba.chunks_exact(4).map(|p| argb(p[0], p[1], p[2], p[3])).collect();
+            assert_eq!(got, exp, "RGBA mismatch len={len}");
+
+            let rgb: Vec<u8> = (0..len * 3).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+            let got = unpack_kitty_pixels(&rgb, GHOSTTY_KITTY_IMAGE_FORMAT_RGB).unwrap();
+            let exp: Vec<u32> = rgb.chunks_exact(3).map(|p| argb(p[0], p[1], p[2], 255)).collect();
+            assert_eq!(got, exp, "RGB mismatch len={len}");
+
+            let ga: Vec<u8> = (0..len * 2).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+            let got = unpack_kitty_pixels(&ga, GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA).unwrap();
+            let exp: Vec<u32> = ga.chunks_exact(2).map(|p| argb(p[0], p[0], p[0], p[1])).collect();
+            assert_eq!(got, exp, "GRAY_ALPHA mismatch len={len}");
+
+            let gray: Vec<u8> = (0..len).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+            let got = unpack_kitty_pixels(&gray, GHOSTTY_KITTY_IMAGE_FORMAT_GRAY).unwrap();
+            let exp: Vec<u32> = gray.iter().map(|&g| argb(g, g, g, 255)).collect();
+            assert_eq!(got, exp, "GRAY mismatch len={len}");
+        }
     }
 }

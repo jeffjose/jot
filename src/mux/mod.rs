@@ -273,19 +273,30 @@ impl In<'_> {
         Ok(self.take(n)?.to_vec())
     }
     fn str(&mut self) -> io::Result<String> {
-        Ok(String::from_utf8_lossy(&self.bytes()?).into_owned())
+        let n = self.u32()? as usize;
+        let raw = self.take(n)?;
+        Ok(match std::str::from_utf8(raw) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(raw).into_owned(),
+        })
     }
     fn queue(&mut self) -> io::Result<Queue> {
-        let n = self.u32()?;
-        let items = (0..n).map(|_| self.str()).collect::<io::Result<Vec<_>>>()?;
+        let n = self.u32()? as usize;
+        let mut items = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            items.push(self.str()?);
+        }
         let paused = self.u8()? != 0;
-        let n = self.u32()?;
-        let after = (0..n).map(|_| Ok((self.u64()?, self.str()?))).collect::<io::Result<Vec<_>>>()?;
+        let n = self.u32()? as usize;
+        let mut after = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            after.push((self.u64()?, self.str()?));
+        }
         Ok(Queue { items, paused, after, restarting: self.u8()? != 0 })
     }
     fn held(&mut self) -> io::Result<Vec<Held>> {
-        let n = self.u32()?;
-        let mut panes = Vec::new();
+        let n = self.u32()? as usize;
+        let mut panes = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             let (pane, pid, cmd, log) = (self.u64()?, self.u32()? as i32, self.str()?, self.bytes()?);
             let tee = if self.u8()? != 0 { Some(self.tee()?) } else { None };
@@ -437,8 +448,26 @@ impl ToServer {
 }
 
 impl ToClient {
-    fn encode(&self) -> Vec<u8> {
-        let mut o = Out::framed(64);
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let held_size = |panes: &[Held]| -> usize {
+            let mut sz = 4;
+            for p in panes {
+                sz += 8 + 4 + 4 + p.cmd.len() + 4 + p.log.len() + 1;
+                if let Some(t) = &p.tee {
+                    sz += 4 + t.path.len() + 8 + 2;
+                }
+                sz += 4 + p.queue.items.iter().map(|s| 4 + s.len()).sum::<usize>() + 1 + 4 + p.queue.after.iter().map(|(_, s)| 8 + 4 + s.len()).sum::<usize>() + 1;
+            }
+            sz
+        };
+        let cap = match self {
+            ToClient::Welcome { layout, panes } => 1 + 4 + layout.len() + held_size(panes),
+            ToClient::Output { bytes, .. } => 1 + 8 + 4 + bytes.len(),
+            ToClient::Taken { panes } => 1 + held_size(panes),
+            ToClient::Workspaces { specs, held } => 1 + 4 + specs.iter().map(|s| 4 + s.len()).sum::<usize>() + held_size(held),
+            _ => 64,
+        };
+        let mut o = Out::framed(cap);
         match self {
             ToClient::Welcome { layout, panes } => {
                 o.u8(0).str(layout).u32(panes.len() as u32);
@@ -538,13 +567,13 @@ impl ToClient {
         frame(o)
     }
 
-    fn decode(f: &[u8]) -> io::Result<ToClient> {
+    pub(crate) fn decode(f: &[u8]) -> io::Result<ToClient> {
         let mut i = In(f);
         Ok(match i.u8()? {
             0 => {
                 let layout = i.str()?;
-                let n = i.u32()?;
-                let mut panes = Vec::new();
+                let n = i.u32()? as usize;
+                let mut panes = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     let (pane, pid, cmd, log) = (i.u64()?, i.u32()? as i32, i.str()?, i.bytes()?);
                     let tee = if i.u8()? != 0 { Some(i.tee()?) } else { None };

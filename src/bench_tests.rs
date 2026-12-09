@@ -1165,3 +1165,116 @@ fn bench_round3() {
 
     println!("===============================================================\n");
 }
+
+#[test]
+#[ignore]
+fn bench_round4() {
+    println!("\n==================== JOT ROUND 4 (NEW HOT PATHS) BENCHMARK ====================");
+
+    // 1. Kitty graphics RGBA -> ARGB pixel unpack (1920x1080 = 8.3 MB raw RGBA)
+    let rgba_1080p: Vec<u8> = (0..(1920 * 1080 * 4)).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+    let kitty_unpack_ms = measure_median(3, 15, || {
+        let px = crate::vt::unpack_kitty_pixels(&rgba_1080p, crate::vt::sys::GHOSTTY_KITTY_IMAGE_FORMAT_RGBA).unwrap();
+        black_box(px[0] ^ px[px.len() - 1]);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("KITTY    picture_unpack (1920x1080 RGBA):     {:8.3} ms", kitty_unpack_ms);
+
+    // 2. Canvas::picture scaled blit (1280x720 -> 1920x1080, mixed opaque + semi-transparent)
+    let mut cv_pic = Canvas::new();
+    cv_pic.resize(1920, 1080);
+    cv_pic.fill(Rect { x: 0, y: 0, w: 1920, h: 1080 }, 0x161618);
+    let src_w = 1280u32;
+    let src_h = 720u32;
+    let pic_opaque: Vec<u32> = (0..(src_w * src_h) as usize)
+        .map(|i| 0xFF00_0000 | (((i * 7) & 0xFF) as u32) << 16 | (((i * 13) & 0xFF) as u32) << 8 | ((i * 29) & 0xFF) as u32)
+        .collect();
+    let pic_alpha: Vec<u32> = (0..(src_w * src_h) as usize)
+        .map(|i| {
+            let a = if (i / src_w as usize) % 4 == 0 { 180u32 } else { 255u32 };
+            (a << 24) | (((i * 7) & 0xFF) as u32) << 16 | (((i * 13) & 0xFF) as u32) << 8 | ((i * 29) & 0xFF) as u32
+        })
+        .collect();
+    let dst_rect = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+    let pic_opaque_ms = measure_median(3, 15, || {
+        cv_pic.picture(&pic_opaque, src_w, (0, 0, src_w, src_h), dst_rect, dst_rect);
+        black_box(cv_pic.pixels[0]);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("CANVAS   picture_blit_opaque (720p->1080p):   {:8.3} ms", pic_opaque_ms);
+
+    let pic_alpha_ms = measure_median(3, 15, || {
+        cv_pic.picture(&pic_alpha, src_w, (0, 0, src_w, src_h), dst_rect, dst_rect);
+        black_box(cv_pic.pixels[0]);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("CANVAS   picture_blit_alpha (720p->1080p):    {:8.3} ms", pic_alpha_ms);
+
+    // 3. Canvas::snapshot downscale (3840x2160 4K pane -> 260px drag thumbnail, 20x)
+    let mut cv_4k = Canvas::new();
+    cv_4k.resize(3840, 2160);
+    cv_4k.fill(Rect { x: 0, y: 0, w: 3840, h: 2160 }, 0x1E2028);
+    let r4k = Rect { x: 0, y: 0, w: 3840, h: 2160 };
+    let snap_ms = measure_median(3, 25, || {
+        for _ in 0..20 {
+            let (px, w, h) = cv_4k.snapshot(r4k, 260);
+            black_box((px[0], w, h));
+        }
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("CANVAS   snapshot_downscale (4K->260px x20):  {:8.3} ms", snap_ms);
+
+    // 4. Canvas::blit translucent overlay (600x400 @ alpha=190, 20x)
+    let ghost: Vec<u32> = (0..(600 * 400)).map(|i| ((i * 19) & 0x00FF_FFFF) as u32).collect();
+    let blit_alpha_ms = measure_median(3, 25, || {
+        for _ in 0..20 {
+            cv_pic.blit(&ghost, 600, 400, 100, 100, 190);
+        }
+        black_box(cv_pic.pixels[100 * 1920 + 100]);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("CANVAS   blit_alpha (600x400 @ a=190 x20):    {:8.3} ms", blit_alpha_ms);
+
+    // 5. Mux wire protocol encode + decode roundtrip (Welcome with 8 panes x 128 KB logs + 500 Output frames)
+    let panes: Vec<crate::mux::Held> = (0..8)
+        .map(|i| crate::mux::Held {
+            pane: i + 1,
+            pid: 1000 + i as i32,
+            cmd: format!("/usr/bin/zsh --login --pane-{i}"),
+            log: vec![b'A' + (i as u8); 128 * 1024],
+            tee: Some(crate::mux::TeeState { path: format!("/tmp/jot-pane-{i}.log"), lines: 4200, all: true, armed: false }),
+            queue: crate::mux::Queue {
+                items: (0..12).map(|k| format!("cargo test --release --test suite_{k}")).collect(),
+                paused: false,
+                after: vec![(1, "echo done".into())],
+                restarting: false,
+            },
+        })
+        .collect();
+    let welcome = crate::mux::ToClient::Welcome { layout: "workspace main\n  pane 1 /home/user/project\n".repeat(40), panes };
+    let out_chunk = crate::mux::ToClient::Output { pane: 1, bytes: vec![b'x'; 4096] };
+    let mux_ms = measure_median(3, 15, || {
+        let wbytes = welcome.encode();
+        let wdec = crate::mux::ToClient::decode(&wbytes[4..]).unwrap();
+        black_box(&wdec);
+        let mut total = 0usize;
+        for _ in 0..500 {
+            let b = out_chunk.encode();
+            let d = crate::mux::ToClient::decode(&b[4..]).unwrap();
+            if let crate::mux::ToClient::Output { bytes, .. } = d {
+                total += bytes.len();
+            }
+        }
+        black_box(total);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("MUX      frame_roundtrip (Welcome+500 Out):   {:8.3} ms", mux_ms);
+
+    println!("===============================================================================\n");
+}
