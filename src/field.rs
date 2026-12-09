@@ -126,7 +126,33 @@ impl TextField {
         Some(s)
     }
 
-    /// Where the word before `at` starts.
+    /// Where the part before `at` starts: a run of letters and digits,
+    /// the / . - _ ? & = and the like before it passed over first, so a
+    /// path or a link goes a folder or a parameter at a time.
+    fn part_before(&self, at: usize) -> usize {
+        let mut i = at;
+        while i > 0 && !self.text[i - 1].is_alphanumeric() {
+            i -= 1;
+        }
+        while i > 0 && self.text[i - 1].is_alphanumeric() {
+            i -= 1;
+        }
+        i
+    }
+
+    fn part_after(&self, at: usize) -> usize {
+        let mut i = at;
+        let n = self.text.len();
+        while i < n && !self.text[i].is_alphanumeric() {
+            i += 1;
+        }
+        while i < n && self.text[i].is_alphanumeric() {
+            i += 1;
+        }
+        i
+    }
+
+    /// Where the word before `at` starts (up to a space).
     fn word_before(&self, at: usize) -> usize {
         let mut i = at;
         while i > 0 && self.text[i - 1].is_whitespace() {
@@ -134,18 +160,6 @@ impl TextField {
         }
         while i > 0 && !self.text[i - 1].is_whitespace() {
             i -= 1;
-        }
-        i
-    }
-
-    fn word_after(&self, at: usize) -> usize {
-        let mut i = at;
-        let n = self.text.len();
-        while i < n && self.text[i].is_whitespace() {
-            i += 1;
-        }
-        while i < n && !self.text[i].is_whitespace() {
-            i += 1;
         }
         i
     }
@@ -195,21 +209,21 @@ impl TextField {
             }
             KeyCode::Backspace => {
                 if !self.delete_selection() && self.cursor > 0 {
-                    let from = if word { self.word_before(self.cursor) } else { self.cursor - 1 };
+                    let from = if word { self.part_before(self.cursor) } else { self.cursor - 1 };
                     self.text.drain(from..self.cursor);
                     self.cursor = from;
                 }
             }
             KeyCode::Delete => {
                 if !self.delete_selection() && self.cursor < self.text.len() {
-                    let to = if word { self.word_after(self.cursor) } else { self.cursor + 1 };
+                    let to = if word { self.part_after(self.cursor) } else { self.cursor + 1 };
                     self.text.drain(self.cursor..to);
                 }
             }
             KeyCode::ArrowLeft => {
                 let to = match (word, self.selection()) {
                     (false, Some((a, _))) if !shift => a,
-                    (true, _) => self.word_before(self.cursor),
+                    (true, _) => self.part_before(self.cursor),
                     _ => self.cursor.saturating_sub(1),
                 };
                 self.go(to, shift);
@@ -218,7 +232,7 @@ impl TextField {
             KeyCode::ArrowRight => {
                 let to = match (word, self.selection()) {
                     (false, Some((_, b))) if !shift => b,
-                    (true, _) => self.word_after(self.cursor),
+                    (true, _) => self.part_after(self.cursor),
                     _ => self.cursor + 1,
                 };
                 self.go(to, shift);
@@ -227,15 +241,15 @@ impl TextField {
             // Alt B, F and D: a word back, forward, and the next word gone,
             // as tcsh and emacs have them.
             KeyCode::KeyB if alt => {
-                self.go(self.word_before(self.cursor), shift);
+                self.go(self.part_before(self.cursor), shift);
                 return Outcome::Moved;
             }
             KeyCode::KeyF if alt => {
-                self.go(self.word_after(self.cursor), shift);
+                self.go(self.part_after(self.cursor), shift);
                 return Outcome::Moved;
             }
             KeyCode::KeyD if alt => {
-                let to = self.word_after(self.cursor);
+                let to = self.part_after(self.cursor);
                 self.text.drain(self.cursor..to);
                 self.anchor = None;
             }
@@ -320,5 +334,28 @@ mod tests {
         assert_eq!(f.string(), "one two ");
         press(&mut f, KeyCode::ArrowLeft, ModifiersState::CONTROL, &mut clip);
         assert_eq!(f.cursor, 4);
+    }
+
+    /// A path or a link: Ctrl or Alt Backspace a folder or a parameter at
+    /// a time, Ctrl W all of it back to a space, Ctrl U all before.
+    #[test]
+    fn paths_go_a_part_at_a_time() {
+        let mut clip = String::new();
+        let mut f = TextField::new("ls ~/Downloads/trips/European Trip.pdf");
+        press(&mut f, KeyCode::Backspace, ModifiersState::CONTROL, &mut clip);
+        assert_eq!(f.string(), "ls ~/Downloads/trips/European Trip.");
+        press(&mut f, KeyCode::Backspace, ModifiersState::ALT, &mut clip);
+        assert_eq!(f.string(), "ls ~/Downloads/trips/European ");
+        press(&mut f, KeyCode::Backspace, ModifiersState::CONTROL, &mut clip);
+        assert_eq!(f.string(), "ls ~/Downloads/trips/");
+        press(&mut f, KeyCode::Backspace, ModifiersState::CONTROL, &mut clip);
+        assert_eq!(f.string(), "ls ~/Downloads/");
+        press(&mut f, KeyCode::KeyW, ModifiersState::CONTROL, &mut clip);
+        assert_eq!(f.string(), "ls ");
+        let mut f = TextField::new("https://a.com/x?id=9&utm=1");
+        press(&mut f, KeyCode::Backspace, ModifiersState::CONTROL, &mut clip);
+        assert_eq!(f.string(), "https://a.com/x?id=9&utm=");
+        press(&mut f, KeyCode::KeyU, ModifiersState::CONTROL, &mut clip);
+        assert_eq!(f.string(), "");
     }
 }

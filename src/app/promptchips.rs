@@ -817,7 +817,9 @@ impl App {
         let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
         match code {
             KeyCode::Escape => return self.prompt_unpick(),
-            KeyCode::Backspace if plain && picked.flyout.fresh && picked.place != Place::Output => {
+            // The field already empty: Backspace deletes the chip, as Enter
+            // with nothing in it does.
+            KeyCode::Backspace if plain && picked.flyout.field.text.is_empty() && picked.place != Place::Output => {
                 let (n, place, start) = (picked.chip.end - picked.chip.start, picked.place, picked.chip.start);
                 self.pchips.picked = None;
                 match place {
@@ -883,12 +885,15 @@ impl App {
         }
         let id = picked.pane;
         let shell = self.panes.get(&id).and_then(|p| p.pty.foreground()).unwrap_or_default();
-        let typed = quote_for(&shell, &value);
-        if !value.is_empty() && typed != picked.raw {
+        // Emptied: the chip deleted.
+        let typed = if value.is_empty() { String::new() } else { quote_for(&shell, &value) };
+        if typed != picked.raw {
             match picked.place {
                 Place::Prompt => {
                     self.send_key_times(id, KeyCode::Backspace, picked.chip.end - picked.chip.start);
-                    self.send_text(id, &typed);
+                    if !typed.is_empty() {
+                        self.send_text(id, &typed);
+                    }
                 }
                 Place::Editor(row) => self.editor_replace(id, row, picked.chip.start, picked.chip.end - picked.chip.start, &typed),
                 Place::Output => {}
@@ -932,7 +937,6 @@ impl App {
         };
         let f = picked.flyout.clone();
         let output = picked.place == Place::Output;
-        let fresh = f.fresh;
         let c = self.cur_theme.chrome();
         let accent = self.cur_accent;
         let scale = self.scale;
@@ -1050,12 +1054,9 @@ impl App {
             if !f.rows.is_empty() {
                 keys.push("↑ ↓ pick");
             }
-            keys.push(if output { "Enter copies" } else { "Enter keeps" });
+            keys.push(if output { "Enter copies" } else if f.field.text.is_empty() { "Enter deletes it" } else { "Enter keeps" });
         }
         keys.push("Esc leaves");
-        if fresh && !output {
-            keys.push("Backspace again deletes");
-        }
         let ky = if output { top + (foot_h - sh) / 2 } else { top + px(2.0) };
         let mut kx = lx + px(4.0);
         for k in keys {
