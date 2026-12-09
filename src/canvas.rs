@@ -11,6 +11,8 @@ pub struct Canvas {
     pub height: i32,
     /// Nothing is drawn outside this, when set.
     pub clip: Option<Rect>,
+    /// Last `(fg, bg, text_l, is_light)` luminance check cached across adjacent glyphs.
+    last_luma: (u32, u32, f32, bool),
 }
 
 #[inline(always)]
@@ -142,7 +144,7 @@ pub fn on(color: u32) -> u32 {
 
 impl Canvas {
     pub fn new() -> Canvas {
-        Canvas { pixels: Vec::new(), width: 0, height: 0, clip: None }
+        Canvas { pixels: Vec::new(), width: 0, height: 0, clip: None, last_luma: (u32::MAX, u32::MAX, 0.0, false) }
     }
 
     pub fn resize(&mut self, width: i32, height: i32) {
@@ -511,11 +513,31 @@ impl Canvas {
     /// when available, falling back to exact scalar SWAR blending.
     #[allow(clippy::too_many_arguments)]
     fn coverage_pair(&mut self, cov: &[u8], cov_lifted: &[u8], w: usize, h: usize, x: i32, y: i32, color: u32, clip: Rect, lcd: bool) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (cx0, cy0, cx1, cy1) = self.bounds(clip);
+        let gy0 = (cy0 - y).max(0) as usize;
+        let gy1 = (cy1 - y).min(h as i32).max(0) as usize;
+        let gx0 = (cx0 - x).max(0) as usize;
+        let gx1 = (cx1 - x).min(w as i32).max(0) as usize;
+        if gy0 >= gy1 || gx0 >= gx1 {
+            return;
+        }
         let (lin, _) = tables();
         let color = color & 0x00FF_FFFF;
-        let text_l = luminance_fast(lin, color);
+        let width = self.width as usize;
+        let bg0 = self.pixels[(y + gy0 as i32) as usize * width + (x + gx0 as i32) as usize];
+        let (text_l, is_light0) = if self.last_luma.0 == color && self.last_luma.1 == bg0 {
+            (self.last_luma.2, self.last_luma.3)
+        } else {
+            let tl = if self.last_luma.0 == color { self.last_luma.2 } else { luminance_fast(lin, color) };
+            let light = tl > luminance_fast(lin, bg0);
+            self.last_luma = (color, bg0, tl, light);
+            (tl, light)
+        };
         let lift = text_lift_fast();
-        self.coverage_precomputed(cov, cov_lifted, w, h, x, y, color, text_l, lin, lift, clip, lcd);
+        self.coverage_clipped(cov, cov_lifted, w, x, y, gx0, gy0, gy1, gx1 - gx0, color, bg0, is_light0, text_l, lin, lift, lcd);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -545,56 +567,65 @@ impl Canvas {
         if gy0 >= gy1 || gx0 >= gx1 {
             return;
         }
-        let count = gx1 - gx0;
+        let width = self.width as usize;
+        let bg0 = self.pixels[(y + gy0 as i32) as usize * width + (x + gx0 as i32) as usize];
+        let is_light0 = if self.last_luma.0 == color && self.last_luma.1 == bg0 {
+            self.last_luma.3
+        } else {
+            let light = text_l > luminance_fast(lin, bg0);
+            self.last_luma = (color, bg0, text_l, light);
+            light
+        };
+        self.coverage_clipped(cov, cov_lifted, w, x, y, gx0, gy0, gy1, gx1 - gx0, color, bg0, is_light0, text_l, lin, lift, lcd);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn coverage_clipped(
+        &mut self,
+        cov: &[u8],
+        cov_lifted: &[u8],
+        w: usize,
+        x: i32,
+        y: i32,
+        gx0: usize,
+        gy0: usize,
+        gy1: usize,
+        count: usize,
+        color: u32,
+        bg0: u32,
+        is_light0: bool,
+        text_l: f32,
+        lin: &[u16; 256],
+        lift: &[u8; 256],
+        lcd: bool,
+    ) {
         let width = self.width as usize;
         let have_lifted = cov_lifted.len() == cov.len();
-        let bg0 = self.pixels[(y + gy0 as i32) as usize * width + (x + gx0 as i32) as usize];
-        let is_light0 = text_l > luminance_fast(lin, bg0);
 
         #[cfg(target_arch = "x86_64")]
         if have_lifted && count >= 4 && has_avx2() {
             let fast_cov = if is_light0 { cov_lifted } else { cov };
+            let ctx = AvxGlyphCtx {
+                width,
+                w,
+                x,
+                y,
+                gx0,
+                gy0,
+                gy1,
+                count,
+                color,
+                bg0,
+                is_light0,
+                text_l,
+                lin,
+                lift,
+            };
             unsafe {
                 if lcd {
-                    blend_lcd_avx2(
-                        &mut self.pixels,
-                        width,
-                        cov,
-                        fast_cov,
-                        w,
-                        x,
-                        y,
-                        gx0,
-                        gy0,
-                        gy1,
-                        count,
-                        color,
-                        bg0,
-                        is_light0,
-                        text_l,
-                        lin,
-                        lift,
-                    );
+                    blend_lcd_avx2(&mut self.pixels, cov, fast_cov, &ctx);
                 } else {
-                    blend_gray_avx2(
-                        &mut self.pixels,
-                        width,
-                        cov,
-                        fast_cov,
-                        w,
-                        x,
-                        y,
-                        gx0,
-                        gy0,
-                        gy1,
-                        count,
-                        color,
-                        bg0,
-                        is_light0,
-                        text_l,
-                        lin,
-                        lift,
-                    );
+                    blend_gray_avx2(&mut self.pixels, cov, fast_cov, &ctx);
                 }
             }
             return;
@@ -736,13 +767,8 @@ impl Canvas {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn blend_lcd_avx2(
-    pixels: &mut [u32],
+struct AvxGlyphCtx<'a> {
     width: usize,
-    cov: &[u8],
-    fast_cov: &[u8],
     w: usize,
     x: i32,
     y: i32,
@@ -754,26 +780,43 @@ unsafe fn blend_lcd_avx2(
     bg0: u32,
     is_light0: bool,
     text_l: f32,
-    lin: &[u16; 256],
-    lift: &[u8; 256],
-) {
+    lin: &'a [u16; 256],
+    lift: &'a [u8; 256],
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_lcd_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &AvxGlyphCtx<'_>) {
     use std::arch::x86_64::*;
     let zero = _mm256_setzero_si256();
     let v255 = _mm256_set1_epi16(255);
     let v128 = _mm256_set1_epi16(128);
-    let vsrc = _mm256_set1_epi32(color as i32);
+    let vsrc = _mm256_set1_epi32(c.color as i32);
     let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
-    let vbg0 = _mm256_set1_epi32(bg0 as i32);
+    let vbg0 = _mm256_set1_epi32(c.bg0 as i32);
     let vbg16 = _mm256_unpacklo_epi8(vbg0, zero);
-    let vbg0_128 = _mm_set1_epi32(bg0 as i32);
-    let (sr, sg, sb) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
-    let mut ground = (bg0, is_light0);
+    let vbg0_128 = _mm_set1_epi32(c.bg0 as i32);
+    // Algebraic simplification: s*a + d*(255 - a) + 128 == (s - d)*a + (255*d + 128) (mod 65536).
+    // Cuts 2 multiplies + 1 sub per vector down to 1 multiply + 1 add!
+    let vdiff = _mm256_sub_epi16(vsrc16, vbg16);
+    let vbase = _mm256_add_epi16(_mm256_mullo_epi16(vbg16, v255), v128);
+    let (sr, sg, sb) = ((c.color >> 16) & 0xFF, (c.color >> 8) & 0xFF, c.color & 0xFF);
+    let mut ground = (c.bg0, c.is_light0);
 
-    for gy in gy0..gy1 {
-        let dst_ptr = pixels.as_mut_ptr().add((y + gy as i32) as usize * width + (x + gx0 as i32) as usize);
+    let base_dst = pixels.as_mut_ptr();
+    let base_fcov = fast_cov.as_ptr();
+    let base_rcov = cov.as_ptr();
+    let count = c.count;
+    let w = c.w;
+    let gx0 = c.gx0;
+    let width = c.width;
+    let x_off = (c.x + gx0 as i32) as usize;
+
+    for gy in c.gy0..c.gy1 {
+        let dst_ptr = base_dst.add((c.y + gy as i32) as usize * width + x_off);
         let row_off = (gy * w + gx0) * 4;
-        let fcov_ptr = fast_cov.as_ptr().add(row_off);
-        let rcov_ptr = cov.as_ptr().add(row_off);
+        let fcov_ptr = base_fcov.add(row_off);
+        let rcov_ptr = base_rcov.add(row_off);
         let mut i = 0usize;
 
         while i + 8 <= count {
@@ -784,10 +827,8 @@ unsafe fn blend_lcd_avx2(
                 if _mm256_testz_si256(c8, c8) == 0 {
                     let a_lo = _mm256_unpacklo_epi8(c8, zero);
                     let a_hi = _mm256_unpackhi_epi8(c8, zero);
-                    let inv_lo = _mm256_sub_epi16(v255, a_lo);
-                    let inv_hi = _mm256_sub_epi16(v255, a_hi);
-                    let p_lo = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_lo), _mm256_mullo_epi16(vbg16, inv_lo)), v128);
-                    let p_hi = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_hi), _mm256_mullo_epi16(vbg16, inv_hi)), v128);
+                    let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_lo), vbase);
+                    let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_hi), vbase);
                     let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
                     let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
                     let out = _mm256_packus_epi16(r_lo, r_hi);
@@ -796,7 +837,6 @@ unsafe fn blend_lcd_avx2(
                 i += 8;
                 continue;
             }
-            // Rare mixed-bg fallback for these 8 pixels
             for k in 0..8 {
                 let o = (i + k) * 4;
                 let (ab, ag, ar) = (*rcov_ptr.add(o), *rcov_ptr.add(o + 1), *rcov_ptr.add(o + 2));
@@ -805,15 +845,15 @@ unsafe fn blend_lcd_avx2(
                 }
                 let p = dst_ptr.add(i + k);
                 if (ab & ag & ar) == 255 {
-                    *p = color;
+                    *p = c.color;
                     continue;
                 }
                 let d = *p;
                 if ground.0 != d {
-                    ground = (d, text_l > luminance_fast(lin, d));
+                    ground = (d, c.text_l > luminance_fast(c.lin, d));
                 }
                 let (kb, kg, kr) = if ground.1 {
-                    (lift[ab as usize] as u32, lift[ag as usize] as u32, lift[ar as usize] as u32)
+                    (c.lift[ab as usize] as u32, c.lift[ag as usize] as u32, c.lift[ar as usize] as u32)
                 } else {
                     (ab as u32, ag as u32, ar as u32)
                 };
@@ -832,8 +872,7 @@ unsafe fn blend_lcd_avx2(
                 let c4 = _mm_loadu_si128(fcov_ptr.add(i * 4) as *const __m128i);
                 if _mm_testz_si128(c4, c4) == 0 {
                     let a16 = _mm256_cvtepu8_epi16(c4);
-                    let inv16 = _mm256_sub_epi16(v255, a16);
-                    let p = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a16), _mm256_mullo_epi16(vbg16, inv16)), v128);
+                    let p = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a16), vbase);
                     let r = _mm256_srli_epi16(_mm256_add_epi16(p, _mm256_srli_epi16(p, 8)), 8);
                     let lo = _mm256_castsi256_si128(r);
                     let hi = _mm256_extracti128_si256(r, 1);
@@ -849,14 +888,14 @@ unsafe fn blend_lcd_avx2(
             if (ab | ag | ar) != 0 {
                 let p = dst_ptr.add(i);
                 if (ab & ag & ar) == 255 {
-                    *p = color;
+                    *p = c.color;
                 } else {
                     let d = *p;
                     if ground.0 != d {
-                        ground = (d, text_l > luminance_fast(lin, d));
+                        ground = (d, c.text_l > luminance_fast(c.lin, d));
                     }
                     let (kb, kg, kr) = if ground.1 {
-                        (lift[ab as usize] as u32, lift[ag as usize] as u32, lift[ar as usize] as u32)
+                        (c.lift[ab as usize] as u32, c.lift[ag as usize] as u32, c.lift[ar as usize] as u32)
                     } else {
                         (ab as u32, ag as u32, ar as u32)
                     };
@@ -873,44 +912,36 @@ unsafe fn blend_lcd_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn blend_gray_avx2(
-    pixels: &mut [u32],
-    width: usize,
-    cov: &[u8],
-    fast_cov: &[u8],
-    w: usize,
-    x: i32,
-    y: i32,
-    gx0: usize,
-    gy0: usize,
-    gy1: usize,
-    count: usize,
-    color: u32,
-    bg0: u32,
-    is_light0: bool,
-    text_l: f32,
-    lin: &[u16; 256],
-    lift: &[u8; 256],
-) {
+unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &AvxGlyphCtx<'_>) {
     use std::arch::x86_64::*;
     let zero = _mm256_setzero_si256();
     let v255 = _mm256_set1_epi16(255);
     let v128 = _mm256_set1_epi16(128);
-    let vsrc = _mm256_set1_epi32(color as i32);
+    let vsrc = _mm256_set1_epi32(c.color as i32);
     let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
-    let vbg0 = _mm256_set1_epi32(bg0 as i32);
+    let vbg0 = _mm256_set1_epi32(c.bg0 as i32);
     let vbg16 = _mm256_unpacklo_epi8(vbg0, zero);
-    let vbg0_128 = _mm_set1_epi32(bg0 as i32);
+    let vbg0_128 = _mm_set1_epi32(c.bg0 as i32);
+    let vdiff = _mm256_sub_epi16(vsrc16, vbg16);
+    let vbase = _mm256_add_epi16(_mm256_mullo_epi16(vbg16, v255), v128);
     let shuf_gray_128 = _mm_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1);
     let shuf_gray_256 = _mm256_broadcastsi128_si256(shuf_gray_128);
-    let mut ground = (bg0, is_light0);
+    let mut ground = (c.bg0, c.is_light0);
 
-    for gy in gy0..gy1 {
-        let dst_ptr = pixels.as_mut_ptr().add((y + gy as i32) as usize * width + (x + gx0 as i32) as usize);
+    let base_dst = pixels.as_mut_ptr();
+    let base_fcov = fast_cov.as_ptr();
+    let base_rcov = cov.as_ptr();
+    let count = c.count;
+    let w = c.w;
+    let gx0 = c.gx0;
+    let width = c.width;
+    let x_off = (c.x + gx0 as i32) as usize;
+
+    for gy in c.gy0..c.gy1 {
+        let dst_ptr = base_dst.add((c.y + gy as i32) as usize * width + x_off);
         let row_off = gy * w + gx0;
-        let fcov_ptr = fast_cov.as_ptr().add(row_off);
-        let rcov_ptr = cov.as_ptr().add(row_off);
+        let fcov_ptr = base_fcov.add(row_off);
+        let rcov_ptr = base_rcov.add(row_off);
         let mut i = 0usize;
 
         while i + 8 <= count {
@@ -924,10 +955,8 @@ unsafe fn blend_gray_avx2(
                     let c8 = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuf_gray_256);
                     let a_lo = _mm256_unpacklo_epi8(c8, zero);
                     let a_hi = _mm256_unpackhi_epi8(c8, zero);
-                    let inv_lo = _mm256_sub_epi16(v255, a_lo);
-                    let inv_hi = _mm256_sub_epi16(v255, a_hi);
-                    let p_lo = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_lo), _mm256_mullo_epi16(vbg16, inv_lo)), v128);
-                    let p_hi = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_hi), _mm256_mullo_epi16(vbg16, inv_hi)), v128);
+                    let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_lo), vbase);
+                    let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_hi), vbase);
                     let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
                     let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
                     let out = _mm256_packus_epi16(r_lo, r_hi);
@@ -943,15 +972,15 @@ unsafe fn blend_gray_avx2(
                 }
                 let p = dst_ptr.add(i + k);
                 if a == 255 {
-                    *p = color;
+                    *p = c.color;
                     continue;
                 }
                 let d = *p;
                 if ground.0 != d {
-                    ground = (d, text_l > luminance_fast(lin, d));
+                    ground = (d, c.text_l > luminance_fast(c.lin, d));
                 }
-                let val = if ground.1 { lift[a as usize] as u32 } else { a as u32 };
-                *p = blend(d, color, val);
+                let val = if ground.1 { c.lift[a as usize] as u32 } else { a as u32 };
+                *p = blend(d, c.color, val);
             }
             i += 8;
         }
@@ -964,8 +993,7 @@ unsafe fn blend_gray_avx2(
                 if raw4 != 0 {
                     let c4 = _mm_shuffle_epi8(_mm_cvtsi32_si128(raw4 as i32), shuf_gray_128);
                     let a16 = _mm256_cvtepu8_epi16(c4);
-                    let inv16 = _mm256_sub_epi16(v255, a16);
-                    let p = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a16), _mm256_mullo_epi16(vbg16, inv16)), v128);
+                    let p = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a16), vbase);
                     let r = _mm256_srli_epi16(_mm256_add_epi16(p, _mm256_srli_epi16(p, 8)), 8);
                     let lo = _mm256_castsi256_si128(r);
                     let hi = _mm256_extracti128_si256(r, 1);
@@ -980,14 +1008,14 @@ unsafe fn blend_gray_avx2(
             if a != 0 {
                 let p = dst_ptr.add(i);
                 if a == 255 {
-                    *p = color;
+                    *p = c.color;
                 } else {
                     let d = *p;
                     if ground.0 != d {
-                        ground = (d, text_l > luminance_fast(lin, d));
+                        ground = (d, c.text_l > luminance_fast(c.lin, d));
                     }
-                    let val = if ground.1 { lift[a as usize] as u32 } else { a as u32 };
-                    *p = blend(d, color, val);
+                    let val = if ground.1 { c.lift[a as usize] as u32 } else { a as u32 };
+                    *p = blend(d, c.color, val);
                 }
             }
             i += 1;

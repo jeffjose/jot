@@ -3370,9 +3370,14 @@ impl App {
     fn draw(&mut self) {
         let t0 = Instant::now();
         self.take_resize();
-        self.retint();
+        let meta_due = self.full || self.side_dirty || self.menu.is_some() || self.captions_at.elapsed() >= Duration::from_millis(500);
+        if meta_due {
+            self.retint();
+        }
         self.refresh_captions();
-        self.number_terminals();
+        if meta_due || self.full {
+            self.number_terminals();
+        }
         self.note_focus();
         self.set_title();
         // Toasts and the tooltip float: taken off at the start of each

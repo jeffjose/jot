@@ -544,37 +544,45 @@ pub struct Link {
 }
 
 /// The URLs in a line of text: where each starts and ends (end not
-/// included), by character.
+/// included), by character. Zero-allocation `&[char]` scan.
 pub fn urls(line: &[char]) -> Vec<(usize, usize)> {
-    let text: String = line.iter().collect();
+    const SCHEMES: [&[char]; 4] = [
+        &['h', 't', 't', 'p', 's', ':', '/', '/'],
+        &['h', 't', 't', 'p', ':', '/', '/'],
+        &['f', 'i', 'l', 'e', ':', '/', '/'],
+        &['f', 't', 'p', ':', '/', '/'],
+    ];
     let mut out = Vec::new();
-    let mut from = 0;
-    while from < line.len() {
-        let rest: String = line[from..].iter().collect();
-        let Some(at) = ["https://", "http://", "file://", "ftp://"].iter().filter_map(|s| rest.find(s)).min() else { break };
-        // Byte offset to character offset.
-        let start = from + rest[..at].chars().count();
-        let mut end = start;
-        while end < line.len() && !line[end].is_whitespace() && !"<>\"'`|".contains(line[end]) {
-            end += 1;
-        }
-        // A sentence's full stop or a closing bracket is not the link's,
-        // unless the link opened that bracket.
-        while end > start {
-            let c = line[end - 1];
-            let opened = |o: char, cl: char| c == cl && line[start..end].iter().filter(|&&x| x == o).count() >= line[start..end].iter().filter(|&&x| x == cl).count();
-            if ".,;:!?".contains(c) || (")]}".contains(c) && !(opened('(', ')') || opened('[', ']') || opened('{', '}'))) {
-                end -= 1;
-            } else {
-                break;
+    let n = line.len();
+    let mut i = 0;
+    while i + 7 < n {
+        // Quick anchor check on first char ('h' or 'f') before matching full scheme.
+        let c = line[i];
+        if (c == 'h' || c == 'f') && SCHEMES.iter().any(|s| line[i..].starts_with(s)) {
+            let start = i;
+            let mut end = start;
+            while end < n && !line[end].is_whitespace() && !matches!(line[end], '<' | '>' | '"' | '\'' | '`' | '|') {
+                end += 1;
             }
+            // A sentence's full stop or a closing bracket is not the link's,
+            // unless the link opened that bracket.
+            while end > start {
+                let c = line[end - 1];
+                let opened = |o: char, cl: char| c == cl && line[start..end].iter().filter(|&&x| x == o).count() >= line[start..end].iter().filter(|&&x| x == cl).count();
+                if matches!(c, '.' | ',' | ';' | ':' | '!' | '?') || (matches!(c, ')' | ']' | '}') && !(opened('(', ')') || opened('[', ']') || opened('{', '}'))) {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            if end - start > 8 {
+                out.push((start, end));
+            }
+            i = end.max(start + 1);
+            continue;
         }
-        if end - start > 8 {
-            out.push((start, end));
-        }
-        from = end.max(start + 1);
+        i += 1;
     }
-    let _ = text;
     out
 }
 
@@ -685,7 +693,7 @@ pub fn listing_dir(command: &str, cwd: &std::path::Path) -> Option<std::path::Pa
 /// the next one's begins where its own does, or at the left edge. The
 /// text, where the cell is in it, and each character's (row, column).
 fn joined_line(rows: &[Vec<char>], cols: usize, y: usize, x: usize) -> Option<(Vec<char>, usize, Vec<(usize, usize)>)> {
-    let row = |y: usize| rows.get(y).map(|r| r.as_slice()).unwrap_or(&[]);
+    let row = |y: usize| rows.get(y).map(|r| &r[..r.len().min(cols)]).unwrap_or(&[]);
     let blank = |c: &char| c.is_whitespace() || *c == '\0';
     let first = |y: usize| row(y).iter().position(|c| !blank(c));
     let end = |y: usize| row(y).iter().rposition(|c| !blank(c)).map(|i| i + 1).unwrap_or(0);
@@ -762,8 +770,7 @@ impl App {
             }
             return Some(Link { pane: id, spans: vec![Span { y, x0, x1 }], target: Target::Url(uri) });
         }
-        let rows: Vec<Vec<char>> = p.lines.iter().map(|r| r.iter().take(p.cols as usize).copied().collect()).collect();
-        let (joined, at, cells) = joined_line(&rows, p.cols as usize, y as usize, x as usize)?;
+        let (joined, at, cells) = joined_line(&p.lines, p.cols as usize, y as usize, x as usize)?;
         let url = urls(&joined).into_iter().find(|(s, e)| at >= *s && at < *e).map(|(s, e)| (s, e, joined[s..e].iter().collect::<String>()));
         // Else an address a server printed, with no scheme (opened over http).
         let url = url.or_else(|| hosts(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e));

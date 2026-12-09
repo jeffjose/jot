@@ -566,8 +566,21 @@ fn bench_mux_e2e() {
     }
     while out_rx.try_recv().is_ok() {}
 
-    // Measure 200 keystroke roundtrips (input -> mux -> PTY -> cat -> PTY -> mux -> client -> vt.write)
+    // Warm up 20 keystrokes (stabilize CPU freq / thread wakeup) then measure 200 roundtrips
     let mut term = Terminal::new(200, 60, 10_000, Theme::by_name("dark"), Box::new(|_| {}));
+    for i in 0..20u8 {
+        let ch = b'a' + (i % 26);
+        client.input(pane, &[ch, b'\n']);
+        loop {
+            let (p, b) = out_rx.recv_timeout(Duration::from_secs(2)).expect("warmup echo");
+            if p == pane {
+                term.write(&b);
+                if b.contains(&ch) {
+                    break;
+                }
+            }
+        }
+    }
     let mut rtts = Vec::with_capacity(200);
     for i in 0..200u8 {
         let ch = b'a' + (i % 26);
