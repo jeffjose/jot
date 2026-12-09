@@ -27,8 +27,24 @@ pub fn notify(title: &str, body: &str) {
     let _ = std::process::Command::new("notify-send").args(["-a", "jot", title, body]).stdin(std::process::Stdio::null()).spawn();
 }
 
-/// What a pane printed as plain lines: escape sequences taken out.
-pub(crate) fn plain(bytes: &[u8]) -> String {
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = is_x86_feature_detected!("avx2");
+            CACHED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+/// Scalar lossy reference path for `plain()`.
+fn plain_scalar(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let b = text.as_bytes();
     let Some(first) = b.iter().position(|&c| c == 0x1b || c == 0x08 || c == b'\r') else {
@@ -87,6 +103,190 @@ pub(crate) fn plain(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Single-pass AVX2 ANSI/BS/CR stripper. Copies 32 plain bytes/iter while tracking
+/// whether any non-ASCII byte was copied so pure-ASCII outputs skip UTF-8 validation.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn plain_avx2(bytes: &[u8]) -> Option<String> {
+    use std::arch::x86_64::*;
+    let n = bytes.len();
+    let src = bytes.as_ptr();
+    // Reserve +32 extra bytes so partial-chunk SIMD stores (32 bytes written, `k` committed)
+    // never need a `memcpy` call and never write past the allocation.
+    let mut out: Vec<u8> = Vec::with_capacity(n + 32);
+    let dst = out.as_mut_ptr();
+    let mut dst_len = 0usize;
+    let mut i = 0usize;
+
+    let v_esc = _mm256_set1_epi8(0x1b);
+    let v_bs = _mm256_set1_epi8(0x08);
+    let v_cr = _mm256_set1_epi8(b'\r' as i8);
+    let mut high_acc = _mm256_setzero_si256();
+    let mut saw_bs = false;
+
+    // Main AVX2 streaming loop: scans 32 bytes once, then drains ALL special bytes
+    // inside that 32-byte chunk using bit-shifts on `mask` without re-scanning.
+    // Loop bound `i + 64 <= n` guarantees `src + pos + 32 <= n` for any `pos < i + 32`.
+    while i + 64 <= n {
+        let base = i;
+        let chunk_end = base + 32;
+        let v = _mm256_loadu_si256(src.add(base) as *const __m256i);
+        high_acc = _mm256_or_si256(high_acc, v);
+        let spec = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, v_esc), _mm256_cmpeq_epi8(v, v_bs)),
+            _mm256_cmpeq_epi8(v, v_cr),
+        );
+        let mask = _mm256_movemask_epi8(spec) as u32;
+        if mask == 0 {
+            _mm256_storeu_si256(dst.add(dst_len) as *mut __m256i, v);
+            i = chunk_end;
+            dst_len += 32;
+            continue;
+        }
+        while i < chunk_end {
+            let rem = mask >> (i - base);
+            if rem == 0 {
+                let len = chunk_end - i;
+                let w = _mm256_loadu_si256(src.add(i) as *const __m256i);
+                _mm256_storeu_si256(dst.add(dst_len) as *mut __m256i, w);
+                dst_len += len;
+                i = chunk_end;
+                break;
+            }
+            let k = rem.trailing_zeros() as usize;
+            if k > 0 {
+                let w = _mm256_loadu_si256(src.add(i) as *const __m256i);
+                _mm256_storeu_si256(dst.add(dst_len) as *mut __m256i, w);
+                i += k;
+                dst_len += k;
+            }
+            let c = *src.add(i);
+            if c == 0x1b {
+                i += 1;
+                if i < n {
+                    match *src.add(i) {
+                        b'[' => {
+                            i += 1;
+                            while i < n {
+                                let ch = *src.add(i);
+                                i += 1;
+                                if ch.wrapping_sub(b'@') <= (b'~' - b'@') {
+                                    break;
+                                }
+                            }
+                        }
+                        b']' => {
+                            i += 1;
+                            while i < n {
+                                let ch = *src.add(i);
+                                i += 1;
+                                if ch == 0x07 || (ch == 0x1b && i < n && *src.add(i) == b'\\') {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            i += 1;
+                        }
+                    }
+                }
+            } else if c == b'\r' {
+                i += 1;
+            } else {
+                saw_bs = true;
+                if dst_len > 0 && *dst.add(dst_len - 1) != b'\n' {
+                    while dst_len > 0 {
+                        dst_len -= 1;
+                        let popped = *dst.add(dst_len);
+                        if (popped & 0xC0) != 0x80 {
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    let mut high_bits = 0u32;
+    // Tail (< 64 bytes remaining).
+    while i < n {
+        let c = *src.add(i);
+        if c == 0x1b {
+            i += 1;
+            if i < n {
+                match *src.add(i) {
+                    b'[' => {
+                        i += 1;
+                        while i < n {
+                            let ch = *src.add(i);
+                            i += 1;
+                            if ch.wrapping_sub(b'@') <= (b'~' - b'@') {
+                                break;
+                            }
+                        }
+                    }
+                    b']' => {
+                        i += 1;
+                        while i < n {
+                            let ch = *src.add(i);
+                            i += 1;
+                            if ch == 0x07 || (ch == 0x1b && i < n && *src.add(i) == b'\\') {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+        } else if c == 0x08 {
+            saw_bs = true;
+            if dst_len > 0 && *dst.add(dst_len - 1) != b'\n' {
+                while dst_len > 0 {
+                    dst_len -= 1;
+                    let popped = *dst.add(dst_len);
+                    if (popped & 0xC0) != 0x80 {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        } else if c == b'\r' {
+            i += 1;
+        } else {
+            high_bits |= (c as u32) & 0x80;
+            *dst.add(dst_len) = c;
+            dst_len += 1;
+            i += 1;
+        }
+    }
+    out.set_len(dst_len);
+    let non_ascii = high_bits != 0 || _mm256_movemask_epi8(high_acc) != 0;
+    if !non_ascii {
+        return Some(String::from_utf8_unchecked(out));
+    }
+    // If non-ASCII bytes and backspaces coexisted, fall back to lossy scalar so
+    // any malformed UTF-8 erased by a backspace matches `from_utf8_lossy` exactly.
+    if saw_bs {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What a pane printed as plain lines: escape sequences taken out.
+pub(crate) fn plain(bytes: &[u8]) -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() >= 32 && has_avx2() {
+            if let Some(s) = unsafe { plain_avx2(bytes) } {
+                return s;
+            }
+        }
+    }
+    plain_scalar(bytes)
 }
 
 impl App {
@@ -404,5 +604,33 @@ impl App {
         crate::debuglog::log(format!("restart --all as {}", exe.display()));
         self.save();
         super::open_detached(&exe, &["restart".as_ref(), "--all".as_ref()]);
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_plain_matches_scalar_bit_for_bit() {
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"short plain text".to_vec(),
+            b"\x1b[32m2026-12-09T10:15:00Z\x1b[0m \x1b[1;34mINFO\x1b[0m worker-1: ok\r\n".to_vec(),
+            b"abc\x08def\n\x08ghi\r\n\x1b]0;window title\x07after osc\x1b]133;C\x1b\\after st\n".to_vec(),
+            "hello café \x1b[31m🚀\x1b[0m world\r\n".as_bytes().to_vec(),
+            "café\x08!\x1b[32mok\x1b[0m\r\n".as_bytes().to_vec(),
+            b"\x1b[38;2;255;128;0mtruecolor\x1b[0m \xff\xfe bad utf8 \x1b[1mbold\x1b[0m\r\n".to_vec(),
+            b"trailing esc \x1b".to_vec(),
+            b"trailing csi \x1b[1;3".to_vec(),
+        ];
+        let mut long = Vec::new();
+        for i in 0..200 {
+            long.extend_from_slice(format!("\x1b[32mLINE-{i:04}\x1b[0m \x1b[1;34mINFO\x1b[0m payload=1234567890abcdef\r\n").as_bytes());
+        }
+        cases.push(long);
+        for c in &cases {
+            assert_eq!(plain(c), plain_scalar(c), "mismatch for len={}", c.len());
+        }
     }
 }

@@ -25,47 +25,392 @@ pub struct Filter {
 }
 
 /// Where in `bytes` a shell mark starts, if it is there.
-/// Anchored on the first byte (typically `0x1b`) for fast skipping.
+/// Anchored on the rarest byte (`]` in `\x1b]133;C/D`, avoiding CSI `\x1b[`) using AVX2 scan.
 fn mark(bytes: &[u8], which: &[u8]) -> Option<usize> {
-    let first = *which.first()?;
-    if bytes.len() < which.len() {
+    let wlen = which.len();
+    if wlen == 0 || bytes.len() < wlen {
         return None;
     }
-    let end = bytes.len() - which.len();
-    let mut i = 0;
-    while i <= end {
-        let Some(rel) = bytes[i..=end].iter().position(|&b| b == first) else { return None };
-        let at = i + rel;
-        if &bytes[at..at + which.len()] == which {
+    // Prefer byte index 1 (']' in "\x1b]133;C/D") so CSI "\x1b[" sequences don't false-trigger.
+    let anchor_off = if wlen >= 2 && which[0] == 0x1b { 1 } else { 0 };
+    let anchor = which[anchor_off];
+    let mut i = anchor_off;
+    let limit = bytes.len() - (wlen - 1 - anchor_off);
+    while i < limit {
+        let Some(rel) = super::finder::find_byte_fast(&bytes[i..limit], anchor) else {
+            return None;
+        };
+        let at = i + rel - anchor_off;
+        if &bytes[at..at + wlen] == which {
             return Some(at);
         }
-        i = at + 1;
+        i = i + rel + 1;
     }
     None
 }
 
-/// Zero-alloc ASCII case-insensitive substring check (`needle_lower` must be
-/// already ASCII-lowercased and non-empty).
+/// Fast ASCII case-sensitive substring search using AVX2 first-byte scan.
 #[inline]
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let nlen = needle_lower.len();
+fn contains_bytes_exact(haystack: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
     if nlen == 0 {
         return true;
     }
     if haystack.len() < nlen {
         return false;
     }
-    let first = needle_lower[0];
-    let first_is_alpha = first.is_ascii_lowercase();
-    let end = haystack.len() - nlen;
+    let first = needle[0];
+    let limit = haystack.len() - nlen + 1;
     let mut i = 0;
-    while i <= end {
-        let b = haystack[i];
-        let matched = if first_is_alpha { (b | 0x20) == first } else { b == first };
-        if matched && haystack[i + 1..i + nlen].iter().zip(&needle_lower[1..]).all(|(&h, &n)| h.to_ascii_lowercase() == n) {
+    while i < limit {
+        let Some(rel) = super::finder::find_byte_fast(&haystack[i..limit], first) else {
+            return false;
+        };
+        let at = i + rel;
+        if nlen == 1 || &haystack[at + 1..at + nlen] == &needle[1..] {
             return true;
         }
-        i += 1;
+        i = at + 1;
+    }
+    false
+}
+
+/// Strips ANSI CSI/OSC escapes, `\r`, and `\x08` into raw `buf` bytes without
+/// UTF-8 validation (safe when matching an ASCII needle; preserves UTF-8 codepoint
+/// boundaries on `\x08` backspace).
+fn plain_bytes_into(bytes: &[u8], buf: &mut Vec<u8>) {
+    buf.clear();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        let c = bytes[i];
+        if c == 0x1b {
+            i += 1;
+            if i < n {
+                match bytes[i] {
+                    b'[' => {
+                        i += 1;
+                        while i < n {
+                            let ch = bytes[i];
+                            i += 1;
+                            if (b'@'..=b'~').contains(&ch) {
+                                break;
+                            }
+                        }
+                    }
+                    b']' => {
+                        i += 1;
+                        while i < n {
+                            let ch = bytes[i];
+                            i += 1;
+                            if ch == 0x07 || (ch == 0x1b && bytes.get(i) == Some(&b'\\')) {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+        } else if c == 0x08 {
+            if buf.last().is_some_and(|&b| b != b'\n') {
+                while let Some(b) = buf.pop() {
+                    if (b & 0xC0) != 0x80 {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        } else if c == b'\r' {
+            i += 1;
+        } else {
+            let start = i;
+            i += 1;
+            while i < n && bytes[i] != 0x1b && bytes[i] != 0x08 && bytes[i] != b'\r' {
+                i += 1;
+            }
+            buf.extend_from_slice(&bytes[start..i]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = is_x86_feature_detected!("avx2");
+            CACHED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+/// Single-entry AVX2 streaming line filter for ASCII needles: finds `\n`, checks
+/// raw needle matches with `vptest` fast-reject, and checks `0x1b`/`0x08`/`\r`
+/// split conditions without leaving AVX2 mode or re-broadcasting vector constants.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn filter_lines_ascii_avx2(
+    data: &[u8],
+    needle: &[u8],
+    case_sensitive: bool,
+    prefix_lut: &[bool; 128],
+    out: &mut Vec<u8>,
+    hidden: &mut usize,
+    plain_raw: &mut Vec<u8>,
+) -> usize {
+    use std::arch::x86_64::*;
+    let len = data.len();
+    let base = data.as_ptr();
+    let nlen = needle.len();
+    let last_off = nlen - 1;
+    let first = if case_sensitive { needle[0] } else { needle[0].to_ascii_lowercase() };
+    let last = if case_sensitive { needle[last_off] } else { needle[last_off].to_ascii_lowercase() };
+    let v_nl = _mm256_set1_epi8(b'\n' as i8);
+    let v_esc = _mm256_set1_epi8(0x1b);
+    let v_bs = _mm256_set1_epi8(0x08);
+    let v_cr = _mm256_set1_epi8(b'\r' as i8);
+    let v_first = _mm256_set1_epi8(first as i8);
+    let v_last = _mm256_set1_epi8(last as i8);
+    let v_mask_f = _mm256_set1_epi8(if !case_sensitive && first.is_ascii_lowercase() { 0x20 } else { 0x00 });
+    let v_mask_l = _mm256_set1_epi8(if !case_sensitive && last.is_ascii_lowercase() { 0x20 } else { 0x00 });
+
+    let mut pos = 0usize;
+    while pos < len {
+        // 1. Find next '\n' using preloaded v_nl.
+        let mut scan = pos;
+        let line_end = loop {
+            if scan + 32 <= len {
+                let v = _mm256_loadu_si256(base.add(scan) as *const __m256i);
+                let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl)) as u32;
+                if m != 0 {
+                    break scan + m.trailing_zeros() as usize + 1;
+                }
+                scan += 32;
+            } else {
+                let mut found = None;
+                while scan < len {
+                    if *base.add(scan) == b'\n' {
+                        found = Some(scan + 1);
+                        break;
+                    }
+                    scan += 1;
+                }
+                match found {
+                    Some(e) => break e,
+                    None => return pos,
+                }
+            }
+        };
+
+        let line = &data[pos..line_end];
+        let llen = line.len();
+        let lptr = base.add(pos);
+
+        // 2. Fast AVX2 needle search on raw line + simultaneous escape-split check!
+        let mut raw_hit = false;
+        if llen >= nlen {
+            let span = llen - nlen + 1;
+            if span >= 32 {
+                let mut j = 0usize;
+                let mut any_cand = false;
+                while j + 32 <= span {
+                    let cf = _mm256_cmpeq_epi8(_mm256_or_si256(_mm256_loadu_si256(lptr.add(j) as *const __m256i), v_mask_f), v_first);
+                    let cl = _mm256_cmpeq_epi8(_mm256_or_si256(_mm256_loadu_si256(lptr.add(j + last_off) as *const __m256i), v_mask_l), v_last);
+                    let m = _mm256_and_si256(cf, cl);
+                    if _mm256_testz_si256(m, m) == 0 {
+                        any_cand = true;
+                        let mut bits = _mm256_movemask_epi8(m) as u32;
+                        while bits != 0 {
+                            let at = j + bits.trailing_zeros() as usize;
+                            let ok = if nlen <= 2 {
+                                true
+                            } else if case_sensitive {
+                                &line[at + 1..at + last_off] == &needle[1..last_off]
+                            } else {
+                                line[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off])
+                            };
+                            if ok {
+                                raw_hit = true;
+                                break;
+                            }
+                            bits &= bits - 1;
+                        }
+                        if raw_hit {
+                            break;
+                        }
+                    }
+                    j += 32;
+                }
+                if !raw_hit && j < span {
+                    let tail = span - 32;
+                    let cf = _mm256_cmpeq_epi8(_mm256_or_si256(_mm256_loadu_si256(lptr.add(tail) as *const __m256i), v_mask_f), v_first);
+                    let cl = _mm256_cmpeq_epi8(_mm256_or_si256(_mm256_loadu_si256(lptr.add(tail + last_off) as *const __m256i), v_mask_l), v_last);
+                    let m = _mm256_and_si256(cf, cl);
+                    if _mm256_testz_si256(m, m) == 0 {
+                        let _ = any_cand;
+                        let mut bits = _mm256_movemask_epi8(m) as u32;
+                        while bits != 0 {
+                            let at = tail + bits.trailing_zeros() as usize;
+                            let ok = if nlen <= 2 {
+                                true
+                            } else if case_sensitive {
+                                &line[at + 1..at + last_off] == &needle[1..last_off]
+                            } else {
+                                line[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off])
+                            };
+                            if ok {
+                                raw_hit = true;
+                                break;
+                            }
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+                let _ = any_cand;
+            } else {
+                raw_hit = if case_sensitive {
+                    contains_bytes_exact(line, needle)
+                } else {
+                    super::finder::find_ascii_ci(line, needle).is_some()
+                };
+            }
+        }
+
+        // 3. Check if line needs ANSI stripping (either raw_hit with escapes, or potential split).
+        let matched = if raw_hit {
+            // Check for any 0x1b / 0x08 / 0x0d in line using AVX2.
+            let mut has_spec = false;
+            let mut k = 0usize;
+            while k + 32 <= llen {
+                let v = _mm256_loadu_si256(lptr.add(k) as *const __m256i);
+                let s = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v, v_esc), _mm256_cmpeq_epi8(v, v_bs)), _mm256_cmpeq_epi8(v, v_cr));
+                if _mm256_testz_si256(s, s) == 0 {
+                    has_spec = true;
+                    break;
+                }
+                k += 32;
+            }
+            if !has_spec {
+                while k < llen {
+                    let b = *lptr.add(k);
+                    if b == 0x1b || b == 0x08 || b == b'\r' {
+                        has_spec = true;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            if !has_spec {
+                true
+            } else {
+                plain_bytes_into(line, plain_raw);
+                if case_sensitive {
+                    contains_bytes_exact(plain_raw, needle)
+                } else {
+                    super::finder::find_ascii_ci(plain_raw, needle).is_some()
+                }
+            }
+        } else {
+            // AVX2 check for 0x08 (always triggers strip) or (0x1b / \r preceded by a needle prefix char).
+            let mut may_split = false;
+            let mut k = 0usize;
+            while k + 32 <= llen {
+                let v = _mm256_loadu_si256(lptr.add(k) as *const __m256i);
+                let s_bs = _mm256_cmpeq_epi8(v, v_bs);
+                let s_er = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_esc), _mm256_cmpeq_epi8(v, v_cr));
+                let both = _mm256_or_si256(s_bs, s_er);
+                if _mm256_testz_si256(both, both) == 0 {
+                    if _mm256_testz_si256(s_bs, s_bs) == 0 {
+                        may_split = true;
+                        break;
+                    }
+                    let mut bits = _mm256_movemask_epi8(s_er) as u32;
+                    while bits != 0 {
+                        let at = k + bits.trailing_zeros() as usize;
+                        if ends_with_needle_prefix(line, at, needle, case_sensitive, prefix_lut) {
+                            may_split = true;
+                            break;
+                        }
+                        bits &= bits - 1;
+                    }
+                    if may_split {
+                        break;
+                    }
+                }
+                k += 32;
+            }
+            if !may_split {
+                while k < llen {
+                    let b = *lptr.add(k);
+                    if b == 0x08 {
+                        may_split = true;
+                        break;
+                    }
+                    if (b == 0x1b || b == b'\r') && ends_with_needle_prefix(line, k, needle, case_sensitive, prefix_lut) {
+                        may_split = true;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            if may_split {
+                plain_bytes_into(line, plain_raw);
+                if case_sensitive {
+                    contains_bytes_exact(plain_raw, needle)
+                } else {
+                    super::finder::find_ascii_ci(plain_raw, needle).is_some()
+                }
+            } else {
+                false
+            }
+        };
+
+        if matched {
+            out.extend_from_slice(line);
+        } else {
+            *hidden += 1;
+        }
+        pos = line_end;
+    }
+    pos
+}
+
+/// Returns true only if `line[..at]` ends with a non-empty prefix `needle[..k]`
+/// (for some `1 <= k < needle.len()`), which is the ONLY way stripping an escape
+/// or `\r` at `at` can concatenate two halves into a match of `needle`.
+#[inline]
+fn ends_with_needle_prefix(line: &[u8], at: usize, needle: &[u8], case_sensitive: bool, prefix_lut: &[bool; 128]) -> bool {
+    if at == 0 {
+        return false;
+    }
+    let prev = line[at - 1];
+    if prev >= 128 || !prefix_lut[prev as usize] {
+        return false;
+    }
+    let nlen = needle.len();
+    let max_k = at.min(nlen - 1);
+    for k in 1..=max_k {
+        let want = needle[k - 1];
+        let last_ok = if case_sensitive { prev == want } else { prev.to_ascii_lowercase() == want };
+        if last_ok {
+            let ok = if k == 1 {
+                true
+            } else if case_sensitive {
+                &line[at - k..at - 1] == &needle[..k - 1]
+            } else {
+                line[at - k..at - 1].eq_ignore_ascii_case(&needle[..k - 1])
+            };
+            if ok {
+                return true;
+            }
+        }
     }
     false
 }
@@ -138,7 +483,7 @@ impl Filter {
         if case_sensitive {
             line.contains(needle)
         } else if ascii && line.is_ascii() {
-            contains_ascii_ci(line.as_bytes(), needle_lower.as_bytes())
+            super::finder::find_ascii_ci(line.as_bytes(), needle_lower.as_bytes()).is_some()
         } else {
             line.to_lowercase().contains(needle_lower)
         }
@@ -171,20 +516,81 @@ impl Filter {
         let case_sensitive = self.text.chars().any(char::is_uppercase);
         let ascii = self.text.is_ascii();
         let needle_lower = if case_sensitive { String::new() } else { self.text.to_lowercase() };
-        let mut plain_buf = String::with_capacity(256);
-
-        let mut check_line = |line: &[u8], out: &mut Vec<u8>, hidden: &mut usize| {
-            let needs_strip = line.iter().any(|&b| b == 0x1b || b == 0x08 || b == b'\r');
-            let matched = if !needs_strip {
-                if let Ok(s) = std::str::from_utf8(line) {
-                    Self::keeps_prepared(s, &self.text, &needle_lower, case_sensitive, ascii)
+        let needle_bytes = if case_sensitive { self.text.as_bytes() } else { needle_lower.as_bytes() };
+        // Lookup table of bytes that appear in `needle[..nlen-1]`: only if one of these
+        // sits immediately before `0x1b` or `\r` could stripping join a split match.
+        let mut prefix_lut = [false; 128];
+        if ascii && needle_bytes.len() > 1 {
+            for &b in &needle_bytes[..needle_bytes.len() - 1] {
+                if case_sensitive {
+                    prefix_lut[b as usize] = true;
                 } else {
-                    plain_into(line, &mut plain_buf);
-                    Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, ascii)
+                    prefix_lut[b.to_ascii_lowercase() as usize] = true;
+                    prefix_lut[b.to_ascii_uppercase() as usize] = true;
+                }
+            }
+        }
+        let mut plain_buf = String::with_capacity(256);
+        let mut plain_raw = Vec::with_capacity(256);
+
+        let mut check_line = |line: &[u8], out: &mut Vec<u8>, hidden: &mut usize, plain_raw: &mut Vec<u8>| {
+            let matched = if ascii {
+                if needle_bytes.is_empty() {
+                    true
+                } else {
+                    // Fast SIMD search directly on raw bytes first!
+                    let raw_hit = if case_sensitive {
+                        contains_bytes_exact(line, needle_bytes)
+                    } else {
+                        super::finder::find_ascii_ci(line, needle_bytes).is_some()
+                    };
+                    if raw_hit {
+                        // Verify match isn't inside an ANSI escape sequence or altered by BS/CR.
+                        let has_spec = line.iter().any(|&b| b == 0x1b || b == 0x08 || b == b'\r');
+                        if !has_spec {
+                            true
+                        } else {
+                            plain_bytes_into(line, plain_raw);
+                            if case_sensitive {
+                                contains_bytes_exact(plain_raw, needle_bytes)
+                            } else {
+                                super::finder::find_ascii_ci(plain_raw, needle_bytes).is_some()
+                            }
+                        }
+                    } else if {
+                        let mut may_split = false;
+                        for (idx, &b) in line.iter().enumerate() {
+                            if b == 0x08 || ((b == 0x1b || b == b'\r') && ends_with_needle_prefix(line, idx, needle_bytes, case_sensitive, &prefix_lut)) {
+                                may_split = true;
+                                break;
+                            }
+                        }
+                        may_split
+                    } {
+                        // Rare case: backspace or an escape right after a needle prefix char.
+                        plain_bytes_into(line, plain_raw);
+                        if case_sensitive {
+                            contains_bytes_exact(plain_raw, needle_bytes)
+                        } else {
+                            super::finder::find_ascii_ci(plain_raw, needle_bytes).is_some()
+                        }
+                    } else {
+                        false
+                    }
                 }
             } else {
-                plain_into(line, &mut plain_buf);
-                Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, ascii)
+                let needs_strip = line.iter().any(|&b| b == 0x1b || b == 0x08 || b == b'\r');
+                if !needs_strip {
+                    if let Ok(s) = std::str::from_utf8(line) {
+                        Self::keeps_prepared(s, &self.text, &needle_lower, case_sensitive, false)
+                    } else {
+                        plain_into(line, &mut plain_buf);
+                        Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, false)
+                    }
+                } else {
+                    plain_into(line, &mut plain_buf);
+                    Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, false)
+                }
             };
             if matched {
                 out.extend_from_slice(line);
@@ -193,22 +599,68 @@ impl Filter {
             }
         };
 
-        self.partial.extend_from_slice(body);
-        let mut pos = 0usize;
-        while let Some(rel) = self.partial[pos..].iter().position(|&b| b == b'\n') {
-            let end = pos + rel + 1;
-            check_line(&self.partial[pos..end], &mut out, &mut self.hidden);
-            pos = end;
-        }
-        if pos > 0 {
-            self.partial.drain(..pos);
+        // Zero-copy fast path when no partial line is buffered from the previous chunk:
+        // scan `body` directly and only copy the trailing incomplete line into `self.partial`.
+        if self.partial.is_empty() {
+            #[cfg(target_arch = "x86_64")]
+            let pos = if ascii && !needle_bytes.is_empty() && body.len() >= 64 && has_avx2() {
+                unsafe { filter_lines_ascii_avx2(body, needle_bytes, case_sensitive, &prefix_lut, &mut out, &mut self.hidden, &mut plain_raw) }
+            } else {
+                let mut pos = 0usize;
+                while let Some(rel) = super::finder::find_byte_fast(&body[pos..], b'\n') {
+                    let end = pos + rel + 1;
+                    check_line(&body[pos..end], &mut out, &mut self.hidden, &mut plain_raw);
+                    pos = end;
+                }
+                pos
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let pos = {
+                let mut pos = 0usize;
+                while let Some(rel) = super::finder::find_byte_fast(&body[pos..], b'\n') {
+                    let end = pos + rel + 1;
+                    check_line(&body[pos..end], &mut out, &mut self.hidden, &mut plain_raw);
+                    pos = end;
+                }
+                pos
+            };
+            if pos < body.len() {
+                self.partial.extend_from_slice(&body[pos..]);
+            }
+        } else {
+            self.partial.extend_from_slice(body);
+            #[cfg(target_arch = "x86_64")]
+            let pos = if ascii && !needle_bytes.is_empty() && self.partial.len() >= 64 && has_avx2() {
+                unsafe { filter_lines_ascii_avx2(&self.partial, needle_bytes, case_sensitive, &prefix_lut, &mut out, &mut self.hidden, &mut plain_raw) }
+            } else {
+                let mut pos = 0usize;
+                while let Some(rel) = super::finder::find_byte_fast(&self.partial[pos..], b'\n') {
+                    let end = pos + rel + 1;
+                    check_line(&self.partial[pos..end], &mut out, &mut self.hidden, &mut plain_raw);
+                    pos = end;
+                }
+                pos
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let pos = {
+                let mut pos = 0usize;
+                while let Some(rel) = super::finder::find_byte_fast(&self.partial[pos..], b'\n') {
+                    let end = pos + rel + 1;
+                    check_line(&self.partial[pos..end], &mut out, &mut self.hidden, &mut plain_raw);
+                    pos = end;
+                }
+                pos
+            };
+            if pos > 0 {
+                self.partial.drain(..pos);
+            }
         }
         match tail {
             Some(tail) => {
                 let held = std::mem::take(&mut self.partial);
                 if !held.is_empty() {
                     let mut dummy_hidden = 0;
-                    check_line(&held, &mut out, &mut dummy_hidden);
+                    check_line(&held, &mut out, &mut dummy_hidden, &mut plain_raw);
                 }
                 out.extend_from_slice(tail);
                 (out, true)
@@ -400,5 +852,36 @@ impl App {
         }
         self.full = true;
         self.redraw();
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn avx2_filter_matches_split_ansi_backspaces_and_escape_false_positives() {
+        let mut input = Vec::new();
+        // Normal match
+        input.extend_from_slice(b"\x1b[31mERROR\x1b[0m: disk full on /dev/nvme0n1p1 with lots of extra padding text here\n");
+        // Non-match whose word before ESC ends with 'O' (which is inside "error")
+        input.extend_from_slice(b"\x1b[32mINFO\x1b[0m  normal heartbeat ok latency=0.4ms seq=123456789012345678901234\n");
+        // Match split right across an ANSI SGR sequence!
+        input.extend_from_slice(b"\x1b[33mERR\x1b[0m\x1b[1mOR\x1b[0m split across escape sequence with padding to exceed 64 bytes!!\n");
+        // Match created by backspace deleting a typo
+        input.extend_from_slice(b"line with erx\x08ror created via backspace and extra padding to exceed 64 bytes!!\n");
+        // False positive inside ANSI escape sequence (needle "31m" must NOT match \x1b[31m)
+        input.extend_from_slice(b"\x1b[31mhello world without the code in visible text and extra padding bytes\x1b[0m\n");
+
+        let mut f = Filter::new_active("error");
+        let (out, ended) = f.pass(&input);
+        assert!(!ended);
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(text.lines().count(), 3, "got:\n{text}");
+        assert_eq!(f.hidden, 2);
+
+        let mut f2 = Filter::new_active("31m");
+        let (out2, _) = f2.pass(&input);
+        assert!(out2.is_empty(), "must not match ANSI code 31m inside escape: {:?}", String::from_utf8_lossy(&out2));
     }
 }

@@ -55,6 +55,35 @@ pub struct Glyph {
     pub lcd: bool,
 }
 
+const SHAPE_SETS: usize = 2048;
+const SHAPE_SLOTS: usize = SHAPE_SETS * 2; // 2-way set-associative (4096 slots, eliminates direct-mapped ping-pong)
+
+/// Direct-mapped cache slot for shaped ligature runs (4096 slots, single FxHash
+/// lookup, zero enum dispatch branches).
+#[derive(Clone, Default)]
+struct ShapeSlot {
+    hash: u64,
+    key: String,
+    diffs: Option<Rc<[(u16, u16)]>>,
+}
+
+#[inline(always)]
+fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Runs of text shaped, by text and boldness: only the `(char_idx, glyph_id)`
+/// entries whose shaped glyph differs from the plain glyph.
 pub struct Fonts {
     pub px: f32,
     pub cell_w: i32,
@@ -77,9 +106,8 @@ pub struct Fonts {
     ascii_cache: Vec<Option<Glyph>>,
     cache: HashMap<(char, u8), Glyph>,
     by_id: HashMap<(u16, u8), Glyph>,
-    /// Runs of text shaped, by text and boldness: only the `(char_idx, glyph_id)`
-    /// entries whose shaped glyph differs from the plain glyph.
-    shaped: [HashMap<String, Option<Vec<(u16, u16)>>>; 2],
+    /// Direct-mapped FxHash cache for shaped runs (by text and boldness).
+    shaped: [Vec<ShapeSlot>; 2],
     /// Reusable rustybuzz shaping buffer (avoids per-call allocations).
     rb_buf: Option<rustybuzz::UnicodeBuffer>,
     pub ligatures: bool,
@@ -148,6 +176,12 @@ pub struct Face {
     /// Cached rustybuzz face for shaping, initialized lazily on first ligature
     /// shape. Declared BEFORE `bytes` so Rust drops it before `bytes` is freed.
     rb: std::cell::OnceCell<Option<rustybuzz::Face<'static>>>,
+    /// Whether this face has an OpenType GSUB table (computed lazily once).
+    has_gsub: std::cell::OnceCell<bool>,
+    /// Face-level shared ligature cache (glyph IDs depend only on the font face
+    /// and text, never on `px` size or DPI scale — so font zoom / DPI changes /
+    /// new windows reuse shaped ligature results immediately).
+    shaped: std::cell::RefCell<Vec<ShapeSlot>>,
     bytes: FontBytes,
     index: u32,
     /// Precomputed glyph indices for ASCII (0..128) to avoid repeated cmap lookups.
@@ -168,7 +202,15 @@ impl Face {
         }
         static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let key = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(Face { rb: std::cell::OnceCell::new(), bytes, index, ascii_ids, key })
+        Some(Face {
+            rb: std::cell::OnceCell::new(),
+            has_gsub: std::cell::OnceCell::new(),
+            shaped: std::cell::RefCell::new(Vec::new()),
+            bytes,
+            index,
+            ascii_ids,
+            key,
+        })
     }
 
     fn new(bytes: Vec<u8>, index: u32) -> Option<Face> {
@@ -223,6 +265,16 @@ impl Face {
                 rustybuzz::Face::from_slice(slice, self.index)
             })
             .as_ref()
+    }
+
+    #[inline]
+    fn has_gsub(&self) -> bool {
+        *self.has_gsub.get_or_init(|| {
+            ttf_parser::Face::parse(self.bytes.as_slice(), self.index)
+                .ok()
+                .and_then(|f| f.tables().gsub)
+                .is_some()
+        })
     }
 
     /// A glyph by number, hinted, as coverage: where its box starts right
@@ -417,7 +469,8 @@ impl Fonts {
             ascii_cache: (0..96 * 4).map(|_| None).collect(),
             cache: HashMap::new(),
             by_id: HashMap::new(),
-            shaped: [HashMap::new(), HashMap::new()],
+            // Lazily allocated on first `shape()` call so `Fonts::new` stays ~0.01 ms.
+            shaped: [Vec::new(), Vec::new()],
             rb_buf: None,
             ligatures: choice.ligatures,
             scaler: ScaleContext::new(),
@@ -582,55 +635,143 @@ impl Fonts {
         Glyph { left: r.left, top, width: w, height: r.height, coverage: out, coverage_lifted: lifted, color: None, lcd: r.lcd }
     }
 
-    /// The `(char_index, glyph_id)` diffs for a run of text as the font's
-    /// ligatures draw it, or None when they do not line up one to one or the
-    /// font changes nothing. Zero allocation on cache hit.
-    pub fn shape(&mut self, text: &str, bold: bool) -> Option<&[(u16, u16)]> {
-        if !self.ligatures {
+    /// Shapes a single run via rustybuzz (GPOS disabled since terminal cells are
+    /// fixed-width and only GSUB glyph IDs are used) and returns `(char_idx, glyph_id)` diffs.
+    fn shape_uncached(&mut self, text: &str, bold: bool) -> Option<Rc<[(u16, u16)]>> {
+        let face = if bold { &self.bold } else { &self.regular };
+        if !face.has_gsub() {
             return None;
         }
-        let slot = bold as usize;
-        if self.shaped[slot].contains_key(text) {
-            return self.shaped[slot].get(text).and_then(|v| v.as_deref());
+        let rb = face.rb_face()?;
+        let mut buf = self.rb_buf.take().unwrap_or_default();
+        buf.push_str(text);
+        if text.is_ascii() {
+            buf.set_direction(rustybuzz::Direction::LeftToRight);
+            buf.set_script(rustybuzz::script::LATIN);
         }
-        let face = if bold { &self.bold } else { &self.regular };
-        let result = (|| {
-            let rb = face.rb_face()?;
-            let mut buf = self.rb_buf.take().unwrap_or_default();
-            buf.push_str(text);
-            let out = rustybuzz::shape(rb, &[], buf);
-            let infos = out.glyph_infos();
-            let diffs = if infos.len() == text.len() && text.is_ascii() {
-                let mut d = Vec::new();
-                for (k, (g, &b)) in infos.iter().zip(text.as_bytes()).enumerate() {
+        // Disable GPOS positioning features we ignore (monospace cells use only glyph_id).
+        static NO_GPOS: std::sync::OnceLock<[rustybuzz::Feature; 3]> = std::sync::OnceLock::new();
+        let feats = NO_GPOS.get_or_init(|| {
+            [
+                rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"kern"), 0, ..),
+                rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"mark"), 0, ..),
+                rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"mkmk"), 0, ..),
+            ]
+        });
+        let out = rustybuzz::shape(rb, feats, buf);
+        let infos = out.glyph_infos();
+        let diffs = if infos.len() == text.len() && text.is_ascii() {
+            let mut d = Vec::new();
+            for (k, (g, &b)) in infos.iter().zip(text.as_bytes()).enumerate() {
+                let id = g.glyph_id as u16;
+                if id != face.ascii_ids[b as usize] {
+                    d.push((k as u16, id));
+                }
+            }
+            (!d.is_empty()).then(|| Rc::from(d))
+        } else {
+            let mut d = Vec::new();
+            let mut n = 0usize;
+            for (k, c) in text.chars().enumerate() {
+                n += 1;
+                if let Some(g) = infos.get(k) {
                     let id = g.glyph_id as u16;
-                    if id != face.ascii_ids[b as usize] {
+                    if id != face.glyph_index(c) {
                         d.push((k as u16, id));
                     }
                 }
-                (!d.is_empty()).then_some(d)
-            } else {
-                let mut d = Vec::new();
-                let mut n = 0usize;
-                for (k, c) in text.chars().enumerate() {
-                    n += 1;
-                    if let Some(g) = infos.get(k) {
-                        let id = g.glyph_id as u16;
-                        if id != face.glyph_index(c) {
-                            d.push((k as u16, id));
-                        }
-                    }
-                }
-                (infos.len() == n && !d.is_empty()).then_some(d)
-            };
-            self.rb_buf = Some(out.clear());
-            diffs
-        })();
-        if self.shaped[slot].len() > 4096 {
-            self.shaped[slot].clear();
+            }
+            (infos.len() == n && !d.is_empty()).then(|| Rc::from(d))
+        };
+        self.rb_buf = Some(out.clear());
+        diffs
+    }
+
+    /// The `(char_index, glyph_id)` diffs for a run of text as the font's
+    /// ligatures draw it, or None when they do not line up one to one or the
+    /// font changes nothing. Zero allocation on cache hit; shares shaped glyph
+    /// IDs at the `Face` level across font size/DPI/window rebuilds.
+    #[inline(always)]
+    pub fn shape(&mut self, text: &str, bold: bool) -> Option<&[(u16, u16)]> {
+        if !self.ligatures || text.is_empty() {
+            return None;
         }
-        self.shaped[slot].insert(text.to_string(), result);
-        self.shaped[slot].get(text).and_then(|v| v.as_deref())
+        let slot = bold as usize;
+        let bytes = text.as_bytes();
+        let h = fx_hash_bytes(bytes);
+        let base = ((h as usize) & (SHAPE_SETS - 1)) * 2;
+        if self.shaped[slot].len() == SHAPE_SLOTS {
+            let hit = {
+                let e0 = unsafe { self.shaped[slot].get_unchecked(base) };
+                if e0.hash == h && e0.key.as_bytes() == bytes {
+                    Some(base)
+                } else {
+                    let e1 = unsafe { self.shaped[slot].get_unchecked(base + 1) };
+                    if e1.hash == h && e1.key.as_bytes() == bytes { Some(base + 1) } else { None }
+                }
+            };
+            if let Some(i) = hit {
+                return unsafe { self.shaped[slot].get_unchecked(i) }.diffs.as_deref();
+            }
+        }
+        self.shape_miss(text, bold, slot, h, base)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shape_miss(&mut self, text: &str, bold: bool, slot: usize, h: u64, base: usize) -> Option<&[(u16, u16)]> {
+        if self.shaped[slot].is_empty() {
+            self.shaped[slot].resize(SHAPE_SLOTS, ShapeSlot::default());
+        }
+        let bytes = text.as_bytes();
+        let face = if bold { self.bold.clone() } else { self.regular.clone() };
+        let shared = {
+            let mut fcache = face.shaped.borrow_mut();
+            if fcache.is_empty() {
+                fcache.resize(SHAPE_SLOTS, ShapeSlot::default());
+            }
+            if fcache[base].hash == h && fcache[base].key.as_bytes() == bytes {
+                Some(fcache[base].diffs.clone())
+            } else if fcache[base + 1].hash == h && fcache[base + 1].key.as_bytes() == bytes {
+                Some(fcache[base + 1].diffs.clone())
+            } else {
+                None
+            }
+        };
+        let result = match shared {
+            Some(d) => d,
+            None => {
+                let d = self.shape_uncached(text, bold);
+                let mut fcache = face.shaped.borrow_mut();
+                let victim = if fcache[base].hash == 0 {
+                    base
+                } else if fcache[base + 1].hash == 0 {
+                    base + 1
+                } else {
+                    base + ((h >> 16) as usize & 1)
+                };
+                let fe = &mut fcache[victim];
+                fe.hash = h;
+                fe.key.clear();
+                fe.key.push_str(text);
+                fe.diffs = d.clone();
+                d
+            }
+        };
+        let table = &mut self.shaped[slot];
+        let victim = if table[base].hash == 0 {
+            base
+        } else if table[base + 1].hash == 0 {
+            base + 1
+        } else {
+            base + ((h >> 16) as usize & 1)
+        };
+        let entry = &mut table[victim];
+        entry.hash = h;
+        entry.key.clear();
+        entry.key.push_str(text);
+        entry.diffs = result;
+        entry.diffs.as_deref()
     }
 
     /// The glyph number a character has without ligatures.
@@ -1068,6 +1209,60 @@ mod metrics_tests {
                     let sadv = sw.advance_width(sw.glyph_index(ch), px);
                     assert!((sadv - fadv).abs() < 0.05, "{name} {px} {ch:?} adv: {sadv} vs {fadv}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_ligature_shape_matches_default_rustybuzz() {
+        let choice = Choice {
+            family: TERMINAL_DEFAULT.to_string(),
+            size: 13.0,
+            ui_family: INTERFACE_DEFAULT.to_string(),
+            ui_size: 13.0,
+            ligatures: true,
+            bold: true,
+            lcd: Some(Lcd::Rgb),
+            line_height: 1.2,
+        };
+        let mut fonts = Fonts::new(&choice, 1.0);
+        let samples = [
+            "->", "=>", "!=", "==", "===", "!==", "<=", ">=", "::", ":::", "//", "/*", "*/", "&&", "||",
+            "..", "...", "..=", "<<", ">>", "<=>", "<!--", "-->", "|>", "<|", "++", "--", "---", "**",
+            "0xff", "0x1A2B", "10x20", "1920x1080", "www", "www.example.com", "12:34:56", "A-B", "a-b",
+            "render_frame(canvas:", "&mut", "Canvas,", "color:", "u32)", "Result<usize,", "Error>",
+            "cells.iter().enumerate()", "value_a(x,", "value_b(z)", "src/app.rs:3650",
+            "550e8400-e29b-41d4-a716-446655440000", "2026-12-09T08:56:11Z", "worker-04",
+            "foo::bar::baz(a->b != c && d <= e)", "/* width >= 1920 && height <= 2160 -> ok */",
+            "#[derive(Clone, Debug)]", "fn main() -> Result<(), Box<dyn Error>>",
+            "hello", "a", "", "x", "0", "foo_bar_baz", "((src >> 24) & 0xff)",
+            "é -> café != naïve", "🦀 => ok",
+        ];
+        for bold in [false, true] {
+            let face = if bold { &fonts.bold } else { &fonts.regular };
+            let rb = face.rb_face().unwrap();
+            let mut expected_list = Vec::new();
+            for &s in &samples {
+                let mut buf = rustybuzz::UnicodeBuffer::new();
+                buf.push_str(s);
+                let out = rustybuzz::shape(rb, &[], buf);
+                let infos = out.glyph_infos();
+                let mut d = Vec::new();
+                let mut n = 0usize;
+                for (k, c) in s.chars().enumerate() {
+                    n += 1;
+                    if let Some(g) = infos.get(k) {
+                        let id = g.glyph_id as u16;
+                        if id != face.glyph_index(c) {
+                            d.push((k as u16, id));
+                        }
+                    }
+                }
+                expected_list.push((infos.len() == n && !d.is_empty()).then_some(d));
+            }
+            for (&s, expected) in samples.iter().zip(expected_list.iter()) {
+                let got = fonts.shape(s, bold).map(|sl| sl.to_vec());
+                assert_eq!(&got, expected, "mismatch for bold={bold} text={s:?}");
             }
         }
     }

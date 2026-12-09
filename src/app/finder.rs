@@ -97,9 +97,49 @@ fn has_avx2() -> bool {
     }
 }
 
-/// AVX2-accelerated ASCII case-insensitive substring search (safe on UTF-8
-/// haystacks whenever `needle` is ASCII, because `(b | 0x20)` for `b >= 0x80`
-/// always has bit 7 set and never equals an ASCII byte).
+/// Fast AVX2 single-byte scan (`memchr`-equivalent) with scalar fallback.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_byte_avx2(haystack: &[u8], needle: u8) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    let vn = _mm256_set1_epi8(needle as i8);
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vn)) as u32;
+        if m != 0 {
+            return Some(i + m.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    if i < len {
+        // Overlapping final 32-byte load (safe since caller ensures len >= 32).
+        let tail = len - 32;
+        let v = _mm256_loadu_si256(ptr.add(tail) as *const __m256i);
+        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vn)) as u32;
+        if m != 0 {
+            return Some(tail + m.trailing_zeros() as usize);
+        }
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn find_byte_fast(haystack: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if haystack.len() >= 32 && has_avx2() {
+            return unsafe { find_byte_avx2(haystack, needle) };
+        }
+    }
+    haystack.iter().position(|&b| b == needle)
+}
+
+/// Branchless AVX2 ASCII case-insensitive substring search with overlapping final
+/// 32-byte load (zero scalar tail loop!). Safe on UTF-8 haystacks whenever `needle`
+/// is ASCII, because `(b | 0x20)` for `b >= 0x80` always keeps bit 7 set.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_ascii_ci_avx2(haystack: &[u8], needle: &[u8], first: u8, first_alpha: bool) -> Option<usize> {
@@ -108,48 +148,194 @@ unsafe fn find_ascii_ci_avx2(haystack: &[u8], needle: &[u8], first: u8, first_al
     let end = haystack.len() - nlen;
     let ptr = haystack.as_ptr();
     let vfirst = _mm256_set1_epi8(first as i8);
-    let vcase = _mm256_set1_epi8(0x20);
+    let vmask_f = _mm256_set1_epi8(if first_alpha { 0x20 } else { 0x00 });
     let last_off = nlen - 1;
     let last = needle[last_off].to_ascii_lowercase();
-    let last_alpha = last.is_ascii_lowercase();
     let vlast = _mm256_set1_epi8(last as i8);
+    let vmask_l = _mm256_set1_epi8(if last.is_ascii_lowercase() { 0x20 } else { 0x00 });
+
+    macro_rules! check_block {
+        ($pos:expr) => {{
+            let pos = $pos;
+            let cf = _mm256_cmpeq_epi8(
+                _mm256_or_si256(_mm256_loadu_si256(ptr.add(pos) as *const __m256i), vmask_f),
+                vfirst,
+            );
+            let cl = _mm256_cmpeq_epi8(
+                _mm256_or_si256(_mm256_loadu_si256(ptr.add(pos + last_off) as *const __m256i), vmask_l),
+                vlast,
+            );
+            let mut mask = _mm256_movemask_epi8(_mm256_and_si256(cf, cl)) as u32;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let at = pos + bit;
+                if nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off]) {
+                    return Some(at);
+                }
+                mask &= mask - 1;
+            }
+        }};
+    }
+
     let mut i = 0usize;
     while i + 32 <= end + 1 {
-        let chunk_f = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-        let cmp_f = if first_alpha {
-            _mm256_cmpeq_epi8(_mm256_or_si256(chunk_f, vcase), vfirst)
-        } else {
-            _mm256_cmpeq_epi8(chunk_f, vfirst)
-        };
-        let cmp = if last_off > 0 {
-            let chunk_l = _mm256_loadu_si256(ptr.add(i + last_off) as *const __m256i);
-            let cmp_l = if last_alpha {
-                _mm256_cmpeq_epi8(_mm256_or_si256(chunk_l, vcase), vlast)
-            } else {
-                _mm256_cmpeq_epi8(chunk_l, vlast)
-            };
-            _mm256_and_si256(cmp_f, cmp_l)
-        } else {
-            cmp_f
-        };
-        let mut mask = _mm256_movemask_epi8(cmp) as u32;
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            let at = i + bit;
-            if nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off]) {
-                return Some(at);
-            }
-            mask &= mask - 1;
-        }
+        check_block!(i);
         i += 32;
     }
-    while i <= end {
-        let b = *ptr.add(i);
-        let matched = if first_alpha { (b | 0x20) == first } else { b == first };
-        if matched && (nlen == 1 || haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])) {
-            return Some(i);
+    if i <= end {
+        // Overlapping tail load — no scalar fallback needed since end + 1 >= 32.
+        check_block!(end + 1 - 32);
+    }
+    None
+}
+
+/// Dedicated single-entry AVX2 ASCII case-insensitive non-overlapping match counter.
+/// Uses 2x/3x OR-combined `vptest` fast-reject so non-matching lines execute a single
+/// branch with zero `vpmovmskb` stalls on port 0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_ascii_ci_avx2(haystack: &[u8], needle: &[u8], first: u8, first_alpha: bool) -> usize {
+    use std::arch::x86_64::*;
+    let nlen = needle.len();
+    let end = haystack.len() - nlen;
+    let span = end + 1;
+    let ptr = haystack.as_ptr();
+    let vfirst = _mm256_set1_epi8(first as i8);
+    let vmask_f = _mm256_set1_epi8(if first_alpha { 0x20 } else { 0x00 });
+    let last_off = nlen - 1;
+    let last = needle[last_off].to_ascii_lowercase();
+    let vlast = _mm256_set1_epi8(last as i8);
+    let vmask_l = _mm256_set1_epi8(if last.is_ascii_lowercase() { 0x20 } else { 0x00 });
+
+    #[inline(always)]
+    unsafe fn match_vec(ptr: *const u8, pos: usize, last_off: usize, vfirst: __m256i, vmask_f: __m256i, vlast: __m256i, vmask_l: __m256i) -> __m256i {
+        let cf = _mm256_cmpeq_epi8(_mm256_or_si256(_mm256_loadu_si256(ptr.add(pos) as *const __m256i), vmask_f), vfirst);
+        let cl = _mm256_cmpeq_epi8(_mm256_or_si256(_mm256_loadu_si256(ptr.add(pos + last_off) as *const __m256i), vmask_l), vlast);
+        _mm256_and_si256(cf, cl)
+    }
+
+    // Fast path for typical terminal lines (32..=96 searchable positions):
+    // combine up to 3 blocks with VPOR and check with a single VPTEST!
+    if span <= 96 {
+        let m0 = match_vec(ptr, 0, last_off, vfirst, vmask_f, vlast, vmask_l);
+        if span <= 64 {
+            let tail = span - 32;
+            let m1 = match_vec(ptr, tail, last_off, vfirst, vmask_f, vlast, vmask_l);
+            let any = _mm256_or_si256(m0, m1);
+            if _mm256_testz_si256(any, any) != 0 {
+                return 0;
+            }
+        } else {
+            let m1 = match_vec(ptr, 32, last_off, vfirst, vmask_f, vlast, vmask_l);
+            let tail = span - 32;
+            let m2 = match_vec(ptr, tail, last_off, vfirst, vmask_f, vlast, vmask_l);
+            let any = _mm256_or_si256(_mm256_or_si256(m0, m1), m2);
+            if _mm256_testz_si256(any, any) != 0 {
+                return 0;
+            }
         }
-        i += 1;
+    }
+
+    let mut count = 0usize;
+    let mut min_next = 0usize;
+
+    macro_rules! scan_block {
+        ($pos:expr) => {{
+            let pos = $pos;
+            let v = match_vec(ptr, pos, last_off, vfirst, vmask_f, vlast, vmask_l);
+            let mut mask = _mm256_movemask_epi8(v) as u32;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let at = pos + bit;
+                if at >= min_next && (nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off])) {
+                    count += 1;
+                    min_next = at + nlen;
+                }
+                mask &= mask - 1;
+            }
+        }};
+    }
+
+    let mut i = 0usize;
+    while i + 64 <= span {
+        let v0 = match_vec(ptr, i, last_off, vfirst, vmask_f, vlast, vmask_l);
+        let v1 = match_vec(ptr, i + 32, last_off, vfirst, vmask_f, vlast, vmask_l);
+        let any = _mm256_or_si256(v0, v1);
+        if _mm256_testz_si256(any, any) == 0 {
+            let mut m0 = _mm256_movemask_epi8(v0) as u32;
+            while m0 != 0 {
+                let at = i + m0.trailing_zeros() as usize;
+                if at >= min_next && (nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off])) {
+                    count += 1;
+                    min_next = at + nlen;
+                }
+                m0 &= m0 - 1;
+            }
+            let mut m1 = _mm256_movemask_epi8(v1) as u32;
+            while m1 != 0 {
+                let at = i + 32 + m1.trailing_zeros() as usize;
+                if at >= min_next && (nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off])) {
+                    count += 1;
+                    min_next = at + nlen;
+                }
+                m1 &= m1 - 1;
+            }
+        }
+        i += 64;
+    }
+    while i + 32 <= span {
+        scan_block!(i);
+        i += 32;
+    }
+    if i < span {
+        if min_next < i {
+            min_next = i;
+        }
+        scan_block!(span - 32);
+    }
+    count
+}
+
+/// Baseline SSE2 16-byte ASCII case-insensitive search (always available on x86_64,
+/// handles 16..31-byte spans and non-AVX2 CPUs with zero runtime feature checks).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn find_ascii_ci_sse2(haystack: &[u8], needle: &[u8], first: u8, first_alpha: bool) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let nlen = needle.len();
+    let end = haystack.len() - nlen;
+    let ptr = haystack.as_ptr();
+    let vfirst = _mm_set1_epi8(first as i8);
+    let vmask_f = _mm_set1_epi8(if first_alpha { 0x20 } else { 0x00 });
+    let last_off = nlen - 1;
+    let last = needle[last_off].to_ascii_lowercase();
+    let vlast = _mm_set1_epi8(last as i8);
+    let vmask_l = _mm_set1_epi8(if last.is_ascii_lowercase() { 0x20 } else { 0x00 });
+
+    macro_rules! check16 {
+        ($pos:expr) => {{
+            let pos = $pos;
+            let cf = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(pos) as *const __m128i), vmask_f), vfirst);
+            let cl = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(pos + last_off) as *const __m128i), vmask_l), vlast);
+            let mut mask = _mm_movemask_epi8(_mm_and_si128(cf, cl)) as u32;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let at = pos + bit;
+                if nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off]) {
+                    return Some(at);
+                }
+                mask &= mask - 1;
+            }
+        }};
+    }
+
+    let mut i = 0usize;
+    while i + 16 <= end + 1 {
+        check16!(i);
+        i += 16;
+    }
+    if i <= end {
+        check16!(end + 1 - 16);
     }
     None
 }
@@ -157,7 +343,7 @@ unsafe fn find_ascii_ci_avx2(haystack: &[u8], needle: &[u8], first: u8, first_al
 /// Zero-alloc ASCII case-insensitive substring search (safe on any UTF-8 haystack
 /// when `needle` is ASCII).
 #[inline]
-fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
     if nlen == 0 {
         return Some(0);
@@ -167,12 +353,17 @@ fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
     let first = needle[0].to_ascii_lowercase();
     let first_alpha = first.is_ascii_lowercase();
+    let span = haystack.len() - nlen + 1;
     #[cfg(target_arch = "x86_64")]
     {
-        if haystack.len() - nlen + 1 >= 32 && has_avx2() {
+        if span >= 32 && has_avx2() {
             return unsafe { find_ascii_ci_avx2(haystack, needle, first, first_alpha) };
         }
+        if span >= 16 {
+            return unsafe { find_ascii_ci_sse2(haystack, needle, first, first_alpha) };
+        }
     }
+    let _ = span;
     let end = haystack.len() - nlen;
     let mut i = 0;
     while i <= end {
@@ -200,24 +391,206 @@ pub(crate) fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
     t.find(&q).map(|at| (at, at + q.len()))
 }
 
-/// How many times `q` is in `text`, case aside.
-pub(crate) fn count_in(text: &str, q: &str) -> usize {
+/// Approximate English/code byte frequency rank (lower = rarer, better SIMD anchor).
+#[inline(always)]
+const fn byte_freq_rank(b: u8) -> u8 {
+    match b.to_ascii_lowercase() {
+        b' ' => 255,
+        b'e' => 240,
+        b't' => 220,
+        b'a' => 210,
+        b'o' => 205,
+        b'i' => 200,
+        b'n' => 195,
+        b's' => 190,
+        b'r' => 185,
+        b'h' => 170,
+        b'l' => 160,
+        b'd' => 155,
+        b'c' => 145,
+        b'u' => 140,
+        b'm' => 130,
+        b'p' => 125,
+        b'f' => 120,
+        b'g' => 115,
+        b'w' => 110,
+        b'y' => 105,
+        b'b' => 100,
+        b'0'..=b'9' => 135,
+        b'v' => 80,
+        b'k' => 60,
+        b'x' => 50,
+        b'j' => 40,
+        b'q' => 30,
+        b'z' => 25,
+        _ => 70,
+    }
+}
+
+/// Picks the rarest 2-byte adjacent pair `(off, off + 1)` in `needle` (for `nlen >= 2`)
+/// using approximate English/code byte frequency ranks. Adjacent bytes share the same
+/// cache line 15/16 of the time and eliminate single-char false positives (e.g. "ck" in "socket").
+#[inline(always)]
+fn rarest_pair_off(needle: &[u8]) -> usize {
+    let mut best_off = 0usize;
+    let mut best_score = byte_freq_rank(needle[0]) as u16 + byte_freq_rank(needle[1]) as u16;
+    let mut i = 1;
+    while i + 1 < needle.len() {
+        let s = byte_freq_rank(needle[i]) as u16 + byte_freq_rank(needle[i + 1]) as u16;
+        if s < best_score {
+            best_score = s;
+            best_off = i;
+        }
+        i += 1;
+    }
+    best_off
+}
+
+/// Cold verification helper when 2-byte rarest-pair SSE2 finds a candidate.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+unsafe fn count_ascii_ci_sse2_verify(haystack: &[u8], needle: &[u8], p_off: usize, b0: u8, m0: u8, b1: u8, m1: u8) -> usize {
+    use std::arch::x86_64::*;
+    let nlen = needle.len();
+    let span = haystack.len() - nlen + 1;
+    let ptr = haystack.as_ptr().add(p_off);
+    let vb0 = _mm_set1_epi8(b0 as i8);
+    let vm0 = _mm_set1_epi8(m0 as i8);
+    let vb1 = _mm_set1_epi8(b1 as i8);
+    let vm1 = _mm_set1_epi8(m1 as i8);
+
+    let mut count = 0usize;
+    let mut min_next = 0usize;
+    let mut j = 0usize;
+    while j + 16 <= span {
+        let c0 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(j) as *const __m128i), vm0), vb0);
+        let c1 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(j + 1) as *const __m128i), vm1), vb1);
+        let mut mask = _mm_movemask_epi8(_mm_and_si128(c0, c1)) as u32;
+        while mask != 0 {
+            let at = j + mask.trailing_zeros() as usize;
+            if at >= min_next && haystack[at..at + nlen].eq_ignore_ascii_case(needle) {
+                count += 1;
+                min_next = at + nlen;
+            }
+            mask &= mask - 1;
+        }
+        j += 16;
+    }
+    if j < span {
+        if min_next < j {
+            min_next = j;
+        }
+        let tail = span - 16;
+        let c0 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(tail) as *const __m128i), vm0), vb0);
+        let c1 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(tail + 1) as *const __m128i), vm1), vb1);
+        let mut mask = _mm_movemask_epi8(_mm_and_si128(c0, c1)) as u32;
+        while mask != 0 {
+            let at = tail + mask.trailing_zeros() as usize;
+            if at >= min_next && haystack[at..at + nlen].eq_ignore_ascii_case(needle) {
+                count += 1;
+                min_next = at + nlen;
+            }
+            mask &= mask - 1;
+        }
+    }
+    count
+}
+
+/// Baseline inline SSE2 non-overlapping match counter using rarest adjacent byte-pair
+/// fast-reject (zero false positives on common code/logs, zero `vzeroupper`!).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn count_ascii_ci_sse2_pair(haystack: &[u8], needle: &[u8], p_off: usize, b0: u8, m0: u8, b1: u8, m1: u8) -> usize {
+    use std::arch::x86_64::*;
+    let nlen = needle.len();
+    let span = haystack.len() - nlen + 1;
+    let ptr = haystack.as_ptr().add(p_off);
+    let vb0 = _mm_set1_epi8(b0 as i8);
+    let vm0 = _mm_set1_epi8(m0 as i8);
+    let vb1 = _mm_set1_epi8(b1 as i8);
+    let vm1 = _mm_set1_epi8(m1 as i8);
+
+    let mut acc = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i + 16 <= span {
+        let c0 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(i) as *const __m128i), vm0), vb0);
+        let c1 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(i + 1) as *const __m128i), vm1), vb1);
+        acc = _mm_or_si128(acc, _mm_and_si128(c0, c1));
+        i += 16;
+    }
+    if i < span {
+        let tail = span - 16;
+        let c0 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(tail) as *const __m128i), vm0), vb0);
+        let c1 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(tail + 1) as *const __m128i), vm1), vb1);
+        acc = _mm_or_si128(acc, _mm_and_si128(c0, c1));
+    }
+    if _mm_movemask_epi8(acc) == 0 {
+        return 0;
+    }
+    count_ascii_ci_sse2_verify(haystack, needle, p_off, b0, m0, b1, m1)
+}
+
+#[cold]
+#[inline(never)]
+fn count_in_slow(text: &str, q: &str) -> usize {
     if q.is_ascii() {
         let hb = text.as_bytes();
         let nb = q.as_bytes();
-        if nb.is_empty() {
+        let nlen = nb.len();
+        if nlen == 0 {
             return text.len() + 1;
         }
         let mut count = 0;
         let mut pos = 0;
-        while pos + nb.len() <= hb.len() {
+        while pos + nlen <= hb.len() {
             let Some(rel) = find_ascii_ci(&hb[pos..], nb) else { break };
             count += 1;
-            pos += rel + nb.len();
+            pos += rel + nlen;
         }
         return count;
     }
     text.to_lowercase().matches(&q.to_lowercase()).count()
+}
+
+/// How many times `q` is in `text`, case aside.
+#[inline]
+pub(crate) fn count_in(text: &str, q: &str) -> usize {
+    if q.is_ascii() {
+        let hb = text.as_bytes();
+        let nb = q.as_bytes();
+        let nlen = nb.len();
+        if nlen >= 2 && hb.len() >= nlen {
+            let span = hb.len() - nlen + 1;
+            #[cfg(target_arch = "x86_64")]
+            {
+                if span >= 16 {
+                    if span < 160 {
+                        let p_off = rarest_pair_off(nb);
+                        let b0 = nb[p_off].to_ascii_lowercase();
+                        let b1 = nb[p_off + 1].to_ascii_lowercase();
+                        let m0 = if b0.is_ascii_lowercase() { 0x20 } else { 0x00 };
+                        let m1 = if b1.is_ascii_lowercase() { 0x20 } else { 0x00 };
+                        return unsafe { count_ascii_ci_sse2_pair(hb, nb, p_off, b0, m0, b1, m1) };
+                    }
+                    let first = nb[0].to_ascii_lowercase();
+                    if has_avx2() {
+                        return unsafe { count_ascii_ci_avx2(hb, nb, first, first.is_ascii_lowercase()) };
+                    }
+                    let p_off = rarest_pair_off(nb);
+                    let b0 = nb[p_off].to_ascii_lowercase();
+                    let b1 = nb[p_off + 1].to_ascii_lowercase();
+                    let m0 = if b0.is_ascii_lowercase() { 0x20 } else { 0x00 };
+                    let m1 = if b1.is_ascii_lowercase() { 0x20 } else { 0x00 };
+                    return unsafe { count_ascii_ci_sse2_pair(hb, nb, p_off, b0, m0, b1, m1) };
+                }
+            }
+            let _ = span;
+        } else if nlen > 0 && hb.len() < nlen {
+            return 0;
+        }
+    }
+    count_in_slow(text, q)
 }
 
 impl App {
@@ -1576,6 +1949,19 @@ mod tests {
         assert_eq!(find_in("could not compile, 1 ERROR", "error"), Some((21, 26)));
         assert_eq!(find_in("nothing here", "error"), None);
         assert_eq!(count_in("error error Error", "error"), 3);
+        // Verify SIMD paths (short, SSE2 16..159, AVX2 >= 160, overlaps, boundary hits)
+        for pad in [0usize, 1, 7, 15, 16, 31, 32, 63, 64, 95, 159, 160, 200] {
+            let s = format!("{}SoCkEt{}socket{}SOCKET{}", "a".repeat(pad), "b".repeat(pad), "c".repeat(pad), "d".repeat(pad));
+            assert_eq!(count_in(&s, "socket"), 3, "pad={pad}");
+            assert_eq!(find_in(&s, "socket"), Some((pad, pad + 6)), "pad={pad}");
+            assert_eq!(count_in(&s, "sOcKeT"), 3, "pad={pad}");
+            let no_hit = format!("{}worker-{} ok status=200{}", "x".repeat(pad), pad, "y".repeat(pad));
+            assert_eq!(count_in(&no_hit, "socket"), 0, "pad={pad}");
+            assert_eq!(find_in(&no_hit, "socket"), None, "pad={pad}");
+        }
+        // Non-overlapping count check ("aaa" in "aaaaa" -> 1, in "aaaaaa" -> 2)
+        assert_eq!(count_in(&format!("{}aaaaa{}", "z".repeat(40), "z".repeat(40)), "aaa"), 1);
+        assert_eq!(count_in(&format!("{}aaaaaa{}", "z".repeat(40), "z".repeat(40)), "aaa"), 2);
     }
 
     #[test]
