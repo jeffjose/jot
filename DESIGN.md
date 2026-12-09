@@ -301,7 +301,31 @@ time, and the reader always knows what it means.
   xclip, git) is left out, not greyed; so is what needs the file here
   for a path on another machine. A QR code, a picture or a video's
   frames show in a panel in the middle of the window, its name dim under
-  it; a click or a key puts it away.
+  it; a click or a key puts it away. Copy as › ends in Edit…: the
+  prompt's flyout by the pointer, with a Copy button.
+- **Chips at the prompt** (the "jot: editing commands" canvas; the
+  prompt-chips setting, on by default): on the line typed at a shell's
+  prompt, paths and links are chips, the text itself boxed where it is,
+  never shortened. The shell keeps the line; jot reads it off the screen,
+  so Tab and history are seen as they are. None without the shell's
+  marks, under a full-screen program, or in Ctrl R's search. Their keys
+  are the shell's own: ← or → at a chip's edge jumps all of it;
+  Backspace right after one rings it and opens its flyout, a second
+  deletes it; Esc leaves it as it was.
+- **A chip's flyout**: a small panel under the line, keyboard first, one
+  field and one list. A path: its whole text, then "In sub" and the
+  files beside it (size and when, dim at the right); ↑ ↓ pick, typing
+  narrows. A link: the field without its trackers and "Parameters 2"
+  folded; Tab unfolds them, trackers struck out and dropped on Enter.
+  Enter puts it back quoted as the pane's shell wants (tcsh and bash
+  differ on ! and $); a word that needs none goes as it is. The keys it
+  takes, dim at its foot.
+- **@ at the prompt**: an @ where a word starts lists what the panes
+  show ("Shown in your panes", newest first) then the folder's files
+  ("Here"); the best match grey after the cursor, Tab or Enter takes it
+  and it is a chip; Esc keeps what was typed. An @ inside a word is
+  text; @@ is one @. The long-command editor has the same chips, flyout
+  and @; Alt ↑ at an empty prompt opens the last command in it.
 
 ## Words
 
