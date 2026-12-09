@@ -343,6 +343,9 @@ impl Canvas {
         let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
         let rad = radius as f32;
         let (x0, y0, x1, y1) = self.bounds(r);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for y in y0..y1 {
             let t = ((y - r.y) as f32 + 0.5) / r.h as f32;
             let mut color = blend(top, bottom, (t * 255.0) as u32);
@@ -353,14 +356,23 @@ impl Canvas {
             }
             let dy = if y < r.y + radius { (r.y + radius) as f32 - (y as f32 + 0.5) } else if y >= r.y + r.h - radius { (y as f32 + 0.5) - (r.y + r.h - radius) as f32 } else { 0.0 };
             let row = (y * self.width) as usize;
-            for x in x0..x1 {
-                let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else if x >= r.x + r.w - radius { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 } else { 0.0 };
-                let cover = if dx > 0.0 && dy > 0.0 { (rad + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 };
-                let a = (cover * 255.0) as u32;
-                if a > 0 {
-                    let p = &mut self.pixels[row + x as usize];
-                    *p = blend(*p, color, a);
+            if dy > 0.0 {
+                let left = (r.x + radius).clamp(x0, x1);
+                let right = (r.x + r.w - radius).clamp(x0, x1);
+                for x in (x0..left).chain(right..x1) {
+                    let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 };
+                    let cover = if dx > 0.0 { (rad + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 };
+                    let a = (cover * 255.0) as u32;
+                    if a > 0 {
+                        let p = &mut self.pixels[row + x as usize];
+                        *p = blend(*p, color, a);
+                    }
                 }
+                if left < right {
+                    self.pixels[row + left as usize..row + right as usize].fill(color);
+                }
+            } else {
+                self.pixels[row + x0 as usize..row + x1 as usize].fill(color);
             }
         }
     }
@@ -432,12 +444,34 @@ impl Canvas {
     }
 
     /// A rounded outline `width` thick, the inside left as it is.
+    /// Draws only the 4 straight border strips and 4 corner squares, skipping
+    /// the empty interior completely.
     pub fn ring(&mut self, r: Rect, radius: i32, width: i32, color: u32) {
-        // Drawn row by row as the difference of two rounded shapes.
+        if width <= 0 || r.w <= 0 || r.h <= 0 {
+            return;
+        }
         let inner = Rect { x: r.x + width, y: r.y + width, w: r.w - 2 * width, h: r.h - 2 * width };
-        let (x0, y0, x1, y1) = self.bounds(r);
+        if inner.w <= 0 || inner.h <= 0 {
+            self.round_fill(r, radius, color, 255);
+            return;
+        }
+        let orad = radius.min(r.w / 2).min(r.h / 2).max(0);
+        let irad = (radius - width).min(inner.w / 2).min(inner.h / 2).max(0);
+        // Because `irad <= inner.w / 2 = (r.w - 2*width) / 2`, `width + irad <= r.w / 2` always.
+        let corner = orad.max(width + irad);
+        // Four straight border edges (solid color, outside the 4 corner squares).
+        if r.w > 2 * corner {
+            self.fill(Rect { x: r.x + corner, y: r.y, w: r.w - 2 * corner, h: width }, color);
+            self.fill(Rect { x: r.x + corner, y: r.y + r.h - width, w: r.w - 2 * corner, h: width }, color);
+        }
+        if r.h > 2 * corner {
+            self.fill(Rect { x: r.x, y: r.y + corner, w: width, h: r.h - 2 * corner }, color);
+            self.fill(Rect { x: r.x + r.w - width, y: r.y + corner, w: width, h: r.h - 2 * corner }, color);
+        }
+        if corner == 0 {
+            return;
+        }
         let inside = |x: i32, y: i32, q: Rect, rad: i32| -> f32 {
-            let rad = rad.min(q.w / 2).min(q.h / 2).max(0);
             if x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h {
                 return 0.0;
             }
@@ -445,13 +479,22 @@ impl Canvas {
             let dy = if y < q.y + rad { (q.y + rad) as f32 - (y as f32 + 0.5) } else if y >= q.y + q.h - rad { (y as f32 + 0.5) - (q.y + q.h - rad) as f32 } else { 0.0 };
             if dx > 0.0 && dy > 0.0 { (rad as f32 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 }
         };
-        for y in y0..y1 {
-            let row = (y * self.width) as usize;
-            for x in x0..x1 {
-                let a = (inside(x, y, r, radius) - inside(x, y, inner, radius - width)).clamp(0.0, 1.0);
-                if a > 0.0 {
-                    let p = &mut self.pixels[row + x as usize];
-                    *p = blend(*p, color, (a * 255.0) as u32);
+        let corners = [
+            Rect { x: r.x, y: r.y, w: corner, h: corner },
+            Rect { x: r.x + r.w - corner, y: r.y, w: corner, h: corner },
+            Rect { x: r.x, y: r.y + r.h - corner, w: corner, h: corner },
+            Rect { x: r.x + r.w - corner, y: r.y + r.h - corner, w: corner, h: corner },
+        ];
+        for c in corners {
+            let (cx0, cy0, cx1, cy1) = self.bounds(c);
+            for y in cy0..cy1 {
+                let row = (y * self.width) as usize;
+                for x in cx0..cx1 {
+                    let a = (inside(x, y, r, orad) - inside(x, y, inner, irad)).clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        let p = &mut self.pixels[row + x as usize];
+                        *p = blend(*p, color, (a * 255.0) as u32);
+                    }
                 }
             }
         }
@@ -474,11 +517,27 @@ impl Canvas {
 
     /// Pixels laid over the canvas at `(x, y)`, `alpha` of the way.
     pub fn blit(&mut self, pixels: &[u32], w: i32, h: i32, x: i32, y: i32, alpha: u32) {
+        if alpha == 0 {
+            return;
+        }
         let (x0, y0, x1, y1) = self.bounds(Rect { x, y, w, h });
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let span_w = (x1 - x0) as usize;
+        if alpha >= 255 {
+            for py in y0..y1 {
+                let dst_start = (py * self.width + x0) as usize;
+                let src_start = ((py - y) * w + (x0 - x)) as usize;
+                self.pixels[dst_start..dst_start + span_w].copy_from_slice(&pixels[src_start..src_start + span_w]);
+            }
+            return;
+        }
         for py in y0..y1 {
             let row = (py * self.width) as usize;
+            let src_row = ((py - y) * w - x) as usize;
             for px in x0..x1 {
-                let src = pixels[((py - y) * w + (px - x)) as usize];
+                let src = pixels[src_row.wrapping_add(px as usize)];
                 let p = &mut self.pixels[row + px as usize];
                 *p = blend(*p, src, alpha);
             }
@@ -494,17 +553,37 @@ impl Canvas {
             w: (dest.x + dest.w).min(clip.x + clip.w) - dest.x.max(clip.x),
             h: (dest.y + dest.h).min(clip.y + clip.h) - dest.y.max(clip.y),
         });
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let (sw, sh) = (src.2.max(1) as i64, src.3.max(1) as i64);
+        let (dw, dh) = (dest.w.max(1) as i64, dest.h.max(1) as i64);
+        // Precompute x->sx lookup table once per call (eliminates W*H 64-bit divisions).
+        let span_w = (x1 - x0) as usize;
+        let mut sx_lut: Vec<usize> = Vec::with_capacity(span_w);
+        for x in x0..x1 {
+            sx_lut.push((src.0 as i64 + (x - dest.x) as i64 * sw / dw) as usize);
+        }
+        let pw_usize = pw as usize;
         for y in y0..y1 {
-            let sy = src.1 as i64 + (y - dest.y) as i64 * sh / dest.h.max(1) as i64;
-            let row = (y * self.width) as usize;
-            for x in x0..x1 {
-                let sx = src.0 as i64 + (x - dest.x) as i64 * sw / dest.w.max(1) as i64;
-                let Some(&s) = pixels.get((sy * pw as i64 + sx) as usize) else { continue };
+            let sy = (src.1 as i64 + (y - dest.y) as i64 * sh / dh) as usize;
+            let srow = sy * pw_usize;
+            if srow >= pixels.len() {
+                continue;
+            }
+            let src_slice = &pixels[srow..pixels.len().min(srow + pw_usize)];
+            let drow = (y * self.width + x0) as usize;
+            let dst_slice = &mut self.pixels[drow..drow + span_w];
+            for (dst, &sx) in dst_slice.iter_mut().zip(&sx_lut) {
+                if sx >= src_slice.len() {
+                    continue;
+                }
+                let s = src_slice[sx];
                 let a = s >> 24;
-                if a > 0 {
-                    let p = &mut self.pixels[row + x as usize];
-                    *p = blend(*p, s & 0xFFFFFF, a);
+                if a >= 255 {
+                    *dst = s & 0xFFFFFF;
+                } else if a > 0 {
+                    *dst = blend(*dst, s & 0xFFFFFF, a);
                 }
             }
         }
@@ -1423,6 +1502,51 @@ mod program_mark_tests {
                 }
                 c.coverage_pair(&cov_g, &lifted_g, w, h, 2, 2, fg, Rect { x: 0, y: 0, w: 40, h: 20 }, false);
                 assert_eq!(c.pixels, expected_g, "Gray mismatch for w={w}, bg={bg:#x}, fg={fg:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_ring_matches_reference_bit_for_bit() {
+        use super::Canvas;
+        use crate::layout::Rect;
+        let ref_ring = |canvas: &mut Canvas, r: Rect, radius: i32, width: i32, color: u32| {
+            let inner = Rect { x: r.x + width, y: r.y + width, w: r.w - 2 * width, h: r.h - 2 * width };
+            let (x0, y0, x1, y1) = canvas.bounds(r);
+            let inside = |x: i32, y: i32, q: Rect, rad: i32| -> f32 {
+                let rad = rad.min(q.w / 2).min(q.h / 2).max(0);
+                if x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h {
+                    return 0.0;
+                }
+                let dx = if x < q.x + rad { (q.x + rad) as f32 - (x as f32 + 0.5) } else if x >= q.x + q.w - rad { (x as f32 + 0.5) - (q.x + q.w - rad) as f32 } else { 0.0 };
+                let dy = if y < q.y + rad { (q.y + rad) as f32 - (y as f32 + 0.5) } else if y >= q.y + q.h - rad { (y as f32 + 0.5) - (q.y + q.h - rad) as f32 } else { 0.0 };
+                if dx > 0.0 && dy > 0.0 { (rad as f32 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 }
+            };
+            for y in y0..y1 {
+                let row = (y * canvas.width) as usize;
+                for x in x0..x1 {
+                    let a = (inside(x, y, r, radius) - inside(x, y, inner, radius - width)).clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        let p = &mut canvas.pixels[row + x as usize];
+                        *p = super::blend(*p, color, (a * 255.0) as u32);
+                    }
+                }
+            }
+        };
+        for &(rw, rh, rad, w) in &[(100, 80, 10, 2), (101, 79, 12, 3), (20, 15, 8, 2), (11, 11, 5, 1), (30, 30, 0, 2), (10, 10, 4, 6)] {
+            for clip in [None, Some(Rect { x: 8, y: 12, w: 60, h: 45 })] {
+                let mut a = Canvas::new();
+                a.resize(140, 120);
+                a.fill(Rect { x: 0, y: 0, w: 140, h: 120 }, 0x161618);
+                a.clip = clip;
+                let mut b = Canvas::new();
+                b.resize(140, 120);
+                b.fill(Rect { x: 0, y: 0, w: 140, h: 120 }, 0x161618);
+                b.clip = clip;
+                let r = Rect { x: 10, y: 10, w: rw, h: rh };
+                a.ring(r, rad, w, 0x3E63DD);
+                ref_ring(&mut b, r, rad, w, 0x3E63DD);
+                assert_eq!(a.pixels, b.pixels, "ring mismatch for {rw}x{rh} r={rad} w={w} clip={clip:?}");
             }
         }
     }
