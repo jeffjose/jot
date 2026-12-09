@@ -243,6 +243,8 @@ pub enum ChipDo {
     Frames(PathBuf),
     /// A video made a GIF beside it (ffmpeg).
     Gif(PathBuf),
+    /// The text in a flyout to change before it is copied (promptchips.rs).
+    Edit(u64, String),
 }
 
 #[derive(Clone, Debug)]

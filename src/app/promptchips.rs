@@ -551,6 +551,8 @@ pub fn offers(typed: &str, shown: &[Offer], here: &[Offer]) -> Vec<Offer> {
 pub enum Place {
     Prompt,
     Editor(usize),
+    /// A chip in a pane's output, from its menu's Edit…: Enter copies it.
+    Output,
 }
 
 /// The list @ opened: what has been typed after it, and what it offers.
@@ -594,6 +596,10 @@ pub struct State {
     pub at: Option<At>,
     /// The chips found on the editor's rows, by their text.
     ed_found: HashMap<String, Vec<Chip>>,
+    /// Where the flyout was last drawn, and its Copy button (from the
+    /// output), for a click.
+    pub flyout_at: Option<Rect>,
+    pub copy_at: Option<Rect>,
     /// The chips found last, a pane's line at a time: a word looked for
     /// on disk once, not each frame.
     found: HashMap<PaneId, (String, Vec<Chip>)>,
@@ -712,7 +718,7 @@ impl App {
 
     /// Which of pane `id`'s chips is picked, ringed for its flyout.
     pub(super) fn prompt_picked(&self, id: PaneId) -> Option<usize> {
-        let p = self.pchips.picked.as_ref().filter(|p| p.pane == id)?;
+        let p = self.pchips.picked.as_ref().filter(|p| p.pane == id && p.place == Place::Prompt)?;
         let (_, chips) = self.pchips.found.get(&id)?;
         chips.iter().position(|c| c.start == p.chip.start && c.end == p.chip.end)
     }
@@ -808,12 +814,13 @@ impl App {
         let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
         match code {
             KeyCode::Escape => return self.prompt_unpick(),
-            KeyCode::Backspace if plain && picked.flyout.fresh => {
+            KeyCode::Backspace if plain && picked.flyout.fresh && picked.place != Place::Output => {
                 let (n, place, start) = (picked.chip.end - picked.chip.start, picked.place, picked.chip.start);
                 self.pchips.picked = None;
                 match place {
                     Place::Prompt => self.send_key_times(id, KeyCode::Backspace, n),
                     Place::Editor(row) => self.editor_replace(id, row, start, n, ""),
+                    Place::Output => {}
                 }
                 self.full = true;
                 return self.redraw();
@@ -861,8 +868,17 @@ impl App {
     /// shell; nothing sent when it is the same.
     fn flyout_take(&mut self) {
         let Some(picked) = self.pchips.picked.take() else { return };
-        let id = picked.pane;
         let value = picked.flyout.value();
+        // From the output: copied, as it now reads.
+        if picked.place == Place::Output {
+            if !value.is_empty() {
+                self.clip_set(value, false);
+                self.copied_flash = Some((self.pointer, Instant::now()));
+            }
+            self.full = true;
+            return self.redraw();
+        }
+        let id = picked.pane;
         let shell = self.panes.get(&id).and_then(|p| p.pty.foreground()).unwrap_or_default();
         let typed = quote_for(&shell, &value);
         if !value.is_empty() && typed != picked.raw {
@@ -872,6 +888,7 @@ impl App {
                     self.send_text(id, &typed);
                 }
                 Place::Editor(row) => self.editor_replace(id, row, picked.chip.start, picked.chip.end - picked.chip.start, &typed),
+                Place::Output => {}
             }
         }
         if let Some(p) = self.panes.get_mut(&id) {
@@ -891,6 +908,7 @@ impl App {
         let gone = match picked.place {
             Place::Prompt => self.prompt_read(id).is_none(),
             Place::Editor(_) => !self.editors.iter().any(|e| e.pane == id),
+            Place::Output => false,
         };
         if gone {
             self.pchips.picked = None;
@@ -907,9 +925,10 @@ impl App {
                 content.y + (picked.last_row.saturating_sub(offset) as i32 + 1) * ch + self.px(4.0),
                 content.y + (picked.at.0.saturating_sub(offset) as i32) * ch - self.px(4.0),
             ),
-            Place::Editor(_) => picked.anchor,
+            Place::Editor(_) | Place::Output => picked.anchor,
         };
         let f = picked.flyout.clone();
+        let output = picked.place == Place::Output;
         let fresh = f.fresh;
         let c = self.cur_theme.chrome();
         let accent = self.cur_accent;
@@ -934,7 +953,8 @@ impl App {
         } else {
             0
         };
-        let foot_h = sh + px(8.0);
+        // From the output: a Copy button in its foot.
+        let foot_h = if output { uh + px(12.0) } else { sh + px(8.0) };
         let w = px(520.0).min(self.canvas.width - px(16.0));
         let h = pad + field_h + px(8.0) + list_h + (if list_h > 0 { px(6.0) } else { 0 }) + foot_h + pad;
         let x = x.min(self.canvas.width - w - px(8.0)).max(px(8.0));
@@ -1017,21 +1037,37 @@ impl App {
             if !f.params.is_empty() {
                 keys.push(if f.params_open { "Tab folds them" } else { "Tab shows them" });
             }
-            keys.push(if dropped { "Enter keeps it without the trackers" } else { "Enter keeps" });
+            keys.push(match (output, dropped) {
+                (true, true) => "Enter copies it without the trackers",
+                (true, false) => "Enter copies",
+                (false, true) => "Enter keeps it without the trackers",
+                (false, false) => "Enter keeps",
+            });
         } else {
             if !f.rows.is_empty() {
                 keys.push("↑ ↓ pick");
             }
-            keys.push("Enter keeps");
+            keys.push(if output { "Enter copies" } else { "Enter keeps" });
         }
         keys.push("Esc leaves");
-        if fresh {
+        if fresh && !output {
             keys.push("Backspace again deletes");
         }
+        let ky = if output { top + (foot_h - sh) / 2 } else { top + px(2.0) };
         let mut kx = lx + px(4.0);
         for k in keys {
-            kx = self.canvas.text(&mut self.fonts.small, k, kx as f32, top + px(2.0), c.faint, r) + px(14.0);
+            kx = self.canvas.text(&mut self.fonts.small, k, kx as f32, ky, c.faint, r) + px(14.0);
         }
+        // Copy, at the foot's right: as Enter.
+        self.pchips.copy_at = None;
+        if output {
+            let bw = self.fonts.ui.width("Copy") + px(24.0);
+            let b = Rect { x: r.x + r.w - pad - bw, y: top, w: bw, h: foot_h };
+            self.canvas.round_fill(b, px(7.0), accent, 255);
+            self.canvas.text(&mut self.fonts.ui, "Copy", (b.x + px(12.0)) as f32, b.y + (foot_h - uh) / 2, crate::canvas::on(accent), b);
+            self.pchips.copy_at = Some(b);
+        }
+        self.pchips.flyout_at = Some(r);
         self.damage.push(area);
     }
 }
@@ -1225,7 +1261,7 @@ impl App {
         let shell = self.panes.get(&at.pane).and_then(|p| p.pty.foreground()).unwrap_or_default();
         let n = at.typed.chars().count() + 1;
         match at.place {
-            Place::Prompt => {
+            Place::Prompt | Place::Output => {
                 self.send_key_times(at.pane, KeyCode::Backspace, n);
                 self.send_text(at.pane, &quote_for(&shell, &o.text));
             }
@@ -1243,7 +1279,7 @@ impl App {
     pub(super) fn draw_at(&mut self) {
         let Some(at) = self.pchips.at.clone() else { return };
         let gone = match at.place {
-            Place::Prompt => self.prompt_read(at.pane).is_none(),
+            Place::Prompt | Place::Output => self.prompt_read(at.pane).is_none(),
             Place::Editor(_) => !self.editors.iter().any(|e| e.pane == at.pane),
         };
         if gone {
@@ -1256,7 +1292,7 @@ impl App {
         // Where the cursor is, as the pane or its editor draws it: its cell's
         // top left, the ground there, and the right edge of the text.
         let (cx, cy, dbg, right) = match at.place {
-            Place::Prompt => {
+            Place::Prompt | Place::Output => {
                 let cur = p.term.cursor();
                 (p.content.x + cur.x as i32 * cw, p.content.y + cur.y as i32 * ch, p.term.colors().1, p.content.x + p.content.w)
             }
@@ -1501,6 +1537,35 @@ impl App {
     pub(super) fn editor_picked(&self, id: PaneId, row: usize) -> Option<(usize, usize)> {
         let p = self.pchips.picked.as_ref().filter(|p| p.pane == id && p.place == Place::Editor(row))?;
         Some((p.chip.start, p.chip.end))
+    }
+
+    /// Copy as › Edit… on a chip in a pane's output: its text in the
+    /// flyout, by the pointer, to change and copy (Enter, or Copy).
+    pub(super) fn edit_before_copy(&mut self, pane: PaneId, text: &str) {
+        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
+        let cwd = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote);
+        let kind = if is_url(text) { ChipKind::Url } else { ChipKind::File };
+        let chip = Chip { start: 0, end: 0, value: text.to_string(), kind };
+        let (x, y) = self.menu_at;
+        let anchor = (x, y + self.px(4.0), y - self.px(4.0));
+        let flyout = Flyout::new(text, cwd);
+        self.pchips.picked = Some(Picked { pane, chip, raw: text.to_string(), at: (0, 0), last_row: 0, flyout, place: Place::Output, anchor });
+        self.full = true;
+        self.redraw();
+    }
+
+    /// A press while a flyout is open: on its Copy button, taken; inside
+    /// it, nothing more. True when the press was the flyout's.
+    pub(super) fn flyout_click(&mut self) -> bool {
+        if self.pchips.picked.is_none() {
+            return false;
+        }
+        let (x, y) = self.pointer;
+        if self.pchips.copy_at.is_some_and(|b| b.contains(x, y)) && self.pchips.picked.as_ref().is_some_and(|p| p.place == Place::Output) {
+            self.flyout_take();
+            return true;
+        }
+        self.pchips.flyout_at.is_some_and(|r| r.contains(x, y))
     }
 
     /// Alt ↑ at a shell prompt: the last command run, in the long-command

@@ -2390,7 +2390,11 @@ impl App {
 
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         self.tip_quiet = Some(self.pointer);
-        // A prompt chip picked: a press anywhere lets it go.
+        // A chip's flyout up: a press on it is its; anywhere else lets it
+        // go, and @'s list.
+        if self.flyout_click() {
+            return;
+        }
         self.prompt_unpick();
         self.close_at();
         // A chip menu's QR code or picture up: a press puts it away.

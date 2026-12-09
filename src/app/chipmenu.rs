@@ -77,6 +77,8 @@ pub(super) struct Facts {
     pub open_with: Vec<Option<Item>>,
     /// A server's chip in a pane's header, which a click opens (not copies).
     pub port_chip: bool,
+    /// Copy as › ends in Edit…: the prompt-chips setting is on.
+    pub edit: bool,
 }
 
 fn row(label: &str, hint: &str, d: ChipDo) -> Option<Item> {
@@ -222,6 +224,10 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
             if kind == Kind::File && here {
                 forms.extend([None, row("Contents", "", ChipDo::CopyContents(path.clone()))]);
             }
+            // Last, the path in a flyout to change before it is copied.
+            if f.edit {
+                forms.extend([None, row("Edit…", "", ChipDo::Edit(f.pane, full.clone()))]);
+            }
             sub("Copy as", forms, &mut items);
             items.push(row("Insert path", "", ChipDo::Insert(f.pane, super::transfers::shell_word(&rel))));
             items.push(None);
@@ -251,7 +257,11 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
             let url = f.text.clone();
             items.extend([row("Open in browser", "", ChipDo::Open(url.clone())), row("Show QR code", "", ChipDo::Qr(url.clone())), None, row("Copy", "click", ChipDo::Copy(url.clone()))]);
             let md = markdown_link(&url);
-            sub("Copy as", vec![row("Link", &url, ChipDo::Copy(url.clone())), row("Markdown link", &md, ChipDo::Copy(md.clone()))], &mut items);
+            let mut forms = vec![row("Link", &url, ChipDo::Copy(url.clone())), row("Markdown link", &md, ChipDo::Copy(md.clone()))];
+            if f.edit {
+                forms.extend([None, row("Edit…", "", ChipDo::Edit(f.pane, url.clone()))]);
+            }
+            sub("Copy as", forms, &mut items);
             items.push(row("Insert link", "", ChipDo::Insert(f.pane, super::transfers::shell_word(&url))));
         }
         Kind::Server => {
@@ -267,6 +277,9 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
                 forms.push(row("IP address", ip, ChipDo::Copy(ip.clone())));
             }
             forms.push(row("Port", &port.to_string(), ChipDo::Copy(port.to_string())));
+            if f.edit {
+                forms.extend([None, row("Edit…", "", ChipDo::Edit(f.pane, url.clone()))]);
+            }
             sub("Copy as", forms, &mut items);
         }
         Kind::Commit => {
@@ -430,7 +443,7 @@ impl App {
         let machine = crate::mux::split_id(link.pane).0;
         let here = machine == 0;
         let cwd = self.panes.get(&link.pane).and_then(|p| p.pty.cwd());
-        let mut f = Facts { pane: link.pane, machine, cwd: cwd.clone(), jog: super::card::jog(), ffmpeg: ffmpeg(), clip_image: image_clipper().is_some(), ..Default::default() };
+        let mut f = Facts { pane: link.pane, machine, cwd: cwd.clone(), jog: super::card::jog(), ffmpeg: ffmpeg(), clip_image: image_clipper().is_some(), edit: self.config.prompt_chips, ..Default::default() };
         let away = if here { String::new() } else { format!(" on {}", self.machine_name(machine)) };
         let size = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| super::transfers::size(m.len()));
         let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
@@ -598,6 +611,7 @@ impl App {
             ChipDo::Preview(p) => self.show_picture(p, false),
             ChipDo::Frames(p) => self.show_picture(p, true),
             ChipDo::Gif(p) => self.make_gif(p),
+            ChipDo::Edit(pane, text) => self.edit_before_copy(pane, &text),
         }
         self.redraw();
     }
@@ -865,6 +879,20 @@ mod tests {
         assert_eq!(kids[0][1].as_ref().unwrap().hint, "src/a b.rs");
         assert_eq!(labels(&kids[2]), ["History", "Diff", "Blame"]);
         assert_eq!(items[2].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "'src/a b.rs'".into())));
+    }
+
+    /// With prompt chips on, Copy as › ends in Edit…, its flyout given the
+    /// path or the link to change before it is copied.
+    #[test]
+    fn copy_as_ends_in_edit() {
+        let mut f = file(Kind::File, "/home/jj/proj/notes.txt");
+        f.edit = true;
+        let (_, kids) = build(&f);
+        assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder", "─", "Contents", "─", "Edit…"]);
+        assert_eq!(kids[0][7].as_ref().unwrap().action, Action::Chip(ChipDo::Edit(7, "/home/jj/proj/notes.txt".into())));
+        let link = Facts { kind: Some(Kind::Link), pane: 1, text: "https://example.com/a".into(), edit: true, ..Default::default() };
+        let (_, kids) = build(&link);
+        assert_eq!(labels(&kids[0]), ["Link", "Markdown link", "─", "Edit…"]);
     }
 
     #[test]
