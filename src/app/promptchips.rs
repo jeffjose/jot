@@ -1485,7 +1485,13 @@ impl App {
 
     /// @'s list now on the folder `dir`: what was typed after it gone.
     fn at_into(&mut self, dir: String) {
-        let (shown, here) = if dir.is_empty() { self.pchips.at.as_ref().map(|a| self.at_gather(a.pane)).unwrap_or_default() } else { (Vec::new(), self.pchips.at.as_ref().map(|a| self.at_dir_offers(a.pane, &dir)).unwrap_or_default()) };
+        let (shown, mut here) = if dir.is_empty() { self.pchips.at.as_ref().map(|a| self.at_gather(a.pane)).unwrap_or_default() } else { (Vec::new(), self.pchips.at.as_ref().map(|a| self.at_dir_offers(a.pane, &dir)).unwrap_or_default()) };
+        // In a folder: the folder itself first, picked, for Enter to take
+        // it (its text empty: what is after the @ is it); gone once
+        // something is typed.
+        if !dir.is_empty() {
+            here.insert(0, Offer { text: String::new(), kind: ChipKind::Folder, shown: false, deep: false });
+        }
         let below = walk_in_thread(self.pchips.at.as_ref().and_then(|a| self.at_base(a.pane, &dir)));
         if let Some(a) = &mut self.pchips.at {
             a.below = below;
@@ -1506,7 +1512,7 @@ impl App {
     fn at_tab(&mut self) {
         let offers = self.at_offers();
         let Some(at) = self.pchips.at.clone() else { return };
-        let Some(o) = offers.get(at.selected).filter(|o| o.kind == ChipKind::Folder) else { return self.at_take() };
+        let Some(o) = offers.get(at.selected).filter(|o| o.kind == ChipKind::Folder && !o.text.is_empty()) else { return self.at_take() };
         let n = at.typed.chars().count();
         self.at_retype(&at, n, &o.text);
         self.at_into(format!("{}{}", at.dir, o.text));
@@ -1662,7 +1668,10 @@ impl App {
             if *i == at.selected {
                 self.canvas.round_fill(rr, px(5.0), c.hover, 255);
             }
+            let this = o.text.is_empty();
+            let label = if this { at.dir.clone() } else { o.text.clone() };
             let kind = match o.kind {
+                _ if this => "this folder",
                 ChipKind::Url => "link",
                 ChipKind::File => "file",
                 ChipKind::Folder => "folder",
@@ -1671,12 +1680,12 @@ impl App {
             // The text, cut from its front when long (its end is the
             // name), the letters typed lit where they fall.
             let room = rr.w - kw - px(28.0);
-            let chars: Vec<char> = o.text.chars().collect();
+            let chars: Vec<char> = label.chars().collect();
             let mut from = 0;
             while from < chars.len() && self.fonts.ui.width(&format!("…{}", chars[from..].iter().collect::<String>())) > room && from + 1 < chars.len() {
                 from += 1;
             }
-            if self.fonts.ui.width(&o.text) <= room {
+            if self.fonts.ui.width(&label) <= room {
                 from = 0;
             }
             let hits = fz_hits(&at.typed, &o.text);
