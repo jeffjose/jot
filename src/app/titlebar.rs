@@ -455,35 +455,36 @@ impl App {
             FootDot::Here(wi) => app.workspaces.get(*wi).map(|ws| super::inline::Target::Workspace(ws.id)).filter(|t| app.inline.as_ref().is_some_and(|i| i.target == *t)),
             FootDot::There(..) => None,
         };
-        // Each tab's width with its name, and without.
+        // Every tab as wide as the others, as Chrome has them: full width
+        // while they fit, then all narrower together as there are more, the
+        // names cut with …; too narrow for a name, the tabs you are not in
+        // keep their marks only.
+        let n = set.len().max(1) as i32;
+        let (widest, least) = (px(180.0), px(6.0) + ts + px(8.0) + px(40.0));
+        let even = ((room + gap) / n - gap).min(widest);
+        let current = self.current;
+        let all_named = even >= least;
+        let named = |i: usize| all_named || set[i].0 == FootDot::Here(current);
         let widths: Vec<(i32, i32)> = set
             .iter()
-            .enumerate()
-            .map(|(i, (d, name, _))| {
-                let here = *d == FootDot::Here(self.current);
-                let draft = matches!(d, FootDot::Here(wi) if self.is_draft(*wi));
-                let bare = px(6.0) + ts + px(6.0);
-                let mut full = px(6.0) + ts + px(8.0) + self.fonts.ui.width(name) + px(10.0);
-                if renaming(self, d).is_some() {
-                    full = full.max(px(6.0) + ts + px(8.0) + self.fonts.ui.width(name) + px(60.0));
-                }
-                if here && i < 9 {
-                    full += self.fonts.side_small.width(&format!("Alt {}", i + 1)) + px(8.0);
-                }
-                if draft {
-                    full += px(12.0);
-                }
-                let (mut full, mut bare) = (full, bare);
+            .map(|(d, ..)| {
+                let here = *d == FootDot::Here(current);
+                let mut bare = px(6.0) + ts + px(6.0);
                 if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
-                    full += px(16.0);
                     bare += px(14.0);
                 }
-                (full, bare)
+                (even.max(least), bare)
             })
             .collect();
-        let total: i32 = widths.iter().map(|w| w.0 + gap).sum();
-        let current = self.current;
-        let named = |i: usize| total <= room || set[i].0 == FootDot::Here(current);
+        // Short of room: the one you are in as wide as what the others
+        // leave it, up to the full width.
+        let widths: Vec<(i32, i32)> = if all_named {
+            widths
+        } else {
+            let others: i32 = set.iter().zip(&widths).filter(|((d, ..), _)| *d != FootDot::Here(current)).map(|(_, w)| w.1 + gap).sum();
+            let mine = (room - others).clamp(least, widest);
+            set.iter().zip(widths).map(|((d, ..), w)| if *d == FootDot::Here(current) { (mine, w.1) } else { w }).collect()
+        };
         // Each tab's place, then the tabs drawn: a tab held and dragged
         // last, over the others, where the pointer has it (its place left
         // empty for it), the others moving aside as it passes them.
@@ -534,13 +535,22 @@ impl App {
                 if let Some(target) = renaming(self, d) {
                     self.draw_inline(target, nx, ty, (tab.x + tab.w - nx - px(10.0)).max(0), false, tab);
                 } else {
-                    let mut ex = self.canvas.text(&mut self.fonts.ui, name, nx as f32, ty, if here { c.text } else { c.dim }, tab);
-                    if matches!(d, FootDot::Here(wi) if self.is_draft(*wi)) {
+                    // What sits after the name, kept room for: the draft's
+                    // dot, the waiting ring, and Alt N while there is room.
+                    let draft = matches!(d, FootDot::Here(wi) if self.is_draft(*wi));
+                    let waits = !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi));
+                    let end = tab.x + tab.w - px(10.0) - if draft { px(12.0) } else { 0 } - if waits { px(16.0) } else { 0 };
+                    let alt = format!("Alt {}", i + 1);
+                    let alt_w = self.fonts.side_small.width(&alt) + px(8.0);
+                    let show_alt = here && i < 9 && end - alt_w - nx >= self.fonts.ui.width(name).min(px(60.0));
+                    let room_name = (end - nx - if show_alt { alt_w } else { 0 }).max(0);
+                    let mut ex = self.canvas.text_fit(&mut self.fonts.ui, name, nx, ty, room_name, if here { c.text } else { c.dim }, tab);
+                    if draft {
                         let dd = px(6.0);
                         self.canvas.round_fill(Rect { x: ex + px(6.0), y: (h - dd) / 2, w: dd, h: dd }, dd / 2, c.text, 255);
                         ex += px(12.0);
                     }
-                    if here && i < 9 {
+                    if show_alt {
                         self.canvas.text(&mut self.fonts.side_small, &format!("Alt {}", i + 1), (ex + px(8.0)) as f32, (h - sh) / 2, c.faint, tab);
                     }
                 }
