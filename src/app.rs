@@ -3519,7 +3519,8 @@ impl App {
         self.draw_hosts();
         self.draw_tooltip();
         let drawn = t0.elapsed();
-        // How much is sent to the screen (each rect damaged, overlaps counted twice).
+        coalesce_damage(&mut self.damage, self.canvas.width, self.canvas.height);
+        // How much is sent to the screen.
         let sent: i64 = self.damage.iter().map(|d| d.w.max(0) as i64 * d.h.max(0) as i64).sum();
         self.present();
         if crate::debug() {
@@ -3623,22 +3624,43 @@ impl App {
         if lines.len() != p.rows as usize {
             lines.resize(p.rows as usize, Vec::new());
         }
+        const LIG_SYM: [bool; 128] = {
+            let mut t = [false; 128];
+            let s = b"=<>!-|&*/:.+~#_%^?;\\[]{}()";
+            let mut i = 0;
+            while i < s.len() {
+                t[s[i] as usize] = true;
+                i += 1;
+            }
+            t
+        };
         // A row drawn with its top at `top`: row `y` of the grid, or one
         // from the scrollback over it (y NOT_GRID: no cursor, link or match
         // is on it).
         const NOT_GRID: u16 = u16::MAX;
+        let has_hl = !hl_all.is_empty() || !hl_pick.is_empty();
+        let mut chars_buf: Vec<char> = Vec::with_capacity(cols_n);
+        let mut joined_buf: Vec<char> = Vec::new();
+        let mut over_buf: Vec<Option<u32>> = Vec::new();
+        let mut hide_buf: Vec<bool> = Vec::new();
+        let mut ligs_buf: Vec<u16> = Vec::with_capacity(cols_n);
+        let mut run_buf: String = String::with_capacity(cols_n);
         let mut paint = |top: i32, y: u16, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
             if top < view.y || top + ch > view.y + view.h.max(ch) || top + ch > rect.y + rect.h {
                 return;
             }
-            // The row across the whole pane, so its edges match.
+            // The row across the whole pane, so its edges match. On a full
+            // frame the whole pane was already filled with `dbg` above.
             let line = Rect { x: rect.x, y: top, w: rect.w, h: ch };
-            canvas.fill(line, dbg);
+            if !full {
+                canvas.fill(line, dbg);
+            }
             // Columns moved off its left (the pane narrower than its
             // terminal) are not drawn over the room beside the text.
             let left_edge = if content.x < view.x { view.x } else { rect.x };
-            let clip = Rect { x: left_edge, y: top, w: rect.x + rect.w - left_edge, h: ch };
-            let colors = |c: &Cell, x: u16, y: u16| {
+            let right_edge = rect.x + rect.w;
+            let clip = Rect { x: left_edge, y: top, w: right_edge - left_edge, h: ch };
+            let raw_colors = |c: &Cell, x: u16, y: u16| -> (u32, u32) {
                 let (mut fg, mut bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
                 if c.flags & vt::INVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
@@ -3649,132 +3671,162 @@ impl App {
                 if c.flags & vt::FAINT != 0 {
                     fg = mix(bg, fg, 150);
                 }
-                let (fg, bg) = App::match_colors(&hl_all, &hl_pick, x, y, fg, bg);
-                (crate::canvas::readable(fg, bg, min_contrast), bg)
-            };
-            for (x, c) in cells.iter().enumerate() {
-                let (_, bg) = colors(c, x as u16, y);
-                if bg != dbg && content.x + x as i32 * cw >= left_edge && content.x + (x as i32 + 1) * cw <= rect.x + rect.w {
-                    canvas.fill(Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch }, bg);
+                if has_hl {
+                    App::match_colors(&hl_all, &hl_pick, x, y, fg, bg)
+                } else {
+                    (fg, bg)
                 }
+            };
+            // Coalesce contiguous cells with the same non-default bg into one fill.
+            let mut run_bg = dbg;
+            let mut run_x0 = 0i32;
+            let mut run_w = 0i32;
+            for (x, c) in cells.iter().enumerate() {
+                let (_, bg) = raw_colors(c, x as u16, y);
+                let cx = content.x + x as i32 * cw;
+                if bg != dbg && cx >= left_edge && cx + cw <= right_edge {
+                    if bg == run_bg && run_w > 0 && cx == run_x0 + run_w {
+                        run_w += cw;
+                    } else {
+                        if run_w > 0 {
+                            canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                        }
+                        run_bg = bg;
+                        run_x0 = cx;
+                        run_w = cw;
+                    }
+                } else if run_w > 0 {
+                    canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                    run_w = 0;
+                }
+            }
+            if run_w > 0 {
+                canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
             }
             // Colours written in the row (#3E63DD, rgb(), hsl()) shown as the
             // setting has it (links::ColorMarks): their text drawn over what
             // is drawn here, in the colour of over and not at all where hide.
-            let mut over: Vec<Option<u32>> = Vec::new();
-            let mut hide: Vec<bool> = Vec::new();
-            // A colour the terminal wrapped is found across the rows it runs
-            // over (the terminal says which rows are one line): this one
-            // joined to the one before and the one after; each row marks its
-            // own part.
+            over_buf.clear();
+            hide_buf.clear();
             let norm = |c: &char| if *c == '\0' { ' ' } else { *c };
-            let chars: Vec<char> = cells.iter().map(|c| norm(&c.ch)).collect();
             let joins_prev = prev.is_some();
             let joins_next = next.is_some();
             if color_marks != links::ColorMarks::Off && (joins_prev || joins_next || cells.iter().any(|c| c.ch == '#' || c.ch == '(')) {
-                let mut joined: Vec<char> = Vec::new();
-                if let (true, Some(p)) = (joins_prev, prev) {
-                    joined.extend(p.iter().take(cols_n).map(norm));
-                }
-                let off = joined.len();
-                joined.extend(chars.iter().copied());
-                if let (true, Some(n)) = (joins_next, next) {
-                    joined.extend(n.iter().take(cols_n).map(norm));
-                }
-                over = vec![None; cells.len()];
-                hide = vec![false; cells.len()];
-                for (s, e, rgb, alpha) in links::color_spans(&joined) {
-                    if e <= off || s >= off + chars.len() {
-                        continue;
+                chars_buf.clear();
+                chars_buf.extend(cells.iter().map(|c| norm(&c.ch)));
+                let (scan_slice, off): (&[char], usize) = if joins_prev || joins_next {
+                    joined_buf.clear();
+                    if let (true, Some(p)) = (joins_prev, prev) {
+                        joined_buf.extend(p.iter().take(cols_n).map(norm));
                     }
-                    // Its part on this row, and whether it begins here.
-                    let (x0, x1, starts_here) = (s.saturating_sub(off), (e - off).min(chars.len()), s >= off);
-                    if !starts_here || e > off + chars.len() {
-                        *wrapped_any = true;
+                    let off = joined_buf.len();
+                    joined_buf.extend(chars_buf.iter().copied());
+                    if let (true, Some(n)) = (joins_next, next) {
+                        joined_buf.extend(n.iter().take(cols_n).map(norm));
                     }
-                    let cell = |x: usize| Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch };
-                    let span = Rect { x: content.x + x0 as i32 * cw, y: top, w: (x1 - x0) as i32 * cw, h: ch };
-                    if span.x < left_edge || span.x + span.w > rect.x + rect.w {
-                        continue;
-                    }
-                    // A see-through colour over a small checkerboard.
-                    let checker = |canvas: &mut Canvas, r: Rect| {
-                        let s = (ch / 4).max(2);
-                        let mut yy = r.y;
-                        while yy < r.y + r.h {
-                            let mut xx = r.x;
-                            while xx < r.x + r.w {
-                                let odd = ((xx - r.x) / s + (yy - r.y) / s) % 2 == 1;
-                                canvas.fill(Rect { x: xx, y: yy, w: s.min(r.x + r.w - xx), h: s.min(r.y + r.h - yy) }, if odd { 0x5A5A5A } else { 0x8A8A8A });
-                                xx += s;
-                            }
-                            yy += s;
+                    (&joined_buf, off)
+                } else {
+                    (&chars_buf, 0)
+                };
+                let cspans = links::color_spans(scan_slice);
+                if !cspans.is_empty() {
+                    over_buf.resize(cells.len(), None);
+                    hide_buf.resize(cells.len(), false);
+                    for (s, e, rgb, alpha) in cspans {
+                        if e <= off || s >= off + chars_buf.len() {
+                            continue;
                         }
-                    };
-                    let seen = if alpha < 255 { mix(0x727272, rgb, alpha as u32) } else { rgb };
-                    let radius = (ch / 5).max(2);
-                    let pill = Rect { x: span.x - 1, y: top + 1, w: span.w + 2, h: ch - 2 };
-                    let underline = |canvas: &mut Canvas| canvas.fill(Rect { x: span.x, y: top + ch - (ch / 7).max(3), w: span.w, h: (ch / 7).max(3) }, seen);
-                    let square = |canvas: &mut Canvas, at: Rect| {
-                        let s = (ch * 11 / 20).min(cw).max(4);
-                        let r = Rect { x: at.x + (at.w - s) / 2, y: at.y + (at.h - s) / 2, w: s, h: s };
-                        canvas.round_fill(r, (s / 4).max(1), mix(dbg, tfg, 70), 255);
-                        let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
-                        canvas.round_fill(inner, (s / 4).max(1), seen, 255);
-                    };
-                    let space_before = starts_here && x0 > 0 && chars[x0 - 1] == ' ' && content.x + (x0 as i32 - 1) * cw >= left_edge;
-                    match color_marks {
-                        links::ColorMarks::Background => {
-                            if alpha < 255 {
-                                checker(canvas, Rect { x: span.x, y: top + 1, w: span.w, h: ch - 2 });
-                            }
-                            canvas.round_fill(pill, radius, rgb, alpha as u32);
-                            // One close to the pane's own ground (#111 on a
-                            // dark theme): a faint edge, so it shows.
-                            if crate::canvas::contrast(seen, dbg) < 1.4 {
-                                canvas.ring(pill, radius, 1, mix(dbg, tfg, 70));
-                            }
-                            for o in over.iter_mut().take(x1).skip(x0) {
-                                *o = Some(crate::canvas::on(seen));
-                            }
+                        // Its part on this row, and whether it begins here.
+                        let (x0, x1, starts_here) = (s.saturating_sub(off), (e - off).min(chars_buf.len()), s >= off);
+                        if !starts_here || e > off + chars_buf.len() {
+                            *wrapped_any = true;
                         }
-                        links::ColorMarks::Soft => {
-                            canvas.round_fill(pill, radius, rgb, (alpha as u32 * 85 / 255).max(20));
-                            canvas.fill(Rect { x: span.x, y: top + ch - 3, w: span.w, h: 2 }, seen);
+                        let cell = |x: usize| Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch };
+                        let span = Rect { x: content.x + x0 as i32 * cw, y: top, w: (x1 - x0) as i32 * cw, h: ch };
+                        if span.x < left_edge || span.x + span.w > right_edge {
+                            continue;
                         }
-                        links::ColorMarks::Underline => underline(canvas),
-                        // The square marks where it begins; the row it runs
-                        // on to has none of its own.
-                        links::ColorMarks::Square => {
-                            if space_before {
-                                square(canvas, cell(x0 - 1));
+                        // A see-through colour over a small checkerboard.
+                        let checker = |canvas: &mut Canvas, r: Rect| {
+                            let s = (ch / 4).max(2);
+                            let mut yy = r.y;
+                            while yy < r.y + r.h {
+                                let mut xx = r.x;
+                                while xx < r.x + r.w {
+                                    let odd = ((xx - r.x) / s + (yy - r.y) / s) % 2 == 1;
+                                    canvas.fill(Rect { x: xx, y: yy, w: s.min(r.x + r.w - xx), h: s.min(r.y + r.h - yy) }, if odd { 0x5A5A5A } else { 0x8A8A8A });
+                                    xx += s;
+                                }
+                                yy += s;
                             }
-                        }
-                        links::ColorMarks::Mixed => {
-                            // Marked where it begins by a square (a space before
-                            // it, or its own #): nothing on the row it runs on to.
-                            let squared = (s > 0 && joined[s - 1] == ' ') || joined[s] == '#';
-                            if !starts_here && squared {
-                            } else if space_before {
-                                square(canvas, cell(x0 - 1));
-                            } else if starts_here && chars[x0] == '#' {
-                                // The hex's own # drawn as its colour.
-                                square(canvas, cell(x0));
-                                hide[x0] = true;
-                            } else {
-                                underline(canvas);
+                        };
+                        let seen = if alpha < 255 { mix(0x727272, rgb, alpha as u32) } else { rgb };
+                        let radius = (ch / 5).max(2);
+                        let pill = Rect { x: span.x - 1, y: top + 1, w: span.w + 2, h: ch - 2 };
+                        let underline = |canvas: &mut Canvas| canvas.fill(Rect { x: span.x, y: top + ch - (ch / 7).max(3), w: span.w, h: (ch / 7).max(3) }, seen);
+                        let square = |canvas: &mut Canvas, at: Rect| {
+                            let s = (ch * 11 / 20).min(cw).max(4);
+                            let r = Rect { x: at.x + (at.w - s) / 2, y: at.y + (at.h - s) / 2, w: s, h: s };
+                            canvas.round_fill(r, (s / 4).max(1), mix(dbg, tfg, 70), 255);
+                            let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
+                            canvas.round_fill(inner, (s / 4).max(1), seen, 255);
+                        };
+                        let space_before = starts_here && x0 > 0 && chars_buf[x0 - 1] == ' ' && content.x + (x0 as i32 - 1) * cw >= left_edge;
+                        match color_marks {
+                            links::ColorMarks::Background => {
+                                if alpha < 255 {
+                                    checker(canvas, Rect { x: span.x, y: top + 1, w: span.w, h: ch - 2 });
+                                }
+                                canvas.round_fill(pill, radius, rgb, alpha as u32);
+                                // One close to the pane's own ground (#111 on a
+                                // dark theme): a faint edge, so it shows.
+                                if crate::canvas::contrast(seen, dbg) < 1.4 {
+                                    canvas.ring(pill, radius, 1, mix(dbg, tfg, 70));
+                                }
+                                for o in over_buf.iter_mut().take(x1).skip(x0) {
+                                    *o = Some(crate::canvas::on(seen));
+                                }
                             }
+                            links::ColorMarks::Soft => {
+                                canvas.round_fill(pill, radius, rgb, (alpha as u32 * 85 / 255).max(20));
+                                canvas.fill(Rect { x: span.x, y: top + ch - 3, w: span.w, h: 2 }, seen);
+                            }
+                            links::ColorMarks::Underline => underline(canvas),
+                            // The square marks where it begins; the row it runs
+                            // on to has none of its own.
+                            links::ColorMarks::Square => {
+                                if space_before {
+                                    square(canvas, cell(x0 - 1));
+                                }
+                            }
+                            links::ColorMarks::Mixed => {
+                                // Marked where it begins by a square (a space before
+                                // it, or its own #): nothing on the row it runs on to.
+                                let squared = (s > 0 && scan_slice[s - 1] == ' ') || scan_slice[s] == '#';
+                                if !starts_here && squared {
+                                } else if space_before {
+                                    square(canvas, cell(x0 - 1));
+                                } else if starts_here && chars_buf[x0] == '#' {
+                                    // The hex's own # drawn as its colour.
+                                    square(canvas, cell(x0));
+                                    hide_buf[x0] = true;
+                                } else {
+                                    underline(canvas);
+                                }
+                            }
+                            links::ColorMarks::Off => {}
                         }
-                        links::ColorMarks::Off => {}
                     }
                 }
             }
             // The link lit: a chip behind its cells on this row, the text's
             // color faint, a little past them each side (the grid can't
             // make room), kept in the pane.
+            let mut row_has_chips = false;
             for s in link_sp.iter().filter(|s| s.y == y) {
+                row_has_chips = true;
                 let x0 = (content.x + s.x0 as i32 * cw - chip_pad).max(left_edge);
-                let x1 = (content.x + (s.x1 as i32 + 1) * cw + chip_pad).min(rect.x + rect.w);
+                let x1 = (content.x + (s.x1 as i32 + 1) * cw + chip_pad).min(right_edge);
                 if x1 > x0 {
                     canvas.round_fill(Rect { x: x0, y: top + 1, w: x1 - x0, h: ch - 2 }, chip_radius, tfg, 34);
                 }
@@ -3782,8 +3834,9 @@ impl App {
             // A chip on the line typed at the prompt: the same, always there;
             // ringed when picked, its flyout open.
             for (s, ring) in prompt_sp.iter().filter(|(s, _)| s.y == y) {
+                row_has_chips = true;
                 let x0 = (content.x + s.x0 as i32 * cw - chip_pad).max(left_edge);
-                let x1 = (content.x + (s.x1 as i32 + 1) * cw + chip_pad).min(rect.x + rect.w);
+                let x1 = (content.x + (s.x1 as i32 + 1) * cw + chip_pad).min(right_edge);
                 if x1 > x0 {
                     let r = Rect { x: x0, y: top + 1, w: x1 - x0, h: ch - 2 };
                     canvas.round_fill(r, chip_radius, tfg, 34);
@@ -3794,76 +3847,105 @@ impl App {
             }
             // Ligatures: each run of symbols, as => or !=, shaped, and the
             // cells whose glyph that changes drawn with the shaped one.
-            let mut ligs: Vec<Option<u16>> = vec![None; cells.len()];
+            ligs_buf.clear();
+            let mut any_lig = false;
             if fonts.ligatures {
                 let mut i = 0;
                 while i < cells.len() {
-                    let one = |c: &Cell| c.ch.is_ascii_graphic();
-                    if !one(&cells[i]) {
+                    if !cells[i].ch.is_ascii_graphic() {
                         i += 1;
                         continue;
                     }
                     let bold = cells[i].flags & vt::BOLD != 0;
                     let mut j = i;
-                    while j < cells.len() && one(&cells[j]) && (cells[j].flags & vt::BOLD != 0) == bold {
+                    let mut has_sym = false;
+                    let mut prev_w = false;
+                    while j < cells.len() && cells[j].ch.is_ascii_graphic() && (cells[j].flags & vt::BOLD != 0) == bold {
+                        let b = cells[j].ch as u8;
+                        if LIG_SYM[b as usize] {
+                            has_sym = true;
+                        } else if b == b'w' {
+                            if prev_w {
+                                has_sym = true;
+                            }
+                            prev_w = true;
+                        } else {
+                            prev_w = false;
+                        }
                         j += 1;
                     }
-                    // Shaped only when there are symbols in it to join.
-                    let symbols = cells[i..j].iter().any(|c| "=<>!-|&*/:.+~#_%^?;\\[]{}()w".contains(c.ch));
-                    let run: String = if j - i >= 2 && symbols { cells[i..j].iter().map(|c| c.ch).collect() } else { String::new() };
-                    if !run.is_empty() {
-                        if let Some(ids) = fonts.shape(&run, bold) {
-                            for (k, (id, ch)) in ids.iter().zip(run.chars()).enumerate() {
-                                if *id != fonts.plain_id(ch, bold) {
-                                    ligs[i + k] = Some(*id);
-                                }
+                    // Shaped only when there are symbols (or "ww") in it to join.
+                    if j - i >= 2 && has_sym {
+                        run_buf.clear();
+                        for c in &cells[i..j] {
+                            run_buf.push(c.ch);
+                        }
+                        if let Some(diffs) = fonts.shape(&run_buf, bold) {
+                            if !any_lig {
+                                ligs_buf.resize(cells.len(), 0);
+                                any_lig = true;
+                            }
+                            for &(k, id) in diffs {
+                                ligs_buf[i + k as usize] = id;
                             }
                         }
                     }
                     i = j;
                 }
             }
+            let on_dbg = if row_has_chips { crate::canvas::on(dbg) } else { 0 };
+            let mut last_pair: (u32, u32, u32) = (u32::MAX, u32::MAX, 0);
+            let cursor_block_y = cursor.visible && focused && cursor.y == y && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
             for (x, c) in cells.iter().enumerate() {
                 let left = content.x + x as i32 * cw;
                 if left < left_edge {
                     continue;
                 }
-                let (mut fg, bg) = colors(c, x as u16, y);
+                let on_cursor = cursor_block_y && cursor.x as usize == x;
+                let has_glyph = c.flags & vt::INVISIBLE == 0 && c.ch != '\0' && c.ch != ' ';
+                let has_deco = c.underline() || c.flags & vt::STRIKE != 0;
+                if !has_glyph && !has_deco && !on_cursor {
+                    continue;
+                }
+                let (raw_fg, bg) = raw_colors(c, x as u16, y);
+                let mut fg = if min_contrast <= 1.0 {
+                    raw_fg
+                } else if last_pair.0 == raw_fg && last_pair.1 == bg {
+                    last_pair.2
+                } else {
+                    let r = crate::canvas::readable(raw_fg, bg, min_contrast);
+                    last_pair = (raw_fg, bg, r);
+                    r
+                };
                 // A colour's text on its own colour: black or white.
-                if let Some(Some(f)) = over.get(x) {
+                if let Some(Some(f)) = over_buf.get(x) {
                     fg = *f;
                 }
                 // A link's text, on its chip, brighter.
-                if link_sp.iter().chain(prompt_sp.iter().map(|(s, _)| s)).any(|s| s.y == y && (x as u16) >= s.x0 && (x as u16) <= s.x1) {
-                    fg = mix(fg, crate::canvas::on(dbg), 110);
+                if row_has_chips && link_sp.iter().chain(prompt_sp.iter().map(|(s, _)| s)).any(|s| s.y == y && (x as u16) >= s.x0 && (x as u16) <= s.x1) {
+                    fg = mix(fg, on_dbg, 110);
                 }
                 // A hex's # drawn as its colour (Mixed): no glyph of its own.
-                let hidden = hide.get(x).copied().unwrap_or(false);
-                let on_cursor = cursor.visible && focused && cursor.y == y && cursor.x as usize == x && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
+                let hidden = hide_buf.get(x).copied().unwrap_or(false);
                 if on_cursor {
                     canvas.fill(Rect { x: left, y: top, w: cw, h: ch }, cursor.color.unwrap_or(tfg));
                     fg = bg;
                 }
-                if c.flags & vt::INVISIBLE == 0 && !hidden {
-                    if let Some(chr) = Some(c.ch).filter(|&ch| ch != '\0') {
-                        if chr != ' ' {
-                            // An emoji, or a symbol wider than a cell, has two
-                            // cells unless the next has text in it (a space is
-                            // none).
-                            let narrow = cells.get(x + 1).is_some_and(|n| n.ch != '\0' && n.ch != ' ') || x + 1 == cells.len();
-                            let vs = match c.vs {
-                                vt::EMOJI => 8,
-                                vt::TEXT => 16,
-                                _ => 0,
-                            };
-                            let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1) | ((narrow as u8) << 2) | vs;
-                            let g = match ligs.get(x).copied().flatten() {
-                                Some(id) => fonts.glyph_id(id, style),
-                                None => fonts.glyph(chr, style),
-                            };
-                            canvas.glyph(g, left, top, fg, clip);
-                        }
-                    }
+                if has_glyph && !hidden {
+                    let chr = c.ch;
+                    // An emoji, or a symbol wider than a cell, has two
+                    // cells unless the next has text in it (a space is
+                    // none).
+                    let narrow = cells.get(x + 1).is_some_and(|n| n.ch != '\0' && n.ch != ' ') || x + 1 == cells.len();
+                    let vs = match c.vs {
+                        vt::EMOJI => 8,
+                        vt::TEXT => 16,
+                        _ => 0,
+                    };
+                    let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1) | ((narrow as u8) << 2) | vs;
+                    let lig_id = if any_lig { ligs_buf[x] } else { 0 };
+                    let g = if lig_id != 0 { fonts.glyph_id(lig_id, style) } else { fonts.glyph(chr, style) };
+                    canvas.glyph(g, left, top, fg, clip);
                 }
                 if c.underline() {
                     canvas.fill(Rect { x: left, y: top + ch - (ch / 10).max(2), w: cw, h: (ch / 16).max(1) }, fg);
@@ -4907,6 +4989,76 @@ impl ApplicationHandler<()> for App {
         if self.captions_at.elapsed() >= Duration::from_secs(1) {
             self.redraw();
         }
+    }
+}
+
+/// Coalesce damaged rectangles: clamp to canvas bounds, collapse to `[whole]`
+/// if the entire canvas is covered, merge vertically adjacent/overlapping
+/// rects with identical `(x, w)` (e.g. consecutive terminal rows), and drop
+/// rects completely contained inside another rect.
+fn coalesce_damage(damage: &mut Vec<Rect>, w: i32, h: i32) {
+    if damage.len() <= 1 || w <= 0 || h <= 0 {
+        return;
+    }
+    let whole = Rect { x: 0, y: 0, w, h };
+    // Fast path: if any rect covers the full canvas, upload once.
+    for d in damage.iter() {
+        if d.x <= 0 && d.y <= 0 && d.x + d.w >= w && d.y + d.h >= h {
+            damage.clear();
+            damage.push(whole);
+            return;
+        }
+    }
+    // Clamp all rects to canvas bounds and remove empty ones.
+    let mut i = 0;
+    while i < damage.len() {
+        let d = damage[i];
+        let x0 = d.x.clamp(0, w);
+        let y0 = d.y.clamp(0, h);
+        let x1 = (d.x + d.w).clamp(0, w);
+        let y1 = (d.y + d.h).clamp(0, h);
+        if x0 < x1 && y0 < y1 {
+            damage[i] = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            i += 1;
+        } else {
+            damage.swap_remove(i);
+        }
+    }
+    if damage.len() <= 1 {
+        return;
+    }
+    // Sort by (x, w, y) so rows of the same pane are contiguous and merge into one rect.
+    damage.sort_unstable_by_key(|r| (r.x, r.w, r.y, r.h));
+    let mut write = 0usize;
+    for read in 1..damage.len() {
+        let cur = damage[write];
+        let nxt = damage[read];
+        if cur.x == nxt.x && cur.w == nxt.w && nxt.y <= cur.y + cur.h {
+            let y1 = (cur.y + cur.h).max(nxt.y + nxt.h);
+            damage[write].h = y1 - cur.y;
+        } else {
+            write += 1;
+            damage[write] = nxt;
+        }
+    }
+    damage.truncate(write + 1);
+    // Drop rects completely contained in another rect (e.g. caption/scrollbar inside pane).
+    if damage.len() > 1 {
+        let mut kept: Vec<Rect> = Vec::with_capacity(damage.len());
+        for (i, &r) in damage.iter().enumerate() {
+            let contained = damage.iter().enumerate().any(|(j, o)| {
+                i != j
+                    && o.x <= r.x
+                    && o.y <= r.y
+                    && o.x + o.w >= r.x + r.w
+                    && o.y + o.h >= r.y + r.h
+                    && (o != &r || j < i)
+            });
+            if !contained {
+                kept.push(r);
+            }
+        }
+        *damage = kept;
     }
 }
 

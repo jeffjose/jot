@@ -312,6 +312,19 @@ fn bench_all() {
     println!("CANVAS   panel_with_shadow (600x420):         {:8.3} ms", panel_ms);
 
     // 6. Full simulated draw_pane pipeline (200x60, warm caches, all features on)
+    const LIG_SYM: [bool; 128] = {
+        let mut t = [false; 128];
+        let s = b"=<>!-|&*/:.+~#_%^?;\\[]{}()";
+        let mut i = 0;
+        while i < s.len() {
+            t[s[i] as usize] = true;
+            i += 1;
+        }
+        t
+    };
+    let mut chars_b: Vec<char> = Vec::with_capacity(200);
+    let mut ligs_b: Vec<u16> = Vec::with_capacity(200);
+    let mut run_b: String = String::with_capacity(200);
     let full_frame_ms = measure_median(5, 25, || {
         term.update();
         let (dfg, dbg) = term.colors();
@@ -319,20 +332,39 @@ fn bench_all() {
         term.rows(true, &[], &mut row_buf, |y, cells, _| {
             let top = y as i32 * ch;
             let line = Rect { x: 0, y: top, w: win_w, h: ch };
-            canvas.fill(line, dbg);
+            let mut run_bg = dbg;
+            let mut run_x0 = 0i32;
+            let mut run_w = 0i32;
             for (x, c) in cells.iter().enumerate() {
-                let (fg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
-                let _ = readable(fg, bg, 4.5);
+                let bg = c.bg.unwrap_or(dbg);
+                let cx = x as i32 * cw;
                 if bg != dbg {
-                    canvas.fill(Rect { x: x as i32 * cw, y: top, w: cw, h: ch }, bg);
+                    if bg == run_bg && run_w > 0 && cx == run_x0 + run_w {
+                        run_w += cw;
+                    } else {
+                        if run_w > 0 {
+                            canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                        }
+                        run_bg = bg;
+                        run_x0 = cx;
+                        run_w = cw;
+                    }
+                } else if run_w > 0 {
+                    canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                    run_w = 0;
                 }
             }
-            let chars: Vec<char> = cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect();
+            if run_w > 0 {
+                canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+            }
             if cells.iter().any(|c| c.ch == '#' || c.ch == '(') {
-                let spans = crate::app::links::color_spans(&chars);
+                chars_b.clear();
+                chars_b.extend(cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
+                let spans = crate::app::links::color_spans(&chars_b);
                 black_box(spans.len());
             }
-            let mut ligs: Vec<Option<u16>> = vec![None; cells.len()];
+            ligs_b.clear();
+            let mut any_lig = false;
             let mut i = 0;
             while i < cells.len() {
                 if !cells[i].ch.is_ascii_graphic() {
@@ -341,32 +373,56 @@ fn bench_all() {
                 }
                 let bold = cells[i].flags & vt::BOLD != 0;
                 let mut j = i;
+                let mut has_sym = false;
+                let mut prev_w = false;
                 while j < cells.len() && cells[j].ch.is_ascii_graphic() && (cells[j].flags & vt::BOLD != 0) == bold {
+                    let b = cells[j].ch as u8;
+                    if LIG_SYM[b as usize] {
+                        has_sym = true;
+                    } else if b == b'w' {
+                        if prev_w {
+                            has_sym = true;
+                        }
+                        prev_w = true;
+                    } else {
+                        prev_w = false;
+                    }
                     j += 1;
                 }
-                if j - i >= 2 && cells[i..j].iter().any(|c| "=<>!-|&*/:.+~#_%^?;\\[]{}()w".contains(c.ch)) {
-                    let run: String = cells[i..j].iter().map(|c| c.ch).collect();
-                    if let Some(ids) = fonts_lcd.shape(&run, bold) {
-                        for (k, (id, ch)) in ids.iter().zip(run.chars()).enumerate() {
-                            if *id != fonts_lcd.plain_id(ch, bold) {
-                                ligs[i + k] = Some(*id);
-                            }
+                if j - i >= 2 && has_sym {
+                    run_b.clear();
+                    for c in &cells[i..j] {
+                        run_b.push(c.ch);
+                    }
+                    if let Some(diffs) = fonts_lcd.shape(&run_b, bold) {
+                        if !any_lig {
+                            ligs_b.resize(cells.len(), 0);
+                            any_lig = true;
+                        }
+                        for &(k, id) in diffs {
+                            ligs_b[i + k as usize] = id;
                         }
                     }
                 }
                 i = j;
             }
+            let mut last_pair = (u32::MAX, u32::MAX, 0u32);
             for (x, c) in cells.iter().enumerate() {
-                let (fg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
-                let fg = readable(fg, bg, 4.5);
-                if c.ch != '\0' && c.ch != ' ' {
-                    let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
-                    let g = match ligs[x] {
-                        Some(id) => fonts_lcd.glyph_id(id, style),
-                        None => fonts_lcd.glyph(c.ch, style),
-                    };
-                    canvas.glyph(g, x as i32 * cw, top, fg, line);
+                if c.ch == '\0' || c.ch == ' ' {
+                    continue;
                 }
+                let (raw_fg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
+                let fg = if last_pair.0 == raw_fg && last_pair.1 == bg {
+                    last_pair.2
+                } else {
+                    let r = readable(raw_fg, bg, 4.5);
+                    last_pair = (raw_fg, bg, r);
+                    r
+                };
+                let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
+                let lig_id = if any_lig { ligs_b[x] } else { 0 };
+                let g = if lig_id != 0 { fonts_lcd.glyph_id(lig_id, style) } else { fonts_lcd.glyph(c.ch, style) };
+                canvas.glyph(g, x as i32 * cw, top, fg, line);
             }
         });
         black_box(canvas.pixels[0]);

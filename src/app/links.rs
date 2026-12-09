@@ -66,14 +66,44 @@ impl Target {
 /// 4.0K as ls -h says it), a commit's hash (7 to 40 of 0-9 a-f, a digit
 /// and a letter among them), a UUID, an email address, a version
 /// (v1.2.3, 0.30.5-beta), a colour (#3E63DD).
+#[inline]
+fn starts_ascii_ci(slice: &[char], pat: &[u8]) -> bool {
+    slice.len() >= pat.len()
+        && slice
+            .iter()
+            .zip(pat.iter())
+            .all(|(&c, &b)| c.is_ascii() && (c as u8).eq_ignore_ascii_case(&b))
+}
+
+#[inline]
+fn color_fresh(line: &[char], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = line[i - 1];
+    !(prev.is_alphanumeric() || matches!(prev, '.' | '_' | '-' | '/' | '@' | '#'))
+}
+
+#[inline]
+fn token_ends(line: &[char], j: usize) -> bool {
+    match line.get(j).copied() {
+        None => true,
+        Some(c) => !(c.is_alphanumeric() || c == '_' || (c == '.' && line.get(j + 1).is_some_and(|d| d.is_alphanumeric()))),
+    }
+}
+
 pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < line.len() {
         // A colour may follow a colon (color:#3E63DD); nothing else may
         // (a port, a time).
-        let colour = line[i] == '#' || ["rgb", "hsl"].iter().any(|w| line[i..].iter().take(3).collect::<String>().eq_ignore_ascii_case(w));
-        let fresh = i == 0 || !(line[i - 1].is_alphanumeric() || "._-/@#".contains(line[i - 1]) || (line[i - 1] == ':' && !colour));
+        let c = line[i];
+        let colour = c == '#' || starts_ascii_ci(&line[i..], b"rgb") || starts_ascii_ci(&line[i..], b"hsl");
+        let fresh = i == 0
+            || !(line[i - 1].is_alphanumeric()
+                || matches!(line[i - 1], '.' | '_' | '-' | '/' | '@' | '#')
+                || (line[i - 1] == ':' && !colour));
         let found = if fresh { token_at(line, i) } else { None };
         match found {
             Some((end, kind)) => {
@@ -92,10 +122,32 @@ pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
 pub fn color_of(text: &str) -> Option<(u32, u8)> {
     let t = text.trim();
     if let Some(h) = t.strip_prefix('#') {
-        let d: Vec<u32> = h.chars().map(|c| c.to_digit(16)).collect::<Option<_>>()?;
-        let (rgb, a) = match d.len() {
-            3 | 4 => (d[..3].iter().fold(0, |acc, v| (acc << 8) | (v * 17)), d.get(3).map_or(255, |v| v * 17)),
-            6 | 8 => (d[..6].iter().fold(0, |acc, v| (acc << 4) | v), if d.len() == 8 { d[6] * 16 + d[7] } else { 255 }),
+        let bytes = h.as_bytes();
+        let hex = |b: u8| -> Option<u32> {
+            match b {
+                b'0'..=b'9' => Some((b - b'0') as u32),
+                b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+                b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+                _ => None,
+            }
+        };
+        let (rgb, a) = match bytes.len() {
+            3 => {
+                let (r, g, b) = (hex(bytes[0])?, hex(bytes[1])?, hex(bytes[2])?);
+                (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), 255)
+            }
+            4 => {
+                let (r, g, b, a) = (hex(bytes[0])?, hex(bytes[1])?, hex(bytes[2])?, hex(bytes[3])?);
+                (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), a * 17)
+            }
+            6 => {
+                let (r0, r1, g0, g1, b0, b1) = (hex(bytes[0])?, hex(bytes[1])?, hex(bytes[2])?, hex(bytes[3])?, hex(bytes[4])?, hex(bytes[5])?);
+                ((r0 << 20) | (r1 << 16) | (g0 << 12) | (g1 << 8) | (b0 << 4) | b1, 255)
+            }
+            8 => {
+                let (r0, r1, g0, g1, b0, b1, a0, a1) = (hex(bytes[0])?, hex(bytes[1])?, hex(bytes[2])?, hex(bytes[3])?, hex(bytes[4])?, hex(bytes[5])?, hex(bytes[6])?, hex(bytes[7])?);
+                ((r0 << 20) | (r1 << 16) | (g0 << 12) | (g1 << 8) | (b0 << 4) | b1, (a0 << 4) | a1)
+            }
             _ => return None,
         };
         return Some((rgb, a as u8));
@@ -194,12 +246,106 @@ impl From<&str> for ColorMarks {
 
 /// The colours written in a row: where each starts and ends (end not
 /// included), its colour and its alpha.
+/// Fast direct scan for `#hex`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)`
+/// without running all other token matchers or allocating Strings per char.
 pub fn color_spans(line: &[char]) -> Vec<(usize, usize, u32, u8)> {
-    tokens(line)
-        .into_iter()
-        .filter(|(_, _, k)| *k == Token::Color)
-        .filter_map(|(s, e, _)| color_of(&line[s..e].iter().collect::<String>()).map(|(rgb, a)| (s, e, rgb, a)))
-        .collect()
+    let mut out = Vec::new();
+    let n = line.len();
+    let mut i = 0;
+    while i < n {
+        match line[i] {
+            '#' => {
+                if color_fresh(line, i) {
+                    let mut e = i + 1;
+                    while e < n && line[e].is_ascii_hexdigit() {
+                        e += 1;
+                    }
+                    let dlen = e - i - 1;
+                    if matches!(dlen, 3 | 4 | 6 | 8) && token_ends(line, e) {
+                        let hex = |c: char| -> u32 {
+                            match c as u8 {
+                                b'0'..=b'9' => (c as u8 - b'0') as u32,
+                                b'a'..=b'f' => (c as u8 - b'a' + 10) as u32,
+                                _ => (c as u8 - b'A' + 10) as u32,
+                            }
+                        };
+                        let (rgb, a) = match dlen {
+                            3 => {
+                                let (r, g, b) = (hex(line[i + 1]), hex(line[i + 2]), hex(line[i + 3]));
+                                (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), 255u8)
+                            }
+                            4 => {
+                                let (r, g, b, a) = (hex(line[i + 1]), hex(line[i + 2]), hex(line[i + 3]), hex(line[i + 4]));
+                                (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), (a * 17) as u8)
+                            }
+                            6 => {
+                                let rgb = (hex(line[i + 1]) << 20)
+                                    | (hex(line[i + 2]) << 16)
+                                    | (hex(line[i + 3]) << 12)
+                                    | (hex(line[i + 4]) << 8)
+                                    | (hex(line[i + 5]) << 4)
+                                    | hex(line[i + 6]);
+                                (rgb, 255u8)
+                            }
+                            _ => {
+                                let rgb = (hex(line[i + 1]) << 20)
+                                    | (hex(line[i + 2]) << 16)
+                                    | (hex(line[i + 3]) << 12)
+                                    | (hex(line[i + 4]) << 8)
+                                    | (hex(line[i + 5]) << 4)
+                                    | hex(line[i + 6]);
+                                let a = ((hex(line[i + 7]) << 4) | hex(line[i + 8])) as u8;
+                                (rgb, a)
+                            }
+                        };
+                        out.push((i, e, rgb, a));
+                        i = e;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            'r' | 'R' | 'h' | 'H' => {
+                if color_fresh(line, i) {
+                    let prefix_len = if starts_ascii_ci(&line[i..], b"rgb(") || starts_ascii_ci(&line[i..], b"hsl(") {
+                        3
+                    } else if starts_ascii_ci(&line[i..], b"rgba(") || starts_ascii_ci(&line[i..], b"hsla(") {
+                        4
+                    } else {
+                        0
+                    };
+                    if prefix_len > 0 {
+                        let limit = n.min(i + 48);
+                        if let Some(close) = (i + prefix_len..limit).find(|&j| line[j] == ')') {
+                            let mut buf = [0u8; 64];
+                            let mut len = 0usize;
+                            let mut ascii = true;
+                            for &ch in &line[i..=close] {
+                                if !ch.is_ascii() || len >= buf.len() {
+                                    ascii = false;
+                                    break;
+                                }
+                                buf[len] = ch as u8;
+                                len += 1;
+                            }
+                            if ascii {
+                                if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                                    if let Some((rgb, a)) = color_of(s) {
+                                        out.push((i, close + 1, rgb, a));
+                                        i = close + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// A colour as hex, rgb() and hsl(), as its card offers it to copy (its
@@ -246,11 +392,19 @@ fn token_at(line: &[char], i: usize) -> Option<(usize, Token)> {
         return ([3, 4, 6, 8].contains(&(e - i - 1)) && ends(e)).then_some((e, Token::Color));
     }
     // rgb(), rgba(), hsl(), hsla(): to their ")", a colour in between.
-    let word: String = line[i..run(i, &|c: char| c.is_ascii_alphabetic())].iter().collect::<String>().to_ascii_lowercase();
-    if ["rgb", "rgba", "hsl", "hsla"].contains(&word.as_str()) && at(i + word.len()) == Some('(') {
-        let close = (i + word.len()..line.len().min(i + 48)).find(|&j| line[j] == ')')?;
-        let text: String = line[i..=close].iter().collect();
-        return color_of(&text).is_some().then_some((close + 1, Token::Color));
+    if matches!(at(i), Some('r' | 'R' | 'h' | 'H')) {
+        let prefix_len = if starts_ascii_ci(&line[i..], b"rgb(") || starts_ascii_ci(&line[i..], b"hsl(") {
+            3
+        } else if starts_ascii_ci(&line[i..], b"rgba(") || starts_ascii_ci(&line[i..], b"hsla(") {
+            4
+        } else {
+            0
+        };
+        if prefix_len > 0 {
+            let close = (i + prefix_len..line.len().min(i + 48)).find(|&j| line[j] == ')')?;
+            let text: String = line[i..=close].iter().collect();
+            return color_of(&text).is_some().then_some((close + 1, Token::Color));
+        }
     }
     // A UUID: 8-4-4-4-12.
     let mut j = i;

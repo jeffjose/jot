@@ -68,10 +68,15 @@ pub struct Fonts {
     which: HashMap<char, Option<usize>>,
     /// Glyphs by character and style (bold 1, italic 2), and by glyph
     /// number for the ones ligatures make.
+    /// Direct O(1) cache for printable ASCII (0x20..0x7F) × (bold|italic 0..4).
+    ascii_cache: Vec<Option<Glyph>>,
     cache: HashMap<(char, u8), Glyph>,
     by_id: HashMap<(u16, u8), Glyph>,
-    /// Runs of text shaped, by text and boldness: a glyph a character.
-    shaped: [HashMap<String, Option<Vec<u16>>>; 2],
+    /// Runs of text shaped, by text and boldness: only the `(char_idx, glyph_id)`
+    /// entries whose shaped glyph differs from the plain glyph.
+    shaped: [HashMap<String, Option<Vec<(u16, u16)>>>; 2],
+    /// Reusable rustybuzz shaping buffer (avoids per-call allocations).
+    rb_buf: Option<rustybuzz::UnicodeBuffer>,
     pub ligatures: bool,
     /// Rasterizes the terminal's glyphs, hinted: outlines snapped to the
     /// pixel grid up and down, as FreeType's light hinting does.
@@ -107,11 +112,31 @@ fn find(family: &str, weight: &str) -> Option<Face> {
     Face::new(std::fs::read(file).ok()?, index)
 }
 
+enum FontBytes {
+    Static(&'static [u8]),
+    Owned(Box<[u8]>),
+}
+
+impl FontBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            FontBytes::Static(s) => s,
+            FontBytes::Owned(b) => b,
+        }
+    }
+}
+
 /// A font with its bytes kept, for shaping its ligatures.
 pub struct Face {
     pub font: Font,
-    bytes: Vec<u8>,
+    /// Cached rustybuzz face for shaping, initialized lazily on first ligature
+    /// shape. Declared BEFORE `bytes` so Rust drops it before `bytes` is freed.
+    rb: std::cell::OnceCell<Option<rustybuzz::Face<'static>>>,
+    bytes: FontBytes,
     index: u32,
+    /// Precomputed glyph indices for ASCII (0..128) to avoid repeated cmap lookups.
+    ascii_ids: [u16; 128],
     /// Its name for swash's caches, the same for every glyph: without one
     /// swash takes each glyph for a new font, and sets the font up again
     /// (its tables read, its hinting program run) for every glyph drawn.
@@ -119,11 +144,49 @@ pub struct Face {
 }
 
 impl Face {
-    fn new(bytes: Vec<u8>, index: u32) -> Option<Face> {
+    fn from_bytes(bytes: FontBytes, index: u32) -> Option<Face> {
         let font = Font::from_bytes(bytes.as_slice(), FontSettings { collection_index: index, ..FontSettings::default() }).ok()?;
+        let mut ascii_ids = [0u16; 128];
+        for (i, slot) in ascii_ids.iter_mut().enumerate() {
+            *slot = font.lookup_glyph_index(i as u8 as char);
+        }
         static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let key = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(Face { font, bytes, index, key })
+        Some(Face { font, rb: std::cell::OnceCell::new(), bytes, index, ascii_ids, key })
+    }
+
+    fn new(bytes: Vec<u8>, index: u32) -> Option<Face> {
+        Self::from_bytes(FontBytes::Owned(bytes.into_boxed_slice()), index)
+    }
+
+    fn new_static(bytes: &'static [u8], index: u32) -> Option<Face> {
+        Self::from_bytes(FontBytes::Static(bytes), index)
+    }
+
+    #[inline]
+    fn glyph_index(&self, c: char) -> u16 {
+        let u = c as u32;
+        if u < 128 {
+            self.ascii_ids[u as usize]
+        } else {
+            self.font.lookup_glyph_index(c)
+        }
+    }
+
+    /// Cached rustybuzz face, parsed once lazily on first shaping call.
+    fn rb_face(&self) -> Option<&rustybuzz::Face<'static>> {
+        self.rb
+            .get_or_init(|| {
+                let slice: &'static [u8] = match &self.bytes {
+                    FontBytes::Static(s) => s,
+                    // SAFETY: `self.bytes` is a heap-allocated `Box<[u8]>` whose
+                    // buffer address is stable and is declared after `self.rb`,
+                    // so `self.rb` is guaranteed to be dropped before `self.bytes`.
+                    FontBytes::Owned(b) => unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) },
+                };
+                rustybuzz::Face::from_slice(slice, self.index)
+            })
+            .as_ref()
     }
 
     /// A glyph by number, hinted, as coverage: where its box starts right
@@ -131,7 +194,7 @@ impl Face {
     /// pixel, one for each of its stripes, red first (or blue, for BGR).
     fn raster(&self, ctx: &mut ScaleContext, id: u16, px: f32, lcd: Option<Lcd>) -> Raster {
         let wide = if lcd.is_some() { 3.0 } else { 1.0 };
-        let image = swash::FontRef::from_index(&self.bytes, self.index as usize).and_then(|font| {
+        let image = swash::FontRef::from_index(self.bytes.as_slice(), self.index as usize).and_then(|font| {
             let mut scaler = ctx.builder_with_id(font, [self.key, self.index as u64]).size(px).hint(true).build();
             Render::new(&[Source::Outline]).format(Format::Alpha).transform(Some(swash::zeno::Transform::scale(wide, 1.0))).render(&mut scaler, id)
         });
@@ -221,16 +284,37 @@ fn loaded(key: String, load: impl FnOnce() -> (Rc<Face>, Rc<Face>)) -> (Rc<Face>
 fn terminal_font(family: &str, with_bold: bool) -> (Rc<Face>, Rc<Face>) {
     loaded(format!("terminal|{family}|{with_bold}"), || {
         if !with_bold {
-            let (regular, _) = terminal_font(family, true);
+            let regular = if !family.eq_ignore_ascii_case(TERMINAL_DEFAULT) {
+                find(family, "medium")
+                    .or_else(|| find(family, "regular"))
+                    .unwrap_or_else(|| Face::new_static(FIRA, 0).unwrap())
+            } else {
+                Face::new_static(FIRA, 0).unwrap()
+            };
+            let regular = Rc::new(regular);
             return (regular.clone(), regular);
         }
-        if !family.eq_ignore_ascii_case(TERMINAL_DEFAULT) {
-            if let Some(regular) = find(family, "medium").or_else(|| find(family, "regular")) {
-                let bold = find(family, "bold").unwrap_or_else(|| find(family, "regular").unwrap_or_else(|| Face::new(FIRA.to_vec(), 0).unwrap()));
-                return (Rc::new(regular), Rc::new(bold));
-            }
-        }
-        (Rc::new(Face::new(FIRA.to_vec(), 0).unwrap()), Rc::new(Face::new(FIRA_BOLD.to_vec(), 0).unwrap()))
+        // Reuse the already-loaded regular face if `with_bold == false` loaded it earlier.
+        let regular = loaded(format!("terminal|{family}|false"), || {
+            let f = if !family.eq_ignore_ascii_case(TERMINAL_DEFAULT) {
+                find(family, "medium")
+                    .or_else(|| find(family, "regular"))
+                    .unwrap_or_else(|| Face::new_static(FIRA, 0).unwrap())
+            } else {
+                Face::new_static(FIRA, 0).unwrap()
+            };
+            let f = Rc::new(f);
+            (f.clone(), f)
+        })
+        .0;
+        let bold = if !family.eq_ignore_ascii_case(TERMINAL_DEFAULT) {
+            find(family, "bold")
+                .map(Rc::new)
+                .unwrap_or_else(|| regular.clone())
+        } else {
+            Rc::new(Face::new_static(FIRA_BOLD, 0).unwrap())
+        };
+        (regular, bold)
     })
 }
 
@@ -242,7 +326,7 @@ fn interface_font(family: &str) -> Rc<Face> {
                 return (f.clone(), f);
             }
         }
-        let f = Rc::new(Face::new(GEIST.to_vec(), 0).unwrap());
+        let f = Rc::new(Face::new_static(GEIST, 0).unwrap());
         (f.clone(), f)
     })
     .0
@@ -287,9 +371,11 @@ impl Fonts {
             fallback: Vec::new(),
             fallback_files: HashMap::new(),
             which: HashMap::new(),
+            ascii_cache: (0..96 * 4).map(|_| None).collect(),
             cache: HashMap::new(),
             by_id: HashMap::new(),
             shaped: [HashMap::new(), HashMap::new()],
+            rb_buf: None,
             ligatures: choice.ligatures,
             scaler: ScaleContext::new(),
             lcd: choice.lcd,
@@ -361,6 +447,28 @@ impl Fonts {
     /// cell only (the next has text), 8 and 16 as a variation selector
     /// asks (see emoji).
     pub fn glyph(&mut self, c: char, style: u8) -> &Glyph {
+        let u = c as u32;
+        if (0x20..0x80).contains(&u) && (style & 8) == 0 {
+            let s = (style & 3) as usize;
+            let idx = ((u - 0x20) as usize) * 4 + s;
+            if self.ascii_cache[idx].is_none() {
+                let face = if s & 1 != 0 { &self.bold } else { &self.regular };
+                let gid = face.ascii_ids[u as usize];
+                let r = if gid != 0 {
+                    face.raster(&mut self.scaler, gid, self.px, self.lcd)
+                } else {
+                    let which = self.font_for(c);
+                    let f = match which {
+                        Some(i) => &self.fallback[i],
+                        None if s & 1 != 0 => &self.bold,
+                        None => &self.regular,
+                    };
+                    f.raster(&mut self.scaler, f.glyph_index(c), self.px, self.lcd)
+                };
+                self.ascii_cache[idx] = Some(self.place(r, s as u8));
+            }
+            return self.ascii_cache[idx].as_ref().unwrap();
+        }
         if !self.cache.contains_key(&(c, style)) {
             let g = match shapes::draw(c, self.cell_w, self.cell_h).or_else(|| self.emoji(c, style)) {
                 Some(g) => g,
@@ -371,7 +479,7 @@ impl Fonts {
                         None if style & 1 != 0 => &self.bold,
                         None => &self.regular,
                     };
-                    let r = face.raster(&mut self.scaler, face.font.lookup_glyph_index(c), self.px, self.lcd);
+                    let r = face.raster(&mut self.scaler, face.glyph_index(c), self.px, self.lcd);
                     self.place(r, style)
                 }
             };
@@ -382,6 +490,7 @@ impl Fonts {
 
     /// A glyph by its number in the terminal's font, as a ligature makes.
     pub fn glyph_id(&mut self, id: u16, style: u8) -> &Glyph {
+        let style = style & 3;
         if !self.by_id.contains_key(&(id, style)) {
             let face = if style & 1 != 0 { &self.bold } else { &self.regular };
             let r = face.raster(&mut self.scaler, id, self.px, self.lcd);
@@ -427,36 +536,61 @@ impl Fonts {
         Glyph { left: r.left, top, width: w, height: r.height, coverage: out, color: None, lcd: r.lcd }
     }
 
-    /// The glyph numbers for a run of text as the font's ligatures draw
-    /// it, a glyph a character, or None when they do not line up one to
-    /// one or the font changes nothing.
-    pub fn shape(&mut self, text: &str, bold: bool) -> Option<Vec<u16>> {
+    /// The `(char_index, glyph_id)` diffs for a run of text as the font's
+    /// ligatures draw it, or None when they do not line up one to one or the
+    /// font changes nothing. Zero allocation on cache hit.
+    pub fn shape(&mut self, text: &str, bold: bool) -> Option<&[(u16, u16)]> {
         if !self.ligatures {
             return None;
         }
-        if let Some(r) = self.shaped[bold as usize].get(text) {
-            return r.clone();
+        let slot = bold as usize;
+        if self.shaped[slot].contains_key(text) {
+            return self.shaped[slot].get(text).and_then(|v| v.as_deref());
         }
         let face = if bold { &self.bold } else { &self.regular };
         let result = (|| {
-            let rb = rustybuzz::Face::from_slice(&face.bytes, face.index)?;
-            let mut buf = rustybuzz::UnicodeBuffer::new();
+            let rb = face.rb_face()?;
+            let mut buf = self.rb_buf.take().unwrap_or_default();
             buf.push_str(text);
-            let out = rustybuzz::shape(&rb, &[], buf);
-            let ids: Vec<u16> = out.glyph_infos().iter().map(|g| g.glyph_id as u16).collect();
-            let plain: Vec<u16> = text.chars().map(|c| face.font.lookup_glyph_index(c)).collect();
-            (ids.len() == plain.len() && ids != plain).then_some(ids)
+            let out = rustybuzz::shape(rb, &[], buf);
+            let infos = out.glyph_infos();
+            let diffs = if infos.len() == text.len() && text.is_ascii() {
+                let mut d = Vec::new();
+                for (k, (g, &b)) in infos.iter().zip(text.as_bytes()).enumerate() {
+                    let id = g.glyph_id as u16;
+                    if id != face.ascii_ids[b as usize] {
+                        d.push((k as u16, id));
+                    }
+                }
+                (!d.is_empty()).then_some(d)
+            } else {
+                let mut d = Vec::new();
+                let mut n = 0usize;
+                for (k, c) in text.chars().enumerate() {
+                    n += 1;
+                    if let Some(g) = infos.get(k) {
+                        let id = g.glyph_id as u16;
+                        if id != face.glyph_index(c) {
+                            d.push((k as u16, id));
+                        }
+                    }
+                }
+                (infos.len() == n && !d.is_empty()).then_some(d)
+            };
+            self.rb_buf = Some(out.clear());
+            diffs
         })();
-        if self.shaped[bold as usize].len() > 4096 {
-            self.shaped[bold as usize].clear();
+        if self.shaped[slot].len() > 4096 {
+            self.shaped[slot].clear();
         }
-        self.shaped[bold as usize].insert(text.to_string(), result.clone());
-        result
+        self.shaped[slot].insert(text.to_string(), result);
+        self.shaped[slot].get(text).and_then(|v| v.as_deref())
     }
 
     /// The glyph number a character has without ligatures.
+    #[allow(dead_code)]
     pub fn plain_id(&self, c: char, bold: bool) -> u16 {
-        if bold { self.bold.font.lookup_glyph_index(c) } else { self.regular.font.lookup_glyph_index(c) }
+        if bold { self.bold.glyph_index(c) } else { self.regular.glyph_index(c) }
     }
 }
 
