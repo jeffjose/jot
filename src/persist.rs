@@ -973,6 +973,18 @@ pub fn load_term_names() -> Vec<(String, u64, String)> {
         .collect()
 }
 
+/// Reads `names` only if its modification timestamp changed since `last_mtime`.
+/// Avoids periodic file reads and parsing when no window has renamed a terminal.
+pub fn load_term_names_if_changed(last_mtime: &mut Option<std::time::SystemTime>) -> Option<Vec<(String, u64, String)>> {
+    let path = state_dir().join("names");
+    let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    if mtime == *last_mtime {
+        return None;
+    }
+    *last_mtime = mtime;
+    Some(load_term_names())
+}
+
 pub fn save_term_names(names: &[(String, u64, String)]) {
     let _ = std::fs::create_dir_all(state_dir());
     let _ = std::fs::write(state_dir().join("names"), names.iter().map(|(h, s, n)| format!("{h}\t{s}\t{}\n", n.replace(['\t', '\n'], " "))).collect::<String>());

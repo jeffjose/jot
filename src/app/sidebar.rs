@@ -1125,22 +1125,29 @@ impl App {
     /// What the sidebar shows that changes on its own (whether each
     /// pane's last command failed, its caption, whether it runs one), as one
     /// number: drawn again when it changes, and only then.
+    /// Order-independent commutative hash over `self.panes` — zero heap
+    /// allocations and zero sorting on every `about_to_wait` wakeup.
     pub(super) fn sidebar_moved(&mut self) -> bool {
         if !self.sidebar_open {
             return false;
         }
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let mut ids: Vec<&PaneId> = self.panes.keys().collect();
-        ids.sort();
-        for id in ids {
-            let p = &self.panes[id];
+        #[inline]
+        fn mix64(mut x: u64) -> u64 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+            x ^ (x >> 31)
+        }
+        let mut panes_acc: u64 = 0;
+        for (id, p) in &self.panes {
+            let mut ph = std::collections::hash_map::DefaultHasher::new();
             let failed = p.shell.blocks.last().is_some_and(|b| b.exit.is_some_and(|e| e != 0));
             let running = p.shell.running.is_some() && !p.shell.at_prompt;
-            (id, running, failed, p.caption.as_str()).hash(&mut h);
+            (id, running, failed, p.caption.as_str()).hash(&mut ph);
+            panes_acc = panes_acc.wrapping_add(mix64(ph.finish()));
         }
-        // The pane you are in, and the workspace: its row picked out.
-        (self.focused(), self.current).hash(&mut h);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (panes_acc, self.panes.len(), self.focused(), self.current).hash(&mut h);
         let sig = h.finish();
         let moved = sig != self.side_sig;
         self.side_sig = sig;

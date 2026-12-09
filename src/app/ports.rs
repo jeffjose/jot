@@ -6,7 +6,7 @@
 //! them.
 
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How often the ports are looked for.
 pub(super) const PORTS_EVERY: Duration = Duration::from_secs(2);
@@ -22,27 +22,39 @@ fn listening() -> HashMap<u64, u16> {
 }
 
 /// One line of /proc/net/tcp: its inode and port, if it listens.
+/// Zero-allocation iterator scan (sl, local_address, rem_address, st, ..., inode).
 fn listen_line(line: &str) -> Option<(u64, u16)> {
-    let f: Vec<&str> = line.split_whitespace().collect();
-    // sl local_address rem_address st tx:rx tr:tm retrnsmt uid timeout inode
-    if f.get(3) != Some(&"0A") {
+    let mut f = line.split_whitespace();
+    let _sl = f.next()?;
+    let local = f.next()?;
+    let _rem = f.next()?;
+    let st = f.next()?;
+    if st != "0A" {
         return None;
     }
-    let port = u16::from_str_radix(f.get(1)?.rsplit(':').next()?, 16).ok()?;
-    let inode: u64 = f.get(9)?.parse().ok()?;
+    let port = u16::from_str_radix(local.rsplit(':').next()?, 16).ok()?;
+    // Fields 4..=8 are tx:rx, tr:tm, retrnsmt, uid, timeout; field 9 is inode.
+    let inode: u64 = f.nth(5)?.parse().ok()?;
     (inode != 0).then_some((inode, port))
 }
 
 /// A process and every one under it.
 fn family(pid: i32) -> Vec<i32> {
     let mut all = vec![pid];
+    let mut seen = HashSet::with_capacity(16);
+    seen.insert(pid);
     let mut i = 0;
     while i < all.len() && all.len() < 512 {
         let p = all[i];
         if let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) {
             for t in tasks.flatten() {
-                let kids = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
-                all.extend(kids.split_whitespace().filter_map(|k| k.parse::<i32>().ok()).filter(|k| !all.contains(k)).collect::<Vec<_>>());
+                if let Ok(kids) = std::fs::read_to_string(t.path().join("children")) {
+                    for k in kids.split_whitespace().filter_map(|k| k.parse::<i32>().ok()) {
+                        if seen.insert(k) {
+                            all.push(k);
+                        }
+                    }
+                }
             }
         }
         i += 1;
@@ -52,6 +64,9 @@ fn family(pid: i32) -> Vec<i32> {
 
 /// The ports the processes under `pid` listen on, lowest first.
 fn ports_of(pid: i32, listening: &HashMap<u64, u16>) -> Vec<u16> {
+    if listening.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for p in family(pid) {
         let Ok(fds) = std::fs::read_dir(format!("/proc/{p}/fd")) else { continue };
@@ -71,23 +86,62 @@ fn ports_of(pid: i32, listening: &HashMap<u64, u16>) -> Vec<u16> {
 }
 
 impl App {
-    /// The ports this machine's busy panes listen on, looked for again;
-    /// a header drawn again where they changed.
+    /// Starts a non-blocking background scan of listening TCP ports for busy
+    /// local panes so `/proc` traversal never stalls the UI thread.
     pub(super) fn scan_ports(&mut self) {
         self.ports_at = Instant::now();
-        let busy: Vec<(PaneId, i32)> = self.panes.iter().filter(|(_, p)| p.pty.machine == 0 && p.pty.pid > 0 && p.pty.busy()).map(|(id, p)| (*id, p.pty.pid)).collect();
-        let listening = if busy.is_empty() { HashMap::new() } else { listening() };
-        let mut changed = false;
-        for (id, p) in self.panes.iter_mut() {
-            let now = busy.iter().find(|(b, _)| b == id).map(|(_, pid)| ports_of(*pid, &listening)).unwrap_or_default();
-            if now != p.ports {
-                p.ports = now;
-                p.full = true;
-                changed = true;
-            }
+        if self.ports_rx.is_some() {
+            return;
         }
-        if changed {
-            self.redraw();
+        let busy: Vec<(PaneId, i32)> = self.panes.iter().filter(|(_, p)| p.pty.machine == 0 && p.pty.pid > 0 && p.pty.busy()).map(|(id, p)| (*id, p.pty.pid)).collect();
+        if busy.is_empty() {
+            let mut changed = false;
+            for p in self.panes.values_mut() {
+                if !p.ports.is_empty() {
+                    p.ports.clear();
+                    p.full = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.redraw();
+            }
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let proxy = self.proxy.clone();
+        self.ports_rx = Some(rx);
+        let _ = std::thread::Builder::new().name("ports-scan".into()).spawn(move || {
+            let listening = listening();
+            let results: Vec<(PaneId, Vec<u16>)> = busy.into_iter().map(|(id, pid)| (id, ports_of(pid, &listening))).collect();
+            let _ = tx.send(results);
+            let _ = proxy.send_event(());
+        });
+    }
+
+    /// Applies completed background port scan results without blocking.
+    pub(super) fn poll_ports(&mut self) {
+        let Some(rx) = &self.ports_rx else { return };
+        match rx.try_recv() {
+            Ok(results) => {
+                self.ports_rx = None;
+                let mut changed = false;
+                for (id, p) in self.panes.iter_mut() {
+                    let now = results.iter().find(|(b, _)| b == id).map(|(_, ports)| ports.clone()).unwrap_or_default();
+                    if now != p.ports {
+                        p.ports = now;
+                        p.full = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.redraw();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ports_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
 

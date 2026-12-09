@@ -378,6 +378,8 @@ pub struct App {
     quake_drag_h: Option<(i32, i32)>,
     /// Names given to terminals, as the file every window shares holds them.
     term_names: Vec<(String, u64, String)>,
+    /// Last modification timestamp of the `names` file (avoids re-reading every 3s).
+    term_names_mtime: Option<std::time::SystemTime>,
     /// Each terminal's number, as screen numbers its windows: given when it
     /// is first seen (the lowest free), kept while it runs, whatever pane
     /// shows it.
@@ -549,6 +551,8 @@ pub struct App {
     typed_runs: Vec<(PaneId, usize)>,
     /// When the panes' listening ports were last looked for (ports.rs).
     ports_at: Instant,
+    /// In-flight background port scan result channel.
+    ports_rx: Option<Receiver<Vec<(PaneId, Vec<u16>)>>>,
     /// Files sent to and from other machines (transfers.rs).
     transfers: transfers::Transfers,
     /// Settings › Machines' tests, by host, as they go.
@@ -859,6 +863,7 @@ impl App {
             quake_lit: None,
             quake_drag_h: None,
             term_names: persist::load_term_names(),
+            term_names_mtime: std::fs::metadata(persist::state_dir().join("names")).ok().and_then(|m| m.modified().ok()),
             term_numbers: HashMap::new(),
             term_seen: HashMap::new(),
             let_go_at: Vec::new(),
@@ -947,6 +952,7 @@ impl App {
             place_last: HashMap::new(),
             typed_runs: Vec::new(),
             ports_at: Instant::now(),
+            ports_rx: None,
             transfers: Default::default(),
             machine_tests: Default::default(),
             carried: None,
@@ -4731,14 +4737,14 @@ impl App {
     /// The workspaces as they are now, written out.
     /// Every pane's scrollback kept, by its place: "1-2" for workspace
     /// 1's second pane, "p1" for the first popped out.
-    fn save_scrollback(&mut self) {
+    fn collect_scrollback_dumps(&self) -> Option<Vec<(String, String)>> {
         // Kept on the machine the panes are on, by its session; not here.
         if self.mux.host.is_some() {
-            return;
+            return None;
         }
         // The last session is left as it was while it is on offer.
         if self.offered.is_some() {
-            return;
+            return None;
         }
         let mut dumps = Vec::new();
         for (wi, ws) in self.workspaces.iter().enumerate() {
@@ -4755,8 +4761,22 @@ impl App {
                 dumps.push((format!("p{}", i + 1), text));
             }
         }
+        Some(dumps)
+    }
+
+    fn save_scrollback(&mut self) {
+        let Some(dumps) = self.collect_scrollback_dumps() else { return };
         persist::save_scrollback(&dumps);
         self.scrollback_at = Instant::now();
+    }
+
+    /// Periodic background scrollback save: writes `.vt` files off the main UI thread.
+    fn save_scrollback_async(&mut self) {
+        let Some(dumps) = self.collect_scrollback_dumps() else { return };
+        self.scrollback_at = Instant::now();
+        let _ = std::thread::Builder::new().name("scrollback-save".into()).spawn(move || {
+            persist::save_scrollback(&dumps);
+        });
     }
 
     /// Where the window is and how large while it is not maximized: kept
@@ -4990,6 +5010,7 @@ impl ApplicationHandler<()> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _: ()) {
         self.poll_gpu_ready();
+        self.poll_ports();
         self.drain(event_loop);
         self.collect_ran();
         // A machine that could not be reached tested fine: tried again.
@@ -5117,11 +5138,12 @@ impl ApplicationHandler<()> for App {
         // sidebar, the picker and Alt , and Alt ., every few seconds.
         if self.listed_at.elapsed() > Duration::from_secs(3) {
             self.listed_at = Instant::now();
-            // Names given in another window, taken up here too.
-            let names = persist::load_term_names();
-            if names != self.term_names {
-                self.term_names = names;
-                self.full = true;
+            // Names given in another window, taken up here too (stat-gated).
+            if let Some(names) = persist::load_term_names_if_changed(&mut self.term_names_mtime) {
+                if names != self.term_names {
+                    self.term_names = names;
+                    self.full = true;
+                }
             }
             for m in &self.machines {
                 if m.client.connected() {
@@ -5133,6 +5155,7 @@ impl ApplicationHandler<()> for App {
         self.transfers_tick();
         self.chip_news_tick();
         // The ports the panes listen on, for their headers (ports.rs).
+        self.poll_ports();
         if self.ports_at.elapsed() >= ports::PORTS_EVERY {
             self.scan_ports();
         }
@@ -5151,7 +5174,7 @@ impl ApplicationHandler<()> for App {
         }
         // The panes' scrollback is kept every five minutes as well as at the end.
         if self.scrollback_at.elapsed() > Duration::from_secs(300) {
-            self.save_scrollback();
+            self.save_scrollback_async();
         }
         if self.saved_at.elapsed() > Duration::from_secs(30) {
             self.save();
