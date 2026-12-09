@@ -406,9 +406,12 @@ fn bench_all() {
                 }
                 i = j;
             }
+            let font_gen = fonts_lcd.cache_gen;
             let mut last_pair = (u32::MAX, u32::MAX, 0u32);
+            let mut prev_overhang = false;
             for (x, c) in cells.iter().enumerate() {
                 if c.ch == '\0' || c.ch == ' ' {
+                    prev_overhang = false;
                     continue;
                 }
                 let (raw_fg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
@@ -422,7 +425,14 @@ fn bench_all() {
                 let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
                 let lig_id = if any_lig { ligs_b[x] } else { 0 };
                 let g = if lig_id != 0 { fonts_lcd.glyph_id(lig_id, style) } else { fonts_lcd.glyph(c.ch, style) };
-                canvas.glyph(g, x as i32 * cw, top, fg, line);
+                let fits = g.left >= 0 && g.left + g.width as i32 <= cw && g.top >= 0 && g.top + g.height as i32 <= ch;
+                if !prev_overhang && fits && g.color.is_none() {
+                    canvas.glyph_solid(g, x as i32 * cw, top, fg, bg, font_gen, line);
+                    prev_overhang = false;
+                } else {
+                    canvas.glyph(g, x as i32 * cw, top, fg, line);
+                    prev_overhang = g.left + g.width as i32 > cw;
+                }
             }
         });
         black_box(canvas.pixels[0]);
@@ -1010,6 +1020,135 @@ fn bench_round2() {
     .as_secs_f64()
         * 1000.0;
     println!("UI       textfield_draw (100x with sel):      {:8.3} ms", field_ms);
+
+    println!("===============================================================\n");
+}
+
+#[test]
+#[ignore]
+fn bench_round3() {
+    println!("\n==================== JOT ROUND 3 BENCHMARK ====================");
+
+    // 1. automate::plain (used by /tee & triggers) on 3 MB ANSI burst
+    let ansi_burst: Vec<u8> = {
+        let mut v = Vec::with_capacity(3 * 1024 * 1024);
+        for i in 0..35_000 {
+            v.extend_from_slice(
+                format!("\x1b[32m2026-12-09T10:15:{:02}Z\x1b[0m \x1b[1;34mINFO\x1b[0m worker-{i}: processed 12.4 MiB in 14ms (ok)\r\n", i % 60).as_bytes(),
+            );
+        }
+        v
+    };
+    let plain_ms = measure_median(2, 10, || {
+        let s = crate::app::automate::plain(&ansi_burst);
+        black_box(s.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("AUTOMATE plain (35k ANSI lines / ~3 MB):      {:8.3} ms", plain_ms);
+
+    // 2. links::tokens + links::hosts on 60 realistic 200-char terminal rows
+    let rows_chars: Vec<Vec<char>> = {
+        let templates = [
+            "pub fn render_frame(x: 1280, y: 720, size: 12.4 MiB) -> 14ms // #3E63DD uuid 550e8400-e29b-41d4-a716-446655440000 v1.2.3",
+            "2026-12-09T09:12:45Z listening on 192.168.1.20:8080 and localhost:5173 contact dev@example.com commit a1b2c3d4e5",
+            "ERROR [worker-04] 10.0.19041.1 took 2m30s processed 4.0G of data rgb(229, 72, 77) hsl(151 55% 42%) http://127.0.0.1:3000/api",
+            "    for (i, cell) in cells.iter().enumerate() { let count = 42; let total = 1024; } // plain code row with numbers 100 200 300",
+        ];
+        (0..60)
+            .map(|r| {
+                let mut v: Vec<char> = templates[r % templates.len()].chars().collect();
+                v.resize(200, ' ');
+                v
+            })
+            .collect()
+    };
+    let tokens_ms = measure_median(3, 20, || {
+        let mut n = 0usize;
+        for row in &rows_chars {
+            n += crate::app::links::tokens(row).len();
+        }
+        black_box(n);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("LINKS    tokens (60x200 code/log rows):       {:8.3} ms", tokens_ms);
+
+    let hosts_ms = measure_median(3, 20, || {
+        let mut n = 0usize;
+        for row in &rows_chars {
+            n += crate::app::links::hosts(row).len();
+        }
+        black_box(n);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("LINKS    hosts (60x200 code/log rows):        {:8.3} ms", hosts_ms);
+
+    // 3. card::file_lines on src/app.rs at line 5800 (hovering a file:line link)
+    let app_rs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app.rs");
+    let file_lines_ms = measure_median(3, 20, || {
+        let got = crate::app::card::file_lines(&app_rs, Some(5800));
+        black_box(got.as_ref().map_or(0, Vec::len));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("CARD     file_lines (src/app.rs:5800):        {:8.3} ms", file_lines_ms);
+
+    // 4. card::folder_items on a directory with 2,000 files
+    let tmp_dir = std::env::temp_dir().join(format!("jot-card-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    for i in 0..2000 {
+        let name = if i % 20 == 0 { format!("photo_{i:04}.PNG") } else { format!("Item_{i:04}_file.txt") };
+        let _ = std::fs::File::create(tmp_dir.join(name));
+    }
+    let folder_ms = measure_median(1, 5, || {
+        let (items, count, media) = crate::app::card::folder_items(&tmp_dir, 12);
+        black_box((items.len(), count, media.len()));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!("CARD     folder_items (2,000 files):          {:8.3} ms", folder_ms);
+
+    // 5. Full-screen LCD text blit at 1x and 4K 2x (for Solid-BG Glyph Cache A/B)
+    for (label, scale) in [("1x", 1.0f32), ("4k_2x", 2.0f32)] {
+        let mut f = Fonts::new(&default_choice(Some(Lcd::Rgb)), scale);
+        let (cw, ch) = (f.cell_w, f.cell_h);
+        let ww = (200 * cw).max((1920.0 * scale) as i32);
+        let hh = (60 * ch).max((1080.0 * scale) as i32);
+        let mut cv = Canvas::new();
+        cv.resize(ww, hh);
+        let rect = Rect { x: 0, y: 0, w: ww, h: hh };
+        for row in &rows_chars {
+            for &c in row {
+                if c != ' ' {
+                    let _ = f.glyph(c, 0);
+                }
+            }
+        }
+        let palette = [0xE6E6E8u32, 0x8EC8F6, 0x98C379, 0xE5C07B, 0xE06C75, 0xC678DD];
+        let font_gen = f.cache_gen;
+        let ms = measure_median(3, 15, || {
+            cv.fill(rect, 0x161618);
+            for (y, row) in rows_chars.iter().enumerate() {
+                let top = y as i32 * ch;
+                let clip = Rect { x: 0, y: top, w: ww, h: ch };
+                for (x, &c) in row.iter().enumerate() {
+                    if c != ' ' {
+                        let g = f.glyph(c, 0);
+                        let fg = palette[(x / 8 + y) % palette.len()];
+                        cv.glyph_solid(g, x as i32 * cw, top, fg, 0x161618, font_gen, clip);
+                    }
+                }
+            }
+            black_box(cv.pixels[0]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("CANVAS   full_screen_lcd_multi_fg_{label:<5}:      {:8.3} ms ({:.1} FPS)", ms, 1000.0 / ms);
+    }
 
     println!("===============================================================\n");
 }

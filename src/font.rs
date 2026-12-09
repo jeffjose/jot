@@ -59,6 +59,9 @@ pub struct Fonts {
     pub px: f32,
     pub cell_w: i32,
     pub cell_h: i32,
+    /// Monotonic generation ID uniquely identifying this `Fonts` instance for
+    /// `Canvas::glyph_solid` pre-blended bitmap caching.
+    pub cache_gen: u32,
     baseline: i32,
     regular: Rc<Face>,
     bold: Rc<Face>,
@@ -398,10 +401,13 @@ impl Fonts {
         // The room a taller line adds is shared above and below.
         let baseline = (ascent + line_gap / 2.0 + (cell_h as f32 - natural) / 2.0).round() as i32;
         let ui = interface_font(&choice.ui_family);
+        static NEXT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let cache_gen = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Fonts {
             px,
             cell_w,
             cell_h,
+            cache_gen,
             baseline,
             regular,
             bold,

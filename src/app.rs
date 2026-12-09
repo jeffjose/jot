@@ -65,6 +65,9 @@ mod shared;
 mod terminals;
 mod tooltip;
 mod space;
+#[cfg(test)]
+pub(crate) mod card;
+#[cfg(not(test))]
 mod card;
 mod draft;
 mod recent;
@@ -3983,15 +3986,20 @@ impl App {
             let on_dbg = if row_has_chips { crate::canvas::on(dbg) } else { 0 };
             let mut last_pair: (u32, u32, u32) = (u32::MAX, u32::MAX, 0);
             let cursor_block_y = cursor.visible && focused && cursor.y == y && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
+            let row_solid_ok = !row_has_chips && over_buf.is_empty();
+            let font_gen = fonts.cache_gen;
+            let mut prev_overhang = false;
             for (x, c) in cells.iter().enumerate() {
                 let left = content.x + x as i32 * cw;
                 if left < left_edge {
+                    prev_overhang = false;
                     continue;
                 }
                 let on_cursor = cursor_block_y && cursor.x as usize == x;
                 let has_glyph = c.flags & vt::INVISIBLE == 0 && c.ch != '\0' && c.ch != ' ';
                 let has_deco = c.underline() || c.flags & vt::STRIKE != 0;
                 if !has_glyph && !has_deco && !on_cursor {
+                    prev_overhang = false;
                     continue;
                 }
                 let (raw_fg, bg) = raw_colors(c, x as u16, y);
@@ -4032,7 +4040,16 @@ impl App {
                     let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1) | ((narrow as u8) << 2) | vs;
                     let lig_id = if any_lig { ligs_buf[x] } else { 0 };
                     let g = if lig_id != 0 { fonts.glyph_id(lig_id, style) } else { fonts.glyph(chr, style) };
-                    canvas.glyph(g, left, top, fg, clip);
+                    let fits_cell = g.left >= 0 && g.left + g.width as i32 <= cw && g.top >= 0 && g.top + g.height as i32 <= ch;
+                    if row_solid_ok && !prev_overhang && !on_cursor && fits_cell && g.color.is_none() {
+                        canvas.glyph_solid(g, left, top, fg, bg, font_gen, clip);
+                        prev_overhang = false;
+                    } else {
+                        canvas.glyph(g, left, top, fg, clip);
+                        prev_overhang = g.left + g.width as i32 > cw;
+                    }
+                } else {
+                    prev_overhang = false;
                 }
                 if c.underline() {
                     canvas.fill(Rect { x: left, y: top + ch - (ch / 10).max(2), w: cw, h: (ch / 16).max(1) }, fg);
