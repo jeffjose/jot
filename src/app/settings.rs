@@ -12,9 +12,11 @@ use crate::font;
 use crate::theme::{ACCENTS, THEMES};
 
 
-const SECTIONS: [&str; 8] = ["Appearance", "Workspaces", "Projects", "Fonts", "Quake", "Keys", "Debug", "About"];
+const SECTIONS: [&str; 9] = ["Appearance", "Workspaces", "Projects", "Machines", "Fonts", "Quake", "Keys", "Debug", "About"];
 /// The Projects page's place among them.
 pub const PROJECTS: usize = 2;
+/// The Machines page's place.
+pub const MACHINES: usize = 3;
 
 /// A setting, for Reset.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -93,6 +95,23 @@ pub enum Hit {
     FolderRemove(usize),
     FolderAdd,
     ProjNew,
+    /// Settings › Machines: a row's Edit…, Reconnect; Open config.toml;
+    /// the Add field, a host from ~/.ssh/config, Add.
+    MachineEdit(usize),
+    MachineReconnect(usize),
+    MachineConfig,
+    MachineAddField,
+    MachineSuggest(usize),
+    MachineAdd,
+    /// A machine being edited: a field picked (1 name, 2 host, 3 its
+    /// Downloads folder); Connect when jot starts (true) or when used;
+    /// Remove, Open in config.toml, Cancel, Save.
+    EditField(u8),
+    EditStart(bool),
+    EditRemove,
+    EditConfig,
+    EditCancel,
+    EditSave,
 }
 
 pub struct Dropdown {
@@ -143,8 +162,23 @@ pub struct Settings {
     /// The installed fonts, read once: monospaced, and all.
     mono: Option<Vec<String>>,
     all: Option<Vec<String>>,
+    /// Settings › Machines: a machine being edited, and the Add field
+    /// while it has the keys.
+    pub medit: Option<MachineEdit>,
+    pub madd: Option<crate::field::TextField>,
 }
 
+
+/// A machine being edited in Settings › Machines (board 6b): its host as it
+/// was (empty: this computer), its fields, which has the keys, and Connect.
+pub struct MachineEdit {
+    pub was: String,
+    pub name: crate::field::TextField,
+    pub host: crate::field::TextField,
+    pub downloads: crate::field::TextField,
+    pub focus: u8,
+    pub start: bool,
+}
 /// The red of something that cannot be undone.
 const DANGER: u32 = 0xC9423A;
 
@@ -232,7 +266,11 @@ impl App {
     pub(super) fn open_settings(&mut self) {
         self.palette = None;
         self.menu = None;
-        self.settings = Some(Settings { scroll: 0, hover: None, hits: Vec::new(), content_h: 0, view_h: 1, tops: Vec::new(), section: 0, dropdown: None, accent_pop: None, renaming: None, closing: None, hex: crate::field::TextField::default(), drag: None, project: None, adding: None, mono: None, all: None });
+        // The machines as config.toml has them now, edited by hand or not.
+        let read = persist::load_config();
+        self.config.machine = read.machine;
+        self.config.downloads = read.downloads;
+        self.settings = Some(Settings { scroll: 0, hover: None, hits: Vec::new(), content_h: 0, view_h: 1, tops: Vec::new(), section: 0, dropdown: None, accent_pop: None, renaming: None, closing: None, hex: crate::field::TextField::default(), drag: None, project: None, adding: None, mono: None, all: None, medit: None, madd: None });
         self.full = true;
         self.redraw();
     }
@@ -283,7 +321,7 @@ impl App {
         }
     }
 
-    fn close_settings(&mut self) {
+    pub(super) fn close_settings(&mut self) {
         self.settings = None;
         self.full = true;
         self.redraw();
@@ -460,6 +498,8 @@ impl App {
             Hit::Section(i) => {
                 if let Some(s) = &mut self.settings {
                     s.section = i;
+                    s.medit = None;
+                    s.madd = None;
                     s.scroll = 0;
                     s.dropdown = None;
                 }
@@ -471,6 +511,7 @@ impl App {
                 }
             }
             Hit::SetBack(sid) => self.set_back(sid),
+            h @ (Hit::MachineEdit(_) | Hit::MachineReconnect(_) | Hit::MachineConfig | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditRemove | Hit::EditConfig | Hit::EditCancel | Hit::EditSave) => self.machine_hit(h),
             Hit::ProjIcon(i) => {
                 if let Some(name) = self.shown_project() {
                     super::projects::change(|b| b.looks.entry(name).or_default().icon = icons::PROJECT.get(i).copied());
@@ -742,6 +783,10 @@ impl App {
 
     pub(super) fn settings_key(&mut self, event: &winit::event::KeyEvent) {
         let PhysicalKey::Code(code) = event.physical_key else { return };
+        // A machine's field, or the Add field, has them (machines.rs).
+        if self.machine_key(code, event.text.as_deref()) {
+            return;
+        }
         let page = self.settings.as_ref().map_or(400, |s| s.view_h * 9 / 10);
         let step = self.px(48.0);
         // A project's folder, or a new project's name, being typed.
@@ -1044,6 +1089,8 @@ impl App {
         let quake = (q.quake_height, q.quake_width, capitalize(&q.quake_position), capitalize(&q.quake_align), capitalize(&q.quake_monitor), q.quake_all_workspaces, q.quake_hide_on_blur);
         let version = crate::version();
         let project_rows = if st.section == PROJECTS { self.project_rows() } else { Vec::new() };
+        let machine_rows = if st.section == MACHINES { self.machine_rows() } else { Vec::new() };
+        let ssh_free: Vec<String> = if st.section == MACHINES { super::machines::ssh_hosts().into_iter().filter(|h| !self.config.machine.iter().any(|s| s.host == *h)).take(6).collect() } else { Vec::new() };
         let dark = self.cur_theme.dark;
         let canvas_h = self.canvas.height;
         let canvas = &mut self.canvas;
@@ -1624,7 +1671,176 @@ impl App {
             }
         }
         }
-        if section == 3 {
+        if section == MACHINES {
+        // ---- Machines (the "jot: send to, and machines" canvas, 6 and 6b) ----
+        heading(canvas, fonts, &mut y, &mut tops, "Machines");
+        let button = |canvas: &mut Canvas, fonts: &mut font::Fonts, page: &mut Vec<(Rect, Hit)>, r: Rect, label: &str, hit: Hit, filled: bool| {
+            let lit = hover == Some(hit);
+            if filled {
+                canvas.round_fill(r, px(7.0), if lit { mix(accent, 0xFFFFFF, 30) } else { accent }, 255);
+            } else {
+                canvas.round_fill(r, px(7.0), if lit { c.hover } else { c.field }, 255);
+                canvas.ring(r, px(7.0), 1, c.edge);
+            }
+            let tw = fonts.ui.width(label);
+            canvas.text(&mut fonts.ui, label, (r.x + (r.w - tw) / 2) as f32, r.y + (r.h - uh) / 2, if filled { on(accent) } else { c.text }, r);
+            page.push((r, hit));
+        };
+        let bw = |fonts: &mut font::Fonts, label: &str| fonts.ui.width(label) + px(28.0);
+        // Open config.toml, at the heading's right.
+        {
+            let w = bw(fonts, "Open config.toml");
+            let top = y - hh - px(20.0) + px(8.0) + (hh - field_h) / 2;
+            button(canvas, fonts, &mut page, Rect { x: right - w, y: top, w, h: field_h }, "Open config.toml", Hit::MachineConfig, false);
+        }
+        if let Some(e) = &st.medit {
+            // One machine, edited (6b).
+            let local = e.was.is_empty();
+            let row = machine_rows.iter().find(|r| r.host == e.was);
+            let name = row.map(|r| r.name.clone()).unwrap_or_else(|| e.was.clone());
+            let end = canvas.text(&mut fonts.ui, &name, body.x as f32, y, c.text, view);
+            if let Some(r) = row {
+                canvas.text(&mut fonts.ui, &r.state, (end + px(10.0)) as f32, y, c.dim, view);
+            }
+            y += uh + px(18.0);
+            let lw = px(160.0);
+            let fields: [(u8, &str, &crate::field::TextField, &str); 3] = [
+                (1, "Name", &e.name, "As the sidebar, the title bar and Send to show it."),
+                (2, "Host", &e.host, "A host in ~/.ssh/config, or user@host."),
+                (3, "Downloads folder", &e.downloads, ""),
+            ];
+            for (i, label, field, hint) in fields {
+                if local && i != 3 {
+                    continue;
+                }
+                let b = Rect { x: body.x + lw, y, w: body.w - lw, h: field_h };
+                canvas.text(&mut fonts.ui, label, body.x as f32, y + (field_h - uh) / 2, c.dim, view);
+                let focused = e.focus == i;
+                canvas.round_fill(b, px(7.0), c.field, 255);
+                canvas.ring(b, px(7.0), 1, if focused { accent } else { c.edge });
+                field.draw(canvas, &mut fonts.ui, b.x + px(10.0), y + (field_h - uh) / 2, c.text, mix(accent, c.panel, 140), focused, b);
+                page.push((b, Hit::EditField(i)));
+                y += field_h + px(6.0);
+                if !hint.is_empty() {
+                    canvas.text(&mut fonts.small, hint, b.x as f32, y, c.dim, view);
+                    y += sh_ + px(6.0);
+                }
+                y += px(10.0);
+            }
+            if !local {
+                // Connect: when jot starts, or when first used.
+                canvas.text(&mut fonts.ui, "Connect", body.x as f32, y + (field_h - uh) / 2, c.dim, view);
+                let mut sx = body.x + lw;
+                let seg = Rect { x: sx, y, w: bw(fonts, "When jot starts") + bw(fonts, "When I use it") + px(4.0), h: field_h };
+                canvas.round_fill(seg, px(7.0), c.field, 255);
+                canvas.ring(seg, px(7.0), 1, c.edge);
+                for (label, start) in [("When jot starts", true), ("When I use it", false)] {
+                    let w = bw(fonts, label);
+                    let r = Rect { x: sx + px(2.0), y: y + px(2.0), w, h: field_h - px(4.0) };
+                    let on_ = e.start == start;
+                    if on_ || hover == Some(Hit::EditStart(start)) {
+                        canvas.round_fill(r, px(6.0), c.hover, 255);
+                    }
+                    let tw = fonts.ui.width(label);
+                    canvas.text(&mut fonts.ui, label, (r.x + (w - tw) / 2) as f32, y + (field_h - uh) / 2, if on_ { c.text } else { c.dim }, r);
+                    page.push((r, Hit::EditStart(start)));
+                    sx += w;
+                }
+                y += field_h + px(16.0);
+            }
+            canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
+            y += px(16.0);
+            let mut x = body.x;
+            if !local {
+                let w = bw(fonts, "Remove machine");
+                button(canvas, fonts, &mut page, Rect { x, y, w, h: field_h }, "Remove machine", Hit::EditRemove, false);
+                x += w + px(8.0);
+            }
+            let w = bw(fonts, "Open in config.toml");
+            button(canvas, fonts, &mut page, Rect { x, y, w, h: field_h }, "Open in config.toml", Hit::EditConfig, false);
+            let sw = bw(fonts, "Save");
+            button(canvas, fonts, &mut page, Rect { x: right - sw, y, w: sw, h: field_h }, "Save", Hit::EditSave, true);
+            let cw = bw(fonts, "Cancel");
+            button(canvas, fonts, &mut page, Rect { x: right - sw - px(8.0) - cw, y, w: cw, h: field_h }, "Cancel", Hit::EditCancel, false);
+            y += field_h + px(20.0);
+        } else {
+            // Each machine: its name, connected or not, what it holds; its
+            // Downloads folder, or why it cannot connect; Edit….
+            let rh = uh + sh_ + px(30.0);
+            let group = Rect { x: body.x, y, w: body.w, h: rh * machine_rows.len() as i32 };
+            canvas.round_fill(group, px(10.0), c.side, 255);
+            for (i, row) in machine_rows.iter().enumerate() {
+                let top = group.y + i as i32 * rh;
+                if i > 0 {
+                    canvas.fill(Rect { x: group.x + px(14.0), y: top, w: group.w - px(28.0), h: 1 }, c.edge);
+                }
+                let ty = top + px(12.0);
+                let end = canvas.text(&mut fonts.ui, &row.name, (group.x + px(16.0)) as f32, ty, c.text, view);
+                canvas.text(&mut fonts.ui, &row.state, (end + px(10.0)) as f32, ty, c.dim, view);
+                let ew = bw(fonts, "Edit…");
+                let bh = uh + px(10.0);
+                let by = top + (rh - bh) / 2;
+                let mut bx = group.x + group.w - px(14.0) - ew;
+                button(canvas, fonts, &mut page, Rect { x: bx, y: by, w: ew, h: bh }, "Edit…", Hit::MachineEdit(i), false);
+                if let (Some(k), Some(_)) = (row.k, &row.why) {
+                    let rw = bw(fonts, "Reconnect");
+                    bx -= rw + px(8.0);
+                    button(canvas, fonts, &mut page, Rect { x: bx, y: by, w: rw, h: bh }, "Reconnect", Hit::MachineReconnect(k), false);
+                }
+                if !row.counts.is_empty() && row.why.is_none() {
+                    let cw = fonts.small.width(&row.counts);
+                    canvas.text(&mut fonts.small, &row.counts, (bx - px(14.0) - cw) as f32, ty + (uh - sh_) / 2, c.dim, view);
+                }
+                let sub = match &row.why {
+                    Some(why) => why.lines().next().unwrap_or("").to_string(),
+                    None => format!("Downloads to {}", row.downloads),
+                };
+                canvas.text_fit(&mut fonts.small, &sub, group.x + px(16.0), ty + uh + px(6.0), bx - px(30.0) - group.x, c.dim, view);
+            }
+            canvas.ring(group, px(10.0), 1, c.edge);
+            y = group.y + group.h + px(20.0);
+            // Add a machine: typed, or one of ~/.ssh/config's hosts.
+            canvas.text(&mut fonts.ui, "Add a machine", body.x as f32, y, c.text, view);
+            y += uh + px(10.0);
+            let aw = bw(fonts, "Add");
+            let b = Rect { x: body.x, y, w: body.w - aw - px(8.0), h: field_h };
+            canvas.round_fill(b, px(7.0), c.field, 255);
+            canvas.ring(b, px(7.0), 1, if st.madd.is_some() { accent } else { c.edge });
+            let fy = y + (field_h - uh) / 2;
+            match &st.madd {
+                Some(f) if !f.string().is_empty() => {
+                    f.draw(canvas, &mut fonts.ui, b.x + px(10.0), fy, c.text, mix(accent, c.panel, 140), true, b);
+                }
+                other => {
+                    canvas.text(&mut fonts.ui, "Host name, or user@host", (b.x + px(10.0)) as f32, fy, c.faint, b);
+                    if let Some(f) = other {
+                        f.draw(canvas, &mut fonts.ui, b.x + px(10.0), fy, c.text, mix(accent, c.panel, 140), true, b);
+                    }
+                }
+            }
+            page.push((b, Hit::MachineAddField));
+            button(canvas, fonts, &mut page, Rect { x: b.x + b.w + px(8.0), y, w: aw, h: field_h }, "Add", Hit::MachineAdd, false);
+            y += field_h + px(10.0);
+            if !ssh_free.is_empty() {
+                let end = canvas.text(&mut fonts.small, "In your ~/.ssh/config:", body.x as f32, y + px(4.0), c.dim, view);
+                let mut cx = end + px(10.0);
+                for (i, h) in ssh_free.iter().enumerate() {
+                    let w = fonts.small.width(h) + px(18.0);
+                    let r = Rect { x: cx, y, w, h: sh_ + px(8.0) };
+                    canvas.round_fill(r, px(6.0), if hover == Some(Hit::MachineSuggest(i)) { c.hover } else { c.field }, 255);
+                    canvas.ring(r, px(6.0), 1, c.edge);
+                    canvas.text(&mut fonts.small, h, (r.x + px(9.0)) as f32, y + px(4.0), c.text, r);
+                    page.push((r, Hit::MachineSuggest(i)));
+                    cx += w + px(6.0);
+                }
+                y += sh_ + px(18.0);
+            }
+            y += px(6.0);
+            canvas.text(&mut fonts.small, "jot connects with ssh: user, port and keys come from ~/.ssh/config. It needs jot installed on the machine.", body.x as f32, y, c.dim, view);
+            y += sh_ + px(10.0);
+        }
+        }
+        if section == 4 {
         // ---- Fonts ----
         heading(canvas, fonts, &mut y, &mut tops, "Fonts");
         let field_w = px(260.0).min(body.w / 2);
@@ -1670,7 +1886,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 4 {
+        if section == 5 {
         // ---- Quake ----
         heading(canvas, fonts, &mut y, &mut tops, "Quake");
         canvas.text(&mut fonts.small, "jot --quake shows a terminal over everything, and hides it again: bind a key to it in", body.x as f32, y - px(8.0), c.dim, view);
@@ -1708,7 +1924,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 5 {
+        if section == 6 {
         // ---- Keys ----
         heading(canvas, fonts, &mut y, &mut tops, "Keys");
         let key_h = sh_ + px(10.0);
@@ -1728,7 +1944,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 6 {
+        if section == 7 {
         // ---- Debug ----
         heading(canvas, fonts, &mut y, &mut tops, "Debug");
         {
@@ -1753,7 +1969,7 @@ impl App {
             }
         }
         }
-        if section == 7 {
+        if section == 8 {
         // ---- About ----
         heading(canvas, fonts, &mut y, &mut tops, "About");
         for (k, v) in [

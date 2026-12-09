@@ -875,7 +875,7 @@ impl App {
             captions_at: Instant::now() - Duration::from_secs(10),
             clock: clock(),
             session,
-            machines: vec![Machine { host: host.clone(), client: attached.client.clone(), listing: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: true, restarting: false }],
+            machines: vec![Machine { host: host.clone(), client: attached.client.clone(), listing: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: true, restarting: false, why: None }],
             target: 0,
             unreached: Vec::new(),
             tx: tx.clone(),
@@ -5014,6 +5014,8 @@ pub struct Machine {
     /// Its server said it is being swapped for a newer one: when the
     /// connection ends, it is reached again, not given up.
     pub restarting: bool,
+    /// Why it could not be connected to, last time; none once it is.
+    pub why: Option<String>,
 }
 
 impl App {
@@ -5026,7 +5028,7 @@ impl App {
         }
         let k = self.machines.len();
         let hear = hearer(k, self.tx.clone(), self.proxy.clone(), self.woken.clone());
-        self.machines.push(Machine { host: Some(host.to_string()), client: crate::mux::Client::lazy(host, hear), listing: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: false, restarting: false });
+        self.machines.push(Machine { host: Some(host.to_string()), client: crate::mux::Client::lazy(host, hear), listing: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: false, restarting: false, why: None });
         k
     }
 
@@ -5115,6 +5117,9 @@ impl App {
 
     /// Machine `k` reached: the panes waiting on it become shells there.
     fn connected(&mut self, k: usize) {
+        if let Some(m) = self.machines.get_mut(k) {
+            m.why = None;
+        }
         // Terminals of it a list of shared workspaces waits for.
         self.ask_waiting(k);
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.connecting).into_iter().partition(|(m, _)| *m == k);
@@ -5142,6 +5147,9 @@ impl App {
     /// and stay as they were; with nothing of it shown, it is not tried
     /// again.
     fn not_reached(&mut self, k: usize, why: &str) {
+        if let Some(m) = self.machines.get_mut(k) {
+            m.why = Some(why.trim().to_string());
+        }
         let host = self.machines.get(k).and_then(|m| m.host.clone()).unwrap_or_default();
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.connecting).into_iter().partition(|(m, _)| *m == k);
         self.connecting = later;
