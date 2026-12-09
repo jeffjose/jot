@@ -141,11 +141,32 @@ impl Local {
         std::thread::Builder::new()
             .name(format!("pty-{id}"))
             .spawn(move || {
-                let mut buf = vec![0u8; 64 * 1024];
+                const CAP: usize = 256 * 1024;
+                let mut buf = vec![0u8; CAP];
                 loop {
                     let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                     if n > 0 {
-                        send(Output::Bytes(id, buf[..n as usize].to_vec()));
+                        let mut total = n as usize;
+                        // Under bulk output (>= 1 KB read), opportunistically drain any
+                        // bytes already buffered in the kernel PTY without blocking,
+                        // coalescing tiny 4 KB line-discipline reads into fat chunks.
+                        // Interactive keystroke echoes (< 1 KB) are sent immediately.
+                        if total >= 1024 {
+                            while total < CAP {
+                                let mut avail: libc::c_int = 0;
+                                if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) } != 0 || avail <= 0 {
+                                    break;
+                                }
+                                let want = (avail as usize).min(CAP - total);
+                                let m = unsafe { libc::read(fd, buf.as_mut_ptr().add(total) as *mut libc::c_void, want) };
+                                if m > 0 {
+                                    total += m as usize;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        send(Output::Bytes(id, buf[..total].to_vec()));
                     } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                         continue;
                     } else {

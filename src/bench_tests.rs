@@ -626,8 +626,36 @@ fn bench_mux_e2e() {
     }
     let dt = t_first.unwrap().elapsed();
     let mb_s = (got_bytes as f64 / (1024.0 * 1024.0)) / dt.as_secs_f64();
-    println!("BANDWDTH pty->mux->client->vt (32 MB ANSI):   {:8.1} MB/s ({:.1} ms, {} chunks)", mb_s, dt.as_secs_f64() * 1000.0, chunks);
+    println!("BANDWDTH pty->mux->client->vt (32 MB cooked): {:8.1} MB/s ({:.1} ms, {} chunks)", mb_s, dt.as_secs_f64() * 1000.0, chunks);
     client.close(bpane);
+
+    // Raw (-opost) bandwidth benchmark (e.g. TUI/nvim/ssh/kitty-graphics, removes kernel OPOST cap)
+    while out_rx.try_recv().is_ok() {}
+    let cmd_raw = format!("stty -opost; cat {}; exit 0", payload_path.display());
+    let (rpane, _rpid) = client.spawn(&cmd_raw, &dir, 200, 60, (1600, 960), "").expect("spawn raw cat");
+    let mut rterm = Terminal::new(200, 60, 10_000, Theme::by_name("dark"), Box::new(|_| {}));
+    let mut rgot = 0usize;
+    let mut rt_first: Option<Instant> = None;
+    let mut rchunks = 0usize;
+    loop {
+        let (p, b) = out_rx.recv_timeout(Duration::from_secs(30)).expect("raw bandwidth chunk");
+        if p != rpane {
+            continue;
+        }
+        if rt_first.is_none() {
+            rt_first = Some(Instant::now());
+        }
+        rchunks += 1;
+        rgot += b.len();
+        rterm.write(&b);
+        if b.windows(19).any(|w| w == b"___JOT_BENCH_END___") || rgot >= payload.len() {
+            break;
+        }
+    }
+    let rdt = rt_first.unwrap().elapsed();
+    let rmb_s = (rgot as f64 / (1024.0 * 1024.0)) / rdt.as_secs_f64();
+    println!("BANDWDTH pty->mux->client->vt (32 MB raw):    {:8.1} MB/s ({:.1} ms, {} chunks)", rmb_s, rdt.as_secs_f64() * 1000.0, rchunks);
+    client.close(rpane);
 
     // Clean up
     drop(client);

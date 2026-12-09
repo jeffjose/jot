@@ -3048,17 +3048,24 @@ impl App {
             match out {
                 // What a terminal printed, to each pane showing it.
                 Output::Bytes(id, bytes) => {
-                    for (n, id) in self.views(id).into_iter().enumerate() {
+                    let views = self.views(id);
+                    let single = views.len() == 1;
+                    for (n, id) in views.into_iter().enumerate() {
                         let watched = self.panes.get(&id).is_some_and(|p| p.tee.is_some() || p.filter.is_some());
-                        let bytes = if watched { self.watch_output(id, bytes.clone()) } else { bytes.clone() };
+                        let owned: Option<Vec<u8>> = if watched {
+                            Some(self.watch_output(id, if single { bytes.clone() } else { bytes.clone() }))
+                        } else {
+                            None
+                        };
+                        let slice: &[u8] = owned.as_deref().unwrap_or(&bytes);
                         // Printed below a view scrolled back: the pane drawn
                         // again once, for the dot on its ↓ (scrollbar.rs).
                         let news = self.scrollbars.get(&id).is_some_and(|b| !b.news_seen()) && self.scrolled_back(id);
                         if let Some(p) = self.panes.get_mut(&id) {
-                            p.term.write(&bytes);
+                            p.term.write(slice);
                             p.full |= news;
                             search_again |= searched == Some(id);
-                            if !p.has_images && bytes.windows(3).any(|w| w == b"\x1b_G") {
+                            if !p.has_images && has_kitty_graphics(slice) {
                                 p.has_images = true;
                             }
                             if !shown.contains(&id) && !p.activity && p.started.elapsed() > Duration::from_secs(3) && p.resized.elapsed() > Duration::from_secs(2) {
@@ -3069,10 +3076,10 @@ impl App {
                         }
                         // Once for the terminal, not each pane showing it.
                         if n == 0 {
-                            self.check_triggers(id, &bytes);
+                            self.check_triggers(id, slice);
                         }
                         if self.is_minimized(id) {
-                            self.note_last_line(id, &bytes);
+                            self.note_last_line(id, slice);
                         }
                         self.shell_events(id);
                         if n == 0 {
@@ -4990,6 +4997,27 @@ impl ApplicationHandler<()> for App {
             self.redraw();
         }
     }
+}
+
+/// Fast check for Kitty graphics APC introducer `\x1b_G` anchored on `G` or `_`.
+#[inline]
+fn has_kitty_graphics(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 {
+        return false;
+    }
+    let mut i = 1;
+    let end = bytes.len() - 1;
+    while i < end {
+        let Some(rel) = bytes[i..end].iter().position(|&b| b == b'_') else {
+            return false;
+        };
+        let pos = i + rel;
+        if bytes[pos - 1] == 0x1b && bytes[pos + 1] == b'G' {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 /// Coalesce damaged rectangles: clamp to canvas bounds, collapse to `[whole]`

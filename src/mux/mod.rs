@@ -186,6 +186,13 @@ pub enum ToClient {
 struct Out(Vec<u8>);
 
 impl Out {
+    /// Reserves 4 leading bytes for the length prefix so `frame()` patches
+    /// them in place with zero extra allocation or memcpy.
+    fn framed(cap: usize) -> Self {
+        let mut v = Vec::with_capacity(cap + 4);
+        v.extend_from_slice(&[0u8; 4]);
+        Out(v)
+    }
     fn u8(&mut self, v: u8) -> &mut Self {
         self.0.push(v);
         self
@@ -291,11 +298,48 @@ impl In<'_> {
     }
 }
 
-fn frame(out: Out) -> Vec<u8> {
-    let mut f = Vec::with_capacity(out.0.len() + 4);
-    f.extend_from_slice(&(out.0.len() as u32).to_le_bytes());
-    f.extend_from_slice(&out.0);
-    f
+fn frame(mut out: Out) -> Vec<u8> {
+    let len = (out.0.len() - 4) as u32;
+    out.0[0..4].copy_from_slice(&len.to_le_bytes());
+    out.0
+}
+
+/// Best-effort enlarge Unix socket buffers for high-throughput terminal bursts.
+pub(crate) fn tune_socket(s: &UnixStream) {
+    use std::os::fd::AsRawFd;
+    let fd = s.as_raw_fd();
+    let sz: libc::c_int = 1 << 20; // 1 MiB (kernel clamps to rmem_max/wmem_max)
+    unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &sz as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &sz as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+    }
+}
+
+/// Write a header + payload slice using vectored I/O (zero allocation, zero copy).
+pub(crate) fn write_all_pair(w: &mut impl Write, hdr: &[u8], body: &[u8]) -> io::Result<()> {
+    let mut h = hdr;
+    let mut b = body;
+    while !h.is_empty() || !b.is_empty() {
+        let n = if h.is_empty() {
+            w.write(b)?
+        } else if b.is_empty() {
+            w.write(h)?
+        } else {
+            let bufs = [io::IoSlice::new(h), io::IoSlice::new(b)];
+            w.write_vectored(&bufs)?
+        };
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
+        }
+        if n < h.len() {
+            h = &h[n..];
+        } else {
+            let rem = n - h.len();
+            h = &[];
+            b = &b[rem..];
+        }
+    }
+    Ok(())
 }
 
 fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -312,7 +356,7 @@ fn bad(t: u8) -> io::Error {
 
 impl ToServer {
     fn encode(&self) -> Vec<u8> {
-        let mut o = Out::default();
+        let mut o = Out::framed(64);
         match self {
             ToServer::Hello { proto, window, again, want, about, caps } => {
                 o.u8(0).u32(*proto).u64(*window).u8(*again as u8).u32(want.len() as u32);
@@ -394,7 +438,7 @@ impl ToServer {
 
 impl ToClient {
     fn encode(&self) -> Vec<u8> {
-        let mut o = Out::default();
+        let mut o = Out::framed(64);
         match self {
             ToClient::Welcome { layout, panes } => {
                 o.u8(0).str(layout).u32(panes.len() as u32);
@@ -718,6 +762,7 @@ impl Client {
         let path = socket();
         let (stream, layout, panes, fresh) = match UnixStream::connect(&path) {
             Ok(s) => {
+                tune_socket(&s);
                 let (s, l, p) = Self::hello(s)?;
                 (s, l, p, false)
             }
@@ -725,6 +770,7 @@ impl Client {
                 // Not running: its socket, if left behind, goes.
                 let _ = std::fs::remove_file(&path);
                 let (s, l, p) = Self::start(&path)?;
+                tune_socket(&s);
                 (s, l, p, true)
             }
         };
@@ -801,7 +847,24 @@ impl Client {
     }
 
     pub fn input(&self, pane: u64, bytes: &[u8]) {
-        self.send(ToServer::Input { pane, bytes: bytes.to_vec() });
+        if !self.connected.load(Ordering::Acquire) {
+            if let Ok(mut w) = self.waiting.lock() {
+                if w.iter().map(|(_, b)| b.len()).sum::<usize>() < 64 << 10 {
+                    w.push((pane, bytes.to_vec()));
+                }
+            }
+            return;
+        }
+        // Fast zero-allocation vectored write for keystrokes and pastes.
+        let frame_len = (1 + 8 + 4 + bytes.len()) as u32;
+        let mut hdr = [0u8; 17];
+        hdr[0..4].copy_from_slice(&frame_len.to_le_bytes());
+        hdr[4] = 2; // ToServer::Input tag
+        hdr[5..13].copy_from_slice(&pane.to_le_bytes());
+        hdr[13..17].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = write_all_pair(&mut *w, &hdr, bytes);
+        }
     }
 
     pub fn resize(&self, pane: u64, cols: u16, rows: u16, px: (u32, u32)) {
@@ -866,9 +929,46 @@ impl Client {
     }
 }
 
-fn listen(mut r: Box<dyn Read + Send>, spawned: Sender<(u64, i32)>, hear: Arc<dyn Fn(Heard) + Send + Sync>) {
+fn listen(r: Box<dyn Read + Send>, spawned: Sender<(u64, i32)>, hear: Arc<dyn Fn(Heard) + Send + Sync>) {
+    let mut r = io::BufReader::with_capacity(256 * 1024, r);
     loop {
-        let Ok(f) = read_frame(&mut r) else { break };
+        let mut len_buf = [0u8; 4];
+        if r.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut tag = [0u8; 1];
+        if r.read_exact(&mut tag).is_err() {
+            break;
+        }
+        // Fast zero-copy path for ToClient::Output (tag 3): read payload directly
+        // into its final Vec<u8> without allocating an intermediate frame buffer.
+        if tag[0] == 3 && len >= 13 {
+            let mut hdr = [0u8; 12];
+            if r.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let pane = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+            let blen = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+            if 1 + 12 + blen == len {
+                let mut bytes = vec![0u8; blen];
+                if r.read_exact(&mut bytes).is_err() {
+                    break;
+                }
+                hear(Heard::Output(pane, bytes));
+                continue;
+            }
+            // Unexpected trailing bytes (shouldn't happen): bail cleanly.
+            break;
+        }
+        let mut f = vec![0u8; len];
+        f[0] = tag[0];
+        if r.read_exact(&mut f[1..]).is_err() {
+            break;
+        }
         match ToClient::decode(&f) {
             Ok(ToClient::Output { pane, bytes }) => hear(Heard::Output(pane, bytes)),
             Ok(ToClient::Exit { pane }) => hear(Heard::Exit(pane)),

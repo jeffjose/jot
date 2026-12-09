@@ -109,8 +109,8 @@ impl Log {
     fn trim(&mut self) {
         while self.bytes > CAP / 2 && self.drop_front() {}
         const PROMPT: &[u8] = b"\x1b]133;A";
-        let find = |entries: &VecDeque<Kept>, f: &dyn Fn(&[u8]) -> Option<usize>| entries.iter().enumerate().find_map(|(i, e)| if let Kept::Bytes(b) = e { f(b).map(|at| (i, at)) } else { None });
-        let cut = find(&self.entries, &|b| b.windows(PROMPT.len()).position(|w| w == PROMPT)).or_else(|| find(&self.entries, &|b| b.iter().position(|c| *c == b'\n').map(|at| at + 1)));
+        let find_in = |entries: &VecDeque<Kept>, f: &dyn Fn(&[u8]) -> Option<usize>| entries.iter().enumerate().find_map(|(i, e)| if let Kept::Bytes(b) = e { f(b).map(|at| (i, at)) } else { None });
+        let cut = find_in(&self.entries, &|b| find(b, PROMPT)).or_else(|| find_in(&self.entries, &|b| b.iter().position(|&c| c == b'\n').map(|at| at + 1)));
         let Some((i, at)) = cut else { return };
         for _ in 0..i {
             self.drop_front();
@@ -177,8 +177,53 @@ impl Tee {
     }
 }
 
+/// Fast subslice search: for OSC prefixes starting with `\x1b]`, anchor on `]`
+/// (which skips millions of `\x1b[` CSI color sequences via vectorized 1-byte scan).
 fn find(bytes: &[u8], which: &[u8]) -> Option<usize> {
-    bytes.windows(which.len()).position(|w| w == which)
+    let wlen = which.len();
+    if wlen == 0 {
+        return Some(0);
+    }
+    if bytes.len() < wlen {
+        return None;
+    }
+    if wlen >= 2 && which[0] == 0x1b && which[1] == b']' {
+        let mut i = 1;
+        while let Some(rel) = bytes[i..].iter().position(|&b| b == b']') {
+            let pos = i + rel - 1;
+            if bytes[pos] == 0x1b && pos + wlen <= bytes.len() && &bytes[pos..pos + wlen] == which {
+                return Some(pos);
+            }
+            i += rel + 1;
+        }
+        return None;
+    }
+    let first = which[0];
+    let mut i = 0;
+    let limit = bytes.len() - wlen + 1;
+    while i < limit {
+        let Some(rel) = bytes[i..limit].iter().position(|&b| b == first) else {
+            return None;
+        };
+        let pos = i + rel;
+        if &bytes[pos..pos + wlen] == which {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
+/// Fast check whether `tail` + `b` contains any OSC (`\x1b]`) sequence at all.
+#[inline]
+fn has_osc(tail: &[u8], b: &[u8]) -> bool {
+    if find(tail, b"\x1b]").is_some() {
+        return true;
+    }
+    if tail.ends_with(&[0x1b]) && b.first() == Some(&b']') {
+        return true;
+    }
+    find(b, b"\x1b]").is_some()
 }
 
 /// A shell mark: A, B, C, or D with the exit status if given.
@@ -214,12 +259,45 @@ fn marks(bytes: &[u8], from: usize) -> Vec<Mark> {
     out
 }
 
+struct KeyWriter {
+    tx: Sender<Vec<u8>>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    fd: std::os::fd::RawFd,
+}
+
+impl KeyWriter {
+    /// Sends input to the PTY: small interactive writes go directly via
+    /// non-blocking poll+write when nothing is queued, avoiding an extra
+    /// thread wakeup per keystroke while preserving strict FIFO order.
+    fn send(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() <= 256 && self.pending.load(Ordering::Acquire) == 0 {
+            let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLOUT, revents: 0 };
+            if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & libc::POLLOUT) != 0 {
+                let n = unsafe { libc::write(self.fd, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+                if n == bytes.len() as isize {
+                    return;
+                }
+                if n > 0 {
+                    self.pending.fetch_add(1, Ordering::Release);
+                    let _ = self.tx.send(bytes[n as usize..].to_vec());
+                    return;
+                }
+            }
+        }
+        self.pending.fetch_add(1, Ordering::Release);
+        let _ = self.tx.send(bytes);
+    }
+}
+
 struct Pane {
     /// Its name for good (JOT_PANE_KEY), as it was started with; None for
     /// one handed over by jot restart, whose shell's environment has it.
     key: Option<String>,
     pty: Local,
-    keys: Sender<Vec<u8>>,
+    keys: KeyWriter,
     cmd: String,
     log: Log,
     /// Whether it reads keys one at a time, as last told.
@@ -416,6 +494,42 @@ impl Server {
         }
     }
 
+    /// Fast zero-allocation vectored output write to every viewer of `pane`.
+    fn tell_output(&mut self, pane: u64, bytes: &[u8]) {
+        let Some(p) = self.panes.get(&pane) else { return };
+        if p.viewers.is_empty() {
+            return;
+        }
+        let frame_len = (1 + 8 + 4 + bytes.len()) as u32;
+        let mut hdr = [0u8; 17];
+        hdr[0..4].copy_from_slice(&frame_len.to_le_bytes());
+        hdr[4] = 3; // ToClient::Output tag
+        hdr[5..13].copy_from_slice(&pane.to_le_bytes());
+        hdr[13..17].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        // Stack fast path for <= 4 viewers (avoids Vec clone on every output chunk).
+        if p.viewers.len() <= 4 {
+            let mut ids = [0u64; 4];
+            let n = p.viewers.len();
+            ids[..n].copy_from_slice(&p.viewers);
+            for &c in &ids[..n] {
+                if let Some(s) = self.conns.get_mut(&c) {
+                    if super::write_all_pair(s, &hdr, bytes).is_err() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            }
+        } else {
+            let viewers = p.viewers.clone();
+            for c in viewers {
+                if let Some(s) = self.conns.get_mut(&c) {
+                    if super::write_all_pair(s, &hdr, bytes).is_err() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            }
+        }
+    }
+
     /// The next queued command typed at a pane's prompt, once its line
     /// editor is reading (out of line mode), so it is not echoed twice.
     fn fire(&mut self, id: u64) {
@@ -424,7 +538,7 @@ impl Server {
             return;
         }
         let cmd = p.queue.items.remove(0);
-        let _ = p.keys.send(format!("\x15{cmd}\r").into_bytes());
+        p.keys.send(format!("\x15{cmd}\r").into_bytes());
         p.at_prompt = false;
         self.tell(id, ToClient::Ran { pane: id, cmd });
     }
@@ -432,21 +546,38 @@ impl Server {
     fn output(&mut self, id: u64, b: Vec<u8>) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         p.log.push(&b);
-        // Marks, a split one too.
-        let seen = p.tail.len();
-        let mut joined = std::mem::take(&mut p.tail);
-        joined.extend_from_slice(&b);
-        let found = marks(&joined, seen);
-        if let Some(t) = last_title(&joined) {
-            p.title = t;
-        }
-        p.tail = joined[joined.len().saturating_sub(15)..].to_vec();
+        // Marks and window titles (both start with OSC `\x1b]`): skip the
+        // `joined` allocation and scans completely when no `\x1b]` is present.
         let mut ended = None;
-        for m in found {
-            match m {
-                Mark::Prompt => p.at_prompt = true,
-                Mark::Started => p.at_prompt = false,
-                Mark::Ended(exit) => ended = Some(exit),
+        if has_osc(&p.tail, &b) {
+            let seen = p.tail.len();
+            let mut joined = std::mem::take(&mut p.tail);
+            joined.extend_from_slice(&b);
+            let found = marks(&joined, seen);
+            if let Some(t) = last_title(&joined) {
+                p.title = t;
+            }
+            let keep = joined.len().saturating_sub(15);
+            p.tail.clear();
+            p.tail.extend_from_slice(&joined[keep..]);
+            for m in found {
+                match m {
+                    Mark::Prompt => p.at_prompt = true,
+                    Mark::Started => p.at_prompt = false,
+                    Mark::Ended(exit) => ended = Some(exit),
+                }
+            }
+        } else {
+            // Keep the last <=15 bytes in `p.tail` in place (zero alloc once warmed).
+            if b.len() >= 15 {
+                p.tail.clear();
+                p.tail.extend_from_slice(&b[b.len() - 15..]);
+            } else {
+                let total = p.tail.len() + b.len();
+                if total > 15 {
+                    p.tail.drain(..total - 15);
+                }
+                p.tail.extend_from_slice(&b);
             }
         }
         // /tee: its part of the output to the file.
@@ -491,8 +622,10 @@ impl Server {
                 }
             }
         }
-        self.tell(id, ToClient::Output { pane: id, bytes: b });
-        self.fire(id);
+        self.tell_output(id, &b);
+        if ended.is_some() || self.panes.get(&id).is_some_and(|p| p.at_prompt && !p.queue.items.is_empty()) {
+            self.fire(id);
+        }
     }
 
     /// A window come: the workspaces of one window that quit, and their
@@ -1069,15 +1202,18 @@ pub fn run(path: &Path, handover: Option<&Path>) {
     let mut next_conn = 0u64;
     let started = Instant::now();
     let mut ticks: u64 = 0;
-    while let Ok(ev) = rx.recv() {
+    let mut pending_ev: Option<Ev> = None;
+    while let Some(ev) = pending_ev.take().or_else(|| rx.recv().ok()) {
         match ev {
             Ev::Conn(stream) => {
+                super::tune_socket(&stream);
                 next_conn += 1;
                 let c = next_conn;
-                let Ok(mut r) = stream.try_clone() else { continue };
+                let Ok(r) = stream.try_clone() else { continue };
                 s.conns.insert(c, stream);
                 let tx = tx.clone();
                 std::thread::spawn(move || {
+                    let mut r = io::BufReader::with_capacity(64 * 1024, r);
                     while let Ok(f) = read_frame(&mut r) {
                         match ToServer::decode(&f) {
                             Ok(m) => {
@@ -1172,7 +1308,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                 ToServer::Input { pane, bytes } => {
                     if let Some(p) = s.panes.get_mut(&pane) {
                         let resized = p.size_for(c, &s.afar, true);
-                        let _ = p.keys.send(bytes);
+                        p.keys.send(bytes);
                         if resized {
                             let m = p.size_msg(pane);
                             s.tell(pane, m);
@@ -1307,7 +1443,24 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                     }
                 }
             }
-            Ev::Out(id, b) => s.output(id, b),
+            Ev::Out(id, mut b) => {
+                // Coalesce immediately-available output chunks for the same pane
+                // up to 256 KB to slash framing, log, and socket syscalls under burst.
+                const COALESCE_CAP: usize = 256 * 1024;
+                while b.len() < COALESCE_CAP {
+                    match rx.try_recv() {
+                        Ok(Ev::Out(next_id, next_b)) if next_id == id => {
+                            b.extend_from_slice(&next_b);
+                        }
+                        Ok(other) => {
+                            pending_ev = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                s.output(id, b);
+            }
             Ev::Ended(id) => {
                 s.tell(id, ToClient::Exit { pane: id });
                 s.panes.remove(&id);
@@ -1459,8 +1612,9 @@ fn find_desktop() -> Option<Env> {
 
 /// A pane's terminal read on a thread of its own (its output, then its
 /// end, told to the loop) and written to on another: what is typed goes
-/// to the returned sender.
-fn start_io(tx: &Sender<Ev>, pane: u64, pty: &Local) -> Sender<Vec<u8>> {
+/// to the returned writer (fast direct write for small interactive input,
+/// background thread for large pastes or full buffers).
+fn start_io(tx: &Sender<Ev>, pane: u64, pty: &Local) -> KeyWriter {
     let tx2 = tx.clone();
     pty.read_on_thread(pane, move |out| {
         let _ = tx2.send(match out {
@@ -1469,15 +1623,18 @@ fn start_io(tx: &Sender<Ev>, pane: u64, pty: &Local) -> Sender<Vec<u8>> {
         });
     });
     let (keys, rx_keys) = channel::<Vec<u8>>();
+    let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pending2 = pending.clone();
     // Closed on exec: a server swapped for a newer one leaves none behind.
     let fd = unsafe { libc::fcntl(pty.fd, libc::F_DUPFD_CLOEXEC, 0) };
     std::thread::spawn(move || {
         while let Ok(b) = rx_keys.recv() {
             Local::write_fd(fd, &b);
+            pending2.fetch_sub(1, Ordering::Release);
         }
         unsafe { libc::close(fd) };
     });
-    keys
+    KeyWriter { tx: keys, pending, fd: pty.fd }
 }
 
 impl Log {
