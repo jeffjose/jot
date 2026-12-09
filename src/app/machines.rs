@@ -373,11 +373,30 @@ pub(super) type Tests = Arc<std::sync::Mutex<HashMap<String, Vec<Step>>>>;
 /// What ssh said when it failed, in words, with what to do: the first
 /// line the gist, the rest how to fix it. `host` as typed, `name` the
 /// machine ssh goes to (its HostName).
-pub(super) fn explain(said: &str, host: &str, name: &str) -> (String, Option<Fix>) {
+pub(super) fn explain(said: &str, host: &str, name: &str, port: u16) -> (String, Option<Fix>) {
     let s = said.to_lowercase();
     let first = said.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("@@@") && !l.starts_with("Warning: Permanently")).unwrap_or("").to_string();
-    if s.contains("remote host identification has changed") {
-        return (format!("{name}'s host key has changed since it was trusted.\nIf it was reinstalled, take the old key out (ssh-keygen -R {name}), then test again. If not, someone may be in the way: do not connect."), None);
+    if s.contains("remote host identification has changed") || s.contains("has changed and you have requested strict checking") {
+        // ssh says which key it was sent, which it has, and how to take
+        // the old one out: all of it shown, the choice yours.
+        let lines: Vec<&str> = said.lines().map(str::trim).collect();
+        let now = lines.iter().position(|l| l.starts_with("The fingerprint for the")).and_then(|i| lines.get(i + 1)).map(|f| f.trim_end_matches('.').to_string());
+        let kind = lines.iter().find_map(|l| l.strip_prefix("The fingerprint for the ").and_then(|r| r.split_whitespace().next())).unwrap_or("its");
+        let offending = lines.iter().find_map(|l| l.strip_prefix("Offending ")).map(|r| r.to_string());
+        // The command ssh gives (its known_hosts file and the name as it
+        // keeps it, [name]:port for another port), else made so.
+        let remove = lines.iter().find(|l| l.starts_with("ssh-keygen ") && l.contains(" -R ")).map(|l| l.to_string()).unwrap_or_else(|| {
+            let kept = if port == 22 { name.to_string() } else { format!("[{name}]:{port}") };
+            format!("ssh-keygen -R '{kept}'")
+        });
+        let mut why = format!("{name}'s host key has changed since you trusted it.\nIf {name} was reinstalled or its ssh keys made again, this is expected: replace the old key. If not, someone may be in the way: do not connect.");
+        if let Some(fp) = &now {
+            why += &format!("\nIt sends {kind} key {fp}: on {name}, ssh-keygen -lf /etc/ssh/ssh_host_{}_key.pub should say the same.", kind.to_lowercase());
+        }
+        if let Some(o) = offending {
+            why += &format!("\nThe old one: {o}.");
+        }
+        return (why, Some(Fix::Run("Replace the old key in a pane", format!("{remove} && ssh {host} true"))));
     }
     if s.contains("host key verification failed") || s.contains("no ed25519 host key is known") || s.contains("host key is known") {
         return (format!("{name}'s host key is not trusted yet.\nssh asks once whether to trust it, and jot cannot answer: connect once with ssh {host}, check the key and say yes."), Some(Fix::Run("Check the key in a pane", format!("ssh {host} true"))));
@@ -407,7 +426,7 @@ pub(super) fn explain(said: &str, host: &str, name: &str) -> (String, Option<Fix
 }
 
 /// What ~/.ssh/config makes of `host`: the machine's name, its port.
-fn ssh_target(host: &str) -> (String, u16) {
+pub(super) fn ssh_target(host: &str) -> (String, u16) {
     let out = std::process::Command::new("ssh").args(["-G", host]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
@@ -436,7 +455,7 @@ pub(super) fn test_machine(host: String, tests: Tests, wake: winit::event_loop::
     let (name, port) = ssh_target(&host);
     let addrs: Vec<std::net::SocketAddr> = (name.as_str(), port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
     let Some(addr) = addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied() else {
-        let (why, fix) = explain("could not resolve hostname", &host, &name);
+        let (why, fix) = explain("could not resolve hostname", &host, &name, port);
         fail(&mut steps, 0, why, fix);
         return set(&steps);
     };
@@ -447,7 +466,7 @@ pub(super) fn test_machine(host: String, tests: Tests, wake: winit::event_loop::
     match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
         Ok(_) => steps[1] = Step { name: names[1], ok: Some(true), said: format!("{port} answers"), fix: None },
         Err(e) => {
-            let (why, fix) = explain(&e.to_string(), &host, &name);
+            let (why, fix) = explain(&e.to_string(), &host, &name, port);
             fail(&mut steps, 1, why, fix);
             return set(&steps);
         }
@@ -463,7 +482,7 @@ pub(super) fn test_machine(host: String, tests: Tests, wake: winit::event_loop::
     match ssh("true") {
         Ok(o) if o.status.success() => steps[2] = Step { name: names[2], ok: Some(true), said: "with your keys".into(), fix: None },
         Ok(o) => {
-            let (why, fix) = explain(&String::from_utf8_lossy(&o.stderr), &host, &name);
+            let (why, fix) = explain(&String::from_utf8_lossy(&o.stderr), &host, &name, port);
             fail(&mut steps, 2, why, fix);
             return set(&steps);
         }
@@ -483,7 +502,7 @@ pub(super) fn test_machine(host: String, tests: Tests, wake: winit::event_loop::
             steps[3] = Step { name: names[3], ok: Some(true), said, fix: None };
         }
         Ok(o) => {
-            let (why, fix) = explain(&String::from_utf8_lossy(&o.stderr), &host, &name);
+            let (why, fix) = explain(&String::from_utf8_lossy(&o.stderr), &host, &name, port);
             fail(&mut steps, 3, why, fix);
         }
         Err(e) => fail(&mut steps, 3, e.to_string(), None),
@@ -497,18 +516,28 @@ mod explain_tests {
 
     #[test]
     fn what_ssh_says_is_said_in_words() {
-        let (why, fix) = explain("Host key verification failed.\r\n", "skyfall", "skyfall.x");
+        let (why, fix) = explain("Host key verification failed.\r\n", "skyfall", "skyfall.x", 22);
         assert!(why.starts_with("skyfall.x's host key is not trusted yet"));
         assert_eq!(fix, Some(Fix::Run("Check the key in a pane", "ssh skyfall true".into())));
-        let (why, _) = explain("@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.", "skyfall", "skyfall.x");
-        assert!(why.contains("has changed"));
-        let (why, fix) = explain("jj@skyfall: Permission denied (publickey).", "skyfall", "skyfall");
+        // A key changed: the fingerprint sent, the old one, and ssh's own
+        // command to take it out, before the question asked again.
+        let changed = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\nIT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\nSomeone could be eavesdropping on you right now (man-in-the-middle attack)!\nIt is also possible that a host key has just been changed.\nThe fingerprint for the ED25519 key sent by the remote host is\nSHA256:HikhDAfHzOF+cjQoP8cV+OMvW+iKCdlS3+J+MZs+mk8.\nPlease contact your system administrator.\nAdd correct host key in /home/u/.ssh/known_hosts to get rid of this message.\nOffending ED25519 key in /home/u/.ssh/known_hosts:25\n  remove with:\n  ssh-keygen -f \"/home/u/.ssh/known_hosts\" -R \"skyfall.x\"\nHost key for skyfall.x has changed and you have requested strict checking.\nHost key verification failed.\n";
+        let (why, fix) = explain(changed, "skyfall", "skyfall.x", 22);
+        assert!(why.starts_with("skyfall.x's host key has changed"), "{why}");
+        assert!(why.contains("ED25519 key SHA256:HikhDAfHzOF+cjQoP8cV+OMvW+iKCdlS3+J+MZs+mk8:"), "{why}");
+        assert!(why.contains("ssh_host_ed25519_key.pub"), "{why}");
+        assert!(why.contains("The old one: ED25519 key in /home/u/.ssh/known_hosts:25."), "{why}");
+        assert_eq!(fix, Some(Fix::Run("Replace the old key in a pane", "ssh-keygen -f \"/home/u/.ssh/known_hosts\" -R \"skyfall.x\" && ssh skyfall true".into())));
+        // Without ssh's command: made, as known_hosts keeps another port.
+        let (_, fix) = explain("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", "box", "box.lan", 2222);
+        assert_eq!(fix, Some(Fix::Run("Replace the old key in a pane", "ssh-keygen -R '[box.lan]:2222' && ssh box true".into())));
+        let (why, fix) = explain("jj@skyfall: Permission denied (publickey).", "skyfall", "skyfall", 22);
         assert!(why.contains("turned down the keys"));
         assert_eq!(fix, Some(Fix::Run("Copy your key there", "ssh-copy-id skyfall".into())));
-        assert!(explain("ssh: Could not resolve hostname nope: Name or service not known", "nope", "nope").0.contains("does not know the name"));
-        assert!(explain("ssh: connect to host 10.0.0.9 port 22: Connection timed out", "x", "10.0.0.9").0.starts_with("No answer"));
-        assert!(explain("Connection refused (os error 111)", "x", "x").0.contains("nothing listens"));
-        assert!(explain("sh: 1: exec: jot: not found", "x", "x").0.contains("not installed"));
-        assert_eq!(explain("something odd\nmore", "x", "x").0, "something odd");
+        assert!(explain("ssh: Could not resolve hostname nope: Name or service not known", "nope", "nope", 22).0.contains("does not know the name"));
+        assert!(explain("ssh: connect to host 10.0.0.9 port 22: Connection timed out", "x", "10.0.0.9", 22).0.starts_with("No answer"));
+        assert!(explain("Connection refused (os error 111)", "x", "x", 22).0.contains("nothing listens"));
+        assert!(explain("sh: 1: exec: jot: not found", "x", "x", 22).0.contains("not installed"));
+        assert_eq!(explain("something odd\nmore", "x", "x", 22).0, "something odd");
     }
 }

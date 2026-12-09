@@ -5233,7 +5233,8 @@ impl App {
     fn not_reached(&mut self, k: usize, why: &str) {
         let host = self.machines.get(k).and_then(|m| m.host.clone()).unwrap_or_default();
         // In words: what is wrong, and what to do.
-        let (explained, _) = machines::explain(why, &host, &host);
+        let (name, port) = machines::ssh_target(&host);
+        let (explained, _) = machines::explain(why, &host, &name, port);
         let why = explained.lines().next().unwrap_or("").to_string();
         let why = why.as_str();
         if let Some(m) = self.machines.get_mut(k) {
