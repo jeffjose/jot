@@ -2,7 +2,6 @@
 //! menu, both drawn as jog draws its own, a panel with the pick filled in.
 
 use super::*;
-use crate::canvas::on;
 use crate::field::{Outcome, TextField};
 use crate::palette::{self, Action, Item, Mode, Palette};
 
@@ -618,9 +617,9 @@ impl App {
             let top = r.y + l.head + row as i32 * l.row_h;
             let picked = *at == selected;
             if picked {
-                self.canvas.round_fill(Rect { x: r.x + l.pad / 2, y: top + 1, w: r.w - l.pad, h: l.row_h - 2 }, l.pad * 3 / 4, self.cur_accent, 255);
+                self.canvas.round_fill(Rect { x: r.x + l.pad / 2, y: top + 1, w: r.w - l.pad, h: l.row_h - 2 }, l.pad * 3 / 4, mix(c.panel, c.text, if self.cur_theme.dark { 36 } else { 22 }), 255);
             }
-            let (main, dim) = if picked { (on(self.cur_accent), mix(self.cur_accent, on(self.cur_accent), 200)) } else { (c.text, c.dim) };
+            let (main, dim) = (c.text, c.dim);
             let ty = top + (l.row_h - ui.height) / 2;
             let row_clip = Rect { x: r.x, y: top, w: r.w, h: l.row_h };
             self.canvas.text(ui, &item.label, (r.x + l.pad * 3 / 2) as f32, ty, main, row_clip);
@@ -813,6 +812,8 @@ impl App {
         }
         let (mark, gap, cog_icon) = (self.px(14.0), self.px(8.0), self.px(13.0));
         let room = self.px(HINT_ROOM);
+        // The row lit: a soft grey over the menu, its text as it was.
+        let lit_row = mix(c.panel, c.text, if self.cur_theme.dark { 36 } else { 22 });
         let dark = self.cur_theme.dark;
         let pointer = self.pointer;
         let ui = &mut self.fonts.ui;
@@ -823,16 +824,16 @@ impl App {
             };
             let picked = hover == Some(i);
             if picked {
-                self.canvas.round_fill(Rect { x: r.x + pad / 2, y: top, w: r.w - pad, h: row_h }, pad / 2, self.cur_accent, 255);
+                self.canvas.round_fill(Rect { x: r.x + pad / 2, y: top, w: r.w - pad, h: row_h }, pad / 2, lit_row, 255);
             }
-            let (main, dim) = if picked { (on(self.cur_accent), mix(self.cur_accent, on(self.cur_accent), 200)) } else { (c.text, c.faint) };
+            let (main, dim) = if picked { (c.text, c.dim) } else { (c.text, c.faint) };
             let ty = top + (row_h - ui.height) / 2;
             let mut lx = r.x + pad * 3 / 2;
             if marks {
                 if let Some(Some((glyph, color))) = icons.get(i) {
-                    // Its color, lifted on a dark ground; on the lit row,
-                    // in the row's own ink, which the accent may clash with.
-                    let ink = if picked { main } else if dark { mix(*color, 0xFFFFFF, 77) } else { mix(*color, 0x000000, 40) };
+                    // Its color, lifted on a dark ground, on the lit row
+                    // as on the others (the row lit is grey).
+                    let ink = if dark { mix(*color, 0xFFFFFF, 77) } else { mix(*color, 0x000000, 40) };
                     self.canvas.icon_in(*glyph, Rect { x: lx, y: top + (row_h - mark) / 2, w: mark, h: mark }, mark, ink);
                 }
                 lx += mark + gap;
