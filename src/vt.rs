@@ -82,6 +82,8 @@ pub struct Terminal {
     cells: GhosttyRenderStateRowCells,
     encoder: GhosttyKeyEncoder,
     event: GhosttyKeyEvent,
+    mouse_encoder: GhosttyMouseEncoder,
+    mouse_event: GhosttyMouseEvent,
     /// Kept boxed so its address, handed to libghostty, holds still.
     hooks: Box<Hooks>,
     /// Bold text in the first eight colors drawn in their bright
@@ -199,7 +201,11 @@ impl Terminal {
             ghostty_key_encoder_new(null(), &mut encoder);
             let mut event = null_mut();
             ghostty_key_event_new(null(), &mut event);
-            let mut term = Terminal { raw, render, rows: row_iter, cells, encoder, event, hooks: Box::new(Hooks { reply, events: Vec::new() }), bold_bright: true };
+            let mut mouse_encoder = null_mut();
+            ghostty_mouse_encoder_new(null(), &mut mouse_encoder);
+            let mut mouse_event = null_mut();
+            ghostty_mouse_event_new(null(), &mut mouse_event);
+            let mut term = Terminal { raw, render, rows: row_iter, cells, encoder, event, mouse_encoder, mouse_event, hooks: Box::new(Hooks { reply, events: Vec::new() }), bold_bright: true };
             let user: *mut Hooks = &mut *term.hooks;
             ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_USERDATA, user as *const c_void);
             let sp: GhosttyTerminalSemanticPromptFn = Some(on_semantic_prompt);
@@ -408,12 +414,15 @@ impl Terminal {
             ghostty_render_state_get(self.render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut self.rows as *mut _ as *mut c_void);
             let mut y: u16 = 0;
             let mut codepoints = [0u32; 16];
-            let palette = self.bold_bright.then(|| {
-                let mut colors: GhosttyRenderStateColors = std::mem::zeroed();
-                colors.size = std::mem::size_of::<GhosttyRenderStateColors>();
-                ghostty_render_state_get(self.render, GHOSTTY_RENDER_STATE_DATA_COLORS, &mut colors as *mut _ as *mut c_void);
-                colors.palette
-            });
+            let mut colors: GhosttyRenderStateColors = std::mem::zeroed();
+            colors.size = std::mem::size_of::<GhosttyRenderStateColors>();
+            ghostty_render_state_get(self.render, GHOSTTY_RENDER_STATE_DATA_COLORS, &mut colors as *mut _ as *mut c_void);
+            let palette_rgb: [Rgb; 256] = std::array::from_fn(|i| rgb(colors.palette[i]));
+            let bold_bright = self.bold_bright;
+            const MULTI_KEYS: [GhosttyRenderStateRowCellsData; 2] = [
+                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
+            ];
             while ghostty_render_state_row_iterator_next(self.rows) {
                 let mut dirty = false;
                 ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut dirty as *mut bool as *mut c_void);
@@ -425,42 +434,58 @@ impl Terminal {
                         ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &mut wraps as *mut bool as *mut c_void);
                         ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &mut goes_on as *mut bool as *mut c_void);
                     }
+                    // Query row selection ONCE per row instead of once per cell.
+                    let mut rsel = GhosttyRenderStateRowSelection { size: std::mem::size_of::<GhosttyRenderStateRowSelection>(), start_x: 0, end_x: 0 };
+                    let sel_range = (ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut rsel as *mut _ as *mut c_void) == GHOSTTY_SUCCESS)
+                        .then_some((rsel.start_x, rsel.end_x));
                     ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut self.cells as *mut _ as *mut c_void);
+                    let mut col: u16 = 0;
                     while ghostty_render_state_row_cells_next(self.cells) {
-                        let mut cell = Cell::default();
-                        let mut len: u32 = 0;
-                        ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut u32 as *mut c_void);
-                        if len > 0 {
-                            let mut buf = GhosttyCodepointBuffer { ptr: codepoints.as_mut_ptr(), cap: codepoints.len(), len: 0 };
-                            ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, &mut buf as *mut _ as *mut c_void);
-                            cell.ch = codepoints[..buf.len.min(buf.cap)].first().and_then(|&c| char::from_u32(c)).unwrap_or('\0');
-                            let rest = &codepoints[1..buf.len.min(buf.cap)];
-                            cell.vs = if rest.contains(&0xFE0F) { EMOJI } else if rest.contains(&0xFE0E) { TEXT } else { 0 };
-                        }
+                        let mut buf = GhosttyCodepointBuffer { ptr: codepoints.as_mut_ptr(), cap: codepoints.len(), len: 0 };
                         let mut styled = false;
-                        ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING, &mut styled as *mut bool as *mut c_void);
+                        let mut vals: [*mut c_void; 2] = [&mut buf as *mut _ as *mut c_void, &mut styled as *mut bool as *mut c_void];
+                        ghostty_render_state_row_cells_get_multi(self.cells, 2, MULTI_KEYS.as_ptr(), vals.as_mut_ptr(), null_mut());
+                        let mut cell = Cell::default();
+                        if buf.len > 0 {
+                            let n = buf.len.min(buf.cap);
+                            cell.ch = char::from_u32(codepoints[0]).unwrap_or('\0');
+                            if n > 1 {
+                                let rest = &codepoints[1..n];
+                                cell.vs = if rest.contains(&0xFE0F) { EMOJI } else if rest.contains(&0xFE0E) { TEXT } else { 0 };
+                            }
+                        }
                         if styled {
                             let mut style: GhosttyStyle = std::mem::zeroed();
                             ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &mut style as *mut _ as *mut c_void);
                             cell.flags = style.flags;
-                            let mut c = GhosttyColorRgb { r: 0, g: 0, b: 0 };
-                            if ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &mut c as *mut _ as *mut c_void) == GHOSTTY_SUCCESS {
-                                cell.fg = Some(rgb(c));
-                            }
-                            if let Some(p) = &palette {
-                                if style.flags & BOLD != 0 && style.fg_color.tag == GHOSTTY_STYLE_COLOR_PALETTE as u8 {
-                                    let i = style.fg_color.value.palette as usize;
-                                    if i < 8 {
-                                        cell.fg = Some(rgb(p[i + 8]));
+                            cell.fg = match style.fg_color.tag as u32 {
+                                GHOSTTY_STYLE_COLOR_PALETTE => {
+                                    let mut idx = style.fg_color.value.palette as usize;
+                                    if bold_bright && style.flags & BOLD != 0 && idx < 8 {
+                                        idx += 8;
                                     }
+                                    Some(palette_rgb[idx])
+                                }
+                                GHOSTTY_STYLE_COLOR_RGB => Some(rgb(style.fg_color.value.rgb)),
+                                _ => None,
+                            };
+                            cell.bg = match style.bg_color.tag as u32 {
+                                GHOSTTY_STYLE_COLOR_PALETTE => Some(palette_rgb[style.bg_color.value.palette as usize]),
+                                GHOSTTY_STYLE_COLOR_RGB => Some(rgb(style.bg_color.value.rgb)),
+                                _ => None,
+                            };
+                            if cell.bg.is_none() && buf.len == 0 {
+                                let mut c = GhosttyColorRgb { r: 0, g: 0, b: 0 };
+                                if ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &mut c as *mut _ as *mut c_void) == GHOSTTY_SUCCESS {
+                                    cell.bg = Some(rgb(c));
                                 }
                             }
-                            if ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &mut c as *mut _ as *mut c_void) == GHOSTTY_SUCCESS {
-                                cell.bg = Some(rgb(c));
-                            }
                         }
-                        ghostty_render_state_row_cells_get(self.cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED, &mut cell.selected as *mut bool as *mut c_void);
+                        if let Some((sx, ex)) = sel_range {
+                            cell.selected = col >= sx && col <= ex;
+                        }
                         row.push(cell);
+                        col += 1;
                     }
                     draw(y, row, (wraps, goes_on));
                 }
@@ -586,16 +611,14 @@ pub struct MouseIn {
 impl Terminal {
     pub fn encode_mouse(&mut self, m: &MouseIn) -> Vec<u8> {
         unsafe {
-            let mut enc = null_mut();
-            ghostty_mouse_encoder_new(null(), &mut enc);
+            let enc = self.mouse_encoder;
+            let ev = self.mouse_event;
             ghostty_mouse_encoder_set_from_terminal(enc, self.raw);
             let mut size: GhosttyMouseEncoderSize = std::mem::zeroed();
             size.size = std::mem::size_of::<GhosttyMouseEncoderSize>();
             (size.screen_width, size.screen_height, size.cell_width, size.cell_height) = (m.width, m.height, m.cell.0, m.cell.1);
             ghostty_mouse_encoder_set(enc, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size as *const _ as *const c_void);
             ghostty_mouse_encoder_set(enc, GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &m.held as *const bool as *const c_void);
-            let mut ev = null_mut();
-            ghostty_mouse_event_new(null(), &mut ev);
             ghostty_mouse_event_set_action(ev, m.action);
             match m.button {
                 Some(b) => ghostty_mouse_event_set_button(ev, b),
@@ -606,8 +629,6 @@ impl Terminal {
             let mut buf = [0u8; 64];
             let mut n = 0usize;
             let ok = ghostty_mouse_encoder_encode(enc, ev, buf.as_mut_ptr(), buf.len(), &mut n) == GHOSTTY_SUCCESS;
-            ghostty_mouse_event_free(ev);
-            ghostty_mouse_encoder_free(enc);
             if ok {
                 buf[..n].to_vec()
             } else {
@@ -749,6 +770,8 @@ impl Drop for Search {
 impl Drop for Terminal {
     fn drop(&mut self) {
         unsafe {
+            ghostty_mouse_event_free(self.mouse_event);
+            ghostty_mouse_encoder_free(self.mouse_encoder);
             ghostty_key_event_free(self.event);
             ghostty_key_encoder_free(self.encoder);
             ghostty_render_state_row_cells_free(self.cells);

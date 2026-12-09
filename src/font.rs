@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::rc::Rc;
 
-use fontdue::{Font, FontSettings};
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 
@@ -130,9 +129,19 @@ impl FontBytes {
     }
 }
 
-/// A font with its bytes kept, for shaping its ligatures.
+/// Metrics for an interface glyph (avoids pulling in `fontdue::Font` parsing).
+#[derive(Clone, Copy, Default)]
+pub struct UiMetrics {
+    pub xmin: i32,
+    pub ymin: i32,
+    pub width: usize,
+    pub height: usize,
+    pub advance_width: f32,
+}
+
+/// A font with its bytes kept, for shaping its ligatures and rasterizing via swash.
+/// Uses `swash::FontRef` directly (zero upfront outline parsing on startup!).
 pub struct Face {
-    pub font: Font,
     /// Cached rustybuzz face for shaping, initialized lazily on first ligature
     /// shape. Declared BEFORE `bytes` so Rust drops it before `bytes` is freed.
     rb: std::cell::OnceCell<Option<rustybuzz::Face<'static>>>,
@@ -148,14 +157,15 @@ pub struct Face {
 
 impl Face {
     fn from_bytes(bytes: FontBytes, index: u32) -> Option<Face> {
-        let font = Font::from_bytes(bytes.as_slice(), FontSettings { collection_index: index, ..FontSettings::default() }).ok()?;
+        let font_ref = swash::FontRef::from_index(bytes.as_slice(), index as usize)?;
+        let cmap = font_ref.charmap();
         let mut ascii_ids = [0u16; 128];
         for (i, slot) in ascii_ids.iter_mut().enumerate() {
-            *slot = font.lookup_glyph_index(i as u8 as char);
+            *slot = cmap.map(i as u8 as char);
         }
         static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let key = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(Face { font, rb: std::cell::OnceCell::new(), bytes, index, ascii_ids, key })
+        Some(Face { rb: std::cell::OnceCell::new(), bytes, index, ascii_ids, key })
     }
 
     fn new(bytes: Vec<u8>, index: u32) -> Option<Face> {
@@ -167,12 +177,32 @@ impl Face {
     }
 
     #[inline]
+    fn swash_ref(&self) -> Option<swash::FontRef<'_>> {
+        swash::FontRef::from_index(self.bytes.as_slice(), self.index as usize)
+    }
+
+    #[inline]
+    fn line_metrics(&self, px: f32) -> Option<(f32, f32, f32)> {
+        let m = self.swash_ref()?.metrics(&[]).scale(px);
+        // swash descent is positive below baseline; return (ascent, -descent, leading)
+        // matching fontdue's horizontal_line_metrics convention.
+        Some((m.ascent, -m.descent, m.leading))
+    }
+
+    #[inline]
+    fn advance_width(&self, gid: u16, px: f32) -> f32 {
+        self.swash_ref()
+            .map(|f| f.glyph_metrics(&[]).scale(px).advance_width(gid))
+            .unwrap_or(0.0)
+    }
+
+    #[inline]
     fn glyph_index(&self, c: char) -> u16 {
         let u = c as u32;
         if u < 128 {
             self.ascii_ids[u as usize]
         } else {
-            self.font.lookup_glyph_index(c)
+            self.swash_ref().map(|f| f.charmap().map(c)).unwrap_or(0)
         }
     }
 
@@ -361,12 +391,12 @@ impl Fonts {
         let ui_px = choice.ui_size * scale;
         let (regular, bold) = terminal_font(&choice.family, choice.bold);
         let mono = UiFont::new(&regular, choice.size * scale, choice.lcd);
-        let m = regular.font.horizontal_line_metrics(px).expect("line metrics");
-        let cell_w = regular.font.metrics('M', px).advance_width.round().max(1.0) as i32;
-        let natural = m.ascent - m.descent + m.line_gap;
+        let (ascent, descent, line_gap) = regular.line_metrics(px).expect("line metrics");
+        let cell_w = regular.advance_width(regular.glyph_index('M'), px).round().max(1.0) as i32;
+        let natural = ascent - descent + line_gap;
         let cell_h = (natural * choice.line_height.clamp(0.8, 2.0)).round().max(1.0) as i32;
         // The room a taller line adds is shared above and below.
-        let baseline = (m.ascent + m.line_gap / 2.0 + (cell_h as f32 - natural) / 2.0).round() as i32;
+        let baseline = (ascent + line_gap / 2.0 + (cell_h as f32 - natural) / 2.0).round() as i32;
         let ui = interface_font(&choice.ui_family);
         Fonts {
             px,
@@ -399,7 +429,7 @@ impl Fonts {
         if let Some(&w) = self.which.get(&c) {
             return w;
         }
-        let w = if self.regular.font.lookup_glyph_index(c) != 0 { None } else { self.find_fallback(c) };
+        let w = if self.regular.glyph_index(c) != 0 { None } else { self.find_fallback(c) };
         self.which.insert(c, w);
         w
     }
@@ -417,7 +447,7 @@ impl Fonts {
             }
         };
         if let Some(&i) = self.fallback_files.get(&file) {
-            return (self.fallback[i].font.lookup_glyph_index(c) != 0).then_some(i);
+            return (self.fallback[i].glyph_index(c) != 0).then_some(i);
         }
         let font = match TERM_BY_FILE.with(|m| m.borrow().get(&file).cloned()) {
             Some(f) => f,
@@ -430,7 +460,7 @@ impl Fonts {
         let i = self.fallback.len();
         self.fallback.push(font);
         self.fallback_files.insert(file, i);
-        (self.fallback[i].font.lookup_glyph_index(c) != 0).then_some(i)
+        (self.fallback[i].glyph_index(c) != 0).then_some(i)
     }
 
     /// An emoji in color from Twemoji, two cells wide and as tall as a
@@ -606,7 +636,7 @@ impl Fonts {
 
 /// A cached glyph for an interface font (normal + pre-lifted coverage).
 pub struct UiGlyph {
-    pub metrics: fontdue::Metrics,
+    pub metrics: UiMetrics,
     pub coverage: Vec<u8>,
     pub lifted: Vec<u8>,
 }
@@ -627,9 +657,9 @@ impl UiFont {
     fn new(face: &Rc<Face>, px: f32, lcd: Option<Lcd>) -> UiFont {
         // The face shared, parsed once: only the size is its own.
         let face = face.clone();
-        let m = face.font.horizontal_line_metrics(px).expect("line metrics");
+        let (ascent, descent, _) = face.line_metrics(px).expect("line metrics");
         // The ascent on a whole pixel, as hinting puts the tops of letters.
-        UiFont { face, scaler: ScaleContext::new(), lcd, px, ascent: m.ascent.round() as i32, height: (m.ascent - m.descent).ceil() as i32, ascii_cache: (0..96).map(|_| None).collect(), cache: HashMap::new() }
+        UiFont { face, scaler: ScaleContext::new(), lcd, px, ascent: ascent.round() as i32, height: (ascent - descent).ceil() as i32, ascii_cache: (0..96).map(|_| None).collect(), cache: HashMap::new() }
     }
 
     fn make_glyph(&mut self, c: char) -> UiGlyph {
@@ -638,16 +668,20 @@ impl UiFont {
         let fallback = if own { None } else { ui_fallback(c) };
         let face = fallback.as_deref().unwrap_or(&self.face);
         if own || fallback.is_some() {
-            let mut m = face.font.metrics(c, self.px);
-            let r = face.raster(&mut self.scaler, face.glyph_index(c), self.px, self.lcd);
-            m.xmin = r.left;
-            m.width = r.width;
-            m.height = r.height;
-            m.ymin = r.top - r.height as i32;
+            let gid = if own { gid } else { face.glyph_index(c) };
+            let adv = face.advance_width(gid, self.px);
+            let r = face.raster(&mut self.scaler, gid, self.px, self.lcd);
+            let m = UiMetrics {
+                xmin: r.left,
+                ymin: r.top - r.height as i32,
+                width: r.width,
+                height: r.height,
+                advance_width: adv,
+            };
             let lifted = crate::canvas::apply_text_lift(&r.coverage);
             UiGlyph { metrics: m, coverage: r.coverage, lifted }
         } else {
-            UiGlyph { metrics: fontdue::Metrics::default(), coverage: Vec::new(), lifted: Vec::new() }
+            UiGlyph { metrics: UiMetrics::default(), coverage: Vec::new(), lifted: Vec::new() }
         }
     }
 
@@ -966,8 +1000,33 @@ fn ui_fallback(c: char) -> Option<std::rc::Rc<Face>> {
                 f
             }
         };
-        (face.font.lookup_glyph_index(c) != 0).then_some(face)
+        (face.glyph_index(c) != 0).then_some(face)
     })();
     BY_CHAR.with(|m| m.borrow_mut().insert(c, found.clone()));
     found
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    #[test]
+    fn swash_metrics_match_fontdue() {
+        for &(bytes, name) in &[(FIRA, "FiraCode"), (GEIST, "Geist")] {
+            let fd = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).unwrap();
+            let sw = Face::new_static(bytes, 0).unwrap();
+            for &px in &[13.0f32, 26.0] {
+                let fm = fd.horizontal_line_metrics(px).unwrap();
+                let (ascent, descent, line_gap) = sw.line_metrics(px).unwrap();
+                assert!((ascent - fm.ascent).abs() < 0.05, "{name} {px} ascent: {ascent} vs {}", fm.ascent);
+                assert!((descent - fm.descent).abs() < 0.05, "{name} {px} descent: {descent} vs {}", fm.descent);
+                assert!((line_gap - fm.line_gap).abs() < 0.05, "{name} {px} gap: {line_gap} vs {}", fm.line_gap);
+                for ch in ['M', 'a', 'W', '0', ' ', '─'] {
+                    let fadv = fd.metrics(ch, px).advance_width;
+                    let sadv = sw.advance_width(sw.glyph_index(ch), px);
+                    assert!((sadv - fadv).abs() < 0.05, "{name} {px} {ch:?} adv: {sadv} vs {fadv}");
+                }
+            }
+        }
+    }
 }
