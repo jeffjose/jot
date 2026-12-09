@@ -65,6 +65,7 @@ mod recent;
 mod toast;
 mod watch;
 mod activity;
+mod machines;
 mod agent;
 mod ports;
 mod clips;
@@ -1226,10 +1227,23 @@ impl App {
                 }
             }
         }
-        // The machines added in the sidebar, reached in the background.
-        for host in persist::load_machines() {
-            let k = self.machine(&host);
-            self.machines[k].added = true;
+        // The machines config.toml names ([[machine]]), those the sidebar
+        // kept before it did moved in; each connected in the background,
+        // but for one to connect when first used.
+        let old = persist::take_old_machines();
+        if !old.is_empty() {
+            for host in old {
+                if !self.config.machine.iter().any(|s| s.host == host) {
+                    self.config.machine.push(persist::MachineSpec::new(&host));
+                }
+            }
+            persist::save_machines(&self.config.machine);
+        }
+        for spec in self.config.machine.clone() {
+            if spec.on_start() {
+                let k = self.machine(&spec.host);
+                self.machines[k].added = true;
+            }
         }
         let session = self.session.take();
         let taking_up = !self.held.is_empty();
@@ -5088,7 +5102,7 @@ impl App {
         // Remembered in the sidebar from now on, as one added there.
         if !self.machines[k].added {
             self.machines[k].added = true;
-            persist::save_machines(&self.machines.iter().skip(1).filter(|m| m.added).filter_map(|m| m.host.clone()).collect::<Vec<_>>());
+            self.remember_machine(host);
         }
         self.connecting.retain(|(_, p)| *p != at);
         self.connecting.push((k, at));
@@ -5161,7 +5175,7 @@ impl App {
         let k = self.machine(host);
         self.machines[k].added = true;
         self.listed_at = Instant::now() - Duration::from_secs(60);
-        persist::save_machines(&self.machines.iter().skip(1).filter(|m| m.added).filter_map(|m| m.host.clone()).collect::<Vec<_>>());
+        self.remember_machine(host);
         self.full = true;
         self.redraw();
     }

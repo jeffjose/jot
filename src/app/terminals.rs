@@ -392,7 +392,9 @@ impl App {
         if let Some(m) = self.machines.get_mut(k) {
             m.added = false;
         }
-        persist::save_machines(&self.machines.iter().skip(1).filter(|m| m.added).filter_map(|m| m.host.clone()).collect::<Vec<_>>());
+        if let Some(host) = self.machines.get(k).and_then(|m| m.host.clone()) {
+            self.forget_machine(&host);
+        }
         self.full = true;
         self.redraw();
     }

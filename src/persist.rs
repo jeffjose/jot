@@ -208,6 +208,9 @@ pub fn shorten(path: &Path) -> String {
 pub fn default_font_size() -> f32 {
     14.0
 }
+fn default_downloads() -> String {
+    "~/Downloads".into()
+}
 fn default_scrollback() -> usize {
     40960
 }
@@ -337,6 +340,13 @@ pub struct Config {
     /// Workspaces to start with when there is no saved session.
     #[serde(default, rename = "workspace")]
     pub workspaces: Vec<WorkspaceSpec>,
+    /// Where files sent to this computer from another are saved.
+    #[serde(default = "default_downloads")]
+    pub downloads: String,
+    /// The other machines jot connects to ([[machine]]), Settings ›
+    /// Machines writing them in place.
+    #[serde(default)]
+    pub machine: Vec<MachineSpec>,
     /// How to resume programs after a restart, over the built-in ones
     /// (resume.rs).
     #[serde(default)]
@@ -418,7 +428,7 @@ fn default_projects() -> Vec<String> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new() }
+        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new(), machine: Vec::new(), downloads: default_downloads() }
     }
 }
 
@@ -775,14 +785,171 @@ pub fn ids_in_order(spec: &Spec) -> Vec<u64> {
     }
 }
 
-/// The machines added in the sidebar, by how they are reached.
-pub fn load_machines() -> Vec<String> {
-    std::fs::read_to_string(state_dir().join("machines")).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+/// A machine jot connects to, as config.toml's [[machine]] says it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachineSpec {
+    /// As ssh knows it: a Host in ~/.ssh/config, or user@host.
+    pub host: String,
+    /// As jot shows it, when not the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Where files sent to it are saved; ~/Downloads when not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<String>,
+    /// "start": connected when jot starts (the default); "use": when first
+    /// used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<String>,
 }
 
-pub fn save_machines(hosts: &[String]) {
-    let _ = std::fs::create_dir_all(state_dir());
-    let _ = std::fs::write(state_dir().join("machines"), hosts.iter().map(|h| format!("{h}\n")).collect::<String>());
+impl MachineSpec {
+    pub fn new(host: &str) -> MachineSpec {
+        MachineSpec { host: host.to_string(), ..Default::default() }
+    }
+
+    pub fn shown(&self) -> &str {
+        self.name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&self.host)
+    }
+
+    pub fn downloads(&self) -> &str {
+        self.downloads.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or("~/Downloads")
+    }
+
+    pub fn on_start(&self) -> bool {
+        self.connect.as_deref() != Some("use")
+    }
+
+    /// Its [[machine]] block, as written in config.toml.
+    fn block(&self) -> String {
+        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let mut out = String::from("[[machine]]\n");
+        if let Some(n) = self.name.as_deref().filter(|n| !n.trim().is_empty() && *n != self.host) {
+            out += &format!("name = {}\n", q(n));
+        }
+        out += &format!("host = {}\n", q(&self.host));
+        if let Some(d) = self.downloads.as_deref().filter(|d| !d.trim().is_empty() && *d != "~/Downloads") {
+            out += &format!("downloads = {}\n", q(d));
+        }
+        if !self.on_start() {
+            out += "connect = \"use\"\n";
+        }
+        out
+    }
+}
+
+/// `text` (config.toml) with its [[machine]] blocks made `specs`: the old
+/// blocks taken out, the new written where the first was (else at the
+/// end); the rest of the file, comments and all, as it was.
+pub fn with_machines(text: &str, specs: &[MachineSpec]) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut at: Option<usize> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "[[machine]]" {
+            at.get_or_insert(out.len());
+            i += 1;
+            // Its keys, up to the next table; the comments and blank lines
+            // just before that table stay with it.
+            let mut end = i;
+            while end < lines.len() && !lines[end].trim_start().starts_with('[') {
+                end += 1;
+            }
+            let mut keep = end;
+            while keep > i && (lines[keep - 1].trim().is_empty() || lines[keep - 1].trim_start().starts_with('#')) {
+                keep -= 1;
+            }
+            out.extend(lines[keep..end].iter().map(|l| l.to_string()));
+            i = end;
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    let blocks: Vec<String> = specs.iter().map(MachineSpec::block).collect();
+    let insert = blocks.join("\n");
+    match at {
+        Some(p) => {
+            out.insert(p, insert.trim_end().to_string());
+            if p + 1 < out.len() && !out[p + 1].trim().is_empty() {
+                out.insert(p + 1, String::new());
+            }
+        }
+        None if !blocks.is_empty() => {
+            while out.last().is_some_and(|l| l.trim().is_empty()) {
+                out.pop();
+            }
+            out.push(String::new());
+            out.push(insert.trim_end().to_string());
+        }
+        None => {}
+    }
+    let mut text = out.join("\n");
+    // No blocks left where they were: the blank line they leave, once.
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    text.trim_end().to_string() + "\n"
+}
+
+/// Writes the machines into config.toml, in place.
+pub fn save_machines(specs: &[MachineSpec]) {
+    let path = config_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| CONFIG.to_string());
+    let _ = std::fs::create_dir_all(config_dir());
+    let tmp = path.with_extension("toml.tmp");
+    if std::fs::write(&tmp, with_machines(&text, specs)).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+/// The machines the sidebar kept before config.toml had them (a host a
+/// line in the state folder): read once, the file then renamed so it is
+/// not read again.
+pub fn take_old_machines() -> Vec<String> {
+    let old = state_dir().join("machines");
+    let Ok(text) = std::fs::read_to_string(&old) else { return Vec::new() };
+    let _ = std::fs::rename(&old, state_dir().join("machines.moved-to-config"));
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+#[cfg(test)]
+mod machine_tests {
+    use super::{with_machines, MachineSpec};
+
+    #[test]
+    fn machines_are_written_in_place_comments_kept() {
+        let text = "# jot's settings\nfont-size = 14\n\n# a trigger\n[[trigger]]\npattern = \"x\"\naction = \"toast\"\n";
+        let one = vec![MachineSpec::new("skyfall")];
+        let a = with_machines(text, &one);
+        assert!(a.starts_with("# jot's settings\nfont-size = 14\n"), "{a}");
+        assert!(a.contains("# a trigger\n[[trigger]]"), "{a}");
+        assert!(a.ends_with("\n[[machine]]\nhost = \"skyfall\"\n"), "{a}");
+        // Written again with two: in the same place, the rest as it was.
+        let two = vec![MachineSpec { name: Some("Sky".into()), downloads: Some("~/in".into()), ..MachineSpec::new("skyfall") }, MachineSpec { connect: Some("use".into()), ..MachineSpec::new("jj@cinder") }];
+        let b = with_machines(&a, &two);
+        assert!(b.contains("[[machine]]\nname = \"Sky\"\nhost = \"skyfall\"\ndownloads = \"~/in\"\n\n[[machine]]\nhost = \"jj@cinder\"\nconnect = \"use\"\n"), "{b}");
+        assert_eq!(b.matches("[[machine]]").count(), 2);
+        assert!(b.contains("# a trigger\n[[trigger]]"));
+        // Parsed back as written.
+        #[derive(serde::Deserialize)]
+        struct C {
+            machine: Vec<MachineSpec>,
+        }
+        let c: C = toml::from_str(&b).unwrap();
+        assert_eq!(c.machine, two);
+        // All taken out: no blocks, nothing else lost.
+        let none = with_machines(&b, &[]);
+        assert!(!none.contains("[[machine]]"), "{none}");
+        assert!(none.contains("font-size = 14") && none.contains("[[trigger]]"), "{none}");
+    }
+
+    #[test]
+    fn a_machine_between_tables_keeps_the_comment_of_the_next() {
+        let text = "[[machine]]\nhost = \"a\"\n\n# the next one\n[[trigger]]\npattern = \"y\"\naction = \"toast\"\n";
+        let out = with_machines(text, &[MachineSpec::new("b")]);
+        assert!(out.starts_with("[[machine]]\nhost = \"b\"\n\n# the next one\n[[trigger]]"), "{out}");
+    }
 }
 
 /// Names given to terminals (/rename, or the sidebar's Rename), one a line:
