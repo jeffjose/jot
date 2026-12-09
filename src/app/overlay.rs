@@ -995,14 +995,22 @@ impl App {
         false
     }
 
-    pub(super) fn set_title(&self) {
-        if let (Some(w), Some(ws)) = (&self.window, self.workspaces.get(self.current)) {
-            let m = &self.machines[self.focused().map_or(0, |f| crate::mux::split_id(f).0).min(self.machines.len() - 1)];
-            match &m.host {
-                Some(host) if !m.client.connected() => w.set_title(&format!("{} · {host}, reconnecting… · jot", ws.name)),
-                Some(host) => w.set_title(&format!("{} · {host} · jot", ws.name)),
-                None => w.set_title(&format!("{} · jot", ws.name)),
+    /// The window's title: the workspace shown, its machine. Set each
+    /// frame it differs from the one the window has (switching workspace,
+    /// renaming one, a machine lost), so it is never left behind.
+    pub(super) fn set_title(&mut self) {
+        let Some(ws) = self.workspaces.get(self.current) else { return };
+        let m = &self.machines[self.focused().map_or(0, |f| crate::mux::split_id(f).0).min(self.machines.len() - 1)];
+        let title = match &m.host {
+            Some(host) if !m.client.connected() => format!("{} · {host}, reconnecting… · jot", ws.name),
+            Some(host) => format!("{} · {host} · jot", ws.name),
+            None => format!("{} · jot", ws.name),
+        };
+        if title != self.title_shown {
+            if let Some(w) = &self.window {
+                w.set_title(&title);
             }
+            self.title_shown = title;
         }
     }
 }

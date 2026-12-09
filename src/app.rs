@@ -463,6 +463,8 @@ pub struct App {
     recent: Vec<String>,
     /// The panes you were in, the last first (Ctrl K's Recent).
     pane_recent: Vec<PaneId>,
+    /// The title the window was last given.
+    title_shown: String,
     /// Where Ctrl K was drawn, for the pointer; what of it is lit.
     pal_hits: Vec<(Rect, finder::PalHit)>,
     pal_lit: Option<finder::PalHit>,
@@ -862,6 +864,7 @@ impl App {
             menu_at: (0, 0),
             recent: Vec::new(),
             pane_recent: Vec::new(),
+            title_shown: String::new(),
             pal_hits: Vec::new(),
             pal_lit: None,
             closed: Vec::new(),
@@ -3228,6 +3231,7 @@ impl App {
         self.refresh_captions();
         self.number_terminals();
         self.note_focus();
+        self.set_title();
         // Toasts and the tooltip float: taken off at the start of each
         // frame (what they covered put back) and drawn again at its end,
         // over whatever changed, so that one up does not have every frame
