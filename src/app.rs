@@ -510,6 +510,8 @@ pub struct App {
     ports_at: Instant,
     /// Files sent to and from other machines (transfers.rs).
     transfers: transfers::Transfers,
+    /// Settings › Machines' tests, by host, as they go.
+    machine_tests: machines::Tests,
     /// A chip, or a file from the desktop, being dragged over the panes
     /// (chipdrag.rs).
     carried: Option<chipdrag::Carried>,
@@ -898,6 +900,7 @@ impl App {
             typed_runs: Vec::new(),
             ports_at: Instant::now(),
             transfers: Default::default(),
+            machine_tests: Default::default(),
             carried: None,
             chip_panel: None,
             chip_news: Default::default(),
@@ -4587,6 +4590,19 @@ impl ApplicationHandler<()> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _: ()) {
         self.drain(event_loop);
         self.collect_ran();
+        // A machine that could not be reached tested fine: tried again.
+        let passed: Vec<String> = self.machine_tests.lock().map(|t| t.iter().filter(|(_, s)| s.len() == 4 && s.iter().all(|s| s.ok == Some(true))).map(|(h, _)| h.clone()).collect()).unwrap_or_default();
+        for host in passed {
+            if let Some(m) = self.machines.iter_mut().find(|m| m.host.as_deref() == Some(host.as_str()) && m.why.is_some()) {
+                m.why = None;
+                m.client.try_again();
+            }
+        }
+        // A machine's test moved on: Settings shows it.
+        if self.settings.is_some() {
+            self.full = true;
+            self.redraw();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
@@ -5215,10 +5231,14 @@ impl App {
     /// and stay as they were; with nothing of it shown, it is not tried
     /// again.
     fn not_reached(&mut self, k: usize, why: &str) {
-        if let Some(m) = self.machines.get_mut(k) {
-            m.why = Some(why.trim().to_string());
-        }
         let host = self.machines.get(k).and_then(|m| m.host.clone()).unwrap_or_default();
+        // In words: what is wrong, and what to do.
+        let (explained, _) = machines::explain(why, &host, &host);
+        let why = explained.lines().next().unwrap_or("").to_string();
+        let why = why.as_str();
+        if let Some(m) = self.machines.get_mut(k) {
+            m.why = Some(explained.clone());
+        }
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.connecting).into_iter().partition(|(m, _)| *m == k);
         self.connecting = later;
         for (_, at) in &now {

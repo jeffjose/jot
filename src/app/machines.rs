@@ -177,6 +177,30 @@ impl App {
                     m.client.try_again();
                 }
             }
+            Hit::MachineTest(i) => {
+                let Some(host) = self.machine_rows().get(i).map(|r| r.host.clone()).filter(|h| !h.is_empty()) else { return };
+                let running = self.machine_tests.lock().ok().is_some_and(|t| t.get(&host).is_some_and(|s| s.iter().any(|s| s.ok.is_none())));
+                if !running {
+                    let (tests, wake) = (self.machine_tests.clone(), self.proxy.clone());
+                    std::thread::spawn(move || test_machine(host, tests, wake));
+                }
+            }
+            Hit::MachineFix(i) => {
+                let Some(host) = self.machine_rows().get(i).map(|r| r.host.clone()) else { return };
+                let fix = self.machine_tests.lock().ok().and_then(|t| t.get(&host).and_then(|s| s.iter().find_map(|s| s.fix.clone())));
+                if let Some(Fix::Run(_, cmd)) = fix {
+                    // Its answer is yours: in a pane beside, typed there.
+                    if let Ok(mut t) = self.machine_tests.lock() {
+                        t.remove(&host);
+                    }
+                    self.close_settings();
+                    let cwd = pty::home();
+                    self.split_with(Dir::Across, Start { cmd: String::new(), cwd, pane: None, host: None, key: None });
+                    if let Some(p) = self.focused().and_then(|id| self.panes.get_mut(&id)) {
+                        p.pty.write(format!("{cmd}\r").as_bytes());
+                    }
+                }
+            }
             Hit::MachineConfig => {
                 self.close_settings();
                 self.open_config_at(None);
@@ -322,5 +346,169 @@ impl App {
         self.full = true;
         self.redraw();
         true
+    }
+}
+
+/// What can be done about a machine that cannot be reached: a command
+/// run in a pane beside, for you to answer (ssh's own question about a
+/// host key, a password for ssh-copy-id).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Fix {
+    Run(&'static str, String),
+}
+
+/// One step of a machine's test: its name, how it went (None: not yet),
+/// what it found or why it failed, and what to do about it.
+#[derive(Clone, Debug)]
+pub(super) struct Step {
+    pub name: &'static str,
+    pub ok: Option<bool>,
+    pub said: String,
+    pub fix: Option<Fix>,
+}
+
+/// The tests run from Settings › Machines, by host, as they go.
+pub(super) type Tests = Arc<std::sync::Mutex<HashMap<String, Vec<Step>>>>;
+
+/// What ssh said when it failed, in words, with what to do: the first
+/// line the gist, the rest how to fix it. `host` as typed, `name` the
+/// machine ssh goes to (its HostName).
+pub(super) fn explain(said: &str, host: &str, name: &str) -> (String, Option<Fix>) {
+    let s = said.to_lowercase();
+    let first = said.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("@@@") && !l.starts_with("Warning: Permanently")).unwrap_or("").to_string();
+    if s.contains("remote host identification has changed") {
+        return (format!("{name}'s host key has changed since it was trusted.\nIf it was reinstalled, take the old key out (ssh-keygen -R {name}), then test again. If not, someone may be in the way: do not connect."), None);
+    }
+    if s.contains("host key verification failed") || s.contains("no ed25519 host key is known") || s.contains("host key is known") {
+        return (format!("{name}'s host key is not trusted yet.\nssh asks once whether to trust it, and jot cannot answer: connect once with ssh {host}, check the key and say yes."), Some(Fix::Run("Check the key in a pane", format!("ssh {host} true"))));
+    }
+    if s.contains("could not resolve hostname") || s.contains("name or service not known") || s.contains("temporary failure in name resolution") {
+        return (format!("This computer does not know the name {name}.\nNot in DNS or /etc/hosts: use its IP address, or give it a HostName in ~/.ssh/config."), None);
+    }
+    if s.contains("permission denied") || s.contains("too many authentication failures") {
+        return (format!("{host} turned down the keys offered.\njot logs in with keys only, it cannot type a password: put your key there with ssh-copy-id {host}, or add it to ssh-agent."), Some(Fix::Run("Copy your key there", format!("ssh-copy-id {host}"))));
+    }
+    if s.contains("connection refused") {
+        return (format!("{name} answers, but nothing listens for ssh.\nIs sshd running on it, and on the port ~/.ssh/config says?"), None);
+    }
+    if s.contains("timed out") || s.contains("timeout") {
+        return (format!("No answer from {name}.\nIt may be off or asleep, on another network, or behind a firewall."), None);
+    }
+    if s.contains("no route to host") || s.contains("network is unreachable") {
+        return (format!("{name} cannot be reached from this network.\nIs this computer on the same network, or the VPN up?"), None);
+    }
+    if s.contains("jot: command not found") || s.contains("jot: not found") || s.contains("exec: jot") || s.contains("no such file or directory") && s.contains("jot") {
+        return (format!("jot is not installed on {host}.\nInstall it there (on its PATH, ~/.local/bin, mise or ~/.cargo/bin)."), None);
+    }
+    if s.contains("another version of jot") {
+        return (format!("{host} runs another version of jot.\nUpdate jot there (or here), so both are the same."), None);
+    }
+    (if first.is_empty() { "ssh failed, and said nothing".to_string() } else { first }, None)
+}
+
+/// What ~/.ssh/config makes of `host`: the machine's name, its port.
+fn ssh_target(host: &str) -> (String, u16) {
+    let out = std::process::Command::new("ssh").args(["-G", host]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
+    let bare = host.rsplit('@').next().unwrap_or(host).to_string();
+    (get("hostname ").unwrap_or(bare), get("port ").and_then(|p| p.parse().ok()).unwrap_or(22))
+}
+
+/// A machine tested step by step, each kept in `tests` as it ends:
+/// its name found, its ssh port answering, logged in, jot there.
+pub(super) fn test_machine(host: String, tests: Tests, wake: winit::event_loop::EventLoopProxy<()>) {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let set = |steps: &Vec<Step>| {
+        if let Ok(mut t) = tests.lock() {
+            t.insert(host.clone(), steps.clone());
+        }
+        let _ = wake.send_event(());
+    };
+    let names = ["Name", "Port", "Login", "jot"];
+    let mut steps: Vec<Step> = names.iter().map(|n| Step { name: n, ok: None, said: String::new(), fix: None }).collect();
+    set(&steps);
+    let fail = |steps: &mut Vec<Step>, i: usize, said: String, fix: Option<Fix>| {
+        steps[i] = Step { name: names[i], ok: Some(false), said, fix };
+        steps.truncate(i + 1);
+    };
+    // Its name: as ssh's config has it, then as this computer finds it.
+    let (name, port) = ssh_target(&host);
+    let addrs: Vec<std::net::SocketAddr> = (name.as_str(), port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
+    let Some(addr) = addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied() else {
+        let (why, fix) = explain("could not resolve hostname", &host, &name);
+        fail(&mut steps, 0, why, fix);
+        return set(&steps);
+    };
+    let via = if name != host.rsplit('@').next().unwrap_or(&host) { format!("{name} · ") } else { String::new() };
+    steps[0] = Step { name: names[0], ok: Some(true), said: format!("{via}{}", addr.ip()), fix: None };
+    set(&steps);
+    // Its port.
+    match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        Ok(_) => steps[1] = Step { name: names[1], ok: Some(true), said: format!("{port} answers"), fix: None },
+        Err(e) => {
+            let (why, fix) = explain(&e.to_string(), &host, &name);
+            fail(&mut steps, 1, why, fix);
+            return set(&steps);
+        }
+    }
+    set(&steps);
+    // Logged in, as jot does it: keys only, no questions.
+    let ssh = |remote: &str| {
+        std::process::Command::new("ssh")
+            .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", &host, remote])
+            .stdin(std::process::Stdio::null())
+            .output()
+    };
+    match ssh("true") {
+        Ok(o) if o.status.success() => steps[2] = Step { name: names[2], ok: Some(true), said: "with your keys".into(), fix: None },
+        Ok(o) => {
+            let (why, fix) = explain(&String::from_utf8_lossy(&o.stderr), &host, &name);
+            fail(&mut steps, 2, why, fix);
+            return set(&steps);
+        }
+        Err(e) => {
+            fail(&mut steps, 2, format!("ssh could not be run: {e}"), None);
+            return set(&steps);
+        }
+    }
+    set(&steps);
+    // jot there, where jot looks for it.
+    let remote = "exec env PATH=\"$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$PATH\" sh -c 'command -v jot >/dev/null || { echo \"jot: command not found\" >&2; exit 127; }; jot --version'";
+    match ssh(remote) {
+        Ok(o) if o.status.success() => {
+            let there = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let here = crate::version();
+            let said = if there == here { format!("{there}, as here") } else { format!("{there} (here: {here})") };
+            steps[3] = Step { name: names[3], ok: Some(true), said, fix: None };
+        }
+        Ok(o) => {
+            let (why, fix) = explain(&String::from_utf8_lossy(&o.stderr), &host, &name);
+            fail(&mut steps, 3, why, fix);
+        }
+        Err(e) => fail(&mut steps, 3, e.to_string(), None),
+    }
+    set(&steps);
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+
+    #[test]
+    fn what_ssh_says_is_said_in_words() {
+        let (why, fix) = explain("Host key verification failed.\r\n", "skyfall", "skyfall.x");
+        assert!(why.starts_with("skyfall.x's host key is not trusted yet"));
+        assert_eq!(fix, Some(Fix::Run("Check the key in a pane", "ssh skyfall true".into())));
+        let (why, _) = explain("@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.", "skyfall", "skyfall.x");
+        assert!(why.contains("has changed"));
+        let (why, fix) = explain("jj@skyfall: Permission denied (publickey).", "skyfall", "skyfall");
+        assert!(why.contains("turned down the keys"));
+        assert_eq!(fix, Some(Fix::Run("Copy your key there", "ssh-copy-id skyfall".into())));
+        assert!(explain("ssh: Could not resolve hostname nope: Name or service not known", "nope", "nope").0.contains("does not know the name"));
+        assert!(explain("ssh: connect to host 10.0.0.9 port 22: Connection timed out", "x", "10.0.0.9").0.starts_with("No answer"));
+        assert!(explain("Connection refused (os error 111)", "x", "x").0.contains("nothing listens"));
+        assert!(explain("sh: 1: exec: jot: not found", "x", "x").0.contains("not installed"));
+        assert_eq!(explain("something odd\nmore", "x", "x").0, "something odd");
     }
 }

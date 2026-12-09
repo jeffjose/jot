@@ -103,6 +103,9 @@ pub enum Hit {
     MachineAddField,
     MachineSuggest(usize),
     MachineAdd,
+    /// A machine's row tested; the fix its test offers, run.
+    MachineTest(usize),
+    MachineFix(usize),
     /// A machine being edited: a field picked (1 name, 2 host, 3 its
     /// Downloads folder); Connect when jot starts (true) or when used;
     /// Remove, Open in config.toml, Cancel, Save.
@@ -511,7 +514,7 @@ impl App {
                 }
             }
             Hit::SetBack(sid) => self.set_back(sid),
-            h @ (Hit::MachineEdit(_) | Hit::MachineReconnect(_) | Hit::MachineConfig | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditRemove | Hit::EditConfig | Hit::EditCancel | Hit::EditSave) => self.machine_hit(h),
+            h @ (Hit::MachineEdit(_) | Hit::MachineTest(_) | Hit::MachineFix(_) | Hit::MachineReconnect(_) | Hit::MachineConfig | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditRemove | Hit::EditConfig | Hit::EditCancel | Hit::EditSave) => self.machine_hit(h),
             Hit::ProjIcon(i) => {
                 if let Some(name) = self.shown_project() {
                     super::projects::change(|b| b.looks.entry(name).or_default().icon = icons::PROJECT.get(i).copied());
@@ -1090,6 +1093,7 @@ impl App {
         let version = crate::version();
         let project_rows = if st.section == PROJECTS { self.project_rows() } else { Vec::new() };
         let machine_rows = if st.section == MACHINES { self.machine_rows() } else { Vec::new() };
+        let tests: HashMap<String, Vec<super::machines::Step>> = if st.section == MACHINES { self.machine_tests.lock().map(|t| t.clone()).unwrap_or_default() } else { HashMap::new() };
         let ssh_free: Vec<String> = if st.section == MACHINES { super::machines::ssh_hosts().into_iter().filter(|h| !self.config.machine.iter().any(|s| s.host == *h)).take(6).collect() } else { Vec::new() };
         let dark = self.cur_theme.dark;
         let canvas_h = self.canvas.height;
@@ -1765,23 +1769,67 @@ impl App {
             y += field_h + px(20.0);
         } else {
             // Each machine: its name, connected or not, what it holds; its
-            // Downloads folder, or why it cannot connect; Edit….
+            // Downloads folder, or why it cannot connect; Test, Edit…. A
+            // test's steps under it as they go, what failed in words, and
+            // a button for what can be fixed from here.
             let rh = uh + sh_ + px(30.0);
-            let group = Rect { x: body.x, y, w: body.w, h: rh * machine_rows.len() as i32 };
+            let line_h = sh_ + px(7.0);
+            let bh = uh + px(10.0);
+            let wrap_w = body.w - px(120.0);
+            // A failed step's words, a line each, as wide as fits.
+            let wrap = |fonts: &mut font::Fonts, text: &str| -> Vec<String> {
+                let mut out = Vec::new();
+                for para in text.lines() {
+                    let mut line = String::new();
+                    for word in para.split(' ') {
+                        let tried = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                        if fonts.small.width(&tried) > wrap_w && !line.is_empty() {
+                            out.push(std::mem::take(&mut line));
+                            line = word.to_string();
+                        } else {
+                            line = tried;
+                        }
+                    }
+                    out.push(line);
+                }
+                out
+            };
+            let test_h = |fonts: &mut font::Fonts, steps: &[super::machines::Step]| -> i32 {
+                if steps.is_empty() {
+                    return 0;
+                }
+                let mut h = px(4.0);
+                for s in steps {
+                    h += match s.ok {
+                        Some(false) => wrap(fonts, &s.said).len() as i32 * line_h + if s.fix.is_some() { bh + px(10.0) } else { px(4.0) },
+                        _ => line_h,
+                    };
+                }
+                h + px(10.0)
+            };
+            let heights: Vec<i32> = machine_rows.iter().map(|r| rh + tests.get(&r.host).map_or(0, |s| test_h(fonts, s))).collect();
+            let group = Rect { x: body.x, y, w: body.w, h: heights.iter().sum() };
             canvas.round_fill(group, px(10.0), c.side, 255);
+            let mut top = group.y;
             for (i, row) in machine_rows.iter().enumerate() {
-                let top = group.y + i as i32 * rh;
                 if i > 0 {
                     canvas.fill(Rect { x: group.x + px(14.0), y: top, w: group.w - px(28.0), h: 1 }, c.edge);
                 }
                 let ty = top + px(12.0);
                 let end = canvas.text(&mut fonts.ui, &row.name, (group.x + px(16.0)) as f32, ty, c.text, view);
-                canvas.text(&mut fonts.ui, &row.state, (end + px(10.0)) as f32, ty, c.dim, view);
+                canvas.text(&mut fonts.ui, &row.state, (end + px(10.0)) as f32, ty, if row.why.is_some() { 0xE5484D } else { c.dim }, view);
                 let ew = bw(fonts, "Edit…");
-                let bh = uh + px(10.0);
                 let by = top + (rh - bh) / 2;
                 let mut bx = group.x + group.w - px(14.0) - ew;
                 button(canvas, fonts, &mut page, Rect { x: bx, y: by, w: ew, h: bh }, "Edit…", Hit::MachineEdit(i), false);
+                let steps = tests.get(&row.host);
+                if !row.host.is_empty() {
+                    let testing = steps.is_some_and(|s| s.iter().any(|s| s.ok.is_none()));
+                    let label = if testing { "Testing…" } else { "Test" };
+                    let tw = bw(fonts, label);
+                    bx -= tw + px(8.0);
+                    button(canvas, fonts, &mut page, Rect { x: bx, y: by, w: tw, h: bh }, label, Hit::MachineTest(i), false);
+                }
                 if let (Some(k), Some(_)) = (row.k, &row.why) {
                     let rw = bw(fonts, "Reconnect");
                     bx -= rw + px(8.0);
@@ -1796,6 +1844,47 @@ impl App {
                     None => format!("Downloads to {}", row.downloads),
                 };
                 canvas.text_fit(&mut fonts.small, &sub, group.x + px(16.0), ty + uh + px(6.0), bx - px(30.0) - group.x, c.dim, view);
+                // The test, a step a line: ✓ or ✗ (… while it runs), its
+                // name, what it found; a failed one's words, and its fix.
+                if let Some(steps) = steps {
+                    let mut sy = top + rh - px(4.0);
+                    let x0 = group.x + px(16.0);
+                    let nx = x0 + px(20.0);
+                    let vx = nx + px(56.0);
+                    for s in steps {
+                        let (mark, tone) = match s.ok {
+                            Some(true) => ("✓", 0x30A66D),
+                            Some(false) => ("✗", 0xE5484D),
+                            None => ("…", c.dim),
+                        };
+                        canvas.text(&mut fonts.small, mark, x0 as f32, sy, tone, view);
+                        canvas.text(&mut fonts.small, s.name, nx as f32, sy, c.text, view);
+                        match s.ok {
+                            Some(false) => {
+                                for (n, l) in wrap(fonts, &s.said).iter().enumerate() {
+                                    canvas.text(&mut fonts.small, l, vx as f32, sy, if n == 0 { c.text } else { c.dim }, view);
+                                    sy += line_h;
+                                }
+                                if let Some(super::machines::Fix::Run(label, _)) = &s.fix {
+                                    let w = bw(fonts, &label);
+                                    button(canvas, fonts, &mut page, Rect { x: vx, y: sy + px(2.0), w, h: bh }, &label, Hit::MachineFix(i), true);
+                                    sy += bh + px(10.0);
+                                } else {
+                                    sy += px(4.0);
+                                }
+                            }
+                            Some(true) => {
+                                canvas.text(&mut fonts.small, &s.said, vx as f32, sy, c.dim, view);
+                                sy += line_h;
+                            }
+                            None => {
+                                canvas.text(&mut fonts.small, "testing…", vx as f32, sy, c.faint, view);
+                                sy += line_h;
+                            }
+                        }
+                    }
+                }
+                top += heights[i];
             }
             canvas.ring(group, px(10.0), 1, c.edge);
             y = group.y + group.h + px(20.0);
