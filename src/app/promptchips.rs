@@ -545,6 +545,14 @@ pub fn offers(typed: &str, shown: &[Offer], here: &[Offer]) -> Vec<Offer> {
     out
 }
 
+/// Where a chip, or an @, is: on the line at the prompt (the shell's),
+/// or on a row of the pane's long-command editor (jot's own text).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    Prompt,
+    Editor(usize),
+}
+
 /// The list @ opened: what has been typed after it, and what it offers.
 #[derive(Clone, Debug)]
 pub struct At {
@@ -554,6 +562,7 @@ pub struct At {
     pub first: usize,
     pub shown: Vec<Offer>,
     pub here: Vec<Offer>,
+    pub place: Place,
 }
 
 /// Rows of @'s list shown at once.
@@ -571,6 +580,10 @@ pub struct Picked {
     pub at: (u64, u16),
     pub last_row: u64,
     pub flyout: Flyout,
+    /// On the prompt, or a row of the pane's long-command editor; there,
+    /// where the flyout goes (left, under, over), as last drawn.
+    pub place: Place,
+    pub anchor: (i32, i32, i32),
 }
 
 /// What jot keeps of the prompt's chips.
@@ -579,6 +592,8 @@ pub struct State {
     pub picked: Option<Picked>,
     /// An @ typed where a word starts: its list open.
     pub at: Option<At>,
+    /// The chips found on the editor's rows, by their text.
+    ed_found: HashMap<String, Vec<Chip>>,
     /// The chips found last, a pane's line at a time: a word looked for
     /// on disk once, not each frame.
     found: HashMap<PaneId, (String, Vec<Chip>)>,
@@ -764,7 +779,7 @@ impl App {
                 let remote = crate::mux::split_id(id).0 != 0 || self.panes.get(&id).is_some_and(|p| p.pty.remote());
                 let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).filter(|_| !remote);
                 let flyout = Flyout::new(&chip.value, cwd);
-                self.pchips.picked = Some(Picked { pane: id, chip, raw, at, last_row, flyout });
+                self.pchips.picked = Some(Picked { pane: id, chip, raw, at, last_row, flyout, place: Place::Prompt, anchor: (0, 0, 0) });
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.full = true;
                 }
@@ -794,9 +809,12 @@ impl App {
         match code {
             KeyCode::Escape => return self.prompt_unpick(),
             KeyCode::Backspace if plain && picked.flyout.fresh => {
-                let n = picked.chip.end - picked.chip.start;
+                let (n, place, start) = (picked.chip.end - picked.chip.start, picked.place, picked.chip.start);
                 self.pchips.picked = None;
-                self.send_key_times(id, KeyCode::Backspace, n);
+                match place {
+                    Place::Prompt => self.send_key_times(id, KeyCode::Backspace, n),
+                    Place::Editor(row) => self.editor_replace(id, row, start, n, ""),
+                }
                 self.full = true;
                 return self.redraw();
             }
@@ -848,8 +866,13 @@ impl App {
         let shell = self.panes.get(&id).and_then(|p| p.pty.foreground()).unwrap_or_default();
         let typed = quote_for(&shell, &value);
         if !value.is_empty() && typed != picked.raw {
-            self.send_key_times(id, KeyCode::Backspace, picked.chip.end - picked.chip.start);
-            self.send_text(id, &typed);
+            match picked.place {
+                Place::Prompt => {
+                    self.send_key_times(id, KeyCode::Backspace, picked.chip.end - picked.chip.start);
+                    self.send_text(id, &typed);
+                }
+                Place::Editor(row) => self.editor_replace(id, row, picked.chip.start, picked.chip.end - picked.chip.start, &typed),
+            }
         }
         if let Some(p) = self.panes.get_mut(&id) {
             p.full = true;
@@ -863,9 +886,13 @@ impl App {
     pub(super) fn draw_flyout(&mut self) {
         let Some(picked) = &self.pchips.picked else { return };
         let id = picked.pane;
-        // Its prompt gone (the command ran, a program took the screen): it
-        // goes too.
-        if self.prompt_read(id).is_none() {
+        // Its prompt gone (the command ran, a program took the screen), or
+        // its editor: it goes too.
+        let gone = match picked.place {
+            Place::Prompt => self.prompt_read(id).is_none(),
+            Place::Editor(_) => !self.editors.iter().any(|e| e.pane == id),
+        };
+        if gone {
             self.pchips.picked = None;
             return;
         }
@@ -874,9 +901,14 @@ impl App {
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
         let (_, offset, _) = p.term.scrollbar();
         let content = p.content;
-        let x = content.x + picked.at.1 as i32 * cw;
-        let below = content.y + (picked.last_row.saturating_sub(offset) as i32 + 1) * ch + self.px(4.0);
-        let above = content.y + (picked.at.0.saturating_sub(offset) as i32) * ch - self.px(4.0);
+        let (x, below, above) = match picked.place {
+            Place::Prompt => (
+                content.x + picked.at.1 as i32 * cw,
+                content.y + (picked.last_row.saturating_sub(offset) as i32 + 1) * ch + self.px(4.0),
+                content.y + (picked.at.0.saturating_sub(offset) as i32) * ch - self.px(4.0),
+            ),
+            Place::Editor(_) => picked.anchor,
+        };
         let f = picked.flyout.clone();
         let fresh = f.fresh;
         let c = self.cur_theme.chrome();
@@ -1121,7 +1153,7 @@ impl App {
                     let before = typed.unwrap_or_else(|| line.text[..line.cursor.min(line.text.len())].to_vec());
                     if at_opens(&before) {
                         let (shown, here) = self.at_gather(id);
-                        self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here });
+                        self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Prompt });
                         self.full = true;
                         self.redraw();
                     }
@@ -1191,8 +1223,17 @@ impl App {
         let Some(at) = self.pchips.at.take() else { return };
         let Some(o) = offers.get(at.selected) else { return };
         let shell = self.panes.get(&at.pane).and_then(|p| p.pty.foreground()).unwrap_or_default();
-        self.send_key_times(at.pane, KeyCode::Backspace, at.typed.chars().count() + 1);
-        self.send_text(at.pane, &quote_for(&shell, &o.text));
+        let n = at.typed.chars().count() + 1;
+        match at.place {
+            Place::Prompt => {
+                self.send_key_times(at.pane, KeyCode::Backspace, n);
+                self.send_text(at.pane, &quote_for(&shell, &o.text));
+            }
+            Place::Editor(row) => {
+                let col = self.editors.iter().find(|e| e.pane == at.pane).map_or(0, |e| e.col);
+                self.editor_replace(at.pane, row, col.saturating_sub(n), n, &quote_for(&shell, &o.text));
+            }
+        }
         self.full = true;
         self.redraw();
     }
@@ -1201,16 +1242,31 @@ impl App {
     /// pick's rest in grey after the cursor.
     pub(super) fn draw_at(&mut self) {
         let Some(at) = self.pchips.at.clone() else { return };
-        if self.prompt_read(at.pane).is_none() {
+        let gone = match at.place {
+            Place::Prompt => self.prompt_read(at.pane).is_none(),
+            Place::Editor(_) => !self.editors.iter().any(|e| e.pane == at.pane),
+        };
+        if gone {
             self.pchips.at = None;
             return;
         }
         let offers = self.at_offers();
         let Some(p) = self.panes.get(&at.pane) else { return };
-        let cur = p.term.cursor();
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
-        let content = p.content;
-        let dbg = p.term.colors().1;
+        // Where the cursor is, as the pane or its editor draws it: its cell's
+        // top left, the ground there, and the right edge of the text.
+        let (cx, cy, dbg, right) = match at.place {
+            Place::Prompt => {
+                let cur = p.term.cursor();
+                (p.content.x + cur.x as i32 * cw, p.content.y + cur.y as i32 * ch, p.term.colors().1, p.content.x + p.content.w)
+            }
+            Place::Editor(_) => {
+                let Some(e) = self.editors.iter().find(|e| e.pane == at.pane) else { return };
+                let bg = super::editor::syntax::scheme(&self.config.editor_colors, self.cur_theme).bg;
+                (e.origin.0 + e.col as i32 * cw, e.origin.1 + e.row as i32 * ch, bg, e.text_at.x + e.text_at.w)
+            }
+        };
+        let content = Rect { x: cx, y: cy, w: right - cx, h: ch };
         let c = self.cur_theme.chrome();
         let scale = self.scale;
         let px = |v: f32| (v * scale).round() as i32;
@@ -1219,8 +1275,8 @@ impl App {
         if let Some(o) = offers.get(at.selected) {
             let lower = o.text.to_lowercase();
             let ghost: String = if lower.starts_with(&at.typed.to_lowercase()) { o.text.chars().skip(at.typed.chars().count()).collect() } else { format!(" {}", o.text) };
-            let gx = content.x + cur.x as i32 * cw;
-            let gy = content.y + cur.y as i32 * ch;
+            let gx = cx;
+            let gy = cy;
             let n = ghost.chars().count() as i32;
             let r = Rect { x: gx, y: gy, w: (n * cw).min(content.x + content.w - gx).max(0), h: ch };
             if r.w > 0 {
@@ -1253,9 +1309,9 @@ impl App {
         }
         let w = px(440.0).min(self.canvas.width - px(16.0));
         let h = px(8.0) + shown.len() as i32 * row_h + heads * head_h;
-        let x = (content.x + (cur.x as i32 - 1 - at.typed.chars().count() as i32).max(0) * cw).min(self.canvas.width - w - px(8.0)).max(px(8.0));
-        let below = content.y + (cur.y as i32 + 1) * ch + px(4.0);
-        let above = content.y + cur.y as i32 * ch - px(4.0);
+        let x = (cx - (1 + at.typed.chars().count() as i32) * cw).min(self.canvas.width - w - px(8.0)).max(px(8.0));
+        let below = cy + ch + px(4.0);
+        let above = cy - px(4.0);
         let y = if below + h <= self.canvas.height - px(8.0) { below } else { (above - h).max(px(8.0)) };
         let r = Rect { x, y, w, h };
         let area = Rect { x: r.x - px(20.0), y: r.y - px(20.0), w: r.w + px(40.0), h: r.h + px(40.0) };
@@ -1285,6 +1341,182 @@ impl App {
             top += row_h;
         }
         self.damage.push(area);
+    }
+}
+
+/// The long-command editor's chips: the same, on its rows. There jot
+/// owns the text, so a chip's keys are the editor's own, not keystrokes.
+impl App {
+    /// The chips on each of a pane's editor rows, its words looked for
+    /// from the pane's folder.
+    pub(super) fn editor_line_chips(&mut self, pane: PaneId, lines: &[Vec<char>]) -> Vec<Vec<Chip>> {
+        if !self.config.prompt_chips {
+            return vec![Vec::new(); lines.len()];
+        }
+        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
+        let cwd = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote);
+        if self.pchips.ed_found.len() > 200 {
+            self.pchips.ed_found.clear();
+        }
+        lines
+            .iter()
+            .map(|l| {
+                let text: String = l.iter().collect();
+                let key = format!("{}\0{text}", cwd.as_ref().map(|c| c.display().to_string()).unwrap_or_default());
+                if let Some(c) = self.pchips.ed_found.get(&key) {
+                    return c.clone();
+                }
+                let chips = find_chips(l, &mut |v| cwd.as_ref().and_then(|cwd| on_disk(v, cwd)));
+                self.pchips.ed_found.insert(key, chips.clone());
+                chips
+            })
+            .collect()
+    }
+
+    /// `n` characters of a row of pane `id`'s editor, from `start`, put
+    /// in place of by `text`, the cursor after it; one step to undo.
+    pub(super) fn editor_replace(&mut self, id: PaneId, row: usize, start: usize, n: usize, text: &str) {
+        let Some(e) = self.editors.iter_mut().find(|e| e.pane == id) else { return };
+        if row >= e.lines.len() {
+            return;
+        }
+        e.changing();
+        e.go((row, start + n), false);
+        e.go((row, start), true);
+        e.insert(text);
+        e.follow_next = true;
+        self.full = true;
+        self.redraw();
+    }
+
+    /// A key to the editor, for its chips first: ← or → at a chip's edge
+    /// over all of it, Backspace right after one picks it (its flyout
+    /// open), an @ where a word starts opens @'s list, and with that open
+    /// its keys. True when the key was taken here.
+    pub(super) fn editor_chip_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let PhysicalKey::Code(code) = event.physical_key else { return false };
+        if !self.config.prompt_chips {
+            return false;
+        }
+        let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
+        let Some(id) = self.focused() else { return false };
+        let Some(e) = self.editors.iter().find(|e| e.pane == id) else { return false };
+        let (row, col, line, has_sel) = (e.row, e.col, e.lines[e.row].clone(), e.selection().is_some());
+        let text = event.text.as_deref().unwrap_or("");
+        // @'s list open: what is typed after it narrows it, as at the prompt.
+        if let Some(at) = self.pchips.at.clone().filter(|a| a.pane == id && matches!(a.place, Place::Editor(_))) {
+            let n = self.at_offers().len();
+            match code {
+                KeyCode::Escape => {
+                    self.close_at();
+                    return true;
+                }
+                KeyCode::ArrowDown | KeyCode::ArrowUp if plain => {
+                    if let Some(a) = &mut self.pchips.at {
+                        a.selected = if code == KeyCode::ArrowDown { (a.selected + 1).min(n.saturating_sub(1)) } else { a.selected.saturating_sub(1) };
+                        a.first = a.first.min(a.selected).max((a.selected + 1).saturating_sub(AT_SHOWN));
+                    }
+                    self.full = true;
+                    self.redraw();
+                    return true;
+                }
+                KeyCode::Tab | KeyCode::Enter | KeyCode::NumpadEnter if plain && n > 0 => {
+                    self.at_take();
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    match self.pchips.at.as_mut() {
+                        Some(a) if !a.typed.is_empty() => {
+                            a.typed.pop();
+                            a.selected = 0;
+                            a.first = 0;
+                        }
+                        _ => self.pchips.at = None,
+                    }
+                    return false;
+                }
+                _ if text == "@" && at.typed.is_empty() => {
+                    self.close_at();
+                    return true;
+                }
+                _ if plain && !text.is_empty() && !text.chars().any(|c| c.is_control() || c.is_whitespace()) => {
+                    if let Some(a) = &mut self.pchips.at {
+                        a.typed.push_str(text);
+                        a.selected = 0;
+                        a.first = 0;
+                    }
+                    return false;
+                }
+                _ => {
+                    self.close_at();
+                    return false;
+                }
+            }
+        }
+        if text == "@" && plain && at_opens(&line[..col.min(line.len())]) {
+            let (shown, here) = self.at_gather(id);
+            self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Editor(row) });
+            return false;
+        }
+        let press = match code {
+            KeyCode::ArrowLeft => Press::Left,
+            KeyCode::ArrowRight => Press::Right,
+            KeyCode::Backspace => Press::Backspace,
+            _ => return false,
+        };
+        if !plain || self.mods.shift_key() || has_sel {
+            return false;
+        }
+        let chips = self.editor_line_chips(id, std::slice::from_ref(&line)).remove(0);
+        match chip_key(&chips, col, press) {
+            Some(Does::Left(n)) | Some(Does::Right(n)) => {
+                let to = if press == Press::Left { col - n } else { col + n };
+                if let Some(e) = self.editors.iter_mut().find(|e| e.pane == id) {
+                    e.go((row, to), false);
+                    e.goal = None;
+                    e.follow_next = true;
+                }
+            }
+            Some(Does::Pick(i)) => {
+                let chip = chips[i].clone();
+                let raw: String = line[chip.start..chip.end].iter().collect();
+                let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+                let Some(e) = self.editors.iter().find(|e| e.pane == id) else { return false };
+                let x = e.origin.0 + chip.start as i32 * cw;
+                let y = e.origin.1 + row as i32 * ch;
+                let anchor = (x, y + ch + self.px(4.0), y - self.px(4.0));
+                let remote = crate::mux::split_id(id).0 != 0 || self.panes.get(&id).is_some_and(|p| p.pty.remote());
+                let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).filter(|_| !remote);
+                let flyout = Flyout::new(&chip.value, cwd);
+                self.pchips.picked = Some(Picked { pane: id, chip, raw, at: (0, 0), last_row: 0, flyout, place: Place::Editor(row), anchor });
+            }
+            None => return false,
+        }
+        self.full = true;
+        self.redraw();
+        true
+    }
+
+    /// Which chip of row `row` of pane `id`'s editor is picked.
+    pub(super) fn editor_picked(&self, id: PaneId, row: usize) -> Option<(usize, usize)> {
+        let p = self.pchips.picked.as_ref().filter(|p| p.pane == id && p.place == Place::Editor(row))?;
+        Some((p.chip.start, p.chip.end))
+    }
+
+    /// Alt ↑ at a shell prompt: the last command run, in the long-command
+    /// editor to change and run again.
+    pub(super) fn last_in_editor_key(&mut self) -> bool {
+        let Some(id) = self.focused() else { return false };
+        if self.editors.iter().any(|e| e.pane == id) {
+            return false;
+        }
+        match self.prompt_read(id) {
+            Some(line) if line.text.iter().all(|c| c.is_whitespace()) => {}
+            _ => return false,
+        }
+        let Some(last) = self.panes.get(&id).and_then(|p| p.shell.history.last().cloned()) else { return false };
+        self.open_editor_with(id, &last, false);
+        true
     }
 }
 

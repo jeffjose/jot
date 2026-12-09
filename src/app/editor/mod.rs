@@ -625,6 +625,10 @@ impl App {
         if about {
             return false;
         }
+        // Its chips, and @, first (promptchips.rs).
+        if self.editor_chip_key(event) {
+            return true;
+        }
         match code {
             // Esc: the selection gone, if there is one; else the editor.
             KeyCode::Escape => {

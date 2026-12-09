@@ -2017,6 +2017,12 @@ impl App {
             }
             return true;
         }
+        // Alt ↑ at a shell prompt with nothing typed: the last command in
+        // the long-command editor (promptchips.rs); elsewhere it sizes the
+        // pane, as the other arrows do.
+        if alt && !ctrl && !sup && !shift && code == KeyCode::ArrowUp && self.last_in_editor_key() {
+            return true;
+        }
         if alt && !ctrl && !sup {
             match (code, shift) {
                 // The pane you are in scrolled, the hand on its keys: Alt h j

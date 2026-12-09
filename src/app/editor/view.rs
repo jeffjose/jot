@@ -55,6 +55,9 @@ impl App {
         // Row 0, column 0, where they would be, scrolled: for the mouse.
         e.origin = (text_at.x - scroll_c as i32 * cw, text_at.y - scroll_r as i32 * ch);
         let (lines, row, col, sel, tokens, run_lit, close_lit) = (e.lines.clone(), e.row, e.col, e.selection(), e.tokens(), e.run_lit, e.close_lit);
+        // Its paths and links as chips, as at the prompt (promptchips.rs).
+        let pane = e.pane;
+        let chips = self.editor_line_chips(pane, &lines);
 
         self.canvas.panel(r, px(10.0), c.panel, c.edge);
         self.canvas.text(&mut self.fonts.ui, "Edit command", (r.x + pad) as f32, r.y + px(9.0), if active { c.text } else { c.dim }, r);
@@ -94,6 +97,18 @@ impl App {
                 let color = scheme.color(tok.kind);
                 for slot in colors.iter_mut().take(tok.end.min(line.len())).skip(tok.start) {
                     *slot = color;
+                }
+            }
+            let picked = self.editor_picked(pane, n);
+            for chip in chips.get(n).into_iter().flatten() {
+                let (a, b) = (chip.start.max(scroll_c), chip.end.min(scroll_c + fits.1));
+                if b <= a {
+                    continue;
+                }
+                let r = Rect { x: text_at.x + (a - scroll_c) as i32 * cw - px(2.0), y: y + 1, w: (b - a) as i32 * cw + px(4.0), h: ch - 2 };
+                self.canvas.round_fill(r, px(4.0), scheme.fg, 34);
+                if picked == Some((chip.start, chip.end)) {
+                    self.canvas.ring(r, px(4.0), px(1.5).max(1), mix(scheme.bg, scheme.fg, 210));
                 }
             }
             for (k, chr) in line.iter().enumerate().skip(scroll_c).take(fits.1) {
