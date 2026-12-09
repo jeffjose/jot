@@ -228,9 +228,6 @@ pub enum ChipDo {
     OpenPane(usize, PathBuf),
     Cd(u64, PathBuf),
     NewWorkspace(usize, PathBuf),
-    /// A command run in a new pane beside, in this folder: git log -p,
-    /// git diff, git blame, git show.
-    Split(PathBuf, String),
     /// Opened with what opens it (xdg-open), in jog, with a program
     /// named by its .desktop file.
     Open(String),

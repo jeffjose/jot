@@ -5,7 +5,6 @@
 //! submenus, each submenu row showing the value it copies dim at its right.
 //!
 //!   File     Copy · Copy as › · Insert path ─ Show in folder · Send to ›
-//!            ─ Git ›
 //!   Folder   Open in a pane · cd here · New workspace here ─ Copy ·
 //!            Copy as › · Insert path ─ Show in folder
 //!   Link     Open in browser · Show QR code ─ Copy · Copy as › · Insert link
@@ -14,7 +13,7 @@
 //!            Insert path ─ Show in folder · Send to ›
 //!   Video    Play in jog · Show frames · Save as GIF ─ Copy · Copy as › ·
 //!            Insert path ─ Show in folder · Send to ›
-//!   Commit   Copy · Copy full hash ─ Show commit · Open on GitHub
+//!   Commit   Copy · Copy as › Short hash, Full hash, Subject
 //!   Colour   Copy · Copy as rgb() · Copy as hsl()
 //!
 //! What needs a program not there (jog, ffmpeg, xclip, git, gio) is left
@@ -58,17 +57,15 @@ pub(super) struct Facts {
     pub path: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub head: Option<MenuHead>,
-    /// In a git work tree (a file here).
-    pub git: bool,
     pub jog: bool,
     pub ffmpeg: bool,
     /// A picture can be put on the clipboard (xclip, wl-copy).
     pub clip_image: bool,
     /// This computer's address on its network, for a server's link.
     pub lan: Option<String>,
-    /// A commit's whole hash, and its repository on GitHub.
+    /// A commit's whole hash, and its subject.
     pub full_hash: Option<String>,
-    pub github: Option<String>,
+    pub subject: Option<String>,
     /// A colour: its value and alpha.
     pub color: Option<(u32, u8)>,
     /// Send to ›'s rows (transfers.rs), and the programs that open a
@@ -144,17 +141,6 @@ pub(super) fn with_host(url: &str, ip: &str) -> String {
 pub(super) fn markdown_link(url: &str) -> String {
     let shown = url.split_once("://").map_or(url, |(_, r)| r).trim_end_matches('/');
     format!("[{shown}]({url})")
-}
-
-/// A remote's address on GitHub, from what `git remote get-url` says
-/// (git@github.com:o/r.git, https://github.com/o/r).
-pub(super) fn github_base(remote: &str) -> Option<String> {
-    let r = remote.trim();
-    let rest = r.strip_prefix("git@github.com:").or_else(|| r.strip_prefix("ssh://git@github.com/")).or_else(|| r.strip_prefix("https://github.com/")).or_else(|| r.strip_prefix("http://github.com/"))?;
-    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
-    let mut parts = rest.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    (!owner.is_empty() && !repo.is_empty()).then(|| format!("https://github.com/{owner}/{repo}"))
 }
 
 /// Seconds as a video's length: 0:07, 3:25, 1:02:03.
@@ -241,17 +227,6 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
             if kind != Kind::Folder {
                 sub("Send to", f.send.clone(), &mut items);
             }
-            if kind == Kind::File && here && f.git {
-                let q = super::transfers::shell_word(&name);
-                items.push(None);
-                let pd = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                let git = vec![
-                    row("History", &format!("git log -p {q}"), ChipDo::Split(pd.clone(), format!("git log -p --follow -- {q}"))),
-                    row("Diff", &format!("git diff {q}"), ChipDo::Split(pd.clone(), format!("git diff -- {q}"))),
-                    row("Blame", &format!("git blame {q}"), ChipDo::Split(pd, format!("git blame -- {q}"))),
-                ];
-                sub("Git", git, &mut items);
-            }
         }
         Kind::Link => {
             let url = f.text.clone();
@@ -285,14 +260,12 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
         Kind::Commit => {
             items.push(row("Copy", "click", ChipDo::Copy(f.text.clone())));
             if let Some(full) = f.full_hash.clone() {
-                items.push(row("Copy full hash", "", ChipDo::Copy(full.clone())));
-                items.push(None);
-                if let Some(cwd) = &f.cwd {
-                    items.push(row("Show commit", "", ChipDo::Split(cwd.clone(), format!("git show {full}"))));
+                let short: String = full.chars().take(7.max(f.text.len())).collect();
+                let mut forms = vec![row("Short hash", &short, ChipDo::Copy(short.clone())), row("Full hash", &full, ChipDo::Copy(full.clone()))];
+                if let Some(s) = f.subject.clone().filter(|s| !s.is_empty()) {
+                    forms.push(row("Subject", &s, ChipDo::Copy(s.clone())));
                 }
-                if let Some(gh) = &f.github {
-                    items.push(row("Open on GitHub", "", ChipDo::Open(format!("{gh}/commit/{full}"))));
-                }
+                sub("Copy as", forms, &mut items);
             }
         }
         Kind::Color => {
@@ -481,7 +454,6 @@ impl App {
                             }
                         }
                     }
-                    f.git = kind == Kind::File && path.parent().and_then(|d| output(d, &["git", "rev-parse", "--is-inside-work-tree"])).as_deref() == Some("true");
                     if kind == Kind::Picture {
                         f.open_with = open_with(path);
                     }
@@ -533,10 +505,10 @@ impl App {
                     Some(full) => {
                         let dir = cwd.clone().unwrap_or_else(pty::home);
                         let subject = output(&dir, &["git", "log", "-1", "--format=%s", &full]).unwrap_or_default();
-                        f.github = output(&dir, &["git", "remote", "get-url", "origin"]).and_then(|r| github_base(&r));
                         f.full_hash = Some(full);
                         f.kind = Some(Kind::Commit);
                         f.head = Some(MenuHead { title: text.clone(), sub: if subject.is_empty() { "Commit".into() } else { format!("Commit · {subject}") }, swatch: None });
+                        f.subject = Some(subject);
                     }
                     None => {
                         let name = kind.name();
@@ -589,14 +561,6 @@ impl App {
                 let host = self.machines.get(k).and_then(|m| m.host.clone());
                 self.add_workspace(&WorkspaceSpec { name: String::new(), host, cwd: Some(dir.display().to_string()), panes: vec![], split: None, layout: None, ..Default::default() });
                 self.go_to(self.workspaces.len() - 1);
-            }
-            ChipDo::Split(dir, cmd) => {
-                self.split_with(Dir::Across, Start { cmd: String::new(), cwd: dir, pane: None, host: None, key: None });
-                // Its shell not started yet: typed ahead, it reads it once it is.
-                if let Some(p) = self.focused().and_then(|id| self.panes.get_mut(&id)) {
-                    p.pty.write(format!("{cmd}\r").as_bytes());
-                    p.shell.history.push(cmd);
-                }
             }
             ChipDo::Open(u) => automate::run_detached(&format!("xdg-open '{}'", u.replace('\'', "")), &pty::home(), &[]),
             ChipDo::OpenJog(p) => super::card::open_in_jog(&p),
@@ -849,11 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn github_remotes_are_read() {
-        assert_eq!(github_base("git@github.com:jj/jot.git").as_deref(), Some("https://github.com/jj/jot"));
-        assert_eq!(github_base("https://github.com/jj/jot").as_deref(), Some("https://github.com/jj/jot"));
-        assert_eq!(github_base("ssh://git@github.com/jj/jot.git/").as_deref(), Some("https://github.com/jj/jot"));
-        assert_eq!(github_base("git@gitlab.com:jj/jot.git"), None);
+    fn video_lengths() {
         assert_eq!(length(7.4), "0:07");
         assert_eq!(length(3723.0), "1:02:03");
     }
@@ -869,15 +829,13 @@ mod tests {
     }
 
     #[test]
-    fn a_file_here_has_its_forms_git_and_send_to() {
+    fn a_file_here_has_its_forms_and_send_to() {
         let mut f = file(Kind::File, "/home/jj/proj/src/a b.rs");
-        f.git = true;
         f.send = vec![Some(Item { label: "skyfall".into(), hint: "~/Downloads".into(), action: Action::MachinesSettings })];
         let (items, kids) = build(&f);
-        assert_eq!(labels(&items), ["Copy", "Copy as", "Insert path", "─", "Show in folder", "Send to", "─", "Git"]);
+        assert_eq!(labels(&items), ["Copy", "Copy as", "Insert path", "─", "Show in folder", "Send to"]);
         assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder", "─", "Contents"]);
         assert_eq!(kids[0][1].as_ref().unwrap().hint, "src/a b.rs");
-        assert_eq!(labels(&kids[2]), ["History", "Diff", "Blame"]);
         assert_eq!(items[2].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "'src/a b.rs'".into())));
     }
 
@@ -933,12 +891,13 @@ mod tests {
         assert_eq!(items[1].as_ref().unwrap().action, Action::Chip(ChipDo::Qr("http://192.168.1.20:5173/".into())));
         assert_eq!(labels(&kids[0]), ["Link", "Link with IP address", "IP address", "Port"]);
         assert_eq!(kids[0][3].as_ref().unwrap().hint, "5173");
-        let f = Facts { kind: Some(Kind::Commit), text: "088c625".into(), cwd: Some("/r".into()), full_hash: Some("088c625aa".into()), github: Some("https://github.com/jj/jot".into()), ..Default::default() };
-        let (items, _) = build(&f);
-        assert_eq!(labels(&items), ["Copy", "Copy full hash", "─", "Show commit", "Open on GitHub"]);
-        assert_eq!(items[4].as_ref().unwrap().action, Action::Chip(ChipDo::Open("https://github.com/jj/jot/commit/088c625aa".into())));
-        let f = Facts { kind: Some(Kind::Commit), text: "088c625".into(), cwd: Some("/r".into()), full_hash: Some("088c625aa".into()), ..Default::default() };
-        assert_eq!(labels(&build(&f).0), ["Copy", "Copy full hash", "─", "Show commit"]);
+        let f = Facts { kind: Some(Kind::Commit), text: "088c625".into(), cwd: Some("/r".into()), full_hash: Some("088c625aa".into()), subject: Some("Fix tabs".into()), ..Default::default() };
+        let (items, kids) = build(&f);
+        assert_eq!(labels(&items), ["Copy", "Copy as"]);
+        assert_eq!(labels(&kids[0]), ["Short hash", "Full hash", "Subject"]);
+        assert_eq!(kids[0][1].as_ref().unwrap().action, Action::Chip(ChipDo::Copy("088c625aa".into())));
+        let f = Facts { kind: Some(Kind::Commit), text: "088c625".into(), full_hash: Some("088c625aa".into()), ..Default::default() };
+        assert_eq!(labels(&build(&f).1[0]), ["Short hash", "Full hash"]);
     }
 
     #[test]
