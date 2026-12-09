@@ -13,13 +13,115 @@ pub struct Canvas {
     pub clip: Option<Rect>,
 }
 
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline(always)]
 fn blend(dst: u32, src: u32, a: u32) -> u32 {
     if a >= 255 {
         return src;
     }
+    if a == 0 {
+        return dst;
+    }
     let inv = 255 - a;
-    let ch = |shift: u32| ((((src >> shift) & 0xff) * a + ((dst >> shift) & 0xff) * inv + 127) / 255) << shift;
-    ch(16) | ch(8) | ch(0)
+    let rb = (src & 0x00FF_00FF) * a + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = ((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 128;
+    let g = ((g + (g >> 8)) >> 8) << 8;
+    rb | g
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = is_x86_feature_detected!("avx2");
+            CACHED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+/// Fast integer luminance approximation? No — exact cached WCAG luminance using
+/// a static LUT initialized once. Avoids OnceLock overhead in hot glyph loops.
+#[inline(always)]
+fn text_lift_fast() -> &'static [u8; 256] {
+    text_lift()
+}
+
+/// Fast luminance without extra closures.
+#[inline(always)]
+fn luminance_fast(lin: &[u16; 256], c: u32) -> f32 {
+    let r = lin[((c >> 16) & 0xff) as usize] as f32;
+    let g = lin[((c >> 8) & 0xff) as usize] as f32;
+    let b = lin[(c & 0xff) as usize] as f32;
+    // Scaled by 4095.0; comparisons `text_l > luminance_fast(lin, bg)` are invariant.
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+#[inline(always)]
+fn blend_span_alpha(dst: &mut [u32], color: u32, alpha: u32) {
+    if alpha >= 255 {
+        dst.fill(color);
+        return;
+    }
+    if alpha == 0 || dst.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if dst.len() >= 8 && has_avx2() {
+            unsafe {
+                blend_span_alpha_avx2(dst, color, alpha);
+            }
+            return;
+        }
+    }
+    for p in dst {
+        *p = blend(*p, color, alpha);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_span_alpha_avx2(dst: &mut [u32], color: u32, alpha: u32) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let vsrc = _mm256_set1_epi32((color & 0x00FF_FFFF) as i32);
+    let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
+    let va = _mm256_set1_epi16(alpha as i16);
+    let vinv = _mm256_set1_epi16((255 - alpha) as i16);
+    let v128 = _mm256_set1_epi16(128);
+    let vsrc_mul_a = _mm256_add_epi16(_mm256_mullo_epi16(vsrc16, va), v128);
+    let len = dst.len();
+    let ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let d8 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let d_lo = _mm256_unpacklo_epi8(d8, zero);
+        let d_hi = _mm256_unpackhi_epi8(d8, zero);
+        let p_lo = _mm256_add_epi16(vsrc_mul_a, _mm256_mullo_epi16(d_lo, vinv));
+        let p_hi = _mm256_add_epi16(vsrc_mul_a, _mm256_mullo_epi16(d_hi, vinv));
+        let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
+        let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+        let out = _mm256_packus_epi16(r_lo, r_hi);
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, out);
+        i += 8;
+    }
+    while i < len {
+        let p = ptr.add(i);
+        *p = blend(*p, color, alpha);
+        i += 1;
+    }
 }
 
 /// `a` taken a share of the way to `b`, 0 to 255.
@@ -156,16 +258,11 @@ impl Canvas {
                 return;
             }
             let s = &mut canvas.pixels[row + a as usize..row + b as usize];
-            if alpha >= 255 {
-                s.fill(color);
-            } else {
-                for p in s {
-                    *p = blend(*p, color, alpha);
-                }
-            }
+            blend_span_alpha(s, color, alpha);
         };
         for y in y0..y1 {
             let row = (y * self.width) as usize;
+            let cov_y = covered(y);
             let dy = if y < r.y + radius { (r.y + radius) as f32 - (y as f32 + 0.5) } else if y >= r.y + r.h - radius { (y as f32 + 0.5) - (r.y + r.h - radius) as f32 } else { 0.0 };
             // In a corner's rows, the pixels left and right of the straight
             // stretch one by one; else the row is straight end to end.
@@ -174,12 +271,12 @@ impl Canvas {
                 let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 };
                 let cover = if dx > 0.0 { (rad + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 };
                 let a = (cover * alpha as f32) as u32;
-                if a > 0 && !covered(y).is_some_and(|(a0, b0)| x >= a0 && x < b0) {
+                if a > 0 && !cov_y.is_some_and(|(a0, b0)| x >= a0 && x < b0) {
                     let p = &mut self.pixels[row + x as usize];
                     *p = blend(*p, color, a);
                 }
             }
-            match covered(y) {
+            match cov_y {
                 Some((a0, b0)) => {
                     span(self, row, left, a0.clamp(left, right));
                     span(self, row, b0.clamp(left, right), right);
@@ -400,85 +497,501 @@ impl Canvas {
             }
             return;
         }
-        self.coverage(&g.coverage, g.width, g.height, x + g.left, y + g.top, color, clip, g.lcd);
+        self.coverage_pair(&g.coverage, &g.coverage_lifted, g.width, g.height, x + g.left, y + g.top, color, clip, g.lcd);
     }
 
-    /// Text's coverage laid on in `color`: one coverage a pixel, or with
-    /// `lcd` three, one for each of its red, green and blue stripes.
+    /// Grayscale coverage laid on in `color` (used by icons, 1 byte/pixel).
     #[allow(clippy::too_many_arguments)]
     fn coverage(&mut self, cov: &[u8], w: usize, h: usize, x: i32, y: i32, color: u32, clip: Rect, lcd: bool) {
+        self.coverage_pair(cov, &[], w, h, x, y, color, clip, lcd);
+    }
+
+    /// Text's coverage laid on in `color`: 1 byte/pixel for gray, or 4 bytes/pixel
+    /// `[B, G, R, 0]` when `lcd` is true. Uses pre-lifted `cov_lifted` + AVX2 SIMD
+    /// when available, falling back to exact scalar SWAR blending.
+    #[allow(clippy::too_many_arguments)]
+    fn coverage_pair(&mut self, cov: &[u8], cov_lifted: &[u8], w: usize, h: usize, x: i32, y: i32, color: u32, clip: Rect, lcd: bool) {
+        let (lin, _) = tables();
+        let color = color & 0x00FF_FFFF;
+        let text_l = luminance_fast(lin, color);
+        let lift = text_lift_fast();
+        self.coverage_precomputed(cov, cov_lifted, w, h, x, y, color, text_l, lin, lift, clip, lcd);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn coverage_precomputed(
+        &mut self,
+        cov: &[u8],
+        cov_lifted: &[u8],
+        w: usize,
+        h: usize,
+        x: i32,
+        y: i32,
+        color: u32,
+        text_l: f32,
+        lin: &[u16; 256],
+        lift: &[u8; 256],
+        clip: Rect,
+        lcd: bool,
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
         let (cx0, cy0, cx1, cy1) = self.bounds(clip);
-        // Blended as sRGB, as browsers and editors blend text; light text
-        // has its edges filled a little more, as Skia does, so that on a
-        // dark ground it is not thinner than the same text dark on light.
-        let (lift, text_l) = (text_lift(), luminance(color));
-        let mut ground = (u32::MAX, false);
-        let n = if lcd { 3 } else { 1 };
-        for gy in 0..h as i32 {
-            let py = y + gy;
-            if py < cy0 || py >= cy1 {
-                continue;
-            }
-            let row = (py * self.width) as usize;
-            for gx in 0..w as i32 {
-                let px = x + gx;
-                if px < cx0 || px >= cx1 {
-                    continue;
-                }
-                let at = (gy as usize * w + gx as usize) * n;
-                let a = &cov[at..at + n];
-                if a.iter().all(|&v| v == 0) {
-                    continue;
-                }
-                let p = &mut self.pixels[row + px as usize];
-                if a.iter().all(|&v| v == 255) {
-                    *p = color;
-                    continue;
-                }
-                // Whether the text is lighter than its ground, kept while
-                // the ground stays the same color.
-                if ground.0 != *p {
-                    ground = (*p, text_l > luminance(*p));
-                }
-                let take = |v: u8| if ground.1 { lift[v as usize] as u32 } else { v as u32 };
-                *p = if lcd {
-                    let ch = |shift: u32, v: u8| {
-                        let (s, d, k) = ((color >> shift) & 0xff, (*p >> shift) & 0xff, take(v));
-                        ((s * k + d * (255 - k) + 127) / 255) << shift
-                    };
-                    ch(16, a[0]) | ch(8, a[1]) | ch(0, a[2])
+        let gy0 = (cy0 - y).max(0) as usize;
+        let gy1 = (cy1 - y).min(h as i32).max(0) as usize;
+        let gx0 = (cx0 - x).max(0) as usize;
+        let gx1 = (cx1 - x).min(w as i32).max(0) as usize;
+        if gy0 >= gy1 || gx0 >= gx1 {
+            return;
+        }
+        let count = gx1 - gx0;
+        let width = self.width as usize;
+        let have_lifted = cov_lifted.len() == cov.len();
+        let bg0 = self.pixels[(y + gy0 as i32) as usize * width + (x + gx0 as i32) as usize];
+        let is_light0 = text_l > luminance_fast(lin, bg0);
+
+        #[cfg(target_arch = "x86_64")]
+        if have_lifted && count >= 4 && has_avx2() {
+            let fast_cov = if is_light0 { cov_lifted } else { cov };
+            unsafe {
+                if lcd {
+                    blend_lcd_avx2(
+                        &mut self.pixels,
+                        width,
+                        cov,
+                        fast_cov,
+                        w,
+                        x,
+                        y,
+                        gx0,
+                        gy0,
+                        gy1,
+                        count,
+                        color,
+                        bg0,
+                        is_light0,
+                        text_l,
+                        lin,
+                        lift,
+                    );
                 } else {
-                    blend(*p, color, take(a[0]))
-                };
+                    blend_gray_avx2(
+                        &mut self.pixels,
+                        width,
+                        cov,
+                        fast_cov,
+                        w,
+                        x,
+                        y,
+                        gx0,
+                        gy0,
+                        gy1,
+                        count,
+                        color,
+                        bg0,
+                        is_light0,
+                        text_l,
+                        lin,
+                        lift,
+                    );
+                }
+            }
+            return;
+        }
+
+        let mut ground = (bg0, is_light0);
+        if lcd {
+            let (sr, sg, sb) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+            for gy in gy0..gy1 {
+                let dst_row = (y + gy as i32) as usize * width + (x + gx0 as i32) as usize;
+                let dst_slice = &mut self.pixels[dst_row..dst_row + count];
+                let cov_row = (gy * w + gx0) * 4;
+                let cov_slice = &cov[cov_row..cov_row + count * 4];
+                if have_lifted {
+                    let lifted_slice = &cov_lifted[cov_row..cov_row + count * 4];
+                    for i in 0..count {
+                        let o = i * 4;
+                        let (ab, ag, ar) = (cov_slice[o], cov_slice[o + 1], cov_slice[o + 2]);
+                        if (ab | ag | ar) == 0 {
+                            continue;
+                        }
+                        let p = &mut dst_slice[i];
+                        if (ab & ag & ar) == 255 {
+                            *p = color;
+                            continue;
+                        }
+                        if ground.0 != *p {
+                            ground = (*p, text_l > luminance_fast(lin, *p));
+                        }
+                        let (kb, kg, kr) = if ground.1 {
+                            (lifted_slice[o] as u32, lifted_slice[o + 1] as u32, lifted_slice[o + 2] as u32)
+                        } else {
+                            (ab as u32, ag as u32, ar as u32)
+                        };
+                        let d = *p;
+                        let r = div255(sr * kr + ((d >> 16) & 0xFF) * (255 - kr));
+                        let g = div255(sg * kg + ((d >> 8) & 0xFF) * (255 - kg));
+                        let b = div255(sb * kb + (d & 0xFF) * (255 - kb));
+                        *p = (r << 16) | (g << 8) | b;
+                    }
+                } else {
+                    for i in 0..count {
+                        let o = i * 4;
+                        let (ab, ag, ar) = (cov_slice[o], cov_slice[o + 1], cov_slice[o + 2]);
+                        if (ab | ag | ar) == 0 {
+                            continue;
+                        }
+                        let p = &mut dst_slice[i];
+                        if (ab & ag & ar) == 255 {
+                            *p = color;
+                            continue;
+                        }
+                        if ground.0 != *p {
+                            ground = (*p, text_l > luminance_fast(lin, *p));
+                        }
+                        let (kb, kg, kr) = if ground.1 {
+                            (lift[ab as usize] as u32, lift[ag as usize] as u32, lift[ar as usize] as u32)
+                        } else {
+                            (ab as u32, ag as u32, ar as u32)
+                        };
+                        let d = *p;
+                        let r = div255(sr * kr + ((d >> 16) & 0xFF) * (255 - kr));
+                        let g = div255(sg * kg + ((d >> 8) & 0xFF) * (255 - kg));
+                        let b = div255(sb * kb + (d & 0xFF) * (255 - kb));
+                        *p = (r << 16) | (g << 8) | b;
+                    }
+                }
+            }
+        } else {
+            for gy in gy0..gy1 {
+                let dst_row = (y + gy as i32) as usize * width + (x + gx0 as i32) as usize;
+                let dst_slice = &mut self.pixels[dst_row..dst_row + count];
+                let cov_row = gy * w + gx0;
+                let cov_slice = &cov[cov_row..cov_row + count];
+                for i in 0..count {
+                    let a = cov_slice[i];
+                    if a == 0 {
+                        continue;
+                    }
+                    let p = &mut dst_slice[i];
+                    if a == 255 {
+                        *p = color;
+                        continue;
+                    }
+                    if ground.0 != *p {
+                        ground = (*p, text_l > luminance_fast(lin, *p));
+                    }
+                    let k = if ground.1 { lift[a as usize] as u32 } else { a as u32 };
+                    *p = blend(*p, color, k);
+                }
             }
         }
     }
 
-
     /// Text in an interface font, its top at `y`. Returns where it ends.
     pub fn text(&mut self, font: &mut UiFont, text: &str, mut x: f32, y: i32, color: u32, clip: Rect) -> i32 {
         let (ascent, lcd) = (font.ascent, font.lcd.is_some());
+        let (lin, _) = tables();
+        let color = color & 0x00FF_FFFF;
+        let text_l = luminance_fast(lin, color);
+        let lift = text_lift_fast();
         for c in text.chars() {
-            let (m, cov) = font.glyph(c);
-            let (gx, gy) = (x.round() as i32 + m.xmin, y + ascent - (m.height as i32 + m.ymin));
-            let (w, h, adv) = (m.width, m.height, m.advance_width);
-            let cov = cov.clone();
-            self.coverage(&cov, w, h, gx, gy, color, clip, lcd);
-            x += adv;
+            let g = font.glyph(c);
+            let m = g.metrics;
+            if m.width > 0 && m.height > 0 {
+                let (gx, gy) = (x.round() as i32 + m.xmin, y + ascent - (m.height as i32 + m.ymin));
+                self.coverage_precomputed(&g.coverage, &g.lifted, m.width, m.height, gx, gy, color, text_l, lin, lift, clip, lcd);
+            }
+            x += m.advance_width;
         }
         x.round() as i32
     }
 
     /// Text cut to `room` pixels wide, with … where it was cut.
     pub fn text_fit(&mut self, font: &mut UiFont, text: &str, x: i32, y: i32, room: i32, color: u32, clip: Rect) -> i32 {
-        if font.width(text) <= room {
+        let mut total = 0.0f32;
+        for c in text.chars() {
+            total += font.glyph(c).metrics.advance_width;
+        }
+        if (total.round() as i32) <= room {
             return self.text(font, text, x as f32, y, color, clip);
         }
-        let mut cut: String = text.to_string();
-        while !cut.is_empty() && font.width(&format!("{cut}…")) > room {
-            cut.pop();
+        let ell_w = font.glyph('…').metrics.advance_width;
+        let mut acc = 0.0f32;
+        let mut end = 0usize;
+        for (idx, c) in text.char_indices() {
+            let w = font.glyph(c).metrics.advance_width;
+            if ((acc + w + ell_w).round() as i32) > room {
+                break;
+            }
+            acc += w;
+            end = idx + c.len_utf8();
         }
-        self.text(font, &format!("{cut}…"), x as f32, y, color, clip)
+        let mut out = String::with_capacity(end + '…'.len_utf8());
+        out.push_str(&text[..end]);
+        out.push('…');
+        self.text(font, &out, x as f32, y, color, clip)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn blend_lcd_avx2(
+    pixels: &mut [u32],
+    width: usize,
+    cov: &[u8],
+    fast_cov: &[u8],
+    w: usize,
+    x: i32,
+    y: i32,
+    gx0: usize,
+    gy0: usize,
+    gy1: usize,
+    count: usize,
+    color: u32,
+    bg0: u32,
+    is_light0: bool,
+    text_l: f32,
+    lin: &[u16; 256],
+    lift: &[u8; 256],
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let v255 = _mm256_set1_epi16(255);
+    let v128 = _mm256_set1_epi16(128);
+    let vsrc = _mm256_set1_epi32(color as i32);
+    let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
+    let vbg0 = _mm256_set1_epi32(bg0 as i32);
+    let vbg16 = _mm256_unpacklo_epi8(vbg0, zero);
+    let vbg0_128 = _mm_set1_epi32(bg0 as i32);
+    let (sr, sg, sb) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+    let mut ground = (bg0, is_light0);
+
+    for gy in gy0..gy1 {
+        let dst_ptr = pixels.as_mut_ptr().add((y + gy as i32) as usize * width + (x + gx0 as i32) as usize);
+        let row_off = (gy * w + gx0) * 4;
+        let fcov_ptr = fast_cov.as_ptr().add(row_off);
+        let rcov_ptr = cov.as_ptr().add(row_off);
+        let mut i = 0usize;
+
+        while i + 8 <= count {
+            let d8 = _mm256_loadu_si256(dst_ptr.add(i) as *const __m256i);
+            let same = _mm256_movemask_epi8(_mm256_cmpeq_epi32(d8, vbg0)) == -1;
+            if same {
+                let c8 = _mm256_loadu_si256(fcov_ptr.add(i * 4) as *const __m256i);
+                if _mm256_testz_si256(c8, c8) == 0 {
+                    let a_lo = _mm256_unpacklo_epi8(c8, zero);
+                    let a_hi = _mm256_unpackhi_epi8(c8, zero);
+                    let inv_lo = _mm256_sub_epi16(v255, a_lo);
+                    let inv_hi = _mm256_sub_epi16(v255, a_hi);
+                    let p_lo = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_lo), _mm256_mullo_epi16(vbg16, inv_lo)), v128);
+                    let p_hi = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_hi), _mm256_mullo_epi16(vbg16, inv_hi)), v128);
+                    let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
+                    let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                    let out = _mm256_packus_epi16(r_lo, r_hi);
+                    _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, out);
+                }
+                i += 8;
+                continue;
+            }
+            // Rare mixed-bg fallback for these 8 pixels
+            for k in 0..8 {
+                let o = (i + k) * 4;
+                let (ab, ag, ar) = (*rcov_ptr.add(o), *rcov_ptr.add(o + 1), *rcov_ptr.add(o + 2));
+                if (ab | ag | ar) == 0 {
+                    continue;
+                }
+                let p = dst_ptr.add(i + k);
+                if (ab & ag & ar) == 255 {
+                    *p = color;
+                    continue;
+                }
+                let d = *p;
+                if ground.0 != d {
+                    ground = (d, text_l > luminance_fast(lin, d));
+                }
+                let (kb, kg, kr) = if ground.1 {
+                    (lift[ab as usize] as u32, lift[ag as usize] as u32, lift[ar as usize] as u32)
+                } else {
+                    (ab as u32, ag as u32, ar as u32)
+                };
+                let r = div255(sr * kr + ((d >> 16) & 0xFF) * (255 - kr));
+                let g = div255(sg * kg + ((d >> 8) & 0xFF) * (255 - kg));
+                let b = div255(sb * kb + (d & 0xFF) * (255 - kb));
+                *p = (r << 16) | (g << 8) | b;
+            }
+            i += 8;
+        }
+
+        if i + 4 <= count {
+            let d4 = _mm_loadu_si128(dst_ptr.add(i) as *const __m128i);
+            let same = _mm_movemask_epi8(_mm_cmpeq_epi32(d4, vbg0_128)) == 0xFFFF;
+            if same {
+                let c4 = _mm_loadu_si128(fcov_ptr.add(i * 4) as *const __m128i);
+                if _mm_testz_si128(c4, c4) == 0 {
+                    let a16 = _mm256_cvtepu8_epi16(c4);
+                    let inv16 = _mm256_sub_epi16(v255, a16);
+                    let p = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a16), _mm256_mullo_epi16(vbg16, inv16)), v128);
+                    let r = _mm256_srli_epi16(_mm256_add_epi16(p, _mm256_srli_epi16(p, 8)), 8);
+                    let lo = _mm256_castsi256_si128(r);
+                    let hi = _mm256_extracti128_si256(r, 1);
+                    _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
+                }
+                i += 4;
+            }
+        }
+
+        while i < count {
+            let o = i * 4;
+            let (ab, ag, ar) = (*rcov_ptr.add(o), *rcov_ptr.add(o + 1), *rcov_ptr.add(o + 2));
+            if (ab | ag | ar) != 0 {
+                let p = dst_ptr.add(i);
+                if (ab & ag & ar) == 255 {
+                    *p = color;
+                } else {
+                    let d = *p;
+                    if ground.0 != d {
+                        ground = (d, text_l > luminance_fast(lin, d));
+                    }
+                    let (kb, kg, kr) = if ground.1 {
+                        (lift[ab as usize] as u32, lift[ag as usize] as u32, lift[ar as usize] as u32)
+                    } else {
+                        (ab as u32, ag as u32, ar as u32)
+                    };
+                    let r = div255(sr * kr + ((d >> 16) & 0xFF) * (255 - kr));
+                    let g = div255(sg * kg + ((d >> 8) & 0xFF) * (255 - kg));
+                    let b = div255(sb * kb + (d & 0xFF) * (255 - kb));
+                    *p = (r << 16) | (g << 8) | b;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn blend_gray_avx2(
+    pixels: &mut [u32],
+    width: usize,
+    cov: &[u8],
+    fast_cov: &[u8],
+    w: usize,
+    x: i32,
+    y: i32,
+    gx0: usize,
+    gy0: usize,
+    gy1: usize,
+    count: usize,
+    color: u32,
+    bg0: u32,
+    is_light0: bool,
+    text_l: f32,
+    lin: &[u16; 256],
+    lift: &[u8; 256],
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let v255 = _mm256_set1_epi16(255);
+    let v128 = _mm256_set1_epi16(128);
+    let vsrc = _mm256_set1_epi32(color as i32);
+    let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
+    let vbg0 = _mm256_set1_epi32(bg0 as i32);
+    let vbg16 = _mm256_unpacklo_epi8(vbg0, zero);
+    let vbg0_128 = _mm_set1_epi32(bg0 as i32);
+    let shuf_gray_128 = _mm_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1);
+    let shuf_gray_256 = _mm256_broadcastsi128_si256(shuf_gray_128);
+    let mut ground = (bg0, is_light0);
+
+    for gy in gy0..gy1 {
+        let dst_ptr = pixels.as_mut_ptr().add((y + gy as i32) as usize * width + (x + gx0 as i32) as usize);
+        let row_off = gy * w + gx0;
+        let fcov_ptr = fast_cov.as_ptr().add(row_off);
+        let rcov_ptr = cov.as_ptr().add(row_off);
+        let mut i = 0usize;
+
+        while i + 8 <= count {
+            let d8 = _mm256_loadu_si256(dst_ptr.add(i) as *const __m256i);
+            let same = _mm256_movemask_epi8(_mm256_cmpeq_epi32(d8, vbg0)) == -1;
+            if same {
+                let raw8 = std::ptr::read_unaligned(fcov_ptr.add(i) as *const u64);
+                if raw8 != 0 {
+                    let lo = _mm_cvtsi32_si128(raw8 as i32);
+                    let hi = _mm_cvtsi32_si128((raw8 >> 32) as i32);
+                    let c8 = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuf_gray_256);
+                    let a_lo = _mm256_unpacklo_epi8(c8, zero);
+                    let a_hi = _mm256_unpackhi_epi8(c8, zero);
+                    let inv_lo = _mm256_sub_epi16(v255, a_lo);
+                    let inv_hi = _mm256_sub_epi16(v255, a_hi);
+                    let p_lo = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_lo), _mm256_mullo_epi16(vbg16, inv_lo)), v128);
+                    let p_hi = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a_hi), _mm256_mullo_epi16(vbg16, inv_hi)), v128);
+                    let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
+                    let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                    let out = _mm256_packus_epi16(r_lo, r_hi);
+                    _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, out);
+                }
+                i += 8;
+                continue;
+            }
+            for k in 0..8 {
+                let a = *rcov_ptr.add(i + k);
+                if a == 0 {
+                    continue;
+                }
+                let p = dst_ptr.add(i + k);
+                if a == 255 {
+                    *p = color;
+                    continue;
+                }
+                let d = *p;
+                if ground.0 != d {
+                    ground = (d, text_l > luminance_fast(lin, d));
+                }
+                let val = if ground.1 { lift[a as usize] as u32 } else { a as u32 };
+                *p = blend(d, color, val);
+            }
+            i += 8;
+        }
+
+        if i + 4 <= count {
+            let d4 = _mm_loadu_si128(dst_ptr.add(i) as *const __m128i);
+            let same = _mm_movemask_epi8(_mm_cmpeq_epi32(d4, vbg0_128)) == 0xFFFF;
+            if same {
+                let raw4 = std::ptr::read_unaligned(fcov_ptr.add(i) as *const u32);
+                if raw4 != 0 {
+                    let c4 = _mm_shuffle_epi8(_mm_cvtsi32_si128(raw4 as i32), shuf_gray_128);
+                    let a16 = _mm256_cvtepu8_epi16(c4);
+                    let inv16 = _mm256_sub_epi16(v255, a16);
+                    let p = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsrc16, a16), _mm256_mullo_epi16(vbg16, inv16)), v128);
+                    let r = _mm256_srli_epi16(_mm256_add_epi16(p, _mm256_srli_epi16(p, 8)), 8);
+                    let lo = _mm256_castsi256_si128(r);
+                    let hi = _mm256_extracti128_si256(r, 1);
+                    _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
+                }
+                i += 4;
+            }
+        }
+
+        while i < count {
+            let a = *rcov_ptr.add(i);
+            if a != 0 {
+                let p = dst_ptr.add(i);
+                if a == 255 {
+                    *p = color;
+                } else {
+                    let d = *p;
+                    if ground.0 != d {
+                        ground = (d, text_l > luminance_fast(lin, d));
+                    }
+                    let val = if ground.1 { lift[a as usize] as u32 } else { a as u32 };
+                    *p = blend(d, color, val);
+                }
+            }
+            i += 1;
+        }
     }
 }
 
@@ -533,6 +1046,12 @@ pub fn readable(fg: u32, bg: u32, min: f32) -> u32 {
         share += 16;
     }
     toward
+}
+
+/// Pre-apply the text lift LUT to a coverage buffer once at rasterization time.
+pub fn apply_text_lift(cov: &[u8]) -> Vec<u8> {
+    let lift = text_lift();
+    cov.iter().map(|&v| lift[v as usize]).collect()
 }
 
 /// Coverage for light text: partly covered pixels taken further on, as
@@ -720,5 +1239,100 @@ mod program_mark_tests {
         assert_eq!(program_mark("agy --continue"), Some(PROG_AGY));
         assert_eq!(program_mark("htop"), None);
         assert_eq!(program_mark(""), None);
+    }
+
+    #[test]
+    fn simd_blend_matches_reference_bit_for_bit() {
+        use super::*;
+        let ref_blend = |dst: u32, src: u32, a: u32| -> u32 {
+            if a >= 255 {
+                return src;
+            }
+            let inv = 255 - a;
+            let ch = |shift: u32| ((((src >> shift) & 0xff) * a + ((dst >> shift) & 0xff) * inv + 127) / 255) << shift;
+            ch(16) | ch(8) | ch(0)
+        };
+        // Check blend() & blend_span_alpha()
+        for &(dst, src) in &[(0x161618, 0xE6E6E8), (0xFFFFFF, 0x112233), (0x000000, 0xFF8800), (0x3E63DD, 0xABCDEF)] {
+            for a in (0..=255u32).step_by(7) {
+                assert_eq!(blend(dst, src, a), ref_blend(dst, src, a));
+            }
+            let mut span = vec![dst; 33];
+            blend_span_alpha(&mut span, src, 85);
+            let want = ref_blend(dst, src, 85);
+            assert!(span.iter().all(|&p| p == want));
+        }
+        // Check LCD and Gray coverage_pair against reference for widths 1..25, uniform & mixed bg
+        let lift = text_lift();
+        for &(bg, fg) in &[(0x161618u32, 0xE6E6E8u32), (0xF8F8FAu32, 0x18181Bu32)] {
+            for w in [1usize, 3, 4, 7, 8, 9, 12, 16, 19, 25] {
+                let h = 5usize;
+                // LCD 4-byte [B,G,R,0]
+                let mut cov_lcd = vec![0u8; w * h * 4];
+                for i in 0..w * h {
+                    cov_lcd[i * 4] = ((i * 37) % 256) as u8;
+                    cov_lcd[i * 4 + 1] = ((i * 73) % 256) as u8;
+                    cov_lcd[i * 4 + 2] = ((i * 113) % 256) as u8;
+                }
+                let lifted_lcd = apply_text_lift(&cov_lcd);
+                let mut c = Canvas::new();
+                c.resize(40, 20);
+                c.fill(Rect { x: 0, y: 0, w: 40, h: 20 }, bg);
+                // Put a mixed-bg stripe in row 2
+                c.fill(Rect { x: 5, y: 4, w: 3, h: 1 }, 0x808080);
+                let mut expected = c.pixels.clone();
+                let text_l = luminance(fg);
+                for gy in 0..h {
+                    for gx in 0..w {
+                        let o = (gy * w + gx) * 4;
+                        let (ab, ag, ar) = (cov_lcd[o], cov_lcd[o + 1], cov_lcd[o + 2]);
+                        if (ab | ag | ar) == 0 {
+                            continue;
+                        }
+                        let idx = (2 + gy) * 40 + (2 + gx);
+                        if (ab & ag & ar) == 255 {
+                            expected[idx] = fg;
+                            continue;
+                        }
+                        let d = expected[idx];
+                        let light = text_l > luminance(d);
+                        let take = |v: u8| if light { lift[v as usize] as u32 } else { v as u32 };
+                        let ch = |shift: u32, v: u8| {
+                            let (s, dv, k) = ((fg >> shift) & 0xff, (d >> shift) & 0xff, take(v));
+                            ((s * k + dv * (255 - k) + 127) / 255) << shift
+                        };
+                        expected[idx] = ch(16, ar) | ch(8, ag) | ch(0, ab);
+                    }
+                }
+                c.coverage_pair(&cov_lcd, &lifted_lcd, w, h, 2, 2, fg, Rect { x: 0, y: 0, w: 40, h: 20 }, true);
+                assert_eq!(c.pixels, expected, "LCD mismatch for w={w}, bg={bg:#x}, fg={fg:#x}");
+
+                // Gray 1-byte
+                let cov_g: Vec<u8> = (0..w * h).map(|i| ((i * 53) % 256) as u8).collect();
+                let lifted_g = apply_text_lift(&cov_g);
+                c.fill(Rect { x: 0, y: 0, w: 40, h: 20 }, bg);
+                c.fill(Rect { x: 5, y: 4, w: 3, h: 1 }, 0x808080);
+                let mut expected_g = c.pixels.clone();
+                for gy in 0..h {
+                    for gx in 0..w {
+                        let a = cov_g[gy * w + gx];
+                        if a == 0 {
+                            continue;
+                        }
+                        let idx = (2 + gy) * 40 + (2 + gx);
+                        if a == 255 {
+                            expected_g[idx] = fg;
+                            continue;
+                        }
+                        let d = expected_g[idx];
+                        let light = text_l > luminance(d);
+                        let k = if light { lift[a as usize] as u32 } else { a as u32 };
+                        expected_g[idx] = ref_blend(d, fg, k);
+                    }
+                }
+                c.coverage_pair(&cov_g, &lifted_g, w, h, 2, 2, fg, Rect { x: 0, y: 0, w: 40, h: 20 }, false);
+                assert_eq!(c.pixels, expected_g, "Gray mismatch for w={w}, bg={bg:#x}, fg={fg:#x}");
+            }
+        }
     }
 }

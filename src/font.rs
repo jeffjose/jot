@@ -45,11 +45,14 @@ pub struct Glyph {
     pub top: i32,
     pub width: usize,
     pub height: usize,
+    /// Normal coverage (1 byte/pixel for gray, 4 bytes/pixel [B,G,R,0] for LCD).
     pub coverage: Vec<u8>,
+    /// Pre-lifted coverage for light text on dark backgrounds (same layout).
+    pub coverage_lifted: Vec<u8>,
     /// For an emoji, its own colors, alpha in the top byte; then the
     /// coverage is not used.
     pub color: Option<Vec<u32>>,
-    /// Three coverages a pixel, red green blue, for subpixel text.
+    /// Four coverages a pixel [B, G, R, 0] for subpixel text (matches 0x00RRGGBB LE).
     pub lcd: bool,
 }
 
@@ -222,13 +225,14 @@ pub enum Lcd {
 /// Coverage at three times the width made into a pixel's three stripes,
 /// smoothed across its neighbours by FreeType's default LCD filter so
 /// that edges are not fringed with color. Returns the first pixel, the
-/// width in pixels, and the coverages, three a pixel.
+/// width in pixels, and the coverages, 4 bytes a pixel in `[B, G, R, 0]`
+/// order (matching little-endian `0x00RRGGBB` canvas pixels for SIMD).
 fn lcd_filter(data: &[u8], left3: i32, w3: usize, h: usize, order: Lcd) -> (i32, usize, Vec<u8>) {
     const TAPS: [u32; 5] = [0x08, 0x4D, 0x56, 0x4D, 0x08];
     let first = (left3 - 2).div_euclid(3);
     let last = (left3 + w3 as i32 + 2 + 2).div_euclid(3);
     let w = (last - first).max(0) as usize;
-    let mut out = vec![0u8; w * 3 * h];
+    let mut out = vec![0u8; w * 4 * h];
     for y in 0..h {
         let row = &data[y * w3..(y + 1) * w3];
         let at = |sub: i32| -> u32 {
@@ -239,8 +243,11 @@ fn lcd_filter(data: &[u8], left3: i32, w3: usize, h: usize, order: Lcd) -> (i32,
             for s in 0..3 {
                 let sub = (first + p as i32) * 3 + s as i32;
                 let v: u32 = (0..5).map(|k| TAPS[k] * at(sub - 2 + k as i32)).sum::<u32>() / 256;
-                let ch = if order == Lcd::Bgr { 2 - s } else { s };
-                out[(y * w + p) * 3 + ch] = v.min(255) as u8;
+                // Store in [B, G, R, 0] order (0=B, 1=G, 2=R, 3=0).
+                // For RGB order: s=0 is R (byte 2), s=1 is G (byte 1), s=2 is B (byte 0).
+                // For BGR order: s=0 is B (byte 0), s=1 is G (byte 1), s=2 is R (byte 2).
+                let ch = if order == Lcd::Bgr { s } else { 2 - s };
+                out[(y * w + p) * 4 + ch] = v.min(255) as u8;
             }
         }
     }
@@ -440,7 +447,7 @@ impl Fonts {
         let cells = if style & 4 != 0 { 1 } else { 2 };
         let side = self.cell_h.min(cells * self.cell_w) as u32;
         let (w, h, pixels) = crate::emoji::twemoji(&c.to_string(), side)?;
-        Some(Glyph { left: (cells * self.cell_w - w) / 2, top: (self.cell_h - h) / 2, width: w as usize, height: h as usize, coverage: Vec::new(), color: Some(pixels), lcd: false })
+        Some(Glyph { left: (cells * self.cell_w - w) / 2, top: (self.cell_h - h) / 2, width: w as usize, height: h as usize, coverage: Vec::new(), coverage_lifted: Vec::new(), color: Some(pixels), lcd: false })
     }
 
     /// A character's glyph in a style: 1 bold, 2 italic, 4 room for one
@@ -505,13 +512,15 @@ impl Fonts {
     fn place(&self, r: Raster, style: u8) -> Glyph {
         let top = self.baseline - r.top;
         if style & 2 == 0 || r.width == 0 {
-            return Glyph { left: r.left, top, width: r.width, height: r.height, coverage: r.coverage, color: None, lcd: r.lcd };
+            let lifted = crate::canvas::apply_text_lift(&r.coverage);
+            return Glyph { left: r.left, top, width: r.width, height: r.height, coverage: r.coverage, coverage_lifted: lifted, color: None, lcd: r.lcd };
         }
-        let n = if r.lcd { 3 } else { 1 };
+        let stride = if r.lcd { 4 } else { 1 };
+        let channels = if r.lcd { 3 } else { 1 };
         let slant = 0.2;
         let extra = (r.height as f32 * slant).ceil() as usize;
         let w = r.width + extra;
-        let mut out = vec![0u8; w * r.height * n];
+        let mut out = vec![0u8; w * r.height * stride];
         // The shift is measured from the baseline, so the glyph leans
         // about where it stands.
         let base = r.top as f32;
@@ -519,21 +528,22 @@ impl Fonts {
             let shift = ((base - y as f32) * slant).max(0.0);
             let (whole, frac) = (shift.floor() as usize, shift.fract());
             for x in 0..r.width {
-                for ch in 0..n {
-                    let v = r.coverage[(y * r.width + x) * n + ch] as f32;
+                for ch in 0..channels {
+                    let v = r.coverage[(y * r.width + x) * stride + ch] as f32;
                     let at = x + whole;
                     if at < w {
-                        let o = &mut out[(y * w + at) * n + ch];
+                        let o = &mut out[(y * w + at) * stride + ch];
                         *o = (*o as f32 + v * (1.0 - frac)).min(255.0) as u8;
                     }
                     if at + 1 < w {
-                        let o = &mut out[(y * w + at + 1) * n + ch];
+                        let o = &mut out[(y * w + at + 1) * stride + ch];
                         *o = (*o as f32 + v * frac).min(255.0) as u8;
                     }
                 }
             }
         }
-        Glyph { left: r.left, top, width: w, height: r.height, coverage: out, color: None, lcd: r.lcd }
+        let lifted = crate::canvas::apply_text_lift(&out);
+        Glyph { left: r.left, top, width: w, height: r.height, coverage: out, coverage_lifted: lifted, color: None, lcd: r.lcd }
     }
 
     /// The `(char_index, glyph_id)` diffs for a run of text as the font's
@@ -594,6 +604,13 @@ impl Fonts {
     }
 }
 
+/// A cached glyph for an interface font (normal + pre-lifted coverage).
+pub struct UiGlyph {
+    pub metrics: fontdue::Metrics,
+    pub coverage: Vec<u8>,
+    pub lifted: Vec<u8>,
+}
+
 /// An interface font at one size, for jot's own words.
 pub struct UiFont {
     face: Rc<Face>,
@@ -602,7 +619,8 @@ pub struct UiFont {
     pub px: f32,
     pub ascent: i32,
     pub height: i32,
-    cache: HashMap<char, (fontdue::Metrics, Vec<u8>)>,
+    ascii_cache: Vec<Option<UiGlyph>>,
+    cache: HashMap<char, UiGlyph>,
 }
 
 impl UiFont {
@@ -611,7 +629,26 @@ impl UiFont {
         let face = face.clone();
         let m = face.font.horizontal_line_metrics(px).expect("line metrics");
         // The ascent on a whole pixel, as hinting puts the tops of letters.
-        UiFont { face, scaler: ScaleContext::new(), lcd, px, ascent: m.ascent.round() as i32, height: (m.ascent - m.descent).ceil() as i32, cache: HashMap::new() }
+        UiFont { face, scaler: ScaleContext::new(), lcd, px, ascent: m.ascent.round() as i32, height: (m.ascent - m.descent).ceil() as i32, ascii_cache: (0..96).map(|_| None).collect(), cache: HashMap::new() }
+    }
+
+    fn make_glyph(&mut self, c: char) -> UiGlyph {
+        let gid = self.face.glyph_index(c);
+        let own = gid != 0 || c.is_whitespace();
+        let fallback = if own { None } else { ui_fallback(c) };
+        let face = fallback.as_deref().unwrap_or(&self.face);
+        if own || fallback.is_some() {
+            let mut m = face.font.metrics(c, self.px);
+            let r = face.raster(&mut self.scaler, face.glyph_index(c), self.px, self.lcd);
+            m.xmin = r.left;
+            m.width = r.width;
+            m.height = r.height;
+            m.ymin = r.top - r.height as i32;
+            let lifted = crate::canvas::apply_text_lift(&r.coverage);
+            UiGlyph { metrics: m, coverage: r.coverage, lifted }
+        } else {
+            UiGlyph { metrics: fontdue::Metrics::default(), coverage: Vec::new(), lifted: Vec::new() }
+        }
     }
 
     /// A character's coverage, hinted as the terminal's are, with the
@@ -620,29 +657,25 @@ impl UiFont {
     /// spinner, a star, an emoji) is drawn from a font that has it, as
     /// fontconfig finds; none has it, it is left out, not drawn as the
     /// font's box for a missing letter.
-    pub fn glyph(&mut self, c: char) -> &(fontdue::Metrics, Vec<u8>) {
+    pub fn glyph(&mut self, c: char) -> &UiGlyph {
+        let u = c as u32;
+        if (0x20..0x80).contains(&u) {
+            let idx = (u - 0x20) as usize;
+            if self.ascii_cache[idx].is_none() {
+                let made = self.make_glyph(c);
+                self.ascii_cache[idx] = Some(made);
+            }
+            return self.ascii_cache[idx].as_ref().unwrap();
+        }
         if !self.cache.contains_key(&c) {
-            let own = self.face.font.lookup_glyph_index(c) != 0 || c.is_whitespace();
-            let fallback = if own { None } else { ui_fallback(c) };
-            let face = fallback.as_deref().unwrap_or(&self.face);
-            let made = if own || fallback.is_some() {
-                let mut m = face.font.metrics(c, self.px);
-                let r = face.raster(&mut self.scaler, face.font.lookup_glyph_index(c), self.px, self.lcd);
-                m.xmin = r.left;
-                m.width = r.width;
-                m.height = r.height;
-                m.ymin = r.top - r.height as i32;
-                (m, r.coverage)
-            } else {
-                (fontdue::Metrics::default(), Vec::new())
-            };
+            let made = self.make_glyph(c);
             self.cache.insert(c, made);
         }
         &self.cache[&c]
     }
 
     pub fn width(&mut self, text: &str) -> i32 {
-        text.chars().map(|c| self.glyph(c).0.advance_width).sum::<f32>().round() as i32
+        text.chars().map(|c| self.glyph(c).metrics.advance_width).sum::<f32>().round() as i32
     }
 }
 
@@ -763,7 +796,8 @@ mod shapes {
                     }
                 }
             }
-            return Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, color: None, lcd: false });
+            let lifted = crate::canvas::apply_text_lift(&b.cov);
+            return Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, coverage_lifted: lifted, color: None, lcd: false });
         }
         // Rounded corners: a quarter of a circle from the middle of one
         // edge to the middle of the other, smoothed.
@@ -806,7 +840,8 @@ mod shapes {
             } else {
                 b.fill(0, ly, ox.ceil() as i32, ly + light, 255);
             }
-            return Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, color: None, lcd: false });
+            let lifted = crate::canvas::apply_text_lift(&b.cov);
+            return Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, coverage_lifted: lifted, color: None, lcd: false });
         }
         let eighth_h = |n: i32| (h * n + 4) / 8;
         let eighth_w = |n: i32| (w * n + 4) / 8;
@@ -853,7 +888,8 @@ mod shapes {
             '▟' => quad(&mut b, [false, true, true, true]),
             _ => return None,
         }
-        Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, color: None, lcd: false })
+        let lifted = crate::canvas::apply_text_lift(&b.cov);
+        Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, coverage_lifted: lifted, color: None, lcd: false })
     }
 }
 

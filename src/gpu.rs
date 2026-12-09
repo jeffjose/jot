@@ -164,6 +164,9 @@ impl Gpu {
     /// of it drawn to the window. False when the window could not be drawn
     /// to this time.
     pub fn present(&mut self, canvas: &Canvas, damage: &[Rect]) -> bool {
+        if damage.is_empty() {
+            return true;
+        }
         if (canvas.width as u32, canvas.height as u32) != (self.config.width, self.config.height) {
             self.resize(canvas.width as u32, canvas.height as u32);
         }
@@ -197,7 +200,12 @@ impl Gpu {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }), store: wgpu::StoreOp::Store },
+                })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
