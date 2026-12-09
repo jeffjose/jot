@@ -136,7 +136,7 @@ time, and the reader always knows what it means.
   it at once and shows the hand. One click copies it (the URL, the path
   with its line, the hash as it reads), "✓ Copied" over the pointer a
   moment; a double click or a Ctrl click opens it (the "jot: link
-  affordance" canvas, D); a drag from it still selects. In a program
+  affordance" canvas, D); a drag from it carries it (below). In a program
   that takes the mouse (Claude Code, vim) too: a click on a link is the
   link's, the rest of the pane the program's. Rested there 0.6 s, a strip
   of buttons right over the pointer ("B" on the "jot: link card rework"
@@ -271,6 +271,29 @@ time, and the reader always knows what it means.
   the line of one going, a thin bar under it; Open, Show in folder, Copy
   path on one done; why, and Try again, on one that failed. A path on
   another machine is not opened here: copied, or sent.
+- **A chip dragged**: pressed on a path, a link or a thing to copy and
+  moved a few pixels, its name follows the pointer as a small dark chip;
+  the pane under it framed and dimmed, saying what letting go does:
+  "Insert path" (a pane on the same machine: the path at its cursor,
+  relative to its folder when under it, pasted, no Enter) or "Send to
+  skyfall" (another machine: sent to its Downloads folder, its path
+  pasted at that pane's prompt once all of it is there, the pane's
+  header saying "↓ name · 43%" meanwhile). A file from the desktop does
+  the same. Pressed anywhere else, a drag selects.
+- **A chip's menu**: right click on a chip opens its own menu, not the
+  pane's (right click anywhere else keeps the pane's). Its first row says
+  what it is: the name, then dim the kind and its size or length (a
+  colour's swatch before it), a hairline under it. Then what that kind
+  is for first (Preview, Open in jog, Play in jog, Show frames, Open in a
+  pane, cd here, Open in browser, Show QR code, Show commit), then Copy
+  (dim "click", as a click copies), Copy as › (its rows each showing the
+  value it copies, dim at the right, cut with … at the front for a path),
+  Insert path, then Show in folder, Send to ›, Git ›. One level of
+  submenus only. What needs a program that is not there (jog, ffmpeg,
+  xclip, git) is left out, not greyed; so is what needs the file here
+  for a path on another machine. A QR code, a picture or a video's
+  frames show in a panel in the middle of the window, its name dim under
+  it; a click or a key puts it away.
 
 ## Words
 
