@@ -966,23 +966,43 @@ pub fn remote_path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option
 }
 
 pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize, usize, Target)> {
-    let stop = |c: char| c.is_whitespace() || "\"'`<>()[]{}|,;".contains(c);
-    if at >= line.len() || stop(line[at]) {
+    if at >= line.len() {
+        return None;
+    }
+    // Inside quotes, as ls and shells write a name with spaces
+    // ('/home/jj/European Trip 2026.pdf'): the whole of what they hold.
+    if let Some(found) = quoted_path_at(line, at, cwd) {
+        return Some(found);
+    }
+    // A space with a backslash before it is part of the word
+    // (European\ Trip\ 2026.pdf).
+    let stop_at = |i: usize| {
+        let c = line[i];
+        (c.is_whitespace() && !(i > 0 && line[i - 1] == '\\')) || "\"'`<>()[]{}|,;".contains(c)
+    };
+    if stop_at(at) {
         return None;
     }
     let mut start = at;
-    while start > 0 && !stop(line[start - 1]) {
+    while start > 0 && !stop_at(start - 1) {
         start -= 1;
     }
     let mut end = at;
-    while end < line.len() && !stop(line[end]) {
+    while end < line.len() && !stop_at(end) {
         end += 1;
     }
     // A full stop or a colon at the end belongs to the sentence.
     while end > start && ".:".contains(line[end - 1]) {
         end -= 1;
     }
-    let word: String = line[start..end].iter().collect();
+    let mut word = String::new();
+    let mut chars = line[start..end].iter().peekable();
+    while let Some(&c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&&n)) if n == ' ' || "'\"()&;$!".contains(n) => {}
+            _ => word.push(c),
+        }
+    }
     // A bare word (ls's `src`, `Makefile`) only when it is a file or
     // folder in the pane's own folder; one with a slash or a dot anywhere.
     if !word.contains('/') && !word.contains('.') && (word.chars().count() < 2 || !cwd.join(&word).exists()) {
@@ -1004,6 +1024,38 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
     let meta = std::fs::metadata(&path).ok()?;
     let target = if meta.is_dir() { Target::Folder(path) } else { Target::File(path, numbers.first().copied()) };
     Some((start, end, target))
+}
+
+/// The path in the quotes `at` is in, when it is one there on disk: the
+/// quotes paired from the line's start, ' and " alike.
+fn quoted_path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize, usize, Target)> {
+    let mut open: Option<(usize, char)> = None;
+    for (i, &c) in line.iter().enumerate() {
+        match open {
+            None if (c == '\'' || c == '"') && !(i > 0 && line[i - 1] == '\\') => open = Some((i, c)),
+            Some((s, q)) if c == q => {
+                if s < at && at <= i {
+                    let inside: String = line[s + 1..i].iter().collect();
+                    if inside.trim().is_empty() || !inside.contains(['/', '.', ' ']) {
+                        return None;
+                    }
+                    let path = match inside.strip_prefix("~/") {
+                        Some(rest) => crate::pty::home().join(rest),
+                        None => cwd.join(&inside),
+                    };
+                    let meta = std::fs::metadata(&path).ok()?;
+                    let target = if meta.is_dir() { Target::Folder(path) } else { Target::File(path, None) };
+                    return Some((s + 1, i, target));
+                }
+                open = None;
+            }
+            _ => {}
+        }
+        if i >= at && open.is_none() {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1028,6 +1080,31 @@ mod bare_tests {
         assert!(super::listing_dir("cat media", &dir).is_none());
         let line: Vec<char> = "green.mp4  red.png  shots".chars().collect();
         assert!(matches!(path_at(&line, 12, &media), Some((11, 18, Target::File(..)))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name with spaces, in quotes as ls writes it, or its spaces
+    /// escaped as typed: the whole of it.
+    #[test]
+    fn a_name_with_spaces_is_one_path() {
+        let dir = std::env::temp_dir().join(format!("jot-spaces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("European Trip 2026.pdf"), "x").unwrap();
+        let full = dir.join("European Trip 2026.pdf").display().to_string();
+        let ls = format!("-rw-rw-r-- 1 jj 749K Feb 22  2026 '{full}'");
+        let line: Vec<char> = ls.chars().collect();
+        let q = ls.find('\'').unwrap();
+        let n = full.chars().count();
+        for at in [q + 2, q + n - 3] {
+            let got = path_at(&line, at, &dir);
+            assert!(matches!(&got, Some((s, e, Target::File(p, None))) if *s == q + 1 && *e == q + 1 + n && *p == dir.join("European Trip 2026.pdf")), "{got:?}");
+        }
+        let typed: Vec<char> = "ll European\\ Trip\\ 2026.pdf -l".chars().collect();
+        let got = path_at(&typed, 15, &dir);
+        assert!(matches!(&got, Some((3, 27, Target::File(..)))), "{got:?}");
+        // Quotes round words that are no path.
+        let said: Vec<char> = "echo 'hello there' done".chars().collect();
+        assert!(path_at(&said, 8, &dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
