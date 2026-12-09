@@ -362,6 +362,19 @@ impl Gpu {
         }
         let bytes = unsafe { std::slice::from_raw_parts(canvas.pixels.as_ptr() as *const u8, canvas.pixels.len() * 4) };
         let row = canvas.width as u32 * 4;
+        // Coalesce vertically adjacent or overlapping damage rects sharing the
+        // same horizontal span `[x0, x1)` (e.g. 60 consecutive dirty terminal rows)
+        // into a single `queue.write_texture` staging upload.
+        let mut pending: Option<(u32, u32, u32, u32)> = None;
+        let flush = |queue: &wgpu::Queue, tex: &wgpu::Texture, r: (u32, u32, u32, u32)| {
+            let (x0, y0, x1, y1) = r;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: (y0 * row + x0 * 4) as u64, bytes_per_row: Some(row), rows_per_image: None },
+                wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
+            );
+        };
         for d in damage {
             let x0 = d.x.clamp(0, canvas.width) as u32;
             let x1 = (d.x + d.w).clamp(0, canvas.width) as u32;
@@ -370,12 +383,17 @@ impl Gpu {
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
-                bytes,
-                wgpu::TexelCopyBufferLayout { offset: (y0 * row + x0 * 4) as u64, bytes_per_row: Some(row), rows_per_image: None },
-                wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
-            );
+            if let Some((px0, py0, px1, py1)) = pending {
+                if px0 == x0 && px1 == x1 && y0 <= py1 && y1 >= py0 {
+                    pending = Some((px0, py0.min(y0), px1, py1.max(y1)));
+                    continue;
+                }
+                flush(&self.queue, &self.texture, (px0, py0, px1, py1));
+            }
+            pending = Some((x0, y0, x1, y1));
+        }
+        if let Some(r) = pending {
+            flush(&self.queue, &self.texture, r);
         }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,

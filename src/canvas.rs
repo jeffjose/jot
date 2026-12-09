@@ -5,27 +5,52 @@
 use crate::font::{Glyph, UiFont};
 use crate::layout::Rect;
 
-const SOLID_CACHE_SIZE: usize = 2048;
-const SOLID_CACHE_MASK: usize = SOLID_CACHE_SIZE - 1;
+const SOLID_CACHE_SETS: usize = 2048;
+const SOLID_CACHE_MASK: usize = SOLID_CACHE_SETS - 1;
+/// Maximum flat pixel arena capacity (2M u32 = 8 MB) before resetting the slab.
+const SOLID_SLAB_MAX: usize = 2 * 1024 * 1024;
 
-#[derive(Default)]
-struct SolidGlyphEntry {
+#[derive(Clone, Copy, Default)]
+struct SolidGlyphSlot {
     cov_ptr: usize,
-    cov_len: usize,
-    fg: u32,
-    bg: u32,
+    fg_bg: u64,
+    offset: u32,
+    cov_len: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SolidGlyphSet {
+    ways: [SolidGlyphSlot; 2],
+    victim: u8,
+}
+
+struct SolidGlyphCache {
     font_gen: u32,
-    lcd: bool,
-    pixels: Vec<u32>,
+    sets: Box<[SolidGlyphSet]>,
+    slab: Vec<u32>,
+}
+
+impl SolidGlyphCache {
+    fn new(font_gen: u32) -> Self {
+        Self {
+            font_gen,
+            sets: vec![SolidGlyphSet::default(); SOLID_CACHE_SETS].into_boxed_slice(),
+            slab: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    fn reset(&mut self, font_gen: u32) {
+        self.font_gen = font_gen;
+        self.sets.fill(SolidGlyphSet::default());
+        self.slab.clear();
+    }
 }
 
 #[inline(always)]
-fn solid_glyph_slot(cov_ptr: usize, fg: u32, bg: u32, font_gen: u32, lcd: bool) -> usize {
-    let mut h = (cov_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= ((fg as u64) << 24) ^ (bg as u64) ^ ((font_gen as u64) << 48) ^ (lcd as u64);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    ((h >> 32) as usize) & SOLID_CACHE_MASK
+fn solid_glyph_set(cov_ptr: usize, fg_bg: u64) -> usize {
+    let h = (cov_ptr as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ fg_bg.rotate_left(19);
+    let h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 53) as usize) & SOLID_CACHE_MASK
 }
 
 pub struct Canvas {
@@ -36,8 +61,8 @@ pub struct Canvas {
     pub clip: Option<Rect>,
     /// Last `(fg, bg, text_l, is_light)` luminance check cached across adjacent glyphs.
     last_luma: (u32, u32, f32, bool),
-    /// Direct-mapped cache of pre-blended solid-background terminal glyphs.
-    solid_cache: Option<Box<[SolidGlyphEntry]>>,
+    /// Direct-mapped flat-slab cache of pre-blended solid-background terminal glyphs.
+    solid_cache: Option<Box<SolidGlyphCache>>,
 }
 
 #[inline(always)]
@@ -95,39 +120,356 @@ fn luminance_fast(lin: &[u16; 256], c: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// Fast inline row blit for glyph widths (avoids per-row `memcpy` call overhead
-/// on typical 4..=24 pixel glyph spans while staying 100% portable).
+/// Fast AVX2 fill for contiguous `u32` spans. When `stream` is true (huge 4K
+/// buffers exceeding L3 cache), uses non-temporal streaming stores (`vmovntdq`)
+/// to avoid DRAM Read-For-Ownership traffic and L3 cache eviction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_u32_avx2(dst: &mut [u32], color: u32, stream: bool) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let ptr = dst.as_mut_ptr();
+    let v = _mm256_set1_epi32(color as i32);
+    let mut i = 0usize;
+
+    if stream {
+        while i < len && ((ptr.add(i) as usize) & 31) != 0 {
+            *ptr.add(i) = color;
+            i += 1;
+        }
+        while i + 32 <= len {
+            _mm256_stream_si256(ptr.add(i) as *mut __m256i, v);
+            _mm256_stream_si256(ptr.add(i + 8) as *mut __m256i, v);
+            _mm256_stream_si256(ptr.add(i + 16) as *mut __m256i, v);
+            _mm256_stream_si256(ptr.add(i + 24) as *mut __m256i, v);
+            i += 32;
+        }
+        while i + 8 <= len {
+            _mm256_stream_si256(ptr.add(i) as *mut __m256i, v);
+            i += 8;
+        }
+        _mm_sfence();
+        while i < len {
+            *ptr.add(i) = color;
+            i += 1;
+        }
+        return;
+    }
+
+    while i + 32 <= len {
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(i + 8) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(i + 16) as *mut __m256i, v);
+        _mm256_storeu_si256(ptr.add(i + 24) as *mut __m256i, v);
+        i += 32;
+    }
+    while i + 8 <= len {
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+        i += 8;
+    }
+    while i < len {
+        *ptr.add(i) = color;
+        i += 1;
+    }
+}
+
 #[inline(always)]
-unsafe fn copy_u32_row_inline(s: *const u32, d: *mut u32, span: usize) {
+fn fill_u32_single(dst: &mut [u32], color: u32, stream: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 32 && has_avx2() {
+        unsafe { fill_u32_avx2(dst, color, stream) };
+        return;
+    }
+    let _ = stream;
+    dst.fill(color);
+}
+
+/// Lightweight lazily-spawned worker pool for multi-megapixel full-screen canvas
+/// clears (>= 4 MB). Workers spin briefly (~2 us) for back-to-back frames, then
+/// sleep on a `Condvar` (0% idle CPU). 100% portable std Rust.
+struct FillJob {
+    ptr: usize,
+    len: usize,
+    color: u32,
+    stream: bool,
+    n_threads: usize,
+}
+
+struct FillPool {
+    caller: std::sync::Mutex<()>,
+    n_threads: usize,
+    job: std::cell::UnsafeCell<FillJob>,
+    gen: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicUsize,
+    parked: std::sync::atomic::AtomicUsize,
+    park_lock: std::sync::Mutex<u64>,
+    park_cv: std::sync::Condvar,
+}
+
+// SAFETY: `job` is written ONLY while `caller` is held and `gen` has not yet been
+// published (Release), and read by workers ONLY after observing the new `gen`
+// (Acquire) and before incrementing `done` (Release). Main thread waits until
+// all workers finish before releasing `caller` or returning from `fill_u32_parallel`.
+unsafe impl Sync for FillPool {}
+
+impl FillPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<FillPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+            FillPool {
+                caller: std::sync::Mutex::new(()),
+                n_threads,
+                job: std::cell::UnsafeCell::new(FillJob { ptr: 0, len: 0, color: 0, stream: false, n_threads }),
+                gen: std::sync::atomic::AtomicU64::new(0),
+                done: std::sync::atomic::AtomicUsize::new(0),
+                parked: std::sync::atomic::AtomicUsize::new(0),
+                park_lock: std::sync::Mutex::new(0),
+                park_cv: std::sync::Condvar::new(),
+            }
+        })
+    }
+
+    fn ensure_started(&'static self) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            for tid in 1..self.n_threads {
+                let _ = std::thread::Builder::new().name(format!("canvas-fill-{tid}")).spawn(move || {
+                    use std::sync::atomic::Ordering;
+                    let mut last_gen = 0u64;
+                    loop {
+                        let mut g = self.gen.load(Ordering::Acquire);
+                        if g == last_gen {
+                            for _ in 0..16_000 {
+                                std::hint::spin_loop();
+                                g = self.gen.load(Ordering::Acquire);
+                                if g != last_gen {
+                                    break;
+                                }
+                            }
+                        }
+                        if g == last_gen {
+                            let mut guard = self.park_lock.lock().unwrap();
+                            self.parked.fetch_add(1, Ordering::SeqCst);
+                            loop {
+                                g = self.gen.load(Ordering::SeqCst);
+                                if g != last_gen {
+                                    break;
+                                }
+                                guard = self.park_cv.wait(guard).unwrap();
+                            }
+                            self.parked.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        last_gen = g;
+                        // SAFETY: `job` is immutable while `gen == g` until all workers increment `done`.
+                        let job = unsafe { &*self.job.get() };
+                        if tid < job.n_threads {
+                            let chunk = ((job.len / job.n_threads) + 31) & !31;
+                            let start = (tid * chunk).min(job.len);
+                            let end = if tid + 1 == job.n_threads { job.len } else { ((tid + 1) * chunk).min(job.len) };
+                            if start < end {
+                                let slice = unsafe { std::slice::from_raw_parts_mut((job.ptr as *mut u32).add(start), end - start) };
+                                // Hybrid L3-preserving strategy on huge 4K buffers (>= 16 MB):
+                                // keep the first ~16 MB warm in L3 for upcoming top-down glyph
+                                // writes while streaming the remainder directly to DRAM so it
+                                // neither RFOs nor evicts the top half from L3.
+                                let chunk_stream = job.stream && start >= 4_000_000;
+                                fill_u32_single(slice, job.color, chunk_stream);
+                            }
+                        }
+                        self.done.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }
+        });
+    }
+
+    fn fill(&'static self, dst: &mut [u32], color: u32, stream: bool) {
+        if self.n_threads <= 1 {
+            fill_u32_single(dst, color, stream);
+            return;
+        }
+        self.ensure_started();
+        use std::sync::atomic::Ordering;
+        let _caller_guard = self.caller.lock().unwrap();
+        let n_workers = self.n_threads - 1;
+        let active_threads = if dst.len() >= 4_000_000 { self.n_threads } else { self.n_threads.min(4) };
+        let len = dst.len();
+        // SAFETY: `caller` lock guarantees exclusive access and no workers are running.
+        unsafe {
+            *self.job.get() = FillJob { ptr: dst.as_mut_ptr() as usize, len, color, stream, n_threads: active_threads };
+        }
+        self.done.store(0, Ordering::Relaxed);
+        let next_gen = self.gen.load(Ordering::Relaxed).wrapping_add(1);
+        self.gen.store(next_gen, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) > 0 {
+            let mut g = self.park_lock.lock().unwrap();
+            *g = next_gen;
+            self.park_cv.notify_all();
+        }
+        // Main thread fills chunk 0 concurrently with workers 1..active_threads.
+        // Chunk 0 starts at offset 0 so keep it L3-resident (stream = false).
+        let chunk = ((len / active_threads) + 31) & !31;
+        let end0 = chunk.min(len);
+        fill_u32_single(&mut dst[..end0], color, false);
+        while self.done.load(Ordering::Acquire) < n_workers {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_u32_fast(dst: &mut [u32], color: u32) {
+    let len = dst.len();
+    if len >= 1_000_000 {
+        let stream = len >= 4_000_000;
+        FillPool::global().fill(dst, color, stream);
+        return;
+    }
+    fill_u32_single(dst, color, false);
+}
+
+/// Fast 256-bit AVX2 rectangle blit for `span` in `9..=16` pixels (2 overlapping
+/// 32-byte loads+stores per row, 4x unrolled rows). Ideal for 4K HiDPI glyphs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blit_rect_9_16_avx2(mut s: *const u32, src_stride: usize, mut d: *mut u32, dst_stride: usize, span: usize, rows: usize) {
+    use std::arch::x86_64::*;
+    let tail = span - 8;
+    let mut r = rows;
+    while r >= 4 {
+        let s1 = s.add(src_stride);
+        let s2 = s.add(src_stride * 2);
+        let s3 = s.add(src_stride * 3);
+        let d1 = d.add(dst_stride);
+        let d2 = d.add(dst_stride * 2);
+        let d3 = d.add(dst_stride * 3);
+        let a0 = _mm256_loadu_si256(s as *const __m256i);
+        let a1 = _mm256_loadu_si256(s.add(tail) as *const __m256i);
+        let b0 = _mm256_loadu_si256(s1 as *const __m256i);
+        let b1 = _mm256_loadu_si256(s1.add(tail) as *const __m256i);
+        let c0 = _mm256_loadu_si256(s2 as *const __m256i);
+        let c1 = _mm256_loadu_si256(s2.add(tail) as *const __m256i);
+        let e0 = _mm256_loadu_si256(s3 as *const __m256i);
+        let e1 = _mm256_loadu_si256(s3.add(tail) as *const __m256i);
+        _mm256_storeu_si256(d as *mut __m256i, a0);
+        _mm256_storeu_si256(d.add(tail) as *mut __m256i, a1);
+        _mm256_storeu_si256(d1 as *mut __m256i, b0);
+        _mm256_storeu_si256(d1.add(tail) as *mut __m256i, b1);
+        _mm256_storeu_si256(d2 as *mut __m256i, c0);
+        _mm256_storeu_si256(d2.add(tail) as *mut __m256i, c1);
+        _mm256_storeu_si256(d3 as *mut __m256i, e0);
+        _mm256_storeu_si256(d3.add(tail) as *mut __m256i, e1);
+        s = s.add(src_stride * 4);
+        d = d.add(dst_stride * 4);
+        r -= 4;
+    }
+    while r > 0 {
+        let a0 = _mm256_loadu_si256(s as *const __m256i);
+        let a1 = _mm256_loadu_si256(s.add(tail) as *const __m256i);
+        _mm256_storeu_si256(d as *mut __m256i, a0);
+        _mm256_storeu_si256(d.add(tail) as *mut __m256i, a1);
+        s = s.add(src_stride);
+        d = d.add(dst_stride);
+        r -= 1;
+    }
+}
+
+/// Fast 256-bit AVX2 rectangle blit for `span` in `17..=24` pixels (3 overlapping
+/// 32-byte loads+stores per row). Ideal for wide 4K HiDPI / ligature glyphs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blit_rect_17_24_avx2(mut s: *const u32, src_stride: usize, mut d: *mut u32, dst_stride: usize, span: usize, rows: usize) {
+    use std::arch::x86_64::*;
+    let tail = span - 8;
+    for _ in 0..rows {
+        let a0 = _mm256_loadu_si256(s as *const __m256i);
+        let a1 = _mm256_loadu_si256(s.add(8) as *const __m256i);
+        let a2 = _mm256_loadu_si256(s.add(tail) as *const __m256i);
+        _mm256_storeu_si256(d as *mut __m256i, a0);
+        _mm256_storeu_si256(d.add(8) as *mut __m256i, a1);
+        _mm256_storeu_si256(d.add(tail) as *mut __m256i, a2);
+        s = s.add(src_stride);
+        d = d.add(dst_stride);
+    }
+}
+
+/// Fast 2D rectangle blit hoisting the `span` dispatch outside the row loop.
+/// Uses inline SSE2 for `4..=8` px (zero `vzeroupper`, 2x unrolled rows),
+/// 256-bit AVX2 for `9..=24` px (with SSE2 fallback), and `copy_nonoverlapping`
+/// for wider spans.
+#[inline(always)]
+unsafe fn blit_u32_rect(mut s: *const u32, src_stride: usize, mut d: *mut u32, dst_stride: usize, span: usize, rows: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
-        if span <= 16 {
-            if span >= 8 {
-                let v0 = _mm_loadu_si128(s as *const __m128i);
-                let v1 = _mm_loadu_si128(s.add(4) as *const __m128i);
-                let v2 = _mm_loadu_si128(s.add(span - 8) as *const __m128i);
-                let v3 = _mm_loadu_si128(s.add(span - 4) as *const __m128i);
-                _mm_storeu_si128(d as *mut __m128i, v0);
-                _mm_storeu_si128(d.add(4) as *mut __m128i, v1);
-                _mm_storeu_si128(d.add(span - 8) as *mut __m128i, v2);
-                _mm_storeu_si128(d.add(span - 4) as *mut __m128i, v3);
-                return;
-            }
+        if span <= 8 {
             if span >= 4 {
-                let v0 = _mm_loadu_si128(s as *const __m128i);
-                let v1 = _mm_loadu_si128(s.add(span - 4) as *const __m128i);
-                _mm_storeu_si128(d as *mut __m128i, v0);
-                _mm_storeu_si128(d.add(span - 4) as *mut __m128i, v1);
+                let tail = span - 4;
+                let mut r = rows;
+                while r >= 2 {
+                    let s1 = s.add(src_stride);
+                    let d1 = d.add(dst_stride);
+                    let a0 = _mm_loadu_si128(s as *const __m128i);
+                    let a1 = _mm_loadu_si128(s.add(tail) as *const __m128i);
+                    let b0 = _mm_loadu_si128(s1 as *const __m128i);
+                    let b1 = _mm_loadu_si128(s1.add(tail) as *const __m128i);
+                    _mm_storeu_si128(d as *mut __m128i, a0);
+                    _mm_storeu_si128(d.add(tail) as *mut __m128i, a1);
+                    _mm_storeu_si128(d1 as *mut __m128i, b0);
+                    _mm_storeu_si128(d1.add(tail) as *mut __m128i, b1);
+                    s = s.add(src_stride * 2);
+                    d = d.add(dst_stride * 2);
+                    r -= 2;
+                }
+                if r == 1 {
+                    let a0 = _mm_loadu_si128(s as *const __m128i);
+                    let a1 = _mm_loadu_si128(s.add(tail) as *const __m128i);
+                    _mm_storeu_si128(d as *mut __m128i, a0);
+                    _mm_storeu_si128(d.add(tail) as *mut __m128i, a1);
+                }
                 return;
             }
-            for k in 0..span {
-                *d.add(k) = *s.add(k);
+            for _ in 0..rows {
+                for k in 0..span {
+                    *d.add(k) = *s.add(k);
+                }
+                s = s.add(src_stride);
+                d = d.add(dst_stride);
             }
             return;
         }
+        if span <= 16 {
+            if has_avx2() {
+                blit_rect_9_16_avx2(s, src_stride, d, dst_stride, span, rows);
+                return;
+            }
+            let t2 = span - 8;
+            let t3 = span - 4;
+            for _ in 0..rows {
+                let v0 = _mm_loadu_si128(s as *const __m128i);
+                let v1 = _mm_loadu_si128(s.add(4) as *const __m128i);
+                let v2 = _mm_loadu_si128(s.add(t2) as *const __m128i);
+                let v3 = _mm_loadu_si128(s.add(t3) as *const __m128i);
+                _mm_storeu_si128(d as *mut __m128i, v0);
+                _mm_storeu_si128(d.add(4) as *mut __m128i, v1);
+                _mm_storeu_si128(d.add(t2) as *mut __m128i, v2);
+                _mm_storeu_si128(d.add(t3) as *mut __m128i, v3);
+                s = s.add(src_stride);
+                d = d.add(dst_stride);
+            }
+            return;
+        }
+        if span <= 24 && has_avx2() {
+            blit_rect_17_24_avx2(s, src_stride, d, dst_stride, span, rows);
+            return;
+        }
     }
-    std::ptr::copy_nonoverlapping(s, d, span);
+    for _ in 0..rows {
+        std::ptr::copy_nonoverlapping(s, d, span);
+        s = s.add(src_stride);
+        d = d.add(dst_stride);
+    }
 }
 
 /// Whole-string AVX2 LCD glyph blender: enters AVX2 once per `Canvas::text` /
@@ -890,12 +1232,21 @@ impl Canvas {
 
     pub fn fill(&mut self, r: Rect, color: u32) {
         let (x0, y0, x1, y1) = self.bounds(r);
-        if x0 >= x1 {
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let width = self.width as usize;
+        if x0 == 0 && x1 == self.width {
+            let start = y0 as usize * width;
+            let end = y1 as usize * width;
+            fill_u32_fast(&mut self.pixels[start..end], color);
+            return;
+        }
+        let x0u = x0 as usize;
+        let x1u = x1 as usize;
         for y in y0..y1 {
-            let row = (y * self.width) as usize;
-            self.pixels[row + x0 as usize..row + x1 as usize].fill(color);
+            let row = y as usize * width;
+            fill_u32_fast(&mut self.pixels[row + x0u..row + x1u], color);
         }
     }
 
@@ -1362,6 +1713,7 @@ impl Canvas {
     /// Bit-for-bit identical to `Canvas::glyph`, avoiding destination reads,
     /// luminance comparisons, and SIMD blending on cache hits (>97% of cells).
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn glyph_solid(&mut self, g: &Glyph, x: i32, y: i32, fg: u32, bg: u32, font_gen: u32, clip: Rect) {
         if g.color.is_some() || g.coverage_lifted.len() != g.coverage.len() {
             self.glyph(g, x, y, fg, clip);
@@ -1374,58 +1726,94 @@ impl Canvas {
         let gx = x + g.left;
         let gy = y + g.top;
         let (cx0, cy0, cx1, cy1) = self.bounds(clip);
-        let gy0 = (cy0 - gy).max(0) as usize;
-        let gy1 = (cy1 - gy).min(h as i32).max(0) as usize;
-        let gx0 = (cx0 - gx).max(0) as usize;
-        let gx1 = (cx1 - gx).min(w as i32).max(0) as usize;
-        if gy0 >= gy1 || gx0 >= gx1 {
-            return;
-        }
+        let (gx0, gy0, span, rows) = if gx >= cx0 && gx + w as i32 <= cx1 && gy >= cy0 && gy + h as i32 <= cy1 {
+            (0usize, 0usize, w, h)
+        } else {
+            let gy0 = (cy0 - gy).max(0) as usize;
+            let gy1 = (cy1 - gy).min(h as i32).max(0) as usize;
+            let gx0 = (cx0 - gx).max(0) as usize;
+            let gx1 = (cx1 - gx).min(w as i32).max(0) as usize;
+            if gy0 >= gy1 || gx0 >= gx1 {
+                return;
+            }
+            (gx0, gy0, gx1 - gx0, gy1 - gy0)
+        };
         let fg = fg & 0x00FF_FFFF;
         let bg = bg & 0x00FF_FFFF;
         let cov_ptr = g.coverage.as_ptr() as usize;
-        let cov_len = g.coverage.len();
-        let slot = solid_glyph_slot(cov_ptr, fg, bg, font_gen, g.lcd);
-        let cache = self.solid_cache.get_or_insert_with(|| (0..SOLID_CACHE_SIZE).map(|_| SolidGlyphEntry::default()).collect::<Vec<_>>().into_boxed_slice());
-        let entry = &mut cache[slot];
-        if entry.cov_ptr != cov_ptr || entry.cov_len != cov_len || entry.fg != fg || entry.bg != bg || entry.font_gen != font_gen || entry.lcd != g.lcd {
-            let (lin, _) = tables();
-            let is_light = if self.last_luma.0 == fg && self.last_luma.1 == bg {
-                self.last_luma.3
+        let cov_len = g.coverage.len() as u32;
+        let fg_bg = (fg as u64) | ((bg as u64) << 24) | ((g.lcd as u64) << 48);
+        let set_idx = solid_glyph_set(cov_ptr, fg_bg);
+
+        let (cache_slab_ptr, offset) = if let Some(ref cache) = self.solid_cache {
+            if cache.font_gen == font_gen {
+                let set = &cache.sets[set_idx];
+                let e0 = set.ways[0];
+                if e0.cov_ptr == cov_ptr && e0.fg_bg == fg_bg && e0.cov_len == cov_len {
+                    (cache.slab.as_ptr(), e0.offset as usize)
+                } else {
+                    let e1 = set.ways[1];
+                    if e1.cov_ptr == cov_ptr && e1.fg_bg == fg_bg && e1.cov_len == cov_len {
+                        (cache.slab.as_ptr(), e1.offset as usize)
+                    } else {
+                        let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, font_gen, set_idx);
+                        (self.solid_cache.as_ref().unwrap().slab.as_ptr(), off)
+                    }
+                }
             } else {
-                let tl = if self.last_luma.0 == fg { self.last_luma.2 } else { luminance_fast(lin, fg) };
-                let light = tl > luminance_fast(lin, bg);
-                self.last_luma = (fg, bg, tl, light);
-                light
-            };
-            let fast_cov = if is_light { &g.coverage_lifted } else { &g.coverage };
-            let total = w * h;
-            entry.pixels.resize(total, bg);
-            render_solid_glyph(&mut entry.pixels, fast_cov, fg, bg, g.lcd);
-            entry.cov_ptr = cov_ptr;
-            entry.cov_len = cov_len;
-            entry.fg = fg;
-            entry.bg = bg;
-            entry.font_gen = font_gen;
-            entry.lcd = g.lcd;
-        }
+                let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, font_gen, set_idx);
+                (self.solid_cache.as_ref().unwrap().slab.as_ptr(), off)
+            }
+        } else {
+            let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, font_gen, set_idx);
+            (self.solid_cache.as_ref().unwrap().slab.as_ptr(), off)
+        };
+
         let width = self.width as usize;
-        let span = gx1 - gx0;
-        let src_ptr = entry.pixels.as_ptr();
-        let dst_ptr = self.pixels.as_mut_ptr();
-        let rows = gy1 - gy0;
-        // SAFETY: `gy0..gy1` is clamped within `[0, h)` and `[cy0 - gy, cy1 - gy)`,
-        // and `gx0..gx1` is clamped within `[0, w)` and `[cx0 - gx, cx1 - gx)`,
+        // SAFETY: `offset + w * h <= cache.slab.len()`, `gy0..gy0+rows` is within `[0, h)`
+        // and `[cy0 - gy, cy1 - gy)`, `gx0..gx0+span` is within `[0, w)` and `[cx0 - gx, cx1 - gx)`,
         // where `cx0..cx1` and `cy0..cy1` are within `[0, self.width]` and `[0, self.height]`.
         unsafe {
-            let mut d = dst_ptr.add((gy + gy0 as i32) as usize * width + (gx + gx0 as i32) as usize);
-            let mut s = src_ptr.add(gy0 * w + gx0);
-            for _ in 0..rows {
-                copy_u32_row_inline(s, d, span);
-                d = d.add(width);
-                s = s.add(w);
-            }
+            let s = cache_slab_ptr.add(offset + gy0 * w + gx0);
+            let d = self.pixels.as_mut_ptr().add((gy + gy0 as i32) as usize * width + (gx + gx0 as i32) as usize);
+            blit_u32_rect(s, w, d, width, span, rows);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn populate_solid_slot(&mut self, g: &Glyph, fg: u32, bg: u32, fg_bg: u64, cov_ptr: usize, cov_len: u32, font_gen: u32, set_idx: usize) -> usize {
+        let (lin, _) = tables();
+        let is_light = if self.last_luma.0 == fg && self.last_luma.1 == bg {
+            self.last_luma.3
+        } else {
+            let tl = if self.last_luma.0 == fg { self.last_luma.2 } else { luminance_fast(lin, fg) };
+            let light = tl > luminance_fast(lin, bg);
+            self.last_luma = (fg, bg, tl, light);
+            light
+        };
+        let fast_cov = if is_light { &g.coverage_lifted } else { &g.coverage };
+        let total = g.width * g.height;
+        let cache = self.solid_cache.get_or_insert_with(|| Box::new(SolidGlyphCache::new(font_gen)));
+        if cache.font_gen != font_gen || cache.slab.len() + total > SOLID_SLAB_MAX {
+            cache.reset(font_gen);
+        }
+        let offset = cache.slab.len();
+        cache.slab.resize(offset + total, bg);
+        render_solid_glyph(&mut cache.slab[offset..offset + total], fast_cov, fg, bg, g.lcd);
+        let set = &mut cache.sets[set_idx];
+        let way = if set.ways[0].cov_ptr == 0 {
+            0
+        } else if set.ways[1].cov_ptr == 0 {
+            1
+        } else {
+            let w = (set.victim & 1) as usize;
+            set.victim ^= 1;
+            w
+        };
+        set.ways[way] = SolidGlyphSlot { cov_ptr, fg_bg, offset: offset as u32, cov_len };
+        offset
     }
 
     /// Grayscale coverage laid on in `color` (used by icons, 1 byte/pixel).
@@ -1453,6 +1841,30 @@ impl Canvas {
         let (lin, _) = tables();
         let color = color & 0x00FF_FFFF;
         let width = self.width as usize;
+        let lift = text_lift_fast();
+        // Fast path for AVX2 LCD glyphs: `blend_ui_glyph_avx2` handles both
+        // uniform and arbitrary/overlapping backgrounds without needing an
+        // initial `bg0` pixel read or `luminance_fast(bg0)`.
+        #[cfg(target_arch = "x86_64")]
+        if lcd && cov_lifted.len() == cov.len() && has_avx2() {
+            let text_l = if self.last_luma.0 == color {
+                self.last_luma.2
+            } else {
+                let tl = luminance_fast(lin, color);
+                self.last_luma.0 = color;
+                self.last_luma.1 = u32::MAX;
+                self.last_luma.2 = tl;
+                tl
+            };
+            unsafe {
+                if text_l > 1024.0 {
+                    blend_ui_glyph_avx2::<true>(&mut self.pixels, width, cov, cov_lifted, w, x, y, gx0, gy0, gy1, gx1 - gx0, color, text_l, lin, lift);
+                } else {
+                    blend_ui_glyph_avx2::<false>(&mut self.pixels, width, cov, cov_lifted, w, x, y, gx0, gy0, gy1, gx1 - gx0, color, text_l, lin, lift);
+                }
+            }
+            return;
+        }
         let bg0 = self.pixels[(y + gy0 as i32) as usize * width + (x + gx0 as i32) as usize];
         let (text_l, is_light0) = if self.last_luma.0 == color && self.last_luma.1 == bg0 {
             (self.last_luma.2, self.last_luma.3)
@@ -1462,7 +1874,6 @@ impl Canvas {
             self.last_luma = (color, bg0, tl, light);
             (tl, light)
         };
-        let lift = text_lift_fast();
         self.coverage_clipped(cov, cov_lifted, w, x, y, gx0, gy0, gy1, gx1 - gx0, color, bg0, is_light0, text_l, lin, lift, lcd);
     }
 
@@ -1490,32 +1901,40 @@ impl Canvas {
         let have_lifted = cov_lifted.len() == cov.len();
 
         #[cfg(target_arch = "x86_64")]
-        if have_lifted && count >= 4 && has_avx2() {
-            let fast_cov = if is_light0 { cov_lifted } else { cov };
-            let ctx = AvxGlyphCtx {
-                width,
-                w,
-                x,
-                y,
-                gx0,
-                gy0,
-                gy1,
-                count,
-                color,
-                bg0,
-                is_light0,
-                text_l,
-                lin,
-                lift,
-            };
-            unsafe {
-                if lcd {
-                    blend_lcd_avx2(&mut self.pixels, cov, fast_cov, &ctx);
-                } else {
+        if have_lifted && has_avx2() {
+            if lcd {
+                unsafe {
+                    if is_light0 {
+                        blend_ui_glyph_avx2::<true>(&mut self.pixels, width, cov, cov_lifted, w, x, y, gx0, gy0, gy1, count, color, text_l, lin, lift);
+                    } else {
+                        blend_ui_glyph_avx2::<false>(&mut self.pixels, width, cov, cov_lifted, w, x, y, gx0, gy0, gy1, count, color, text_l, lin, lift);
+                    }
+                }
+                return;
+            }
+            if count >= 4 {
+                let fast_cov = if is_light0 { cov_lifted } else { cov };
+                let ctx = AvxGlyphCtx {
+                    width,
+                    w,
+                    x,
+                    y,
+                    gx0,
+                    gy0,
+                    gy1,
+                    count,
+                    color,
+                    bg0,
+                    is_light0,
+                    text_l,
+                    lin,
+                    lift,
+                };
+                unsafe {
                     blend_gray_avx2(&mut self.pixels, cov, fast_cov, &ctx);
                 }
+                return;
             }
-            return;
         }
 
         let mut ground = (bg0, is_light0);
@@ -1894,132 +2313,6 @@ struct AvxGlyphCtx<'a> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn blend_lcd_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &AvxGlyphCtx<'_>) {
-    use std::arch::x86_64::*;
-    let zero = _mm256_setzero_si256();
-    let v255 = _mm256_set1_epi16(255);
-    let v128 = _mm256_set1_epi16(128);
-    let vsrc = _mm256_set1_epi32(c.color as i32);
-    let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
-    let vbg0 = _mm256_set1_epi32(c.bg0 as i32);
-    let vbg16 = _mm256_unpacklo_epi8(vbg0, zero);
-    let vbg0_128 = _mm_set1_epi32(c.bg0 as i32);
-    // Algebraic simplification: s*a + d*(255 - a) + 128 == (s - d)*a + (255*d + 128) (mod 65536).
-    // Cuts 2 multiplies + 1 sub per vector down to 1 multiply + 1 add!
-    let vdiff = _mm256_sub_epi16(vsrc16, vbg16);
-    let vbase = _mm256_add_epi16(_mm256_mullo_epi16(vbg16, v255), v128);
-    let (sr, sg, sb) = ((c.color >> 16) & 0xFF, (c.color >> 8) & 0xFF, c.color & 0xFF);
-    let mut ground = (c.bg0, c.is_light0);
-
-    let base_dst = pixels.as_mut_ptr();
-    let base_fcov = fast_cov.as_ptr();
-    let base_rcov = cov.as_ptr();
-    let count = c.count;
-    let w = c.w;
-    let gx0 = c.gx0;
-    let width = c.width;
-    let x_off = (c.x + gx0 as i32) as usize;
-
-    for gy in c.gy0..c.gy1 {
-        let dst_ptr = base_dst.add((c.y + gy as i32) as usize * width + x_off);
-        let row_off = (gy * w + gx0) * 4;
-        let fcov_ptr = base_fcov.add(row_off);
-        let rcov_ptr = base_rcov.add(row_off);
-        let mut i = 0usize;
-
-        while i + 8 <= count {
-            let d8 = _mm256_loadu_si256(dst_ptr.add(i) as *const __m256i);
-            let same = _mm256_movemask_epi8(_mm256_cmpeq_epi32(d8, vbg0)) == -1;
-            if same {
-                let c8 = _mm256_loadu_si256(fcov_ptr.add(i * 4) as *const __m256i);
-                if _mm256_testz_si256(c8, c8) == 0 {
-                    let a_lo = _mm256_unpacklo_epi8(c8, zero);
-                    let a_hi = _mm256_unpackhi_epi8(c8, zero);
-                    let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_lo), vbase);
-                    let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_hi), vbase);
-                    let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-                    let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
-                    let out = _mm256_packus_epi16(r_lo, r_hi);
-                    _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, out);
-                }
-                i += 8;
-                continue;
-            }
-            for k in 0..8 {
-                let o = (i + k) * 4;
-                let (ab, ag, ar) = (*rcov_ptr.add(o), *rcov_ptr.add(o + 1), *rcov_ptr.add(o + 2));
-                if (ab | ag | ar) == 0 {
-                    continue;
-                }
-                let p = dst_ptr.add(i + k);
-                if (ab & ag & ar) == 255 {
-                    *p = c.color;
-                    continue;
-                }
-                let d = *p;
-                if ground.0 != d {
-                    ground = (d, c.text_l > luminance_fast(c.lin, d));
-                }
-                let (kb, kg, kr) = if ground.1 {
-                    (c.lift[ab as usize] as u32, c.lift[ag as usize] as u32, c.lift[ar as usize] as u32)
-                } else {
-                    (ab as u32, ag as u32, ar as u32)
-                };
-                let r = div255(sr * kr + ((d >> 16) & 0xFF) * (255 - kr));
-                let g = div255(sg * kg + ((d >> 8) & 0xFF) * (255 - kg));
-                let b = div255(sb * kb + (d & 0xFF) * (255 - kb));
-                *p = (r << 16) | (g << 8) | b;
-            }
-            i += 8;
-        }
-
-        if i + 4 <= count {
-            let d4 = _mm_loadu_si128(dst_ptr.add(i) as *const __m128i);
-            let same = _mm_movemask_epi8(_mm_cmpeq_epi32(d4, vbg0_128)) == 0xFFFF;
-            if same {
-                let c4 = _mm_loadu_si128(fcov_ptr.add(i * 4) as *const __m128i);
-                if _mm_testz_si128(c4, c4) == 0 {
-                    let a16 = _mm256_cvtepu8_epi16(c4);
-                    let p = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a16), vbase);
-                    let r = _mm256_srli_epi16(_mm256_add_epi16(p, _mm256_srli_epi16(p, 8)), 8);
-                    let lo = _mm256_castsi256_si128(r);
-                    let hi = _mm256_extracti128_si256(r, 1);
-                    _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
-                }
-                i += 4;
-            }
-        }
-
-        while i < count {
-            let o = i * 4;
-            let (ab, ag, ar) = (*rcov_ptr.add(o), *rcov_ptr.add(o + 1), *rcov_ptr.add(o + 2));
-            if (ab | ag | ar) != 0 {
-                let p = dst_ptr.add(i);
-                if (ab & ag & ar) == 255 {
-                    *p = c.color;
-                } else {
-                    let d = *p;
-                    if ground.0 != d {
-                        ground = (d, c.text_l > luminance_fast(c.lin, d));
-                    }
-                    let (kb, kg, kr) = if ground.1 {
-                        (c.lift[ab as usize] as u32, c.lift[ag as usize] as u32, c.lift[ar as usize] as u32)
-                    } else {
-                        (ab as u32, ag as u32, ar as u32)
-                    };
-                    let r = div255(sr * kr + ((d >> 16) & 0xFF) * (255 - kr));
-                    let g = div255(sg * kg + ((d >> 8) & 0xFF) * (255 - kg));
-                    let b = div255(sb * kb + (d & 0xFF) * (255 - kb));
-                    *p = (r << 16) | (g << 8) | b;
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
 unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &AvxGlyphCtx<'_>) {
     use std::arch::x86_64::*;
     let zero = _mm256_setzero_si256();
@@ -2168,20 +2461,56 @@ pub fn contrast(a: u32, b: u32) -> f32 {
 /// `fg`, made darker or lighter, away from `bg`, until it has at least
 /// `min` contrast with it, as VS Code's terminal does (its 4.5): bright
 /// yellow on white is still read.
+#[inline]
 pub fn readable(fg: u32, bg: u32, min: f32) -> u32 {
-    if min <= 1.0 || contrast(fg, bg) >= min {
+    if min <= 1.0 {
         return fg;
     }
-    let toward = if luminance(bg) > 0.5 { 0x000000 } else { 0xFFFFFF };
-    let mut share = 16;
-    while share < 256 {
-        let c = blend(fg, toward, share);
-        if contrast(c, bg) >= min {
-            return c;
-        }
-        share += 16;
+    let key = ((fg as u64 & 0x00FF_FFFF) | ((bg as u64 & 0x00FF_FFFF) << 24) | ((min.to_bits() as u64 & 0xFFFF) << 48)) ^ (min.to_bits() as u64).rotate_left(32);
+    let slot = (((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize) & 63;
+    thread_local! {
+        static CACHE: std::cell::Cell<[(u64, u32, u32, u32); 64]> = const { std::cell::Cell::new([(u64::MAX, 0, 0, 0); 64]) };
     }
-    toward
+    let min_bits = min.to_bits();
+    let hit = CACHE.with(|c| {
+        let tbl = c.get();
+        let e = tbl[slot];
+        if e.0 == ((fg as u64) << 32 | bg as u64) && e.1 == min_bits {
+            Some(e.2)
+        } else {
+            None
+        }
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let (lin, _) = tables();
+    const OFFSET: f32 = 0.05 * 4095.0;
+    let lf = luminance_fast(lin, fg);
+    let lb = luminance_fast(lin, bg);
+    let res = if (lf.max(lb) + OFFSET) / (lf.min(lb) + OFFSET) >= min {
+        fg
+    } else {
+        let toward = if lb > 0.5 * 4095.0 { 0x000000 } else { 0xFFFFFF };
+        let mut share = 16;
+        let mut out = toward;
+        while share < 256 {
+            let c = blend(fg, toward, share);
+            let lc = luminance_fast(lin, c);
+            if (lc.max(lb) + OFFSET) / (lc.min(lb) + OFFSET) >= min {
+                out = c;
+                break;
+            }
+            share += 16;
+        }
+        out
+    };
+    CACHE.with(|c| {
+        let mut tbl = c.get();
+        tbl[slot] = (((fg as u64) << 32 | bg as u64), min_bits, res, 0);
+        c.set(tbl);
+    });
+    res
 }
 
 /// Pre-apply the text lift LUT to a coverage buffer once at rasterization time.
@@ -2638,6 +2967,79 @@ mod program_mark_tests {
             draw_ref(&mut c_ref, &mut fonts.ui, label, 10.0, 14, fg);
             draw_ref(&mut c_ref, &mut fonts.ui, label, 12.0, 16, fg);
             assert_eq!(c_fast.pixels, c_ref.pixels, "ui_text mismatch bg={bg:#x} fg={fg:#x}");
+        }
+    }
+
+    #[test]
+    fn parallel_fill_and_prev_right_solid_match_reference_bit_for_bit() {
+        use super::{Canvas, readable};
+        use crate::layout::Rect;
+        // 1. Verify AVX2 / parallel / hybrid streaming Canvas::fill on small, 1080p, and 4K sizes.
+        for &(w, h, color) in &[(17, 5, 0x112233u32), (1920, 600, 0x161618), (2200, 2000, 0x20242A)] {
+            let mut c = Canvas::new();
+            c.resize(w, h);
+            c.fill(Rect { x: 0, y: 0, w, h }, color);
+            assert!(c.pixels.iter().all(|&p| p == color), "fill mismatch on {w}x{h}");
+            // Partial sub-rect fill
+            let sub = Rect { x: 3, y: 2, w: (w - 6).max(1), h: (h - 4).min(7).max(1) };
+            c.fill(sub, 0xABCDEF);
+            assert_eq!(c.pixels[(sub.y * w + sub.x) as usize], 0xABCDEF);
+            assert_eq!(c.pixels[0], color);
+        }
+
+        // 2. Verify `prev_right` + `glyph_solid` (including overhanging LCD & ligature glyphs,
+        //    bold, italic, and multiple fg colors) matches pure `Canvas::glyph` bit-for-bit!
+        let choice = crate::font::Choice {
+            family: crate::font::TERMINAL_DEFAULT.into(),
+            size: 13.0,
+            ui_family: crate::font::INTERFACE_DEFAULT.into(),
+            ui_size: 13.0,
+            ligatures: true,
+            bold: true,
+            lcd: Some(crate::font::Lcd::Rgb),
+            line_height: 1.25,
+        };
+        for &scale in &[1.0f32, 2.0] {
+            let mut fonts = crate::font::Fonts::new(&choice, scale);
+            let (cw, ch) = (fonts.cell_w, fonts.cell_h);
+            let line_str = "pub fn render_frame(m: &mut W, w: u32) -> Result<(), E> { a != b && c >= d => ok }";
+            let cols = line_str.chars().count();
+            let w = (cols as i32 + 2) * cw;
+            let h = ch * 2;
+            let bg = 0x161618u32;
+            let palette = [0xE6E6E8u32, 0x8EC8F6, 0x98C379, 0xE5C07B, 0xE06C75, 0xC678DD];
+            let mut c_fast = Canvas::new();
+            let mut c_ref = Canvas::new();
+            c_fast.resize(w, h);
+            c_ref.resize(w, h);
+            c_fast.fill(Rect { x: 0, y: 0, w, h }, bg);
+            c_ref.fill(Rect { x: 0, y: 0, w, h }, bg);
+            let font_gen = fonts.cache_gen;
+            for (row_idx, style) in [(0i32, 0u8), (1i32, 1u8)] {
+                let top = row_idx * ch;
+                let clip = Rect { x: 0, y: top, w, h: ch };
+                let mut prev_right = i32::MIN;
+                for (x, ch_c) in line_str.chars().enumerate() {
+                    if ch_c == ' ' {
+                        continue;
+                    }
+                    let fg = readable(palette[(x + row_idx as usize) % palette.len()], bg, 4.5);
+                    let g = fonts.glyph(ch_c, style);
+                    let left = (x as i32 + 1) * cw;
+                    let gx = left + g.left;
+                    let fits_vert = g.top >= 0 && g.top + g.height as i32 <= ch;
+                    if fits_vert && gx >= prev_right && g.color.is_none() {
+                        c_fast.glyph_solid(g, left, top, fg, bg, font_gen, clip);
+                    } else {
+                        c_fast.glyph(g, left, top, fg, clip);
+                    }
+                    if g.width > 0 {
+                        prev_right = prev_right.max(gx + g.width as i32);
+                    }
+                    c_ref.glyph(g, left, top, fg, clip);
+                }
+            }
+            assert_eq!(c_fast.pixels, c_ref.pixels, "prev_right glyph_solid mismatch at scale={scale}");
         }
     }
 }

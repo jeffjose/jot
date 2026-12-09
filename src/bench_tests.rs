@@ -332,13 +332,23 @@ fn bench_all() {
         term.rows(true, &[], &mut row_buf, |y, cells, _| {
             let top = y as i32 * ch;
             let line = Rect { x: 0, y: top, w: win_w, h: ch };
+            let mut row_uniform_bg = true;
+            let mut has_color_trigger = false;
+            let mut active_len = 0usize;
             let mut run_bg = dbg;
             let mut run_x0 = 0i32;
             let mut run_w = 0i32;
             for (x, c) in cells.iter().enumerate() {
+                if c.ch == '#' || c.ch == '(' {
+                    has_color_trigger = true;
+                }
+                if c.ch != '\0' && c.ch != ' ' {
+                    active_len = x + 1;
+                }
                 let bg = c.bg.unwrap_or(dbg);
                 let cx = x as i32 * cw;
                 if bg != dbg {
+                    row_uniform_bg = false;
                     if bg == run_bg && run_w > 0 && cx == run_x0 + run_w {
                         run_w += cw;
                     } else {
@@ -357,16 +367,16 @@ fn bench_all() {
             if run_w > 0 {
                 canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
             }
-            if cells.iter().any(|c| c.ch == '#' || c.ch == '(') {
+            if has_color_trigger {
                 chars_b.clear();
-                chars_b.extend(cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
+                chars_b.extend(cells[..active_len].iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
                 let spans = crate::app::links::color_spans(&chars_b);
                 black_box(spans.len());
             }
             ligs_b.clear();
             let mut any_lig = false;
             let mut i = 0;
-            while i < cells.len() {
+            while i < active_len {
                 if !cells[i].ch.is_ascii_graphic() {
                     i += 1;
                     continue;
@@ -375,7 +385,7 @@ fn bench_all() {
                 let mut j = i;
                 let mut has_sym = false;
                 let mut prev_w = false;
-                while j < cells.len() && cells[j].ch.is_ascii_graphic() && (cells[j].flags & vt::BOLD != 0) == bold {
+                while j < active_len && cells[j].ch.is_ascii_graphic() && (cells[j].flags & vt::BOLD != 0) == bold {
                     let b = cells[j].ch as u8;
                     if LIG_SYM[b as usize] {
                         has_sym = true;
@@ -396,7 +406,7 @@ fn bench_all() {
                     }
                     if let Some(diffs) = fonts_lcd.shape(&run_b, bold) {
                         if !any_lig {
-                            ligs_b.resize(cells.len(), 0);
+                            ligs_b.resize(active_len, 0);
                             any_lig = true;
                         }
                         for &(k, id) in diffs {
@@ -408,10 +418,9 @@ fn bench_all() {
             }
             let font_gen = fonts_lcd.cache_gen;
             let mut last_pair = (u32::MAX, u32::MAX, 0u32);
-            let mut prev_overhang = false;
-            for (x, c) in cells.iter().enumerate() {
+            let mut prev_right = i32::MIN;
+            for (x, c) in cells[..active_len].iter().enumerate() {
                 if c.ch == '\0' || c.ch == ' ' {
-                    prev_overhang = false;
                     continue;
                 }
                 let (raw_fg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
@@ -425,13 +434,17 @@ fn bench_all() {
                 let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
                 let lig_id = if any_lig { ligs_b[x] } else { 0 };
                 let g = if lig_id != 0 { fonts_lcd.glyph_id(lig_id, style) } else { fonts_lcd.glyph(c.ch, style) };
-                let fits = g.left >= 0 && g.left + g.width as i32 <= cw && g.top >= 0 && g.top + g.height as i32 <= ch;
-                if !prev_overhang && fits && g.color.is_none() {
-                    canvas.glyph_solid(g, x as i32 * cw, top, fg, bg, font_gen, line);
-                    prev_overhang = false;
+                let left = x as i32 * cw;
+                let gx = left + g.left;
+                let fits_vert = g.top >= 0 && g.top + g.height as i32 <= ch;
+                let bg_clean = row_uniform_bg || (g.left >= 0 && g.left + g.width as i32 <= cw);
+                if fits_vert && bg_clean && gx >= prev_right && g.color.is_none() {
+                    canvas.glyph_solid(g, left, top, fg, bg, font_gen, line);
                 } else {
-                    canvas.glyph(g, x as i32 * cw, top, fg, line);
-                    prev_overhang = g.left + g.width as i32 > cw;
+                    canvas.glyph(g, left, top, fg, line);
+                }
+                if g.width > 0 {
+                    prev_right = prev_right.max(gx + g.width as i32);
                 }
             }
         });

@@ -3771,14 +3771,26 @@ impl App {
                     (fg, bg)
                 }
             };
-            // Coalesce contiguous cells with the same non-default bg into one fill.
+            // Coalesce contiguous cells with the same non-default bg into one fill,
+            // while recording `has_color_trigger` and `active_len` in the same pass
+            // so later passes skip redundant full-row scans and trailing empty cells.
+            let mut row_uniform_bg = true;
+            let mut has_color_trigger = false;
+            let mut active_len = 0usize;
             let mut run_bg = dbg;
             let mut run_x0 = 0i32;
             let mut run_w = 0i32;
             for (x, c) in cells.iter().enumerate() {
+                if c.ch == '#' || c.ch == '(' {
+                    has_color_trigger = true;
+                }
+                if (c.ch != '\0' && c.ch != ' ') || c.underline() || c.flags & vt::STRIKE != 0 {
+                    active_len = x + 1;
+                }
                 let (_, bg) = raw_colors(c, x as u16, y);
                 let cx = content.x + x as i32 * cw;
                 if bg != dbg && cx >= left_edge && cx + cw <= right_edge {
+                    row_uniform_bg = false;
                     if bg == run_bg && run_w > 0 && cx == run_x0 + run_w {
                         run_w += cw;
                     } else {
@@ -3805,7 +3817,7 @@ impl App {
             let norm = |c: &char| if *c == '\0' { ' ' } else { *c };
             let joins_prev = prev.is_some();
             let joins_next = next.is_some();
-            if color_marks != links::ColorMarks::Off && (joins_prev || joins_next || cells.iter().any(|c| c.ch == '#' || c.ch == '(')) {
+            if color_marks != links::ColorMarks::Off && (joins_prev || joins_next || has_color_trigger) {
                 chars_buf.clear();
                 chars_buf.extend(cells.iter().map(|c| norm(&c.ch)));
                 let (scan_slice, off): (&[char], usize) = if joins_prev || joins_next {
@@ -3943,9 +3955,9 @@ impl App {
             // cells whose glyph that changes drawn with the shaped one.
             ligs_buf.clear();
             let mut any_lig = false;
-            if fonts.ligatures {
+            if fonts.ligatures && active_len >= 2 {
                 let mut i = 0;
-                while i < cells.len() {
+                while i < active_len {
                     if !cells[i].ch.is_ascii_graphic() {
                         i += 1;
                         continue;
@@ -3954,7 +3966,7 @@ impl App {
                     let mut j = i;
                     let mut has_sym = false;
                     let mut prev_w = false;
-                    while j < cells.len() && cells[j].ch.is_ascii_graphic() && (cells[j].flags & vt::BOLD != 0) == bold {
+                    while j < active_len && cells[j].ch.is_ascii_graphic() && (cells[j].flags & vt::BOLD != 0) == bold {
                         let b = cells[j].ch as u8;
                         if LIG_SYM[b as usize] {
                             has_sym = true;
@@ -3990,20 +4002,19 @@ impl App {
             let on_dbg = if row_has_chips { crate::canvas::on(dbg) } else { 0 };
             let mut last_pair: (u32, u32, u32) = (u32::MAX, u32::MAX, 0);
             let cursor_block_y = cursor.visible && focused && cursor.y == y && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
+            let draw_len = if cursor_block_y { active_len.max((cursor.x as usize + 1).min(cells.len())) } else { active_len };
             let row_solid_ok = !row_has_chips && over_buf.is_empty();
             let font_gen = fonts.cache_gen;
-            let mut prev_overhang = false;
-            for (x, c) in cells.iter().enumerate() {
+            let mut prev_right = i32::MIN;
+            for (x, c) in cells[..draw_len].iter().enumerate() {
                 let left = content.x + x as i32 * cw;
                 if left < left_edge {
-                    prev_overhang = false;
                     continue;
                 }
                 let on_cursor = cursor_block_y && cursor.x as usize == x;
                 let has_glyph = c.flags & vt::INVISIBLE == 0 && c.ch != '\0' && c.ch != ' ';
                 let has_deco = c.underline() || c.flags & vt::STRIKE != 0;
                 if !has_glyph && !has_deco && !on_cursor {
-                    prev_overhang = false;
                     continue;
                 }
                 let (raw_fg, bg) = raw_colors(c, x as u16, y);
@@ -4029,6 +4040,7 @@ impl App {
                 if on_cursor {
                     canvas.fill(Rect { x: left, y: top, w: cw, h: ch }, cursor.color.unwrap_or(tfg));
                     fg = bg;
+                    prev_right = prev_right.max(left + cw);
                 }
                 if has_glyph && !hidden {
                     let chr = c.ch;
@@ -4044,22 +4056,25 @@ impl App {
                     let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1) | ((narrow as u8) << 2) | vs;
                     let lig_id = if any_lig { ligs_buf[x] } else { 0 };
                     let g = if lig_id != 0 { fonts.glyph_id(lig_id, style) } else { fonts.glyph(chr, style) };
-                    let fits_cell = g.left >= 0 && g.left + g.width as i32 <= cw && g.top >= 0 && g.top + g.height as i32 <= ch;
-                    if row_solid_ok && !prev_overhang && !on_cursor && fits_cell && g.color.is_none() {
+                    let gx = left + g.left;
+                    let fits_vert = g.top >= 0 && g.top + g.height as i32 <= ch;
+                    let bg_clean = row_uniform_bg || (g.left >= 0 && g.left + g.width as i32 <= cw);
+                    if row_solid_ok && !on_cursor && fits_vert && bg_clean && gx >= prev_right && g.color.is_none() {
                         canvas.glyph_solid(g, left, top, fg, bg, font_gen, clip);
-                        prev_overhang = false;
                     } else {
                         canvas.glyph(g, left, top, fg, clip);
-                        prev_overhang = g.left + g.width as i32 > cw;
                     }
-                } else {
-                    prev_overhang = false;
+                    if g.width > 0 {
+                        prev_right = prev_right.max(gx + g.width as i32);
+                    }
                 }
                 if c.underline() {
                     canvas.fill(Rect { x: left, y: top + ch - (ch / 10).max(2), w: cw, h: (ch / 16).max(1) }, fg);
+                    prev_right = prev_right.max(left + cw);
                 }
                 if c.flags & vt::STRIKE != 0 {
                     canvas.fill(Rect { x: left, y: top + ch / 2, w: cw, h: (ch / 16).max(1) }, fg);
+                    prev_right = prev_right.max(left + cw);
                 }
             }
             if let Some((cx, _)) = copy_cur.filter(|(_, cy)| *cy == y) {

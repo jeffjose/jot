@@ -105,7 +105,11 @@ pub struct Fonts {
     /// Direct O(1) cache for printable ASCII (0x20..0x7F) × (bold|italic 0..4).
     ascii_cache: Vec<Option<Glyph>>,
     cache: HashMap<(char, u8), Glyph>,
-    by_id: HashMap<(u16, u8), Glyph>,
+    /// Fast direct-mapped cache for ligature glyphs by `(glyph_id, style)` (avoids
+    /// HashMap SipHash on every ligature cell), with `by_id_overflow` fallback.
+    by_id_vec: Vec<Glyph>,
+    by_id_lut: Vec<(u32, u32)>,
+    by_id: HashMap<(u16, u8), usize>,
     /// Direct-mapped FxHash cache for shaped runs (by text and boldness).
     shaped: [Vec<ShapeSlot>; 2],
     /// Reusable rustybuzz shaping buffer (avoids per-call allocations).
@@ -336,7 +340,48 @@ fn lcd_filter(data: &[u8], left3: i32, w3: usize, h: usize, order: Lcd) -> (i32,
             }
         }
     }
-    (first, w, out)
+    // Trim strictly all-zero left/right columns produced by the 5-tap LCD filter
+    // margin. Removing all-zero coverage columns is bit-for-bit identical when
+    // blended/blitted, shrinks glyph bounding boxes, and avoids false overhangs
+    // into neighboring terminal cells.
+    if w == 0 || h == 0 {
+        return (first, 0, Vec::new());
+    }
+    let mut x0 = 0usize;
+    'left: while x0 < w {
+        for y in 0..h {
+            let o = (y * w + x0) * 4;
+            if (out[o] | out[o + 1] | out[o + 2]) != 0 {
+                break 'left;
+            }
+        }
+        x0 += 1;
+    }
+    if x0 == w {
+        return (first, 0, Vec::new());
+    }
+    let mut x1 = w;
+    'right: while x1 > x0 {
+        let col = x1 - 1;
+        for y in 0..h {
+            let o = (y * w + col) * 4;
+            if (out[o] | out[o + 1] | out[o + 2]) != 0 {
+                break 'right;
+            }
+        }
+        x1 -= 1;
+    }
+    if x0 == 0 && x1 == w {
+        return (first, w, out);
+    }
+    let nw = x1 - x0;
+    let mut trimmed = vec![0u8; nw * 4 * h];
+    for y in 0..h {
+        let src = (y * w + x0) * 4;
+        let dst = y * nw * 4;
+        trimmed[dst..dst + nw * 4].copy_from_slice(&out[src..src + nw * 4]);
+    }
+    (first + x0 as i32, nw, trimmed)
 }
 
 /// A glyph's coverage as rasterized, before it is placed in a cell.
@@ -468,6 +513,8 @@ impl Fonts {
             which: HashMap::new(),
             ascii_cache: (0..96 * 4).map(|_| None).collect(),
             cache: HashMap::new(),
+            by_id_vec: Vec::new(),
+            by_id_lut: Vec::new(),
             by_id: HashMap::new(),
             // Lazily allocated on first `shape()` call so `Fonts::new` stays ~0.01 ms.
             shaped: [Vec::new(), Vec::new()],
@@ -542,29 +589,42 @@ impl Fonts {
     /// A character's glyph in a style: 1 bold, 2 italic, 4 room for one
     /// cell only (the next has text), 8 and 16 as a variation selector
     /// asks (see emoji).
+    #[inline(always)]
     pub fn glyph(&mut self, c: char, style: u8) -> &Glyph {
-        let u = c as u32;
-        if (0x20..0x80).contains(&u) && (style & 8) == 0 {
+        let u = (c as u32).wrapping_sub(0x20);
+        if u < 96 && (style & 8) == 0 {
             let s = (style & 3) as usize;
-            let idx = ((u - 0x20) as usize) * 4 + s;
+            let idx = (u as usize) * 4 + s;
             if self.ascii_cache[idx].is_none() {
-                let face = if s & 1 != 0 { &self.bold } else { &self.regular };
-                let gid = face.ascii_ids[u as usize];
-                let r = if gid != 0 {
-                    face.raster(&mut self.scaler, gid, self.px, self.lcd)
-                } else {
-                    let which = self.font_for(c);
-                    let f = match which {
-                        Some(i) => &self.fallback[i],
-                        None if s & 1 != 0 => &self.bold,
-                        None => &self.regular,
-                    };
-                    f.raster(&mut self.scaler, f.glyph_index(c), self.px, self.lcd)
-                };
-                self.ascii_cache[idx] = Some(self.place(r, s as u8));
+                self.fill_ascii_glyph(c, u + 0x20, s, idx);
             }
             return self.ascii_cache[idx].as_ref().unwrap();
         }
+        self.glyph_non_ascii(c, style)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_ascii_glyph(&mut self, c: char, u: u32, s: usize, idx: usize) {
+        let face = if s & 1 != 0 { &self.bold } else { &self.regular };
+        let gid = face.ascii_ids[u as usize];
+        let r = if gid != 0 {
+            face.raster(&mut self.scaler, gid, self.px, self.lcd)
+        } else {
+            let which = self.font_for(c);
+            let f = match which {
+                Some(i) => &self.fallback[i],
+                None if s & 1 != 0 => &self.bold,
+                None => &self.regular,
+            };
+            f.raster(&mut self.scaler, f.glyph_index(c), self.px, self.lcd)
+        };
+        self.ascii_cache[idx] = Some(self.place(r, s as u8));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn glyph_non_ascii(&mut self, c: char, style: u8) -> &Glyph {
         if !self.cache.contains_key(&(c, style)) {
             let g = match shapes::draw(c, self.cell_w, self.cell_h).or_else(|| self.emoji(c, style)) {
                 Some(g) => g,
@@ -585,24 +645,81 @@ impl Fonts {
     }
 
     /// A glyph by its number in the terminal's font, as a ligature makes.
+    #[inline(always)]
     pub fn glyph_id(&mut self, id: u16, style: u8) -> &Glyph {
         let style = style & 3;
-        if !self.by_id.contains_key(&(id, style)) {
+        let key = ((id as u32) << 2) | (style as u32);
+        if !self.by_id_lut.is_empty() {
+            let slot = (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & 255;
+            let (k, idx) = self.by_id_lut[slot];
+            if k == key + 1 {
+                return &self.by_id_vec[idx as usize];
+            }
+        }
+        self.glyph_id_slow(id, style, key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn glyph_id_slow(&mut self, id: u16, style: u8, key: u32) -> &Glyph {
+        if self.by_id_lut.is_empty() {
+            self.by_id_lut.resize(256, (0, 0));
+        }
+        let idx = if let Some(&i) = self.by_id.get(&(id, style)) {
+            i
+        } else {
             let face = if style & 1 != 0 { &self.bold } else { &self.regular };
             let r = face.raster(&mut self.scaler, id, self.px, self.lcd);
             let g = self.place(r, style);
-            self.by_id.insert((id, style), g);
-        }
-        &self.by_id[&(id, style)]
+            let i = self.by_id_vec.len();
+            self.by_id_vec.push(g);
+            self.by_id.insert((id, style), i);
+            i
+        };
+        let slot = (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & 255;
+        self.by_id_lut[slot] = (key + 1, idx as u32);
+        &self.by_id_vec[idx]
     }
 
     /// A glyph placed in its cell; slanted when italic, there being no
     /// italic face: each row shifted right the higher it is.
     fn place(&self, r: Raster, style: u8) -> Glyph {
-        let top = self.baseline - r.top;
+        let mut top = self.baseline - r.top;
         if style & 2 == 0 || r.width == 0 {
-            let lifted = crate::canvas::apply_text_lift(&r.coverage);
-            return Glyph { left: r.left, top, width: r.width, height: r.height, coverage: r.coverage, coverage_lifted: lifted, color: None, lcd: r.lcd };
+            let stride = if r.lcd { 4 } else { 1 };
+            let mut cov = r.coverage;
+            let mut h = r.height;
+            let w = r.width;
+            // Trim strictly all-zero top/bottom rows (bit-for-bit identical).
+            if w > 0 && h > 0 {
+                let row_bytes = w * stride;
+                let mut y0 = 0usize;
+                while y0 < h && cov[y0 * row_bytes..(y0 + 1) * row_bytes].iter().all(|&b| b == 0) {
+                    y0 += 1;
+                }
+                let mut y1 = h;
+                while y1 > y0 && cov[(y1 - 1) * row_bytes..y1 * row_bytes].iter().all(|&b| b == 0) {
+                    y1 -= 1;
+                }
+                if y0 > 0 || y1 < h {
+                    let nh = y1 - y0;
+                    if nh == 0 {
+                        cov.clear();
+                        h = 0;
+                    } else {
+                        cov.copy_within(y0 * row_bytes..y1 * row_bytes, 0);
+                        cov.truncate(nh * row_bytes);
+                        top += y0 as i32;
+                        h = nh;
+                    }
+                }
+            }
+            let mut lifted = crate::canvas::apply_text_lift(&cov);
+            if !cov.is_empty() {
+                cov.resize(cov.len() + 32, 0);
+                lifted.resize(lifted.len() + 32, 0);
+            }
+            return Glyph { left: r.left, top, width: w, height: h, coverage: cov, coverage_lifted: lifted, color: None, lcd: r.lcd };
         }
         let stride = if r.lcd { 4 } else { 1 };
         let channels = if r.lcd { 3 } else { 1 };
@@ -631,7 +748,11 @@ impl Fonts {
                 }
             }
         }
-        let lifted = crate::canvas::apply_text_lift(&out);
+        let mut lifted = crate::canvas::apply_text_lift(&out);
+        if !out.is_empty() {
+            out.resize(out.len() + 32, 0);
+            lifted.resize(lifted.len() + 32, 0);
+        }
         Glyph { left: r.left, top, width: w, height: r.height, coverage: out, coverage_lifted: lifted, color: None, lcd: r.lcd }
     }
 

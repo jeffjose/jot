@@ -471,7 +471,7 @@ impl Terminal {
             let palette_rgb: [Rgb; 256] = std::array::from_fn(|i| rgb(colors.palette[i]));
             let dfg = rgb(colors.foreground);
             let dbg = rgb(colors.background);
-            let pal_hash = hash_palette(&palette_rgb);
+            let pal_hash = if can_scroll { hash_palette(&palette_rgb) } else { 0 };
             let bold_bright = self.bold_bright;
             let mut codepoints = [0u32; 16];
 
@@ -684,17 +684,29 @@ impl Terminal {
                     let mut rid = GhosttyRenderStateRowId { bits: [0, 0] };
                     let mut view = GhosttyCellsView { ptr: null(), len: 0 };
                     let mut raw_row: GhosttyRow = 0;
-                    const KEYS: [GhosttyRenderStateRowData; 3] = [
-                        GHOSTTY_RENDER_STATE_ROW_DATA_ID,
-                        GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
-                        GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
-                    ];
-                    let mut vals: [*mut c_void; 3] = [
-                        &mut rid as *mut _ as *mut c_void,
-                        &mut view as *mut _ as *mut c_void,
-                        &mut raw_row as *mut _ as *mut c_void,
-                    ];
-                    ghostty_render_state_row_get_multi(self.rows, 3, KEYS.as_ptr(), vals.as_mut_ptr(), null_mut());
+                    if can_scroll {
+                        const KEYS: [GhosttyRenderStateRowData; 3] = [
+                            GHOSTTY_RENDER_STATE_ROW_DATA_ID,
+                            GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                            GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                        ];
+                        let mut vals: [*mut c_void; 3] = [
+                            &mut rid as *mut _ as *mut c_void,
+                            &mut view as *mut _ as *mut c_void,
+                            &mut raw_row as *mut _ as *mut c_void,
+                        ];
+                        ghostty_render_state_row_get_multi(self.rows, 3, KEYS.as_ptr(), vals.as_mut_ptr(), null_mut());
+                    } else {
+                        const KEYS2: [GhosttyRenderStateRowData; 2] = [
+                            GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                            GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                        ];
+                        let mut vals2: [*mut c_void; 2] = [
+                            &mut view as *mut _ as *mut c_void,
+                            &mut raw_row as *mut _ as *mut c_void,
+                        ];
+                        ghostty_render_state_row_get_multi(self.rows, 2, KEYS2.as_ptr(), vals2.as_mut_ptr(), null_mut());
+                    }
                     let (mut wraps, mut goes_on) = (false, false);
                     if raw_row != 0 {
                         ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, &mut wraps as *mut bool as *mut c_void);
