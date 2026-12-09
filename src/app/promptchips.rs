@@ -159,9 +159,45 @@ pub struct PromptLine {
     pub chips: Vec<Chip>,
 }
 
+/// A key on the line, as it meets a chip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Press {
+    Left,
+    Right,
+    Backspace,
+}
+
+/// What a key at a chip's edge becomes: the cursor moved over the whole
+/// chip (that many ← or →, as the shell takes them), or the chip picked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Does {
+    Left(usize),
+    Right(usize),
+    Pick(usize),
+}
+
+/// What `key` does with the cursor at `cursor` among `chips`: ← right
+/// after a chip jumps it, → right before one jumps it, Backspace right
+/// after one picks it. Anything else is the shell's as it is.
+pub fn chip_key(chips: &[Chip], cursor: usize, key: Press) -> Option<Does> {
+    match key {
+        Press::Left => chips.iter().find(|c| c.end == cursor).map(|c| Does::Left(c.end - c.start)),
+        Press::Right => chips.iter().find(|c| c.start == cursor).map(|c| Does::Right(c.end - c.start)),
+        Press::Backspace => chips.iter().position(|c| c.end == cursor).map(Does::Pick),
+    }
+}
+
+/// A chip picked by Backspace: ringed; Backspace again deletes it.
+#[derive(Clone, Debug)]
+pub struct Picked {
+    pub pane: PaneId,
+    pub chip: Chip,
+}
+
 /// What jot keeps of the prompt's chips.
 #[derive(Default)]
 pub struct State {
+    pub picked: Option<Picked>,
     /// The chips found last, a pane's line at a time: a word looked for
     /// on disk once, not each frame.
     found: HashMap<PaneId, (String, Vec<Chip>)>,
@@ -279,13 +315,87 @@ impl App {
     }
 
     /// Which of pane `id`'s chips is picked, ringed for its flyout.
-    pub(super) fn prompt_picked(&self, _id: PaneId) -> Option<usize> {
-        None
+    pub(super) fn prompt_picked(&self, id: PaneId) -> Option<usize> {
+        let p = self.pchips.picked.as_ref().filter(|p| p.pane == id)?;
+        let (_, chips) = self.pchips.found.get(&id)?;
+        chips.iter().position(|c| c.start == p.chip.start && c.end == p.chip.end)
     }
 
     /// The setting turned off: every chip, and all open for them, gone.
     pub(super) fn prompt_chips_off(&mut self) {
         self.pchips = State::default();
+    }
+
+    /// The same key `n` times to pane `id`'s shell, as its terminal
+    /// sends it (← is ESC [ D, or ESC O D in application mode).
+    pub(super) fn send_key_times(&mut self, id: PaneId, code: KeyCode, n: usize) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let one = p.term.encode_key(crate::keys::ghostty(code), 0, sys::GHOSTTY_KEY_ACTION_PRESS, "", 0);
+        p.pty.write(&one.repeat(n));
+        // What is on the line is no longer followed key by key.
+        p.shell.line = None;
+    }
+
+    /// Text typed to pane `id`'s shell, as if by hand.
+    pub(super) fn send_text(&mut self, id: PaneId, text: &str) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        p.pty.write(text.as_bytes());
+        p.shell.line = None;
+    }
+
+    /// The picked chip let go of, nothing changed.
+    pub(super) fn prompt_unpick(&mut self) {
+        if let Some(p) = self.pchips.picked.take() {
+            if let Some(pane) = self.panes.get_mut(&p.pane) {
+                pane.full = true;
+            }
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// A key at pane `id`'s prompt, before the shell has it: on a chip's
+    /// edge, it becomes the shell's own keys for the whole chip. True
+    /// when it was taken here.
+    pub(super) fn prompt_key(&mut self, id: PaneId, code: KeyCode) -> bool {
+        let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key() && !self.mods.shift_key();
+        // A chip picked: Backspace again deletes it, Esc lets it go; any
+        // other key lets it go and is the shell's.
+        if let Some(picked) = self.pchips.picked.clone() {
+            if picked.pane == id && plain && code == KeyCode::Backspace {
+                self.pchips.picked = None;
+                self.send_key_times(id, KeyCode::Backspace, picked.chip.end - picked.chip.start);
+                self.full = true;
+                self.redraw();
+                return true;
+            }
+            self.prompt_unpick();
+            return code == KeyCode::Escape && picked.pane == id;
+        }
+        let press = match code {
+            KeyCode::ArrowLeft => Press::Left,
+            KeyCode::ArrowRight => Press::Right,
+            KeyCode::Backspace => Press::Backspace,
+            _ => return false,
+        };
+        if !plain {
+            return false;
+        }
+        let Some(line) = self.prompt_read(id) else { return false };
+        match chip_key(&line.chips, line.cursor, press) {
+            Some(Does::Left(n)) => self.send_key_times(id, KeyCode::ArrowLeft, n),
+            Some(Does::Right(n)) => self.send_key_times(id, KeyCode::ArrowRight, n),
+            Some(Does::Pick(i)) => {
+                self.pchips.picked = Some(Picked { pane: id, chip: line.chips[i].clone() });
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.full = true;
+                }
+                self.full = true;
+            }
+            None => return false,
+        }
+        self.redraw();
+        true
     }
 }
 
@@ -299,6 +409,20 @@ mod tests {
             .into_iter()
             .map(|ch| (c[ch.start..ch.end].iter().collect(), ch.kind))
             .collect()
+    }
+
+    /// "cat 'a b.txt' x": the chip is characters 4 to 13.
+    #[test]
+    fn keys_at_a_chips_edge_take_it_whole() {
+        let chips = vec![Chip { start: 4, end: 13, value: "a b.txt".into(), kind: ChipKind::File }];
+        assert_eq!(chip_key(&chips, 13, Press::Left), Some(Does::Left(9)));
+        assert_eq!(chip_key(&chips, 4, Press::Right), Some(Does::Right(9)));
+        assert_eq!(chip_key(&chips, 13, Press::Backspace), Some(Does::Pick(0)));
+        // Not at its edge: the shell's own.
+        assert_eq!(chip_key(&chips, 14, Press::Left), None);
+        assert_eq!(chip_key(&chips, 13, Press::Right), None);
+        assert_eq!(chip_key(&chips, 8, Press::Backspace), None);
+        assert_eq!(chip_key(&chips, 4, Press::Left), None);
     }
 
     #[test]

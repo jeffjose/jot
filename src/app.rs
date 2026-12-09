@@ -2289,6 +2289,11 @@ impl App {
             _ => "",
         };
         let text = event.text.as_deref().filter(|t| !t.is_empty()).unwrap_or(if m.alt_key() { logical } else { "" });
+        // A chip on the line typed at a prompt sees the key first
+        // (promptchips.rs): at its edge, the keys for all of it.
+        if event.state == ElementState::Pressed && !modifier && self.slash.is_none() && self.prompt_key(id, code) {
+            return;
+        }
         // Slash commands at a prompt see the key first.
         if event.state == ElementState::Pressed && self.slash_key(id, code, text, event_loop) {
             return;
