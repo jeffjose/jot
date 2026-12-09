@@ -2200,6 +2200,14 @@ impl App {
             }
             return;
         }
+        // A prompt chip's flyout open (promptchips.rs): the keys are its,
+        // a modifier alone aside.
+        if self.flyout_open() {
+            if event.state == ElementState::Pressed && !modifier {
+                self.flyout_key(&event);
+            }
+            return;
+        }
         // A name being edited where it is: the keys are its.
         if self.inline.is_some() {
             if event.state == ElementState::Pressed {
@@ -2372,6 +2380,8 @@ impl App {
 
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         self.tip_quiet = Some(self.pointer);
+        // A prompt chip picked: a press anywhere lets it go.
+        self.prompt_unpick();
         // A chip menu's QR code or picture up: a press puts it away.
         if self.close_chip_panel() {
             return;
@@ -3468,6 +3478,7 @@ impl App {
         self.draw_settings();
         self.draw_offer();
         self.draw_slash();
+        self.draw_flyout();
         self.draw_bar_list();
         self.menu_relit = false;
         if self.menu.is_none() {

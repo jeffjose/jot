@@ -187,11 +187,325 @@ pub fn chip_key(chips: &[Chip], cursor: usize, key: Press) -> Option<Does> {
     }
 }
 
-/// A chip picked by Backspace: ringed; Backspace again deletes it.
+/// A word quoted for the pane's shell, to be typed at its prompt: as it
+/// is when it needs nothing; else in single quotes, a `~/` before them
+/// kept out so it still means home. In tcsh a `!` is history even in
+/// single quotes, so it goes as `\!` outside them; bash's and zsh's
+/// single quotes keep `!` and `$` as they are. fish escapes in its own.
+pub fn quote_for(shell: &str, s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-~+:@%,=".contains(c) || (!c.is_ascii() && !c.is_whitespace());
+    if !s.is_empty() && s.chars().all(safe) {
+        return s.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("~/").filter(|r| !r.is_empty()) {
+        return format!("~/{}", quote_for(shell, rest));
+    }
+    let name = shell.rsplit('/').next().unwrap_or(shell).trim_start_matches('-');
+    if name.ends_with("csh") {
+        format!("'{}'", s.replace('\'', "'\\''").replace('!', "'\\!'"))
+    } else if name == "fish" {
+        format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Query parameters that only say where a link was found.
+pub fn is_tracker(key: &str) -> bool {
+    key.starts_with("utm_") || matches!(key, "fbclid" | "gclid" | "gclsrc" | "dclid" | "msclkid" | "mc_cid" | "mc_eid" | "igshid" | "yclid")
+}
+
+/// A link taken apart: before its `?`, its parameters, and its `#...`.
+pub fn split_url(url: &str) -> (String, Vec<(String, String)>, String) {
+    let (rest, frag) = match url.split_once('#') {
+        Some((r, f)) => (r, format!("#{f}")),
+        None => (url, String::new()),
+    };
+    let Some((base, query)) = rest.split_once('?') else { return (rest.to_string(), Vec::new(), frag) };
+    let params = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (p.to_string(), String::new()),
+        })
+        .collect();
+    (base.to_string(), params, frag)
+}
+
+/// A link put back together from its parts, the parameters not kept left
+/// out.
+pub fn join_url(base: &str, params: &[(String, String, bool)], frag: &str) -> String {
+    let kept: Vec<String> = params.iter().filter(|p| p.2).map(|(k, v, _)| if v.is_empty() { k.clone() } else { format!("{k}={v}") }).collect();
+    if kept.is_empty() {
+        format!("{base}{frag}")
+    } else {
+        format!("{base}?{}{frag}", kept.join("&"))
+    }
+}
+
+/// A link without its trackers.
+pub fn strip_trackers(url: &str) -> String {
+    let (base, params, frag) = split_url(url);
+    let params: Vec<(String, String, bool)> = params.into_iter().map(|(k, v)| (k.clone(), v, !is_tracker(&k))).collect();
+    join_url(&base, &params, &frag)
+}
+
+/// A path as typed split at its last slash: the folder part, with the
+/// slash, and the name after it.
+pub fn split_path(s: &str) -> (&str, &str) {
+    match s.rfind('/') {
+        Some(i) => (&s[..=i], &s[i + 1..]),
+        None => ("", s),
+    }
+}
+
+/// A folder as a person writes it: home as `~`.
+fn tilde(dir: &Path) -> String {
+    match dir.strip_prefix(crate::pty::home()) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => dir.display().to_string(),
+    }
+}
+
+/// When a file changed, as a row says it.
+fn when(age: Duration) -> String {
+    match age.as_secs() / 86400 {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        d if d < 60 => format!("{d} days ago"),
+        d => format!("{} months ago", d / 30),
+    }
+}
+
+/// A file beside the chip's, as its flyout lists it.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+    /// Its size and when it changed, or "folder".
+    pub meta: String,
+}
+
+/// The files in folder `dir`, by name; hidden ones only when `stem`
+/// starts with a dot; narrowed to those with `stem` in their name when
+/// `filter`, those starting with it first.
+pub fn listing(dir: &Path, stem: &str, filter: bool) -> Vec<Entry> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let now = std::time::SystemTime::now();
+    let q = stem.to_lowercase();
+    let mut out: Vec<(u8, Entry)> = read
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && !stem.starts_with('.') {
+                return None;
+            }
+            let n = name.to_lowercase();
+            let rank = if !filter || q.is_empty() || n.starts_with(&q) {
+                0
+            } else if n.contains(&q) {
+                1
+            } else {
+                return None;
+            };
+            let meta = std::fs::metadata(e.path()).ok()?;
+            let dir = meta.is_dir();
+            let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or_default();
+            let meta = if dir { "folder".to_string() } else { format!("{} · {}", super::transfers::size(meta.len()), when(age)) };
+            Some((rank, Entry { name, dir, meta }))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
+    out.into_iter().map(|(_, e)| e).collect()
+}
+
+/// The panel under the prompt for a chip picked: a field with its whole
+/// text, and a list (a path's neighbours, a link's parameters).
+#[derive(Clone, Debug, Default)]
+pub struct Flyout {
+    pub field: crate::field::TextField,
+    /// Nothing done in it yet: Backspace still deletes the chip.
+    pub fresh: bool,
+    /// The list narrowed to the name typed: once it is typed.
+    pub filter: bool,
+    pub rows: Vec<Entry>,
+    pub selected: Option<usize>,
+    pub first: usize,
+    /// A link's parts: before its `?`, its parameters (and whether each
+    /// is kept), its `#...`; whether they are shown, and which is picked.
+    pub base: String,
+    pub params: Vec<(String, String, bool)>,
+    pub frag: String,
+    pub params_open: bool,
+    pub param_sel: Option<usize>,
+    /// The pane's folder, for a relative path; none on another machine.
+    pub cwd: Option<PathBuf>,
+}
+
+/// Rows of a flyout's list shown at once.
+const SHOWN: usize = 8;
+
+impl Flyout {
+    pub fn new(value: &str, cwd: Option<PathBuf>) -> Flyout {
+        let mut f = Flyout { fresh: true, cwd, ..Default::default() };
+        if is_url(value) {
+            let (base, params, frag) = split_url(value);
+            f.base = base;
+            f.params = params.into_iter().map(|(k, v)| (k.clone(), v, !is_tracker(&k))).collect();
+            f.frag = frag;
+            f.field = crate::field::TextField::new(&strip_trackers(value));
+        } else {
+            f.field = crate::field::TextField::new(value);
+            f.relist();
+            // The chip's own file picked in the list, to show where it is.
+            let (_, stem) = split_path(value.trim_end_matches('/'));
+            f.selected = f.rows.iter().position(|e| e.name == stem);
+            f.first = f.selected.map_or(0, |s| s.saturating_sub(SHOWN - 1));
+        }
+        f
+    }
+
+    pub fn is_link(&self) -> bool {
+        is_url(&self.field.string())
+    }
+
+    /// The folder the field's path is in, as typed and whole.
+    pub fn folder(&self) -> Option<(String, PathBuf)> {
+        let text = self.field.string();
+        let cwd = self.cwd.as_ref()?;
+        // A folder's chip, "sub": the files beside it, in its parent.
+        let (prefix, _) = split_path(if self.filter { &text } else { text.trim_end_matches('/') });
+        let dir = if prefix.is_empty() { cwd.clone() } else { expand(prefix, cwd) };
+        Some((prefix.to_string(), dir))
+    }
+
+    /// The list made again from what the field says.
+    pub fn relist(&mut self) {
+        let text = self.field.string();
+        self.rows = match self.folder() {
+            Some((_, dir)) if !is_url(&text) => {
+                let (_, stem) = split_path(&text);
+                listing(&dir, stem, self.filter)
+            }
+            _ => Vec::new(),
+        };
+    }
+
+    /// The field changed by a key: the list narrowed, or a link's
+    /// parameters read from it again.
+    pub fn changed(&mut self) {
+        self.fresh = false;
+        let text = self.field.string();
+        if is_url(&text) {
+            let (base, params, frag) = split_url(&text);
+            self.base = base;
+            self.params = params.into_iter().map(|(k, v)| (k.clone(), v, !is_tracker(&k))).collect();
+            self.frag = frag;
+            self.rows.clear();
+            self.selected = None;
+            self.param_sel = None;
+        } else {
+            self.params.clear();
+            self.filter = true;
+            self.relist();
+            self.selected = (!self.rows.is_empty()).then_some(0);
+            self.first = 0;
+        }
+    }
+
+    /// ↑ or ↓: the next row picked, and put in the field.
+    pub fn step(&mut self, down: bool) {
+        self.fresh = false;
+        if self.is_link() {
+            if !self.params_open || self.params.is_empty() {
+                return;
+            }
+            let n = self.params.len();
+            self.param_sel = Some(match (self.param_sel, down) {
+                (None, _) => 0,
+                (Some(i), true) => (i + 1).min(n - 1),
+                (Some(i), false) => i.saturating_sub(1),
+            });
+            return;
+        }
+        if self.rows.is_empty() {
+            return;
+        }
+        let n = self.rows.len();
+        let i = match (self.selected, down) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1).min(n - 1),
+            (Some(i), false) => i.saturating_sub(1),
+        };
+        self.selected = Some(i);
+        self.first = self.first.min(i).max((i + 1).saturating_sub(SHOWN));
+        if let Some((prefix, _)) = self.folder() {
+            let name = self.rows[i].name.clone();
+            self.field = crate::field::TextField::new(&format!("{prefix}{name}"));
+        }
+    }
+
+    /// Tab: a link's parameters shown or folded; a folder picked gone
+    /// into, a file picked taken into the field.
+    pub fn tab(&mut self) {
+        self.fresh = false;
+        if self.is_link() {
+            self.params_open = !self.params_open;
+            self.param_sel = None;
+            return;
+        }
+        let (Some(i), Some((prefix, _))) = (self.selected, self.folder()) else { return };
+        let Some(e) = self.rows.get(i).cloned() else { return };
+        if e.dir {
+            self.field = crate::field::TextField::new(&format!("{prefix}{}/", e.name));
+            self.filter = true;
+            self.relist();
+            self.selected = (!self.rows.is_empty()).then_some(0);
+            self.first = 0;
+        } else {
+            self.field = crate::field::TextField::new(&format!("{prefix}{}", e.name));
+        }
+    }
+
+    /// Space on a parameter: kept or dropped.
+    pub fn toggle_param(&mut self) -> bool {
+        let Some(i) = self.param_sel.filter(|_| self.params_open && self.is_link()) else { return false };
+        if let Some(p) = self.params.get_mut(i) {
+            p.2 = !p.2;
+        }
+        self.field = crate::field::TextField::new(&join_url(&self.base, &self.params, &self.frag));
+        true
+    }
+
+    /// What Enter puts on the line, unquoted: the link without what is
+    /// dropped; the path typed, else the file picked for what was typed.
+    pub fn value(&self) -> String {
+        let text = self.field.string();
+        if is_url(&text) {
+            return join_url(&self.base, &self.params, &self.frag);
+        }
+        let there = self.cwd.as_ref().is_some_and(|cwd| expand(&text, cwd).exists());
+        match (there, self.selected.and_then(|i| self.rows.get(i)), self.folder()) {
+            (false, Some(e), Some((prefix, _))) => format!("{prefix}{}", e.name),
+            _ => text,
+        }
+    }
+}
+
+/// A chip picked by Backspace: ringed, its flyout open.
 #[derive(Clone, Debug)]
 pub struct Picked {
     pub pane: PaneId,
     pub chip: Chip,
+    /// Its text on the line, quotes and all.
+    pub raw: String,
+    /// Where it starts on the screen (row from the top of the scrollback,
+    /// column), and the line's last row: the flyout goes under that.
+    pub at: (u64, u16),
+    pub last_row: u64,
+    pub flyout: Flyout,
 }
 
 /// What jot keeps of the prompt's chips.
@@ -359,18 +673,8 @@ impl App {
     /// when it was taken here.
     pub(super) fn prompt_key(&mut self, id: PaneId, code: KeyCode) -> bool {
         let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key() && !self.mods.shift_key();
-        // A chip picked: Backspace again deletes it, Esc lets it go; any
-        // other key lets it go and is the shell's.
-        if let Some(picked) = self.pchips.picked.clone() {
-            if picked.pane == id && plain && code == KeyCode::Backspace {
-                self.pchips.picked = None;
-                self.send_key_times(id, KeyCode::Backspace, picked.chip.end - picked.chip.start);
-                self.full = true;
-                self.redraw();
-                return true;
-            }
+        if self.pchips.picked.is_some() {
             self.prompt_unpick();
-            return code == KeyCode::Escape && picked.pane == id;
         }
         let press = match code {
             KeyCode::ArrowLeft => Press::Left,
@@ -386,7 +690,14 @@ impl App {
             Some(Does::Left(n)) => self.send_key_times(id, KeyCode::ArrowLeft, n),
             Some(Does::Right(n)) => self.send_key_times(id, KeyCode::ArrowRight, n),
             Some(Does::Pick(i)) => {
-                self.pchips.picked = Some(Picked { pane: id, chip: line.chips[i].clone() });
+                let chip = line.chips[i].clone();
+                let raw: String = line.text[chip.start..chip.end].iter().collect();
+                let at = line.cells[chip.start];
+                let last_row = line.cells.last().map_or(at.0, |c| c.0);
+                let remote = crate::mux::split_id(id).0 != 0 || self.panes.get(&id).is_some_and(|p| p.pty.remote());
+                let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).filter(|_| !remote);
+                let flyout = Flyout::new(&chip.value, cwd);
+                self.pchips.picked = Some(Picked { pane: id, chip, raw, at, last_row, flyout });
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.full = true;
                 }
@@ -397,11 +708,294 @@ impl App {
         self.redraw();
         true
     }
+
+    /// Whether a chip's flyout is open: the keys are its.
+    pub(super) fn flyout_open(&self) -> bool {
+        self.pchips.picked.is_some()
+    }
+
+    /// A key to the flyout: Esc leaves it, nothing changed; Backspace, if
+    /// nothing was done in it, deletes the chip; Enter puts what it says
+    /// in the chip's place; ↑ ↓ pick, Tab goes into a folder or unfolds a
+    /// link's parameters, Space keeps or drops one; the rest edit the
+    /// field.
+    pub(super) fn flyout_key(&mut self, event: &winit::event::KeyEvent) {
+        let PhysicalKey::Code(code) = event.physical_key else { return };
+        let Some(picked) = self.pchips.picked.as_ref() else { return };
+        let id = picked.pane;
+        let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
+        match code {
+            KeyCode::Escape => return self.prompt_unpick(),
+            KeyCode::Backspace if plain && picked.flyout.fresh => {
+                let n = picked.chip.end - picked.chip.start;
+                self.pchips.picked = None;
+                self.send_key_times(id, KeyCode::Backspace, n);
+                self.full = true;
+                return self.redraw();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => return self.flyout_take(),
+            KeyCode::ArrowUp | KeyCode::ArrowDown if plain => {
+                if let Some(p) = self.pchips.picked.as_mut() {
+                    p.flyout.step(code == KeyCode::ArrowDown);
+                }
+            }
+            KeyCode::Tab if plain => {
+                if let Some(p) = self.pchips.picked.as_mut() {
+                    p.flyout.tab();
+                }
+            }
+            _ => {
+                if code == KeyCode::Space && plain && self.pchips.picked.as_mut().is_some_and(|p| p.flyout.toggle_param()) {
+                    self.full = true;
+                    return self.redraw();
+                }
+                let paste = (self.mods.control_key() && code == KeyCode::KeyV) || (self.mods.shift_key() && code == KeyCode::Insert);
+                let pasted = if paste { self.clip_get(false).map(|s| s.trim().to_string()) } else { None };
+                let code = if code == KeyCode::Insert { KeyCode::KeyV } else { code };
+                let mods = if paste { ModifiersState::CONTROL } else { self.mods };
+                let copied = std::cell::RefCell::new(None);
+                if let Some(p) = self.pchips.picked.as_mut() {
+                    let out = p.flyout.field.key(code, mods, event.text.as_deref(), &mut || pasted.clone(), &mut |s| *copied.borrow_mut() = Some(s));
+                    if out == crate::field::Outcome::Changed {
+                        p.flyout.changed();
+                    } else if out == crate::field::Outcome::Moved {
+                        p.flyout.fresh = false;
+                    }
+                }
+                if let Some(s) = copied.into_inner() {
+                    self.clip_set(s, false);
+                }
+            }
+        }
+        self.full = true;
+        self.redraw();
+    }
+
+    /// Enter in the flyout: the chip's text rubbed out (a Backspace each)
+    /// and what the field says typed in its place, quoted for the pane's
+    /// shell; nothing sent when it is the same.
+    fn flyout_take(&mut self) {
+        let Some(picked) = self.pchips.picked.take() else { return };
+        let id = picked.pane;
+        let value = picked.flyout.value();
+        let shell = self.panes.get(&id).and_then(|p| p.pty.foreground()).unwrap_or_default();
+        let typed = quote_for(&shell, &value);
+        if !value.is_empty() && typed != picked.raw {
+            self.send_key_times(id, KeyCode::Backspace, picked.chip.end - picked.chip.start);
+            self.send_text(id, &typed);
+        }
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.full = true;
+        }
+        self.full = true;
+        self.redraw();
+    }
+
+    /// The flyout, under the prompt's line from the chip's left (over it
+    /// near the pane's foot).
+    pub(super) fn draw_flyout(&mut self) {
+        let Some(picked) = &self.pchips.picked else { return };
+        let id = picked.pane;
+        // Its prompt gone (the command ran, a program took the screen): it
+        // goes too.
+        if self.prompt_read(id).is_none() {
+            self.pchips.picked = None;
+            return;
+        }
+        let Some(picked) = &self.pchips.picked else { return };
+        let Some(p) = self.panes.get(&id) else { return };
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (_, offset, _) = p.term.scrollbar();
+        let content = p.content;
+        let x = content.x + picked.at.1 as i32 * cw;
+        let below = content.y + (picked.last_row.saturating_sub(offset) as i32 + 1) * ch + self.px(4.0);
+        let above = content.y + (picked.at.0.saturating_sub(offset) as i32) * ch - self.px(4.0);
+        let f = picked.flyout.clone();
+        let fresh = f.fresh;
+        let c = self.cur_theme.chrome();
+        let accent = self.cur_accent;
+        let scale = self.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        let (uh, sh) = (self.fonts.ui.height, self.fonts.small.height);
+        let row_h = uh + px(10.0);
+        let pad = px(10.0);
+        let link = f.is_link();
+        // Its parts, top to bottom: the field; a path's folder and its
+        // files; a link's parameters, folded or a row each; the keys.
+        let field_h = uh + px(14.0);
+        let shown: Vec<(usize, Entry)> = if link { Vec::new() } else { f.rows.iter().cloned().enumerate().skip(f.first).take(SHOWN).collect() };
+        let list_h = if link {
+            match (f.params.is_empty(), f.params_open) {
+                (true, _) => 0,
+                (false, false) => row_h,
+                (false, true) => sh + px(8.0) + f.params.len().min(12) as i32 * row_h,
+            }
+        } else if f.cwd.is_some() {
+            sh + px(8.0) + shown.len() as i32 * row_h
+        } else {
+            0
+        };
+        let foot_h = sh + px(8.0);
+        let w = px(520.0).min(self.canvas.width - px(16.0));
+        let h = pad + field_h + px(8.0) + list_h + (if list_h > 0 { px(6.0) } else { 0 }) + foot_h + pad;
+        let x = x.min(self.canvas.width - w - px(8.0)).max(px(8.0));
+        let y = if below + h <= self.canvas.height - px(8.0) { below } else { (above - h).max(px(8.0)) };
+        let r = Rect { x, y, w, h };
+        let area = Rect { x: r.x - px(20.0), y: r.y - px(20.0), w: r.w + px(40.0), h: r.h + px(40.0) };
+        self.float_save(area);
+        self.canvas.panel(r, px(10.0), c.panel, c.edge);
+        // The field: its text scrolled to keep the cursor in view.
+        let fr = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: field_h };
+        self.canvas.round_fill(fr, px(7.0), mix(c.panel, 0x000000, 80), 255);
+        self.canvas.ring(fr, px(7.0), 1, c.edge);
+        let room = fr.w - px(20.0);
+        let upto: String = f.field.text[..f.field.cursor.min(f.field.text.len())].iter().collect();
+        let cur_w = self.fonts.ui.width(&upto);
+        let shift = (cur_w - room + px(4.0)).max(0);
+        let inner = Rect { x: fr.x + px(8.0), y: fr.y, w: fr.w - px(16.0), h: fr.h };
+        f.field.draw(&mut self.canvas, &mut self.fonts.ui, inner.x + px(2.0) - shift, fr.y + (field_h - uh) / 2, c.text, mix(c.panel, accent, 120), true, inner);
+        let mut top = fr.y + field_h + px(8.0);
+        let lx = r.x + pad;
+        if link && !f.params.is_empty() {
+            if !f.params_open {
+                let rr = Rect { x: lx, y: top, w: r.w - 2 * pad, h: row_h };
+                let t = format!("Parameters {}", f.params.len());
+                self.canvas.text(&mut self.fonts.ui, &t, (lx + px(8.0)) as f32, top + (row_h - uh) / 2, c.dim, rr);
+            } else {
+                self.canvas.text(&mut self.fonts.small, "Parameters", (lx + px(8.0)) as f32, top + px(4.0), c.dim, r);
+                top += sh + px(8.0);
+                let key_w = f.params.iter().map(|p| self.fonts.ui.width(&p.0)).max().unwrap_or(0).min(px(180.0));
+                for (i, (k, v, keep)) in f.params.iter().enumerate().take(12) {
+                    let rr = Rect { x: lx, y: top, w: r.w - 2 * pad, h: row_h };
+                    if f.param_sel == Some(i) {
+                        self.canvas.round_fill(rr, px(5.0), c.hover, 255);
+                    }
+                    let color = if *keep { c.text } else { c.faint };
+                    let ty = top + (row_h - uh) / 2;
+                    let kx = lx + px(8.0);
+                    let ke = self.canvas.text_fit(&mut self.fonts.ui, k, kx, ty, key_w, color, rr);
+                    let vx = kx + key_w + px(16.0);
+                    let ve = self.canvas.text_fit(&mut self.fonts.ui, v, vx, ty, rr.x + rr.w - px(8.0) - vx, color, rr);
+                    // Dropped: struck out.
+                    if !*keep {
+                        let mid = ty + uh / 2;
+                        self.canvas.fill(Rect { x: kx, y: mid, w: (ke - kx).max(0), h: 1.max(px(1.0)) }, color);
+                        if !v.is_empty() {
+                            self.canvas.fill(Rect { x: vx, y: mid, w: (ve - vx).max(0), h: 1.max(px(1.0)) }, color);
+                        }
+                    }
+                    top += row_h;
+                }
+                top -= row_h * f.params.len().min(12) as i32;
+                top -= sh + px(8.0);
+            }
+            top += list_h + px(6.0);
+        } else if !link && f.cwd.is_some() {
+            let label = match f.folder() {
+                Some((prefix, _)) if !prefix.is_empty() => format!("In {}", prefix.trim_end_matches('/')),
+                Some((_, dir)) => format!("In {}", tilde(&dir)),
+                None => String::new(),
+            };
+            self.canvas.text(&mut self.fonts.small, &label, (lx + px(8.0)) as f32, top + px(4.0), c.dim, r);
+            let mut ry = top + sh + px(8.0);
+            for (i, e) in &shown {
+                let rr = Rect { x: lx, y: ry, w: r.w - 2 * pad, h: row_h };
+                if f.selected == Some(*i) {
+                    self.canvas.round_fill(rr, px(5.0), c.hover, 255);
+                }
+                let mw = self.fonts.small.width(&e.meta);
+                let name = if e.dir { format!("{}/", e.name) } else { e.name.clone() };
+                self.canvas.text_fit(&mut self.fonts.ui, &name, lx + px(8.0), ry + (row_h - uh) / 2, rr.w - mw - px(32.0), c.text, rr);
+                self.canvas.text(&mut self.fonts.small, &e.meta, (rr.x + rr.w - px(8.0) - mw) as f32, ry + (row_h - sh) / 2, c.dim, rr);
+                ry += row_h;
+            }
+            top += list_h + px(6.0);
+        }
+        // The keys it takes, dim.
+        let dropped = f.params.iter().any(|p| !p.2);
+        let mut keys: Vec<&str> = Vec::new();
+        if link {
+            if !f.params.is_empty() {
+                keys.push(if f.params_open { "Tab folds them" } else { "Tab shows them" });
+            }
+            keys.push(if dropped { "Enter keeps it without the trackers" } else { "Enter keeps" });
+        } else {
+            if !f.rows.is_empty() {
+                keys.push("↑ ↓ pick");
+            }
+            keys.push("Enter keeps");
+        }
+        keys.push("Esc leaves");
+        if fresh {
+            keys.push("Backspace again deletes");
+        }
+        let mut kx = lx + px(4.0);
+        for k in keys {
+            kx = self.canvas.text(&mut self.fonts.small, k, kx as f32, top + px(2.0), c.faint, r) + px(14.0);
+        }
+        self.damage.push(area);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quoted as each shell wants it: nothing when nothing is needed, a
+    /// `~/` kept out, tcsh's `!` outside the quotes.
+    #[test]
+    fn a_word_is_quoted_for_the_panes_shell() {
+        assert_eq!(quote_for("bash", "~/Videos/2026/clip-v2.mp4"), "~/Videos/2026/clip-v2.mp4");
+        assert_eq!(quote_for("bash", "/home/jj/My Clips/clip (final) v2.mp4"), "'/home/jj/My Clips/clip (final) v2.mp4'");
+        assert_eq!(quote_for("bash", "~/My Clips/a.mp4"), "~/'My Clips/a.mp4'");
+        assert_eq!(quote_for("bash", "it's.txt"), "'it'\\''s.txt'");
+        assert_eq!(quote_for("bash", "a!b$c"), "'a!b$c'");
+        assert_eq!(quote_for("zsh", "a!b$c"), "'a!b$c'");
+        assert_eq!(quote_for("tcsh", "a!b$c"), "'a'\\!'b$c'");
+        assert_eq!(quote_for("-tcsh", "it's"), "'it'\\''s'");
+        assert_eq!(quote_for("fish", "it's"), "'it\\'s'");
+        assert_eq!(quote_for("bash", "https://example.com/a?b=1&c=2"), "'https://example.com/a?b=1&c=2'");
+        assert_eq!(quote_for("bash", "https://example.com/a/b"), "https://example.com/a/b");
+    }
+
+    #[test]
+    fn trackers_are_struck_from_a_link() {
+        assert_eq!(strip_trackers("https://example.com/r?page=2&format=json&utm_source=nl&utm_campaign=dec"), "https://example.com/r?page=2&format=json");
+        assert_eq!(strip_trackers("https://x.io/?fbclid=abc#top"), "https://x.io/#top");
+        assert_eq!(strip_trackers("https://x.io/a?gclid=1&q=rust"), "https://x.io/a?q=rust");
+        assert_eq!(strip_trackers("https://x.io/a?q"), "https://x.io/a?q");
+        assert!(is_tracker("utm_medium") && is_tracker("fbclid") && is_tracker("gclid") && !is_tracker("utm") && !is_tracker("page"));
+        let (base, params, frag) = split_url("https://x.io/p?a=1&b#f");
+        assert_eq!((base.as_str(), frag.as_str()), ("https://x.io/p", "#f"));
+        assert_eq!(params, vec![("a".to_string(), "1".to_string()), ("b".to_string(), String::new())]);
+    }
+
+    /// A chip's flyout: its neighbours listed, its own picked; typing
+    /// narrows them, Enter takes the one picked for a name half typed.
+    #[test]
+    fn a_path_flyout_lists_and_narrows() {
+        let dir = std::env::temp_dir().join(format!("jot-flyout-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in ["sub/one.txt", "sub/two.txt", "sub/three.md"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let mut f = Flyout::new("sub/two.txt", Some(dir.clone()));
+        let names: Vec<&str> = f.rows.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["one.txt", "three.md", "two.txt"]);
+        assert_eq!(f.selected, Some(2));
+        assert!(f.fresh);
+        f.step(false);
+        assert_eq!(f.field.string(), "sub/three.md");
+        f.field = crate::field::TextField::new("sub/on");
+        f.changed();
+        assert_eq!(f.rows.len(), 1);
+        assert_eq!(f.value(), "sub/one.txt");
+        let link = Flyout::new("https://x.io/a?q=1&utm_source=z", None);
+        assert_eq!(link.field.string(), "https://x.io/a?q=1");
+        assert_eq!(link.params.len(), 2);
+        assert_eq!(link.value(), "https://x.io/a?q=1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn chips(line: &str, files: &[&str]) -> Vec<(String, ChipKind)> {
         let c: Vec<char> = line.chars().collect();
