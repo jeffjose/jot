@@ -809,11 +809,14 @@ impl Client {
     fn start(path: &std::path::Path) -> io::Result<(UnixStream, String, Vec<Held>)> {
         std::fs::create_dir_all(dir())?;
         server::launch(path)?;
-        for _ in 0..200 {
+        // Poll quickly at first (1 ms) since the server typically binds in 1-2 ms,
+        // then back off to 10 ms up to ~2 s total.
+        for i in 0..240 {
             if let Ok(s) = UnixStream::connect(path) {
                 return Self::hello(s);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let ms = if i < 20 { 1 } else if i < 40 { 2 } else { 10 };
+            std::thread::sleep(Duration::from_millis(ms));
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, "the session did not start"))
     }

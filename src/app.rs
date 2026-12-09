@@ -251,6 +251,12 @@ pub struct App {
     /// The GPU the main window is drawn with, when there is one: before
     /// the window, so that it goes first.
     gpu: Option<crate::gpu::Gpu>,
+    /// Background GPU adapter/device initialization result (arrives after first CPU frame).
+    gpu_rx: Option<Receiver<Option<crate::gpu::GpuReady>>>,
+    /// Display handle held until frame #1 has been presented, then handed to
+    /// the background GPU init thread so Vulkan driver loading never contends
+    /// with frame #1.
+    gpu_display: Option<winit::event_loop::OwnedDisplayHandle>,
     window: Option<Rc<Window>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     canvas: Canvas,
@@ -763,12 +769,13 @@ impl App {
         }
         let held: HashMap<u64, crate::mux::Held> = attached.panes.into_iter().map(|h| (h.pane, h)).collect();
         let notes = attached.notes;
-        let font_size = config.font_size;
+        let font_size = start_window.map_or(config.font_size, |s| s.font_size.clamp(6.0, 48.0));
+        let (sb_open, sb_width, sb_frac) = persist::load_sidebar();
         let theme = Theme::by_name(&config.theme);
         let accent = crate::theme::accent(&config.accent);
         App {
             fonts: Fonts::new(&crate::font::Choice { family: config.font_family.clone(), size: font_size, ui_family: config.ui_font_family.clone(), ui_size: config.ui_font_size, line_height: config.line_height, ligatures: config.ligatures, bold: config.bold_text, lcd: crate::font::lcd_for(&config.subpixel) }, 1.0),
-            font_size: start_window.map_or(font_size, |s| s.font_size.clamp(6.0, 48.0)),
+            font_size,
             normal: None,
             start_window,
             config,
@@ -776,6 +783,8 @@ impl App {
             rx,
             woken,
             gpu: None,
+            gpu_rx: None,
+            gpu_display: None,
             window: None,
             surface: None,
             canvas: Canvas::new(),
@@ -920,8 +929,8 @@ impl App {
             chip_panel: None,
             chip_news: Default::default(),
             // The quake window starts without it; its bar has the button.
-            sidebar_open: persist::load_sidebar().0 && !crate::quake_mode(),
-            sidebar_width: persist::load_sidebar().1,
+            sidebar_open: sb_open && !crate::quake_mode(),
+            sidebar_width: sb_width,
             side_hits: Vec::new(),
             side_bars: Vec::new(),
             side_lit: None,
@@ -931,7 +940,7 @@ impl App {
             side_scroll_max: 0,
             side_ws_scroll: 0,
             side_ws_scroll_max: 0,
-            side_ws_frac: persist::load_sidebar().2,
+            side_ws_frac: sb_frac,
             side_split: None,
             side_split_lit: false,
             side_preview_due: None,
@@ -1146,6 +1155,7 @@ impl App {
         for m in &self.machines {
             m.client.mute.store(true, Ordering::Release);
         }
+        let (now_ms, now_inst) = (crate::mux::now_ms(), Instant::now());
         for (id, log) in std::mem::take(&mut self.replays) {
             for e in crate::mux::log_entries(&log) {
                 let Some(p) = self.panes.get_mut(&id) else { break };
@@ -1157,12 +1167,12 @@ impl App {
                         p.rows = rows;
                     }
                     crate::mux::Entry::Time(ms) => {
-                        let ago = Duration::from_millis(crate::mux::now_ms().saturating_sub(ms));
-                        self.replay_at = Instant::now().checked_sub(ago);
+                        let ago = Duration::from_millis(now_ms.saturating_sub(ms));
+                        self.replay_at = now_inst.checked_sub(ago);
                     }
                     crate::mux::Entry::Bytes(b) => {
                         p.term.write(b);
-                        if !p.has_images && b.windows(3).any(|w| w == b"\x1b_G") {
+                        if !p.has_images && has_kitty_graphics(b) {
                             p.has_images = true;
                         }
                         self.shell_events(id);
@@ -3526,12 +3536,24 @@ impl App {
         self.draw_hosts();
         self.draw_tooltip();
         let drawn = t0.elapsed();
+        self.poll_gpu_ready();
         coalesce_damage(&mut self.damage, self.canvas.width, self.canvas.height);
         // How much is sent to the screen.
         let sent: i64 = self.damage.iter().map(|d| d.w.max(0) as i64 * d.h.max(0) as i64).sum();
         self.present();
         if crate::debug() {
             eprintln!("frame: drawn {:.2} ms, shown {:.2} ms, sent {} kpx", drawn.as_secs_f64() * 1000.0, (t0.elapsed() - drawn).as_secs_f64() * 1000.0, sent / 1000);
+        }
+        // Start background GPU discovery right after frame #1 is on screen so
+        // Vulkan driver loading never contends with startup rendering.
+        if let Some(display) = self.gpu_display.take() {
+            let (tx, rx) = channel();
+            let proxy = self.proxy.clone();
+            crate::gpu::init_async(display, move |ready| {
+                let _ = tx.send(ready);
+                let _ = proxy.send_event(());
+            });
+            self.gpu_rx = Some(rx);
         }
     }
 
@@ -4691,6 +4713,33 @@ impl App {
         self.saved_at = Instant::now();
         self.unsaved = !self.sync_waiting.is_empty();
     }
+
+    fn poll_gpu_ready(&mut self) {
+        let Some(rx) = &self.gpu_rx else { return };
+        match rx.try_recv() {
+            Ok(Some(ready)) => {
+                self.gpu_rx = None;
+                if let Some(window) = &self.window {
+                    let size = window.inner_size();
+                    self.gpu = unsafe { crate::gpu::Gpu::from_ready(ready, window, size.width, size.height) };
+                }
+                if crate::debug() {
+                    eprintln!("drawn with {}", self.gpu.as_ref().map_or("the CPU".to_string(), |g| format!("the GPU: {}", g.name)));
+                }
+                if self.gpu.is_some() {
+                    self.full = true;
+                    self.redraw();
+                }
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.gpu_rx = None;
+                if crate::debug() {
+                    eprintln!("drawn with the CPU");
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
 }
 
 impl ApplicationHandler<()> for App {
@@ -4721,21 +4770,21 @@ impl ApplicationHandler<()> for App {
         let context = Context::new(window.clone()).expect("failed to connect to display");
         self.surface = Some(Surface::new(&context, window.clone()).expect("failed to create surface"));
         self.scale = window.scale_factor() as f32;
-        self.fonts = Fonts::new(&self.font_choice(), self.scale);
+        if (self.scale - 1.0).abs() > 1e-4 {
+            self.fonts = Fonts::new(&self.font_choice(), self.scale);
+        }
         let size = window.inner_size();
         self.canvas.resize(size.width as i32, size.height as i32);
         if let Some(s) = self.surface.as_mut() {
             let _ = s.resize(NonZeroU32::new(size.width.max(1)).unwrap(), NonZeroU32::new(size.height.max(1)).unwrap());
         }
-        // The GPU, unless the settings say the CPU; the CPU too when there
-        // is no GPU to use.
+        // Defer GPU initialization to a background thread launched right after
+        // frame #1 presents, so the window opens immediately (~20-40 ms) instead
+        // of blocking ~240 ms on Vulkan adapter/device discovery.
         if self.config.renderer != "cpu" {
-            // The window is kept in self.window, and the GPU, declared
-            // before it, goes first.
-            self.gpu = unsafe { crate::gpu::Gpu::new(&window, event_loop.owned_display_handle(), size.width, size.height) };
-        }
-        if crate::debug() {
-            eprintln!("drawn with {}", self.gpu.as_ref().map_or("the CPU".to_string(), |g| format!("the GPU: {}", g.name)));
+            self.gpu_display = Some(event_loop.owned_display_handle());
+        } else if crate::debug() {
+            eprintln!("drawn with the CPU");
         }
         self.window = Some(window);
         // Its size from before, if it opened maximized; else as it is.
@@ -4763,6 +4812,7 @@ impl ApplicationHandler<()> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _: ()) {
+        self.poll_gpu_ready();
         self.drain(event_loop);
         self.collect_ran();
         // A machine that could not be reached tested fine: tried again.
@@ -5187,40 +5237,46 @@ pub(super) fn window_attributes(title: &str, size: impl Into<winit::dpi::Size>) 
 /// The icon built in: a prompt on tomato, at 64 pixels, as a window's is
 /// shown; X11 takes no more in one request than a 256 one would need.
 fn app_icon() -> Option<winit::window::Icon> {
-    static PNG: &[u8] = include_bytes!("../assets/jot.png");
-    let mut reader = png::Decoder::new(std::io::Cursor::new(PNG)).read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    let (w, h) = (info.width as usize, info.height as usize);
-    let k = (w / 64).max(1);
-    let (ow, oh) = (w / k, h / k);
-    let mut out = vec![0u8; ow * oh * 4];
-    for y in 0..oh {
-        for x in 0..ow {
-            // Each pixel the mean of the block it stands for, its colors
-            // weighed by how opaque they are, so edges do not darken.
-            let mut sum = [0u32; 4];
-            for dy in 0..k {
-                for dx in 0..k {
-                    let i = ((y * k + dy) * w + x * k + dx) * 4;
-                    let a = buf[i + 3] as u32;
-                    for c in 0..3 {
-                        sum[c] += buf[i + c] as u32 * a;
+    static DECODED: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    let (rgba, w, h) = DECODED
+        .get_or_init(|| {
+            static PNG: &[u8] = include_bytes!("../assets/jot.png");
+            let mut reader = png::Decoder::new(std::io::Cursor::new(PNG)).read_info().ok()?;
+            let mut buf = vec![0; reader.output_buffer_size()?];
+            let info = reader.next_frame(&mut buf).ok()?;
+            if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+                return None;
+            }
+            let (w, h) = (info.width as usize, info.height as usize);
+            let k = (w / 64).max(1);
+            let (ow, oh) = (w / k, h / k);
+            let mut out = vec![0u8; ow * oh * 4];
+            for y in 0..oh {
+                for x in 0..ow {
+                    let mut sum = [0u32; 4];
+                    for dy in 0..k {
+                        for dx in 0..k {
+                            let i = ((y * k + dy) * w + x * k + dx) * 4;
+                            let a = buf[i + 3] as u32;
+                            sum[0] += buf[i] as u32 * a;
+                            sum[1] += buf[i + 1] as u32 * a;
+                            sum[2] += buf[i + 2] as u32 * a;
+                            sum[3] += a;
+                        }
                     }
-                    sum[3] += a;
+                    let o = (y * ow + x) * 4;
+                    if sum[3] != 0 {
+                        out[o] = (sum[0] / sum[3]) as u8;
+                        out[o + 1] = (sum[1] / sum[3]) as u8;
+                        out[o + 2] = (sum[2] / sum[3]) as u8;
+                    }
+                    out[o + 3] = (sum[3] / (k * k) as u32) as u8;
                 }
             }
-            let o = (y * ow + x) * 4;
-            for c in 0..3 {
-                out[o + c] = if sum[3] == 0 { 0 } else { (sum[c] / sum[3]) as u8 };
-            }
-            out[o + 3] = (sum[3] / (k * k) as u32) as u8;
-        }
-    }
-    winit::window::Icon::from_rgba(out, ow as u32, oh as u32).ok()
+            Some((out, ow as u32, oh as u32))
+        })
+        .as_ref()?;
+    winit::window::Icon::from_rgba(rgba.clone(), *w, *h).ok()
 }
 
 #[cfg(test)]

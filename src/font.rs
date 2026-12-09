@@ -944,6 +944,27 @@ fn emoji_by_default(c: char) -> bool {
         | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55)
 }
 
+/// Read X11 `RESOURCE_MANAGER` directly via x11-dl (avoids spawning `xrdb`).
+/// Returns `Some(Some(s))` if X11 connected and had `RESOURCE_MANAGER`,
+/// `Some(None)` if X11 connected with no property set, or `None` if X11 could not open.
+fn x11_resource_manager() -> Option<Option<String>> {
+    let xlib = x11_dl::xlib::Xlib::open().ok()?;
+    unsafe {
+        let dpy = (xlib.XOpenDisplay)(std::ptr::null());
+        if dpy.is_null() {
+            return None;
+        }
+        let ptr = (xlib.XResourceManagerString)(dpy);
+        let res = if ptr.is_null() {
+            None
+        } else {
+            Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
+        };
+        (xlib.XCloseDisplay)(dpy);
+        Some(res)
+    }
+}
+
 /// Subpixel text as the setting asks: "rgb", "bgr" or "none", or "auto"
 /// to do as the desktop does. Chrome and other X11 programs follow
 /// Xft.rgba; on Wayland, GNOME's own setting says.
@@ -963,17 +984,27 @@ pub fn lcd_for(setting: &str) -> Option<Lcd> {
             _ => None,
         };
         if std::env::var_os("DISPLAY").is_some() {
-            if let Some(out) = run("xrdb", &["-query"]) {
+            let rm = match x11_resource_manager() {
+                Some(v) => v,
+                None => run("xrdb", &["-query"]),
+            };
+            if let Some(out) = rm {
                 if let Some(line) = out.lines().find(|l| l.starts_with("Xft.rgba:")) {
                     return from(line.trim_start_matches("Xft.rgba:"));
                 }
             }
         }
-        let aa = run("gsettings", &["get", "org.gnome.desktop.interface", "font-antialiasing"])?;
-        if aa.trim().trim_matches('\'') != "rgba" {
-            return None;
+        // Only query GNOME gsettings when running under a GNOME/desktop session
+        // (avoids spawning two gsettings subprocesses on bare X11/Xvfb).
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        if !desktop.is_empty() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let aa = run("gsettings", &["get", "org.gnome.desktop.interface", "font-antialiasing"])?;
+            if aa.trim().trim_matches('\'') != "rgba" {
+                return None;
+            }
+            return from(&run("gsettings", &["get", "org.gnome.desktop.interface", "font-rgba-order"])?);
         }
-        from(&run("gsettings", &["get", "org.gnome.desktop.interface", "font-rgba-order"])?)
+        None
     })
 }
 

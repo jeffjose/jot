@@ -40,11 +40,130 @@ pub struct Gpu {
     pub name: String,
 }
 
+/// GPU adapter and device initialized on a background thread so window
+/// startup shows its first frame immediately via the CPU without blocking
+/// ~240 ms on Vulkan/driver discovery.
+pub struct GpuReady {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    module: wgpu::ShaderModule,
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    info: wgpu::AdapterInfo,
+}
+
+/// Initializes wgpu instance, adapter, device, and shader module on a background
+/// thread and invokes `done` when ready (or `None` if no hardware GPU is usable).
+pub fn init_async(display: winit::event_loop::OwnedDisplayHandle, done: impl FnOnce(Option<GpuReady>) + Send + 'static) {
+    let _ = std::thread::Builder::new().name("gpu-init".into()).spawn(move || {
+        let fail = |at: &str| {
+            if crate::debug() {
+                eprintln!("no GPU: {at}");
+            }
+        };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display)));
+        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })) {
+            Ok(a) => a,
+            Err(e) => {
+                fail(&format!("adapter: {e}"));
+                done(None);
+                return;
+            }
+        };
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu && std::env::var_os("JOT_GPU_ANY").is_none() {
+            fail(&format!("{} is the CPU", info.name));
+            done(None);
+            return;
+        }
+        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) {
+            Ok(dq) => dq,
+            Err(e) => {
+                fail(&format!("device: {e}"));
+                done(None);
+                return;
+            }
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("present"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("present"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        done(Some(GpuReady { instance, adapter, device, queue, module, layout, pipeline_layout, info }));
+    });
+}
+
 impl Gpu {
+    /// Finishes GPU setup on the main thread from a background-initialized
+    /// `GpuReady`, attaching it to `window`.
+    ///
+    /// # Safety
+    /// The window must outlive what this returns.
+    pub unsafe fn from_ready(ready: GpuReady, window: &Window, width: u32, height: u32) -> Option<Gpu> {
+        let fail = |at: &str| {
+            if crate::debug() {
+                eprintln!("no GPU: {at}");
+            }
+        };
+        let Ok(target) = wgpu::SurfaceTargetUnsafe::from_window(window) else { fail("no window handle"); return None };
+        let surface = match ready.instance.create_surface_unsafe(target) {
+            Ok(s) => s,
+            Err(e) => {
+                fail(&format!("surface: {e}"));
+                return None;
+            }
+        };
+        if !ready.adapter.is_surface_supported(&surface) {
+            fail("adapter does not support surface");
+            return None;
+        }
+        let mut config = surface.get_default_config(&ready.adapter, width.max(1), height.max(1))?;
+        let caps = surface.get_capabilities(&ready.adapter);
+        if let Some(f) = caps.formats.iter().find(|f| !f.is_srgb()) {
+            config.format = *f;
+        }
+        config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::AutoVsync };
+        config.desired_maximum_frame_latency = 1;
+        surface.configure(&ready.device, &config);
+        let pipeline = ready.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present"),
+            layout: Some(&ready.pipeline_layout),
+            vertex: wgpu::VertexState { module: &ready.module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ready.module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let (texture, bind) = Self::frame(&ready.device, &ready.layout, config.width, config.height);
+        let name = format!("{} ({:?}, {:?})", ready.info.name, ready.info.backend, config.present_mode);
+        Some(Gpu { surface, device: ready.device, queue: ready.queue, config, pipeline, layout: ready.layout, texture, bind, name })
+    }
+
     /// A GPU to draw `window` with, or None when there is none to use.
     ///
     /// # Safety
     /// The window must outlive what this returns.
+    #[allow(dead_code)]
     pub unsafe fn new(window: &Window, display: winit::event_loop::OwnedDisplayHandle, width: u32, height: u32) -> Option<Gpu> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display)));
         let fail = |at: &str| {

@@ -74,13 +74,20 @@ pub fn log_path() -> std::path::PathBuf {
 static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// When the switch was last looked for, in ms; 0 for never.
 static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Fast call-count divider so hot loops (`debuglog::count`) avoid calling
+/// `SystemTime::now()` on every chunk/frame.
+static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Whether the switch is on: looked for at most once a second, and a line
 /// written when this process sees it turned on or off.
+#[inline]
 pub fn switched_on() -> bool {
     use std::sync::atomic::Ordering;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let last = LOOKED.load(Ordering::Relaxed);
+    if last != 0 && (CALLS.fetch_add(1, Ordering::Relaxed) & 255) != 0 {
+        return ON.load(Ordering::Relaxed);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     if last != 0 && now.saturating_sub(last) < 1000 {
         return ON.load(Ordering::Relaxed);
     }
