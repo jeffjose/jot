@@ -4652,6 +4652,8 @@ impl ApplicationHandler<()> for App {
         self.start();
         self.open_pending_popouts(event_loop);
         self.load_recent();
+        // The folders your shells have been in, for @ (places.rs).
+        std::thread::spawn(places::seed_from_history);
         self.set_title();
         self.relayout();
         // Its workspaces said to its sessions at once: shared, every other
