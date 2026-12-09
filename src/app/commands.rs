@@ -99,6 +99,12 @@ pub struct Shell {
     /// they join this pane's queue.
     pub after: Vec<(PaneId, String)>,
     pub prompt_row: u64,
+    /// Where the prompt ends and the line typed begins (OSC 133;B, else
+    /// the cursor at the first key), and the prompt's text on that row
+    /// before it: when the row no longer starts so (Ctrl R's search), the
+    /// line is not where it was (promptchips.rs).
+    pub prompt_end: Option<(u16, u64)>,
+    pub prompt_shown: String,
     pub running: Option<(Instant, u64, String)>,
     pub blocks: Vec<Block>,
 }
@@ -142,8 +148,14 @@ impl App {
                     p.shell.line = Some(String::new());
                     p.shell.expanded = false;
                     p.shell.prompt_row = row;
+                    p.shell.prompt_end = None;
                 }
-                ShellEvent::Input => {}
+                ShellEvent::Input => {
+                    if p.shell.at_prompt {
+                        let at = Self::cursor_row(p);
+                        Self::note_prompt_end(p, at);
+                    }
+                }
                 ShellEvent::Output(cmd) if p.shell.at_prompt => {
                     p.shell.at_prompt = false;
                     let start = p.shell.input_at.map_or(p.shell.prompt_row, |(_, r)| r);
@@ -284,6 +296,14 @@ impl App {
         strip_prompt(line).to_string()
     }
 
+    /// Where the prompt ends, and its text on that row before it, kept.
+    fn note_prompt_end(p: &mut Pane, at: (u16, u64)) {
+        let mut cells = Vec::new();
+        p.term.screen_row(at.1, p.cols, &mut cells);
+        p.shell.prompt_shown = cells.iter().take(at.0 as usize).map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect();
+        p.shell.prompt_end = Some(at);
+    }
+
     fn pane_label(&self, id: PaneId) -> String {
         let name = self.workspaces.iter().find(|w| w.root.contains(id)).map(|w| w.name.clone()).unwrap_or_default();
         let caption = self.panes.get(&id).map(|p| p.caption.clone()).unwrap_or_default();
@@ -295,7 +315,12 @@ impl App {
     pub(super) fn note_typing(&mut self, id: PaneId) {
         if let Some(p) = self.panes.get_mut(&id) {
             if p.shell.at_prompt && p.shell.input_at.is_none() {
-                p.shell.input_at = Some(Self::cursor_row(p));
+                let at = Self::cursor_row(p);
+                p.shell.input_at = Some(at);
+                // No mark said where the prompt ends (tcsh): here, then.
+                if p.shell.prompt_end.is_none() {
+                    Self::note_prompt_end(p, at);
+                }
             }
         }
     }

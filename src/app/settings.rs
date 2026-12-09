@@ -35,6 +35,7 @@ pub enum Key {
     WsTheme,
     Ligatures,
     CommandBars,
+    PromptChips,
     WsColors,
     Bold,
     QuakeHeight,
@@ -55,7 +56,7 @@ pub enum Key {
     Debug,
 }
 
-const ALL_KEYS: [Key; 23] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
+const ALL_KEYS: [Key; 24] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -250,6 +251,7 @@ fn config_key(key: Key) -> &'static str {
         Key::WsTheme => "theme",
         Key::Ligatures => "ligatures",
         Key::CommandBars => "command-bars",
+        Key::PromptChips => "prompt-chips",
         Key::WsColors => "workspace-colors",
         Key::Bold => "bold-text",
         Key::QuakeHeight => "quake-height",
@@ -349,6 +351,7 @@ impl App {
             Key::WsTheme => false,
             Key::Ligatures => !c.ligatures,
             Key::CommandBars => c.command_bars,
+            Key::PromptChips => !c.prompt_chips,
             Key::WsColors => !c.workspace_colors,
             Key::Bold => c.bold_text,
             Key::QuakeHeight => c.quake_height != persist::default_quake_height(),
@@ -433,6 +436,10 @@ impl App {
             }
             Key::CommandBars => {
                 self.config.command_bars = false;
+                self.refresh_panes();
+            }
+            Key::PromptChips => {
+                self.config.prompt_chips = true;
                 self.refresh_panes();
             }
             Key::Ligatures => {
@@ -594,6 +601,13 @@ impl App {
                         self.config.command_bars = !self.config.command_bars;
                         self.config.command_bars
                     }
+                    Key::PromptChips => {
+                        self.config.prompt_chips = !self.config.prompt_chips;
+                        if !self.config.prompt_chips {
+                            self.prompt_chips_off();
+                        }
+                        self.config.prompt_chips
+                    }
                     Key::Ligatures => {
                         self.config.ligatures = !self.config.ligatures;
                         self.config.ligatures
@@ -615,7 +629,7 @@ impl App {
                 if key == Key::WsColors {
                     self.retint();
                 }
-                if key == Key::CommandBars {
+                if key == Key::CommandBars || key == Key::PromptChips {
                     self.refresh_panes();
                 }
                 if key == Key::Ligatures || key == Key::Bold {
@@ -1088,6 +1102,7 @@ impl App {
         let ligatures = self.config.ligatures;
         let bold_text = self.config.bold_text;
         let command_bars = self.config.command_bars;
+        let prompt_chips = self.config.prompt_chips;
         let q = &self.config;
         let quake = (q.quake_height, q.quake_width, capitalize(&q.quake_position), capitalize(&q.quake_align), capitalize(&q.quake_monitor), q.quake_all_workspaces, q.quake_hide_on_blur);
         let version = crate::version();
@@ -1327,6 +1342,7 @@ impl App {
             ("Pane captions", "Each pane's title along its bottom edge.", Key::Captions, captions),
             ("Status line", "Workspaces, host and clock along the bottom of the window.", Key::StatusLine, status_line),
             ("Command bars", "A green or red bar beside each command for success or failure, with the time slow ones took.", Key::CommandBars, command_bars),
+            ("Chips at the prompt", "Paths and links on the line you type, as chips.", Key::PromptChips, prompt_chips),
         ] {
             let mid = title(canvas, fonts, &mut page, y, name, what, key);
             let (sw, sh) = (px(40.0), px(22.0));

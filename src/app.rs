@@ -69,6 +69,7 @@ mod machines;
 mod transfers;
 mod chipdrag;
 mod chipmenu;
+mod promptchips;
 mod agent;
 mod ports;
 mod clips;
@@ -312,6 +313,8 @@ pub struct App {
     handle_hover: Option<PaneId>,
     /// Slash commands being typed at a prompt.
     slash: Option<slash::Slash>,
+    /// Chips on the line typed at a shell prompt (promptchips.rs).
+    pchips: promptchips::State,
     /// A pane's own command line, open, and where its buttons are.
     bar: Option<bar::Bar>,
     bar_hits: Vec<(Rect, PaneId, bar::BarHit)>,
@@ -799,6 +802,7 @@ impl App {
             drag: None,
             handle_hover: None,
             slash: None,
+            pchips: Default::default(),
             bar: None,
             bar_hits: Vec::new(),
             bar_lit: None,
@@ -3533,6 +3537,9 @@ impl App {
         let color_marks = links::ColorMarks::from(self.config.color_marks.as_str());
         let (chip_pad, chip_radius) = (self.px(2.0), self.px(4.0));
         let copy_cur = self.copy_cursor(id);
+        // The paths and links on the line typed at its prompt (promptchips.rs).
+        let prompt_sp = self.prompt_chip_spans(id);
+        let ring_w = self.px(1.5).max(1);
         let Some(p) = self.panes.get_mut(&id) else { return };
         let mut full = full || p.full;
         p.full = false;
@@ -3735,6 +3742,19 @@ impl App {
                     canvas.round_fill(Rect { x: x0, y: top + 1, w: x1 - x0, h: ch - 2 }, chip_radius, tfg, 34);
                 }
             }
+            // A chip on the line typed at the prompt: the same, always there;
+            // ringed when picked, its flyout open.
+            for (s, ring) in prompt_sp.iter().filter(|(s, _)| s.y == y) {
+                let x0 = (content.x + s.x0 as i32 * cw - chip_pad).max(left_edge);
+                let x1 = (content.x + (s.x1 as i32 + 1) * cw + chip_pad).min(rect.x + rect.w);
+                if x1 > x0 {
+                    let r = Rect { x: x0, y: top + 1, w: x1 - x0, h: ch - 2 };
+                    canvas.round_fill(r, chip_radius, tfg, 34);
+                    if *ring {
+                        canvas.ring(r, chip_radius, ring_w, mix(dbg, tfg, 210));
+                    }
+                }
+            }
             // Ligatures: each run of symbols, as => or !=, shaped, and the
             // cells whose glyph that changes drawn with the shaped one.
             let mut ligs: Vec<Option<u16>> = vec![None; cells.len()];
@@ -3777,7 +3797,7 @@ impl App {
                     fg = *f;
                 }
                 // A link's text, on its chip, brighter.
-                if link_sp.iter().any(|s| s.y == y && (x as u16) >= s.x0 && (x as u16) <= s.x1) {
+                if link_sp.iter().chain(prompt_sp.iter().map(|(s, _)| s)).any(|s| s.y == y && (x as u16) >= s.x0 && (x as u16) <= s.x1) {
                     fg = mix(fg, crate::canvas::on(dbg), 110);
                 }
                 // A hex's # drawn as its colour (Mixed): no glyph of its own.
