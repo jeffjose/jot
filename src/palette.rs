@@ -185,6 +185,11 @@ pub enum Action {
     CopyText(String),
     PaneAt(PathBuf),
     OpenUrl(String),
+    /// A file on machine `from` sent to a machine's Downloads folder (none:
+    /// this computer), from a path's Send to › (transfers.rs).
+    SendTo(usize, String, Option<String>),
+    /// Settings › Machines.
+    MachinesSettings,
     /// A command run: in a new pane beside the one you are in, or in that
     /// pane (after what it runs, if it is busy).
     RunBeside(String),

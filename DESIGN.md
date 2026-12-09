@@ -260,6 +260,18 @@ time, and the reader always knows what it means.
   it is doing; a click opens it. A program saying how far along it is
   (OSC 7501's progress) draws a thin gray bar along the header's foot.
 
+- **Machines** are config.toml's [[machine]] blocks (host, name, downloads,
+  connect); Settings › Machines shows each, connected or not and why,
+  with Edit… for its own settings, and writes them in place.
+- **Sending a file to another machine**: a path's menu, Send to › one
+  level of machines, saved in that machine's Downloads folder (a name
+  there kept, the new one name-2.ext). Moved with rsync over ssh, not
+  jot's session. While it goes, the title bar says so beside the bell (↑
+  sending, ↓ coming in, how far, how many); a click lists them: Stop on
+  the line of one going, a thin bar under it; Open, Show in folder, Copy
+  path on one done; why, and Try again, on one that failed. A path on
+  another machine is not opened here: copied, or sent.
+
 ## Words
 
 - **Say it once.** The workspace is said in the title bar's tabs alone (at the

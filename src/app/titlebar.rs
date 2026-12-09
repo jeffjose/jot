@@ -25,6 +25,8 @@ pub enum TitleHit {
     /// The × on a tab, the pointer on it: the workspace closed, once you
     /// say so.
     TabClose(super::foot::FootDot),
+    /// Files going to or coming from other machines (transfers.rs).
+    Transfers,
     /// The bell: Activity, what the programs said.
     Activity,
     /// Go to anything: the palette.
@@ -40,7 +42,7 @@ pub enum TitleHit {
 #[derive(Default)]
 pub struct TitleBar {
     /// Its buttons, where they were drawn.
-    hits: Vec<(Rect, TitleHit)>,
+    pub(super) hits: Vec<(Rect, TitleHit)>,
     /// The button under the pointer.
     lit: Option<TitleHit>,
     /// What it said when last drawn: drawn again when that changes.
@@ -99,7 +101,7 @@ impl App {
         } else {
             String::new()
         };
-        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}\0{:?}", self.title.lit, self.canvas.width, self.cur_theme.bg, self.title.drag.filter(|d| d.2).map(|_| self.pointer.0));
+        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}\0{:?}\0{:?}{}", self.title.lit, self.canvas.width, self.cur_theme.bg, self.title.drag.filter(|d| d.2).map(|_| self.pointer.0), self.transfers_said(), self.transfers.open);
         if !full && said == self.title.said {
             return;
         }
@@ -230,7 +232,7 @@ impl App {
         if over {
             if let Some(w) = &self.window {
                 // The arrow over the window's own buttons too, as every desktop has it.
-                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::TabClose(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity)) { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::TabClose(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity | TitleHit::Transfers)) { CursorIcon::Pointer } else { CursorIcon::Default });
             }
         }
         over
@@ -359,6 +361,12 @@ impl App {
             Some(TitleHit::Activity) => {
                 let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Activity).map(|(r, _)| *r).unwrap_or_default();
                 self.activity_menu(r);
+                return true;
+            }
+            Some(TitleHit::Transfers) => {
+                self.transfers.open = !self.transfers.open;
+                self.full = true;
+                self.redraw();
                 return true;
             }
             Some(TitleHit::Minimize) => w.set_minimized(true),
@@ -636,6 +644,15 @@ impl App {
             self.canvas.icon_in(icons::BELL, act, ih, if on { c.text } else { c.dim });
         }
         self.title.hits.push((act, TitleHit::Activity));
-        act.x
+        // Files going or come (transfers.rs): ↑ or ↓, how far, how many;
+        // a click lists them.
+        let Some(say) = self.transfers_said() else { return act.x };
+        let tw = px(9.0) + self.fonts.ui.width(&say) + px(9.0);
+        let tr = Rect { x: act.x - px(6.0) - tw, y: (h - bh) / 2, w: tw, h: bh };
+        let on = lit == Some(TitleHit::Transfers) || self.transfers.open;
+        self.canvas.round_fill(tr, px(6.0), mix(c.side, c.text, if on { 24 } else { 16 }), 255);
+        self.canvas.text(&mut self.fonts.ui, &say, (tr.x + px(9.0)) as f32, (h - uh) / 2, c.text, bar);
+        self.title.hits.push((tr, TitleHit::Transfers));
+        tr.x
     }
 }

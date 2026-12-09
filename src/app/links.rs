@@ -615,6 +615,16 @@ impl App {
         let url = url.or_else(|| hosts(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e));
         let (start, end, target) = match url {
             Some((s, e, u)) => (s, e, Target::Url(u)),
+            // On another machine: its files are not here to look at, so a
+            // word with a slash in it is taken for a path there, as written
+            // (Copy path, Send to; not opened here).
+            None if crate::mux::split_id(id).0 != 0 => {
+                let cwd = p.pty.cwd().unwrap_or_else(|| std::path::PathBuf::from("~"));
+                match remote_path_at(&joined, at, &cwd) {
+                    Some(found) => found,
+                    None => tokens(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e).map(|(s, e, kind)| (s, e, Target::Text(joined[s..e].iter().collect(), kind)))?,
+                }
+            }
             None => {
                 let cwd = p.pty.cwd()?;
                 // A name in what `ls media` printed is in media: looked for
@@ -709,8 +719,9 @@ impl App {
     /// Opens the link lit, in the browser. True when there was one.
     pub(super) fn open_link(&mut self) -> bool {
         let Some(link) = self.link.take() else { return false };
-        // A size, a hash...: nothing to open; copied, as a click does.
-        if matches!(link.target, Target::Text(..)) {
+        // A size, a hash...: nothing to open; copied, as a click does. So
+        // too a path on another machine, which is not here to open.
+        if matches!(link.target, Target::Text(..)) || (crate::mux::split_id(link.pane).0 != 0 && matches!(link.target, Target::File(..) | Target::Folder(_))) {
             self.copy_link(link);
             return true;
         }
@@ -922,6 +933,38 @@ mod tests {
 /// The path around character `at` of a line, if there is one on disk:
 /// a word with a slash or a dot in it, `~` for home, relative to `cwd`,
 /// with a `:line` (and `:column`) after it kept for a file.
+/// A path in a pane on another machine: a word with a slash in it (and
+/// more than slashes), relative ones taken from `cwd` (that machine's).
+pub fn remote_path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize, usize, Target)> {
+    let stop = |c: char| c.is_whitespace() || "\"'`<>()[]{}|,;".contains(c);
+    if at >= line.len() || stop(line[at]) {
+        return None;
+    }
+    let (mut start, mut end) = (at, at);
+    while start > 0 && !stop(line[start - 1]) {
+        start -= 1;
+    }
+    while end < line.len() && !stop(line[end]) {
+        end += 1;
+    }
+    while end > start && ".:".contains(line[end - 1]) {
+        end -= 1;
+    }
+    let word: String = line[start..end].iter().collect();
+    if !word.contains('/') || word.chars().all(|c| c == '/' || c == '.') || word.contains("://") {
+        return None;
+    }
+    let mut parts: Vec<&str> = word.split(':').collect();
+    let mut numbers = Vec::new();
+    while parts.len() > 1 && parts.last().is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        numbers.insert(0, parts.pop().unwrap().parse::<u32>().ok()?);
+    }
+    let name = parts.join(":");
+    let path = if name.starts_with('/') || name.starts_with("~/") { std::path::PathBuf::from(&name) } else { cwd.join(&name) };
+    let target = if name.ends_with('/') { Target::Folder(path) } else { Target::File(path, numbers.first().copied()) };
+    Some((start, end, target))
+}
+
 pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize, usize, Target)> {
     let stop = |c: char| c.is_whitespace() || "\"'`<>()[]{}|,;".contains(c);
     if at >= line.len() || stop(line[at]) {
@@ -986,5 +1029,27 @@ mod bare_tests {
         let line: Vec<char> = "green.mp4  red.png  shots".chars().collect();
         assert!(matches!(path_at(&line, 12, &media), Some((11, 18, Target::File(..)))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod remote_path_tests {
+    use super::{remote_path_at, Target};
+    use std::path::{Path, PathBuf};
+
+    fn at(line: &str, word: &str) -> Option<Target> {
+        let c: Vec<char> = line.chars().collect();
+        let i = line.find(word)?;
+        remote_path_at(&c, line[..i].chars().count(), Path::new("/home/jj/proj")).map(|(_, _, t)| t)
+    }
+
+    #[test]
+    fn a_path_on_another_machine_is_taken_as_written() {
+        assert_eq!(at("saved /tmp/out/report.pdf.", "/tmp"), Some(Target::File(PathBuf::from("/tmp/out/report.pdf"), None)));
+        assert_eq!(at("see ~/Downloads/shot.png", "~/"), Some(Target::File(PathBuf::from("~/Downloads/shot.png"), None)));
+        assert_eq!(at("src/main.rs:12:4 error", "src"), Some(Target::File(PathBuf::from("/home/jj/proj/src/main.rs"), Some(12))));
+        assert_eq!(at("into build/ now", "build"), Some(Target::Folder(PathBuf::from("/home/jj/proj/build/"))));
+        assert_eq!(at("just words here", "words"), None);
+        assert_eq!(at("https://x.io/a", "https"), None);
     }
 }

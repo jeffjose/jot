@@ -66,6 +66,7 @@ mod toast;
 mod watch;
 mod activity;
 mod machines;
+mod transfers;
 mod agent;
 mod ports;
 mod clips;
@@ -505,6 +506,8 @@ pub struct App {
     typed_runs: Vec<(PaneId, usize)>,
     /// When the panes' listening ports were last looked for (ports.rs).
     ports_at: Instant,
+    /// Files sent to and from other machines (transfers.rs).
+    transfers: transfers::Transfers,
     sidebar_open: bool,
     sidebar_width: f32,
     side_hits: Vec<(Rect, sidebar::SideHit)>,
@@ -885,6 +888,7 @@ impl App {
             waits: Vec::new(),
             typed_runs: Vec::new(),
             ports_at: Instant::now(),
+            transfers: Default::default(),
             // The quake window starts without it; its bar has the button.
             sidebar_open: persist::load_sidebar().0 && !crate::quake_mode(),
             sidebar_width: persist::load_sidebar().1,
@@ -2353,6 +2357,9 @@ impl App {
             }
             self.sel_copy_off();
         }
+        if button == MouseButton::Left && self.transfers_click() {
+            return;
+        }
         if button == MouseButton::Left && self.card_click() {
             return;
         }
@@ -2731,7 +2738,7 @@ impl App {
             }
             None => {
                 // On the card of a link: its buttons, the card kept (card.rs).
-                if self.sel_copy_hover(x, y) || self.card_hover(x, y) {
+                if self.transfers_hover(x, y) || self.sel_copy_hover(x, y) || self.card_hover(x, y) {
                     return;
                 }
                 if self.quake_bar_hover(x, y) || self.mini_hover(x, y) || self.pin_hover(x, y) || self.editor_drag(x, y) || self.edge_hover(x, y) || self.title_hover(x, y) || self.editor_run_hover(x, y) || self.editor_hover(x, y) || self.bar_field_drag(x, y) || self.bar_field_hover(x, y) || self.bar_hover(x, y) || self.multi_hover(x, y) || self.handle_hover(x, y) {
@@ -3395,6 +3402,7 @@ impl App {
         self.draw_toasts();
         self.draw_side_preview();
         self.draw_card();
+        self.draw_transfers();
         self.draw_copied();
         self.draw_sel_copy();
         self.draw_switcher();
@@ -4647,6 +4655,8 @@ impl ApplicationHandler<()> for App {
                 }
             }
         }
+        // Files going to or coming from other machines (transfers.rs).
+        self.transfers_tick();
         // The ports the panes listen on, for their headers (ports.rs).
         if self.ports_at.elapsed() >= ports::PORTS_EVERY {
             self.scan_ports();
@@ -5021,7 +5031,7 @@ pub struct Machine {
 impl App {
     /// The place among the window's machines of `host`: one of them, or
     /// a new one, reached in the background (its panes wait for it).
-    fn machine(&mut self, host: &str) -> usize {
+    pub(super) fn machine(&mut self, host: &str) -> usize {
         if let Some(m) = self.machines.iter().position(|m| m.host.as_deref() == Some(host)) {
             self.machines[m].client.try_again();
             return m;

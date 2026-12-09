@@ -493,6 +493,23 @@ impl App {
             Action::FieldCut | Action::FieldCopy | Action::FieldPaste | Action::FieldSelectAll if self.editor().is_some() => self.editor_menu_do(&action),
             Action::FieldCut | Action::FieldCopy | Action::FieldPaste | Action::FieldSelectAll => self.bar_field_do(&action),
             Action::Palette => self.open_palette(),
+            Action::SendTo(from, path, to) => {
+                let to = match to {
+                    Some(h) => {
+                        let k = self.machine(&h);
+                        self.machines[k].added = true;
+                        k
+                    }
+                    None => 0,
+                };
+                self.send_file(from, &path, to, None);
+            }
+            Action::MachinesSettings => {
+                self.open_settings();
+                if let Some(s) = &mut self.settings {
+                    s.section = super::settings::MACHINES;
+                }
+            }
             a @ (Action::Scope(_)
             | Action::Unfold(_)
             | Action::Fill(_)
@@ -597,6 +614,8 @@ impl App {
         // The pane under the pointer running a command: not one to rerun.
         let busy = self.pane_at(self.pointer.0, self.pointer.1).and_then(|(id, _)| self.panes.get(&id)).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
         let mut items = Vec::new();
+        // A file's Send to ›: the other machines, one level.
+        let mut send_items: Vec<Option<Item>> = Vec::new();
         // A link or path under the pointer: opened, or copied, first.
         if let Some(l) = self.link_at_point(self.pointer) {
             let (open, copy) = match l.target {
@@ -606,7 +625,17 @@ impl App {
                 // A size, a hash...: nothing to open.
                 super::links::Target::Text(..) => (None, "Copy"),
             };
-            items.extend([open.and_then(|o| c(o, "Ctrl click", Action::OpenLinkAt)), c(copy, "", Action::CopyLinkAt), None]);
+            // A path on another machine: not here to open.
+            let away = crate::mux::split_id(l.pane).0 != 0 && !matches!(l.target, super::links::Target::Url(_));
+            let open = open.filter(|_| !away);
+            items.extend([open.and_then(|o| c(o, "Ctrl click", Action::OpenLinkAt)), c(copy, "", Action::CopyLinkAt)]);
+            if let super::links::Target::File(path, _) = &l.target {
+                send_items = self.send_to_items(crate::mux::split_id(l.pane).0, &path.display().to_string());
+                if !send_items.is_empty() {
+                    items.push(c("Send to", "›", Action::Submenu(3)));
+                }
+            }
+            items.push(None);
         }
         if has_selection {
             items.push(c("Copy", "Ctrl Shift C", Action::Copy));
@@ -654,6 +683,7 @@ impl App {
                 c("Toggle roaming terminal", "Alt `", Action::Roam),
             ],
             theme_items,
+            send_items,
         ];
         self.palette = None;
         // No line where the menu starts, or two in a row.
