@@ -515,6 +515,118 @@ pub fn fuzzy(q: &str, s: &str) -> Option<u8> {
     q.chars().all(|c| it.any(|x| x == c)).then_some(2)
 }
 
+/// Where `q`'s letters fall in `s`, fzf's way: in order, case not
+/// minded; each where it runs on from the last, else where a part starts
+/// (after / . - _ or a space, or a capital after a small letter), else
+/// the first it can be, so long as the rest still follow. None when they
+/// are not all there.
+pub fn fz_align(q: &str, s: &str) -> Option<Vec<usize>> {
+    let q: Vec<char> = q.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    let orig: Vec<char> = s.chars().collect();
+    let t: Vec<char> = s.to_lowercase().chars().collect();
+    if t.len() != orig.len() {
+        return None;
+    }
+    let starts = |i: usize| i == 0 || "/.-_ ".contains(t[i - 1]) || (orig[i].is_uppercase() && orig[i - 1].is_lowercase());
+    let rest_ok = |qi: usize, from: usize| {
+        let mut it = t.iter().skip(from);
+        q[qi..].iter().all(|c| it.any(|x| x == c))
+    };
+    let mut out: Vec<usize> = Vec::with_capacity(q.len());
+    let mut pos = 0;
+    for qi in 0..q.len() {
+        let c = q[qi];
+        let on = out.last().map(|l| l + 1).filter(|&j| j < t.len() && t[j] == c && rest_ok(qi + 1, j + 1));
+        let at = on
+            .or_else(|| (pos..t.len()).find(|&j| t[j] == c && starts(j) && rest_ok(qi + 1, j + 1)))
+            .or_else(|| (pos..t.len()).find(|&j| t[j] == c))?;
+        out.push(at);
+        pos = at + 1;
+    }
+    Some(out)
+}
+
+/// fzf's way of matching: `q`'s letters in order anywhere in `s` (as
+/// fz_align places them), scored higher where they start a part, run
+/// together, or fall in the name; None when they are not all there.
+pub fn fz(q: &str, s: &str) -> Option<i32> {
+    let hits = fz_align(q, s)?;
+    let t: Vec<char> = s.to_lowercase().chars().collect();
+    let name_at = s.trim_end_matches('/').rfind('/').map_or(0, |i| s[..=i].chars().count());
+    let mut score = 0;
+    let mut last: Option<usize> = None;
+    for &i in &hits {
+        score += 16;
+        if i == 0 || "/.-_ ".contains(t[i - 1]) {
+            score += 10;
+        }
+        match last {
+            Some(l) if l + 1 == i => score += 8,
+            Some(l) => score -= ((i - l) as i32).min(12),
+            None => {}
+        }
+        if i >= name_at {
+            score += 6;
+        }
+        last = Some(i);
+    }
+    Some(score - t.len() as i32 / 8)
+}
+/// Folders a walk below never goes into: what is not yours, or is made.
+const DEEP_SKIP: &[&str] = &["node_modules", "target", "__pycache__", "venv", "site-packages", "build", "dist"];
+/// The most a walk below takes in, and how deep it goes.
+const DEEP_MOST: usize = 20000;
+const DEEP_LEVELS: usize = 8;
+
+/// What is below `base`, a level at a time (the near first), as paths
+/// from it, a folder's with its slash; not hidden ones, not followed
+/// links, not what DEEP_SKIP names; at most DEEP_MOST.
+pub fn walk_below(base: &Path) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut level: Vec<(PathBuf, String)> = vec![(base.to_path_buf(), String::new())];
+    for _ in 0..DEEP_LEVELS {
+        let mut next = Vec::new();
+        for (dir, rel) in level {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(ft) = e.file_type() else { continue };
+                let path = format!("{rel}{name}");
+                if ft.is_dir() {
+                    out.push((format!("{path}/"), true));
+                    if !DEEP_SKIP.contains(&name.as_str()) {
+                        next.push((e.path(), format!("{path}/")));
+                    }
+                } else {
+                    out.push((path, false));
+                }
+                if out.len() >= DEEP_MOST {
+                    return out;
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    out
+}
+
+/// Those below that match `typed` (two letters or more), the best first,
+/// fzf's way: not those in the folder itself (Here has them).
+pub fn deep_offers(typed: &str, below: &[(String, bool)]) -> Vec<Offer> {
+    if typed.chars().count() < 2 {
+        return Vec::new();
+    }
+    let mut v: Vec<(i32, usize, &(String, bool))> = below.iter().filter(|(p, _)| p.trim_end_matches('/').contains('/')).filter_map(|e| fz(typed, &e.0).map(|s| (s, e.0.len(), e))).collect();
+    v.sort_by_key(|(s, n, _)| (-s, *n));
+    v.into_iter().take(40).map(|(_, _, (p, dir))| Offer { text: p.clone(), kind: if *dir { ChipKind::Folder } else { ChipKind::File }, shown: false, deep: true }).collect()
+}
+
 /// A thing @ offers: what it puts on the line (unquoted), and what it is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {
@@ -522,6 +634,8 @@ pub struct Offer {
     pub kind: ChipKind,
     /// Seen in a pane (true), or a file in the pane's folder.
     pub shown: bool,
+    /// Found in a folder below (fzf's way), not the pane's own.
+    pub deep: bool,
 }
 
 /// What @ lists for `typed`: those seen in panes, then the pane's own
@@ -568,6 +682,49 @@ pub struct At {
     /// The folders gone into with Tab, as typed after the @ ("Downloads/",
     /// "src/app/"): the list is that folder's then.
     pub dir: String,
+    /// What is below that folder, walked in a thread (fzf's list).
+    pub below: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    /// The folders you have been in (places.rs), each with how much it
+    /// counts.
+    pub places: Vec<(String, f64)>,
+}
+
+/// What is below `base`, walked in a thread into the list given back.
+fn walk_in_thread(base: Option<PathBuf>) -> std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> {
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    if let Some(base) = base {
+        let o = out.clone();
+        std::thread::spawn(move || {
+            let all = walk_below(&base);
+            if let Ok(mut l) = o.lock() {
+                *l = all;
+            }
+        });
+    }
+    out
+}
+
+/// The folders you have been in, as @ offers them: a path each (its
+/// slash after it) and how much it counts; not `cwd` itself.
+fn places_now(cwd: Option<&Path>) -> Vec<(String, f64)> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    super::places::load().into_iter().filter(|(_, _, p)| Some(p.as_path()) != cwd).map(|(n, w, p)| (format!("{}/", p.display()), super::places::frecency(n, w, now))).collect()
+}
+
+/// The folders you have been in that match `typed` (two letters or
+/// more), fzf's way, those that count more a little higher.
+pub fn place_offers(typed: &str, places: &[(String, f64)]) -> Vec<Offer> {
+    if typed.chars().count() < 2 {
+        return Vec::new();
+    }
+    let mut v: Vec<(f64, &String)> = places.iter().filter_map(|(p, w)| fz(typed, p).map(|s| (s as f64 + (1.0 + w).ln() * 4.0, p))).collect();
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    v.into_iter().take(20).map(|(_, p)| Offer { text: p.clone(), kind: ChipKind::Folder, shown: false, deep: true }).collect()
+}
+
+/// Where `q`'s letters fall in `s`, to be lit in the list.
+pub fn fz_hits(q: &str, s: &str) -> Vec<usize> {
+    fz_align(q, s).unwrap_or_default()
 }
 
 /// Rows of @'s list shown at once.
@@ -1098,7 +1255,7 @@ impl App {
                 let at_row = offset + y as u64;
                 let listed = cwd.as_ref().and_then(|cwd| p.shell.blocks.iter().rev().find(|b| b.row < at_row && at_row <= b.end).and_then(|b| super::links::listing_dir(&b.command, cwd)));
                 for (s, e) in super::links::urls(row) {
-                    found.push(Offer { text: row[s..e].iter().collect(), kind: ChipKind::Url, shown: true });
+                    found.push(Offer { text: row[s..e].iter().collect(), kind: ChipKind::Url, shown: true, deep: false });
                 }
                 if let (Some(cwd), false) = (&cwd, remote) {
                     let mut i = 0;
@@ -1131,7 +1288,7 @@ impl App {
                                     text.push('/');
                                 }
                                 if !found.iter().any(|f| f.kind == ChipKind::Url && f.text.contains(&text)) {
-                                    found.push(Offer { text, kind, shown: true });
+                                    found.push(Offer { text, kind, shown: true, deep: false });
                                 }
                                 i = e.max(i + 1);
                             }
@@ -1154,7 +1311,7 @@ impl App {
         let here = match (&here_cwd, remote) {
             (Some(cwd), false) => listing(cwd, "", false)
                 .into_iter()
-                .map(|e| Offer { text: if e.dir { format!("{}/", e.name) } else { e.name }, kind: if e.dir { ChipKind::Folder } else { ChipKind::File }, shown: false })
+                .map(|e| Offer { text: if e.dir { format!("{}/", e.name) } else { e.name }, kind: if e.dir { ChipKind::Folder } else { ChipKind::File }, shown: false, deep: false })
                 .collect(),
             _ => Vec::new(),
         };
@@ -1163,7 +1320,20 @@ impl App {
 
     /// What @'s list offers now.
     fn at_offers(&self) -> Vec<Offer> {
-        self.pchips.at.as_ref().map(|a| offers(&a.typed, &a.shown, &a.here)).unwrap_or_default()
+        // Those seen and those here; then, fzf's way, those below the
+        // folder and, at the top, the folders you have been in.
+        let Some(a) = self.pchips.at.as_ref() else { return Vec::new() };
+        let mut out = offers(&a.typed, &a.shown, &a.here);
+        let below = a.below.lock().map(|l| deep_offers(&a.typed, &l)).unwrap_or_default();
+        out.extend(below.into_iter().filter(|o| !out.iter().any(|s| s.text == o.text)).collect::<Vec<_>>());
+        if a.dir.is_empty() {
+            let base = self.at_base(a.pane, "");
+            let places = place_offers(&a.typed, &a.places);
+            // One below the folder is there already, by its short path.
+            let rel = |p: &str| base.as_ref().and_then(|b| Path::new(p).strip_prefix(b).ok().map(|r| format!("{}/", r.display())));
+            out.extend(places.into_iter().filter(|o| !out.iter().any(|s| s.text == o.text || rel(&o.text).as_deref() == Some(s.text.as_str()))).collect::<Vec<_>>());
+        }
+        out
     }
 
     pub(super) fn close_at(&mut self) {
@@ -1193,7 +1363,7 @@ impl App {
                     let before = typed.unwrap_or_else(|| line.text[..line.cursor.min(line.text.len())].to_vec());
                     if at_opens(&before) {
                         let (shown, here) = self.at_gather(id);
-                        self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Prompt, dir: String::new() });
+                        self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Prompt, dir: String::new(), below: walk_in_thread(self.at_base(id, "")), places: places_now(self.at_base(id, "").as_deref()) });
                         self.full = true;
                         self.redraw();
                     }
@@ -1291,25 +1461,34 @@ impl App {
         }
     }
 
+    /// The folder `dir` (as typed after the @) of the pane's own folder,
+    /// on this machine: none on another.
+    fn at_base(&self, pane: PaneId, dir: &str) -> Option<PathBuf> {
+        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
+        let cwd = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote)?;
+        Some(match dir.strip_prefix("~/") {
+            Some(rest) => crate::pty::home().join(rest),
+            None if dir == "~" => crate::pty::home(),
+            None => cwd.join(dir),
+        })
+    }
+
     /// What is in the folder `dir` (as typed after the @) of the pane's
     /// own folder, for @'s list: none on another machine.
     fn at_dir_offers(&self, pane: PaneId, dir: &str) -> Vec<Offer> {
-        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
-        let Some(cwd) = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote) else { return Vec::new() };
-        let base = match dir.strip_prefix("~/") {
-            Some(rest) => crate::pty::home().join(rest),
-            None => cwd.join(dir),
-        };
+        let Some(base) = self.at_base(pane, dir) else { return Vec::new() };
         listing(&base, "", false)
             .into_iter()
-            .map(|e| Offer { text: if e.dir { format!("{}/", e.name) } else { e.name }, kind: if e.dir { ChipKind::Folder } else { ChipKind::File }, shown: false })
+            .map(|e| Offer { text: if e.dir { format!("{}/", e.name) } else { e.name }, kind: if e.dir { ChipKind::Folder } else { ChipKind::File }, shown: false, deep: false })
             .collect()
     }
 
     /// @'s list now on the folder `dir`: what was typed after it gone.
     fn at_into(&mut self, dir: String) {
         let (shown, here) = if dir.is_empty() { self.pchips.at.as_ref().map(|a| self.at_gather(a.pane)).unwrap_or_default() } else { (Vec::new(), self.pchips.at.as_ref().map(|a| self.at_dir_offers(a.pane, &dir)).unwrap_or_default()) };
+        let below = walk_in_thread(self.pchips.at.as_ref().and_then(|a| self.at_base(a.pane, &dir)));
         if let Some(a) = &mut self.pchips.at {
+            a.below = below;
             a.dir = dir;
             a.typed.clear();
             a.shown = shown;
@@ -1436,12 +1615,21 @@ impl App {
         let row_h = uh + px(10.0);
         let head_h = sh + px(10.0);
         let shown: Vec<(usize, Offer)> = offers.iter().cloned().enumerate().skip(at.first).take(AT_SHOWN).collect();
+        // Its group: seen in panes, here, below, the folders you have been in.
+        let section = |o: &Offer| -> u8 {
+            match (o.shown, o.deep) {
+                (true, _) => 0,
+                (false, false) => 1,
+                (false, true) if !o.text.starts_with('/') => 2,
+                _ => 3,
+            }
+        };
         let mut heads = 0;
-        let mut last: Option<bool> = None;
+        let mut last: Option<u8> = None;
         for (_, o) in &shown {
-            if last != Some(o.shown) {
+            if last != Some(section(o)) {
                 heads += 1;
-                last = Some(o.shown);
+                last = Some(section(o));
             }
         }
         let w = px(440.0).min(self.canvas.width - px(16.0));
@@ -1455,14 +1643,20 @@ impl App {
         self.float_save(area);
         self.canvas.panel(r, px(10.0), c.panel, c.edge);
         let mut top = r.y + px(4.0);
-        let mut last: Option<bool> = None;
+        let mut last: Option<u8> = None;
         for (i, o) in &shown {
-            if last != Some(o.shown) {
+            if last != Some(section(o)) {
                 let in_dir = format!("In {}", at.dir.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
-                let head = if o.shown { "Shown in your panes" } else if at.dir.is_empty() { "Here" } else { in_dir.as_str() };
+                let head = match section(o) {
+                    0 => "Shown in your panes",
+                    1 if at.dir.is_empty() => "Here",
+                    1 => in_dir.as_str(),
+                    2 => "Below",
+                    _ => "Folders you have been in",
+                };
                 self.canvas.text(&mut self.fonts.small, head, (r.x + px(12.0)) as f32, top + (head_h - sh) / 2, c.dim, r);
                 top += head_h;
-                last = Some(o.shown);
+                last = Some(section(o));
             }
             let rr = Rect { x: r.x + px(4.0), y: top, w: r.w - px(8.0), h: row_h };
             if *i == at.selected {
@@ -1474,7 +1668,38 @@ impl App {
                 ChipKind::Folder => "folder",
             };
             let kw = self.fonts.small.width(kind);
-            self.canvas.text_fit(&mut self.fonts.ui, &o.text, rr.x + px(8.0), top + (row_h - uh) / 2, rr.w - kw - px(28.0), c.text, rr);
+            // The text, cut from its front when long (its end is the
+            // name), the letters typed lit where they fall.
+            let room = rr.w - kw - px(28.0);
+            let chars: Vec<char> = o.text.chars().collect();
+            let mut from = 0;
+            while from < chars.len() && self.fonts.ui.width(&format!("…{}", chars[from..].iter().collect::<String>())) > room && from + 1 < chars.len() {
+                from += 1;
+            }
+            if self.fonts.ui.width(&o.text) <= room {
+                from = 0;
+            }
+            let hits = fz_hits(&at.typed, &o.text);
+            let lit = mix(self.cur_accent, c.text, 90);
+            let ty = top + (row_h - uh) / 2;
+            let mut x = rr.x + px(8.0);
+            if from > 0 {
+                x = self.canvas.text(&mut self.fonts.ui, "…", x as f32, ty, c.dim, rr);
+            }
+            let mut run = String::new();
+            let mut run_lit = false;
+            for (k, ch) in chars.iter().enumerate().skip(from) {
+                let on = hits.contains(&k);
+                if on != run_lit && !run.is_empty() {
+                    x = self.canvas.text(&mut self.fonts.ui, &run, x as f32, ty, if run_lit { lit } else { c.text }, rr);
+                    run.clear();
+                }
+                run_lit = on;
+                run.push(*ch);
+            }
+            if !run.is_empty() {
+                self.canvas.text(&mut self.fonts.ui, &run, x as f32, ty, if run_lit { lit } else { c.text }, rr);
+            }
             self.canvas.text(&mut self.fonts.small, kind, (rr.x + rr.w - px(8.0) - kw) as f32, top + (row_h - sh) / 2, c.faint, rr);
             top += row_h;
         }
@@ -1597,7 +1822,7 @@ impl App {
         }
         if text == "@" && plain && at_opens(&line[..col.min(line.len())]) {
             let (shown, here) = self.at_gather(id);
-            self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Editor(row), dir: String::new() });
+            self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Editor(row), dir: String::new(), below: walk_in_thread(self.at_base(id, "")), places: places_now(self.at_base(id, "").as_deref()) });
             return false;
         }
         let press = match code {
@@ -1712,6 +1937,29 @@ mod tests {
         assert_eq!(quote_for("bash", "https://example.com/a/b"), "https://example.com/a/b");
     }
 
+    /// fzf's way: letters in order, where parts start; the folders you
+    /// have been in found from anywhere, those below from the folder.
+    #[test]
+    fn at_matches_as_fzf_does() {
+        let p = "/home/jj/scripts/comfyx/";
+        let hits = fz_align("homscricomf", p).unwrap();
+        let lit: String = hits.iter().map(|&i| p.chars().nth(i).unwrap()).collect();
+        assert_eq!(lit, "homscricomf");
+        assert_eq!(hits[3], p.find("scripts").unwrap(), "s where scripts starts, not in jj");
+        assert_eq!(hits[7], p.find("comfyx").unwrap());
+        assert!(fz("xyz", p).is_none());
+        assert!(fz("comf", p) > fz("cmfx", p));
+        let places = vec![(p.to_string(), 3.0), ("/home/jj/scripts/jot/".to_string(), 9.0)];
+        assert_eq!(place_offers("homscricomf", &places)[0].text, p);
+        assert_eq!(place_offers("scrjot", &places)[0].text, "/home/jj/scripts/jot/");
+        assert!(place_offers("h", &places).is_empty(), "two letters first");
+        let below = vec![("Downloads/".to_string(), true), ("Downloads/trips/".to_string(), true), ("Downloads/trips/European Trip 2026.pdf".to_string(), false), ("notes.txt".to_string(), false)];
+        let got = deep_offers("eutr", &below);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "Downloads/trips/European Trip 2026.pdf");
+        assert!(deep_offers("notes", &below).is_empty(), "the folder's own are Here's");
+    }
+
     /// @ opens its list where a word starts, not inside one.
     #[test]
     fn an_at_where_a_word_starts_opens_the_list() {
@@ -1725,7 +1973,7 @@ mod tests {
         assert_eq!(fuzzy("nt", "notes.txt"), Some(2));
         assert_eq!(fuzzy("NOTES", "notes.txt"), Some(0));
         assert_eq!(fuzzy("xyz", "notes.txt"), None);
-        let o = |t: &str, shown: bool| Offer { text: t.into(), kind: ChipKind::File, shown };
+        let o = |t: &str, shown: bool| Offer { text: t.into(), kind: ChipKind::File, shown, deep: false };
         let shown = vec![o("sub/two.txt", true), o("notes.txt", true), o("https://x.io/n", true)];
         let here = vec![o("design.bin", false), o("notes.txt", false), o("sub/", false)];
         let texts = |v: Vec<Offer>| v.into_iter().map(|o| o.text).collect::<Vec<_>>();

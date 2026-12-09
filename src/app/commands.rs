@@ -267,11 +267,13 @@ impl App {
         if let Some(failed) = ended {
             self.release_after(id, failed);
         }
-        // Back at a prompt: the next queued command is due.
+        // Back at a prompt: the next queued command is due; its folder
+        // counted as one you have been in (places.rs).
         if prompted {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.shell.queue_due = true;
             }
+            self.place_seen(id);
         }
         // A command ended or a prompt came: a `jot wait` on it answered.
         if (prompted || ended.is_some()) && !self.waits.is_empty() {

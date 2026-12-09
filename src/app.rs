@@ -70,6 +70,7 @@ mod transfers;
 mod chipdrag;
 mod chipmenu;
 mod promptchips;
+mod places;
 mod agent;
 mod ports;
 mod clips;
@@ -509,6 +510,8 @@ pub struct App {
     /// `jot wait`s not answered yet: the pane, how many commands it had
     /// ended when asked, and where the answer goes (automate.rs).
     waits: Vec<(PaneId, usize, std::sync::mpsc::Sender<String>)>,
+    /// Each pane's folder at its last prompt (places.rs).
+    place_last: HashMap<PaneId, PathBuf>,
     /// Panes `jot run --label` typed a command into that has not ended
     /// yet, and how many commands each had ended then.
     typed_runs: Vec<(PaneId, usize)>,
@@ -905,6 +908,7 @@ impl App {
             taking: Vec::new(),
             listed_at: Instant::now() - Duration::from_secs(60),
             waits: Vec::new(),
+            place_last: HashMap::new(),
             typed_runs: Vec::new(),
             ports_at: Instant::now(),
             transfers: Default::default(),
