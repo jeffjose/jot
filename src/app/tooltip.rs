@@ -49,6 +49,7 @@ impl App {
             let tee = self.panes.get(id).and_then(|p| p.tee.as_ref().map(|t| t.path.display().to_string())).unwrap_or_default();
             let words = match kind {
                 watch::Tag::Close => "Close pane  ·  Alt X  ·  it runs on".to_string(),
+                watch::Tag::Port(port) => format!("Open localhost:{port}"),
                 // The badge says its name; a click says the rest.
                 watch::Tag::Project => return None,
                 watch::Tag::Rename => "Rename".to_string(),

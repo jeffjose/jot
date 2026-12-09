@@ -90,6 +90,11 @@ pub struct Shell {
     /// done (2), waiting on you (3), failed (4); one line saying what; and
     /// since when. Done, waiting and failed go once you are in the pane.
     pub need: Option<(u8, String, Instant)>,
+    /// How far along its program says it is (OSC 7501's progress), 0 to
+    /// 100, while it works.
+    pub progress: Option<u8>,
+    /// How many commands have ended in it, for `jot wait`.
+    pub ended: usize,
     /// Commands waiting for another pane's command to end (@2 cmd): then
     /// they join this pane's queue.
     pub after: Vec<(PaneId, String)>,
@@ -165,11 +170,17 @@ impl App {
                 ShellEvent::Bell | ShellEvent::Notify(..) => {}
                 // What it says it is doing (OSC 7501).
                 ShellEvent::Status(..) if self_replaying => {}
-                ShellEvent::Status(state, what) => {
+                ShellEvent::Status(state, what, progress) => {
                     p.shell.need = match state {
                         1..=4 => Some((state as u8, what, now)),
                         _ => None,
                     };
+                    // How far along, while it works: a bar under its header.
+                    let was = p.shell.progress;
+                    p.shell.progress = (state == 1 && (0..=100).contains(&progress)).then_some(progress as u8);
+                    if p.shell.progress != was {
+                        p.full = true;
+                    }
                 }
                 ShellEvent::End(exit) => {
                     let Some((started, start, line)) = p.shell.running.take() else { continue };
@@ -199,6 +210,8 @@ impl App {
                     // the row before it.
                     let end = row.saturating_sub(1).max(start);
                     p.shell.blocks.push(Block { row: start, end, exit, took, command: line.trim().to_string() });
+                    p.shell.ended += 1;
+                    p.shell.progress = None;
                     // Every command the pane ran is in its history, however it
                     // was typed: at the prompt, in its command line, queued.
                     let cmd = line.trim().to_string();
@@ -247,6 +260,10 @@ impl App {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.shell.queue_due = true;
             }
+        }
+        // A command ended or a prompt came: a `jot wait` on it answered.
+        if (prompted || ended.is_some()) && !self.waits.is_empty() {
+            self.check_waits();
         }
     }
 

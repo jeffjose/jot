@@ -232,6 +232,8 @@ pub enum Tag {
     Notify,
     /// The minimize button: the pane shrunk to a row.
     Minimize,
+    /// A port its programs listen on, in its header: a click opens it.
+    Port(u16),
     /// The split buttons, on the pane you are in: a new pane beside it, or
     /// under it.
     SplitRight,

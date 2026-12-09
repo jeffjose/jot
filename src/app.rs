@@ -65,6 +65,8 @@ mod recent;
 mod toast;
 mod watch;
 mod activity;
+mod agent;
+mod ports;
 mod clips;
 mod finder;
 mod looks;
@@ -144,6 +146,8 @@ pub struct Pane {
     /// The title the program running in it set (Claude Code its session's
     /// name), while it runs: what it is named by, everywhere.
     program_title: Option<String>,
+    /// The TCP ports its programs listen on, a machine here's (ports.rs).
+    ports: Vec<u16>,
 }
 
 /// What a pane is doing, as its header says it (App::pane_doing).
@@ -490,6 +494,14 @@ pub struct App {
     taking: Vec<(usize, WorkspaceSpec, terminals::Place)>,
     /// When the machines were last asked what they hold.
     listed_at: Instant,
+    /// `jot wait`s not answered yet: the pane, how many commands it had
+    /// ended when asked, and where the answer goes (automate.rs).
+    waits: Vec<(PaneId, usize, std::sync::mpsc::Sender<String>)>,
+    /// Panes `jot run --label` typed a command into that has not ended
+    /// yet, and how many commands each had ended then.
+    typed_runs: Vec<(PaneId, usize)>,
+    /// When the panes' listening ports were last looked for (ports.rs).
+    ports_at: Instant,
     sidebar_open: bool,
     sidebar_width: f32,
     side_hits: Vec<(Rect, sidebar::SideHit)>,
@@ -866,6 +878,9 @@ impl App {
             connecting: Vec::new(),
             taking: Vec::new(),
             listed_at: Instant::now() - Duration::from_secs(60),
+            waits: Vec::new(),
+            typed_runs: Vec::new(),
+            ports_at: Instant::now(),
             // The quake window starts without it; its bar has the button.
             sidebar_open: persist::load_sidebar().0 && !crate::quake_mode(),
             sidebar_width: persist::load_sidebar().1,
@@ -1070,7 +1085,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None },
+            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new() },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -2402,6 +2417,7 @@ impl App {
             let bare = if self.config.captions { None } else { self.pane_at(x, y).map(|(id, _)| id).filter(|id| self.typed_into(*id).is_some()).map(|id| (id, watch::Tag::Multi)) };
             if let Some((id, kind)) = tag.or(bare) {
                 match kind {
+                    watch::Tag::Port(port) => self.open_port(port),
                     watch::Tag::Multi => self.toggle_multi_pane(id),
                     watch::Tag::Tee => self.open_tag_menu(id, kind),
                     watch::Tag::TeeStop => self.stop_tee(id),
@@ -3936,6 +3952,25 @@ impl App {
             }
             right = r.x - self.px(2.0);
         }
+        // The ports its programs listen on, two at most: a quiet chip each,
+        // ":5173" and the open mark, a click opening it (ports.rs).
+        let ports: Vec<u16> = self.panes.get(&id).map(|p| p.ports.iter().take(2).copied().collect()).unwrap_or_default();
+        for port in ports.into_iter().rev() {
+            let label = format!(":{port}");
+            let (gap, iw) = (self.px(5.0), self.px(10.0));
+            let w = self.px(7.0) + self.fonts.ui.width(&label) + gap + iw + self.px(6.0);
+            let r = Rect { x: right - w, y: bar.y + (h - b) / 2, w, h: b };
+            if r.x < bar.x + bar.w / 2 {
+                break;
+            }
+            let lit = self.multi_lit == Some((id, watch::Tag::Port(port)));
+            self.canvas.round_fill(r, self.px(5.0), lift, if lit { 36 } else { 18 });
+            let tx = (r.x + self.px(7.0)) as f32;
+            let end = self.canvas.text(&mut self.fonts.ui, &label, tx, ty, if lit { fg } else { mix(dim, fg, 120) }, bar);
+            self.canvas.icon_in(crate::canvas::icons::OPEN, Rect { x: end + gap, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, dim);
+            self.multi_tags.push((r, id, watch::Tag::Port(port)));
+            right = r.x - self.px(4.0);
+        }
         // What it is doing, before the buttons: the program running and for
         // how long, or, back at the prompt, the last command, ✓ or ✗, and
         // the time it took (the T6 header on the "jot: quake bar" canvas).
@@ -4135,6 +4170,14 @@ impl App {
             if !caption.contains(&dir) && room > self.px(40.0) {
                 self.canvas.text_fit(&mut self.fonts.ui, &dir, after, ty, room, dim, bar);
             }
+        }
+        // How far along its program says it is (OSC 7501): a thin bar along
+        // the header's foot, gray, as far across as it is done.
+        if let Some(pct) = self.panes.get(&id).and_then(|p| p.shell.progress) {
+            let t = self.px(2.0).max(2);
+            let track = Rect { x: bar.x, y: bar.y + h - t, w: bar.w, h: t };
+            self.canvas.fill(track, mix(bg, lift, 14));
+            self.canvas.fill(Rect { w: bar.w * pct as i32 / 100, ..track }, mix(dim, fg, 100));
         }
         self.damage.push(bar);
     }
@@ -4585,6 +4628,10 @@ impl ApplicationHandler<()> for App {
                     m.client.list();
                 }
             }
+        }
+        // The ports the panes listen on, for their headers (ports.rs).
+        if self.ports_at.elapsed() >= ports::PORTS_EVERY {
+            self.scan_ports();
         }
         // Soon after a change, as other windows sharing its workspaces show
         // it too (see shared.rs).

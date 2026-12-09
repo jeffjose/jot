@@ -2,12 +2,18 @@
 //! script: a socket in the runtime folder, a request a line of fields
 //! split by tabs, the answer text until the socket closes.
 //!
-//!   jot list                     the workspaces and their panes
+//!   jot list [--json]            the workspaces and their panes
 //!   jot open DIR                 a workspace in DIR, or the one there
 //!   jot split [--down] [-- CMD]  a pane beside the one you are in
 //!   jot run CMD                  a pane to the right running CMD
-//!   jot send PANE TEXT           TEXT typed into PANE (1.2: workspace 1,
-//!                                  pane 2); \n is Enter
+//!   jot run --label L [--down] -- CMD
+//!                                a shell beside, named L, CMD typed at it
+//!   jot wait L                   until L's command ends; its exit status
+//!   jot capture L [--lines N]    what L shows, scrollback and screen
+//!   jot send PANE TEXT [--submit]
+//!                                TEXT typed into PANE (1.2: workspace 1,
+//!                                  pane 2, or a label); \n is Enter;
+//!                                  --submit presses Enter after it
 //!   jot focus PANE               go to PANE
 //!   jot notify TEXT              a notice on the desktop
 
@@ -16,7 +22,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-pub const COMMANDS: &[&str] = &["list", "open", "split", "run", "send", "focus", "notify", "click", "tree"];
+pub const COMMANDS: &[&str] = &["list", "open", "split", "run", "wait", "capture", "send", "focus", "notify", "click", "tree"];
 
 pub fn socket_path() -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir());
@@ -37,12 +43,12 @@ pub fn quake_socket_path() -> PathBuf {
 
 /// Listens for the command on a thread of its own, handing each request
 /// over with `send`, which also wakes the window.
-pub fn listen(send: impl Fn(Request) + Send + 'static) {
+pub fn listen(send: impl Fn(Request) + Send + Sync + 'static) {
     listen_at(socket_path(), send);
 }
 
 /// As listen, on the socket at `path`.
-pub fn listen_at(path: PathBuf, send: impl Fn(Request) + Send + 'static) {
+pub fn listen_at(path: PathBuf, send: impl Fn(Request) + Send + Sync + 'static) {
     // One left by a jot that ended is cleared; one that answers is kept.
     if UnixStream::connect(&path).is_ok() {
         return;
@@ -52,20 +58,27 @@ pub fn listen_at(path: PathBuf, send: impl Fn(Request) + Send + 'static) {
         Ok(l) => l,
         Err(e) => return eprintln!("jot: the jot command will not reach this jot: {}: {e}", path.display()),
     };
+    let send = std::sync::Arc::new(send);
     std::thread::Builder::new()
         .name("remote".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
-                let mut line = String::new();
-                let mut reader = BufReader::new(&stream);
-                if reader.read_line(&mut line).is_err() {
-                    continue;
-                }
-                let args: Vec<String> = line.trim_end_matches('\n').split('\t').map(|a| a.replace("\\t", "\t").replace("\\n", "\n")).collect();
-                let (tx, rx) = std::sync::mpsc::channel();
-                send(Request { args, reply: tx });
-                let answer = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| "jot did not answer\n".into());
-                let _ = (&stream).write_all(answer.as_bytes());
+                // Each on a thread of its own: `jot wait` holds its
+                // connection until the command ends, and the others go on.
+                let send = send.clone();
+                let _ = std::thread::Builder::new().name("remote-request".into()).spawn(move || {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    let args: Vec<String> = line.trim_end_matches('\n').split('\t').map(|a| a.replace("\\t", "\t").replace("\\n", "\n")).collect();
+                    let waits = args.first().is_some_and(|a| a == "wait");
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    send(Request { args, reply: tx });
+                    let answer = if waits { rx.recv().unwrap_or_else(|_| "jot: the window closed\n".into()) } else { rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| "jot did not answer\n".into()) };
+                    let _ = (&stream).write_all(answer.as_bytes());
+                });
             }
         })
         .expect("remote thread");
@@ -83,6 +96,12 @@ pub fn client(args: &[String]) -> i32 {
     }
     let mut answer = String::new();
     let _ = stream.read_to_string(&mut answer);
+    // `jot wait`: the command's exit status, the shell's own.
+    if let Some(rest) = answer.strip_prefix("exit:") {
+        let (code, rest) = rest.split_once('\n').unwrap_or((rest, ""));
+        print!("{rest}");
+        return code.trim().parse().unwrap_or(1);
+    }
     print!("{answer}");
     if answer.starts_with("jot:") { 1 } else { 0 }
 }

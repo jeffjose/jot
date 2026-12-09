@@ -88,9 +88,15 @@ jot: a terminal with splits and workspaces
   jot debug on | off | toggle | status
                  every jot here writes what it does to
                  ~/.local/state/jot/debug.log, from now, no restart
-  jot list | open DIR | split [--down] [-- CMD] | run CMD
-        | send PANE TEXT | focus PANE | notify TEXT
+  jot list [--json] | open DIR | split [--down] [-- CMD] | run CMD
+        | send PANE TEXT [--submit] | focus PANE | notify TEXT
                    control the running jot
+  jot run --label NAME [--down] -- CMD
+                   a shell beside, named NAME, CMD typed at it (again:
+                   typed into it); the pane you are in stays yours
+  jot wait NAME    until NAME's command ends; exits with its status
+  jot capture NAME [--lines N]
+                   what NAME shows, scrollback and screen, as text
   jot --quake    show or hide the quake (drop-down) terminal; bind a key to it
   jot setup      add jot and its icon to the desktop's programs
   jot ssh HOST    a window on HOST's session (jot installed there)

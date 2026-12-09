@@ -112,8 +112,8 @@ pub enum ShellEvent {
     Notify(String, String),
     /// What the program says it is doing (OSC 7501, Rex's program status):
     /// 0 idle, 1 working, 2 done, 3 waiting on you, 4 failed, 5 cleared;
-    /// and one line saying what.
-    Status(u32, String),
+    /// one line saying what; and how far along, 0 to 100 (below 0: not said).
+    Status(u32, String, i8),
 }
 
 unsafe extern "C" fn on_semantic_prompt(_t: GhosttyTerminal, user: *mut c_void, ev: *const GhosttyTerminalSemanticPrompt) {
@@ -174,7 +174,7 @@ unsafe extern "C" fn on_program_status(_t: GhosttyTerminal, user: *mut c_void, s
         GHOSTTY_PROGRAM_STATUS_STATE_ERROR => 4,
         _ => 5,
     };
-    (*(user as *mut Hooks)).events.push(ShellEvent::Status(state, ghostty_str(&s.message)));
+    (*(user as *mut Hooks)).events.push(ShellEvent::Status(state, ghostty_str(&s.message), s.progress));
 }
 unsafe extern "C" fn on_write_pty(_t: GhosttyTerminal, user: *mut c_void, data: *const u8, len: usize) {
     if user.is_null() || data.is_null() {

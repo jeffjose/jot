@@ -255,7 +255,10 @@ time, and the reader always knows what it means.
   or, back at the prompt, the last command without the `cd DIR &&` before
   it, ✓ or ✗ in gray, and its time. No number. The buttons (split right,
   split down, this pane alone, close) are on the pane you are in only;
-  restart and minimize are in its menu.
+  restart and minimize are in its menu. A port its programs listen on (a
+  machine here's) is a quiet chip, ":5173" and the open mark, before what
+  it is doing; a click opens it. A program saying how far along it is
+  (OSC 7501's progress) draws a thin gray bar along the header's foot.
 
 ## Words
 

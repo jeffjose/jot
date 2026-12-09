@@ -1040,6 +1040,7 @@ impl App {
             Tag::TeeStop => vec![c("Stop", "", Action::TeeStop(id))],
             Tag::Focus => vec![c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom)],
             Tag::Minimize => vec![c("Minimize", "", Action::Minimize)],
+            Tag::Port(port) => vec![c("Open in browser", "click", Action::OpenUrl(format!("http://localhost:{port}/"))), c("Copy link", "", Action::CopyText(format!("http://localhost:{port}/")))],
             Tag::SplitRight | Tag::SplitDown => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
             Tag::Close => vec![c("Close pane (it runs on)", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],

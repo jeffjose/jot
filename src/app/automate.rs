@@ -133,7 +133,7 @@ impl App {
         "roaming".into()
     }
 
-    fn pane_named(&self, name: &str) -> Option<(usize, PaneId)> {
+    pub(super) fn pane_named(&self, name: &str) -> Option<(usize, PaneId)> {
         if name == "focused" || name == "." {
             return self.focused().map(|id| (self.current, id));
         }
@@ -158,6 +158,7 @@ impl App {
     pub(super) fn answer(&mut self, req: Request, event_loop: &ActiveEventLoop) {
         let args = &req.args;
         let reply = match args.first().map(String::as_str) {
+            Some("list") if args.iter().any(|a| a == "--json") => self.list_json(),
             Some("list") => {
                 let mut out = String::new();
                 for (wi, ws) in self.workspaces.iter().enumerate() {
@@ -197,6 +198,36 @@ impl App {
                 }
                 _ => "jot: open needs a folder that is there\n".into(),
             },
+            // An agent's: a shell named LABEL, the command typed at it, to
+            // wait on and read back (agent.rs).
+            Some("split") | Some("run") if args.iter().any(|a| a == "--label") => {
+                let down = args.iter().any(|a| a == "--down");
+                let label = args.iter().position(|a| a == "--label").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+                let cmd = match args.iter().position(|a| a == "--") {
+                    Some(i) => args[i + 1..].join(" "),
+                    None => String::new(),
+                };
+                if label.trim().is_empty() || label.starts_with("--") {
+                    "jot: --label needs a name\n".into()
+                } else {
+                    self.run_labeled(label.trim(), down, cmd.trim())
+                }
+            }
+            Some("wait") => match args.get(1) {
+                Some(name) => match self.wait_on(name, &req.reply) {
+                    Some(now) => now,
+                    // Held: answered when the command ends.
+                    None => return,
+                },
+                None => "jot: wait needs a pane (a label, or 1.2)\n".into(),
+            },
+            Some("capture") => {
+                let lines = args.iter().position(|a| a == "--lines").and_then(|i| args.get(i + 1)).and_then(|n| n.parse::<u64>().ok());
+                match args.get(1).and_then(|n| self.pane_labeled(n).or_else(|| self.pane_named(n))) {
+                    Some((_, id)) => self.capture(id, lines),
+                    None => "jot: capture needs a pane (a label, or 1.2)\n".into(),
+                }
+            }
             Some("split") | Some("run") => {
                 let down = args.iter().any(|a| a == "--down");
                 let cmd: Vec<&str> = match args.iter().position(|a| a == "--") {
@@ -208,16 +239,27 @@ impl App {
                 self.split_with(if down { Dir::Down } else { Dir::Across }, Start { cmd: cmd.join(" "), cwd, pane: None, host: None, key: None });
                 format!("{}\n", self.focused().map(|f| self.pane_name(f)).unwrap_or_default())
             }
-            Some("send") => match (args.get(1).and_then(|n| self.pane_named(n)), args.get(2)) {
+            Some("send") => match (args.get(1).and_then(|n| self.pane_labeled(n).or_else(|| self.pane_named(n))), args.get(2)) {
                 (Some((_, id)), Some(text)) => {
                     if let Some(p) = self.panes.get(&id) {
-                        p.pty.write(text.replace('\n', "\r").as_bytes());
+                        // --submit: then Enter, as a prompt to an agent is
+                        // sent; text of several lines pasted as one input
+                        // (bracketed, when the program asked for it), so its
+                        // lines are not each sent; one line typed (a paste
+                        // and Enter leave Python's prompt waiting for more).
+                        if args.iter().any(|a| a == "--submit") {
+                            let mut bytes = if text.contains('\n') { p.term.encode_paste(text) } else { text.as_bytes().to_vec() };
+                            bytes.push(b'\r');
+                            p.pty.write(&bytes);
+                        } else {
+                            p.pty.write(text.replace('\n', "\r").as_bytes());
+                        }
                     }
                     String::new()
                 }
-                _ => "jot: send needs a pane (1.2) and text\n".into(),
+                _ => "jot: send needs a pane (a label, or 1.2) and text\n".into(),
             },
-            Some("focus") => match args.get(1).and_then(|n| self.pane_named(n)) {
+            Some("focus") => match args.get(1).and_then(|n| self.pane_labeled(n).or_else(|| self.pane_named(n))) {
                 Some((wi, id)) => {
                     self.go_to(wi);
                     self.set_focus(id);
