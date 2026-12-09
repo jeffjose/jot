@@ -1292,6 +1292,12 @@ impl Terminal {
 }
 
 impl Terminal {
+    /// Fast O(1) check whether any shell/bell/notification/status events are pending.
+    #[inline]
+    pub fn has_events(&self) -> bool {
+        !self.hooks.events.is_empty()
+    }
+
     /// The shell's steps since this was last asked.
     pub fn take_events(&mut self) -> Vec<ShellEvent> {
         std::mem::take(&mut self.hooks.events)

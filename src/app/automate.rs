@@ -30,37 +30,60 @@ pub fn notify(title: &str, body: &str) {
 /// What a pane printed as plain lines: escape sequences taken out.
 pub(crate) fn plain(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.next() {
-                Some('[') => {
-                    while let Some(&n) = chars.peek() {
-                        chars.next();
-                        if ('@'..='~').contains(&n) {
-                            break;
+    let b = text.as_bytes();
+    let Some(first) = b.iter().position(|&c| c == 0x1b || c == 0x08 || c == b'\r') else {
+        return text.into_owned();
+    };
+    let mut out = String::with_capacity(b.len());
+    out.push_str(&text[..first]);
+    let mut i = first;
+    while i < b.len() {
+        let c = b[i];
+        if c == 0x1b {
+            i += 1;
+            if i < b.len() {
+                match b[i] {
+                    b'[' => {
+                        i += 1;
+                        while i < b.len() {
+                            let n = b[i];
+                            i += 1;
+                            if (b'@'..=b'~').contains(&n) {
+                                break;
+                            }
                         }
                     }
-                }
-                Some(']') => {
-                    while let Some(n) = chars.next() {
-                        if n == '\x07' || (n == '\x1b' && chars.peek() == Some(&'\\')) {
-                            break;
+                    b']' => {
+                        i += 1;
+                        while i < b.len() {
+                            let n = b[i];
+                            i += 1;
+                            if n == 0x07 || (n == 0x1b && b.get(i) == Some(&b'\\')) {
+                                break;
+                            }
                         }
                     }
+                    _ => {
+                        i += 1;
+                    }
                 }
-                _ => {}
             }
-        } else if c == '\x08' {
+        } else if c == 0x08 {
             // A backspace, as a line editor rubs out: the character before goes.
             if !out.ends_with('\n') {
                 out.pop();
             }
-        } else if c == '\r' {
-            continue;
+            i += 1;
+        } else if c == b'\r' {
+            i += 1;
         } else {
-            out.push(c);
+            // Copy contiguous plain UTF-8 span at once (0x1b, 0x08, 0x0d are < 0x80).
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != 0x1b && b[i] != 0x08 && b[i] != b'\r' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
         }
     }
     out
@@ -87,17 +110,20 @@ impl App {
         if self.triggers.is_empty() {
             return;
         }
+        // Skip stripping/matching if every trigger for this pane is on cooldown.
+        if (0..self.triggers.len()).all(|i| self.fired.get(&(i, id)).is_some_and(|at| at.elapsed() < Duration::from_secs(3))) {
+            return;
+        }
         let text = plain(bytes);
-        let place = self.pane_name(id);
-        let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home);
+        let mut place: Option<String> = None;
+        let mut cwd: Option<PathBuf> = None;
         let mut toasts: Vec<(String, String)> = Vec::new();
         for (i, t) in self.triggers.iter().enumerate() {
-            let Some(line) = text.lines().find(|l| t.pattern.is_match(l)) else { continue };
-            // Not more than once in three seconds for a pane.
             let key = (i, id);
             if self.fired.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
                 continue;
             }
+            let Some(line) = text.lines().find(|l| t.pattern.is_match(l)) else { continue };
             self.fired.insert(key, Instant::now());
             let line = line.trim().to_string();
             match t.action.as_str() {
@@ -105,15 +131,21 @@ impl App {
                     let chars: Vec<char> = line.chars().collect();
                     if let Some((a, b)) = links::urls(&chars).first() {
                         let url: String = chars[*a..*b].iter().collect();
-                        run_detached(&format!("xdg-open '{}'", url.replace('\'', "")), &cwd, &[]);
+                        let dir = cwd.get_or_insert_with(|| self.panes.get(&id).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home));
+                        run_detached(&format!("xdg-open '{}'", url.replace('\'', "")), dir, &[]);
                     }
                 }
                 "run" => {
                     if let Some(cmd) = &t.command {
-                        run_detached(cmd, &cwd, &[("JOT_MATCH", &line), ("JOT_PANE", &place)]);
+                        let dir = cwd.get_or_insert_with(|| self.panes.get(&id).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home));
+                        let pl = place.get_or_insert_with(|| self.pane_name(id));
+                        run_detached(cmd, dir, &[("JOT_MATCH", &line), ("JOT_PANE", pl)]);
                     }
                 }
-                _ => toasts.push((place.clone(), line.clone())),
+                _ => {
+                    let pl = place.get_or_insert_with(|| self.pane_name(id));
+                    toasts.push((pl.clone(), line.clone()));
+                }
             }
         }
         for (title, body) in toasts {

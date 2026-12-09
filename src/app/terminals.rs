@@ -404,6 +404,12 @@ impl App {
     /// The panes here showing the terminal `id` is (or is a view of): the
     /// one that answers the program first.
     pub(super) fn views(&self, id: PaneId) -> Vec<PaneId> {
+        if let Some(p) = self.panes.get(&id) {
+            let v = p.pty.views.borrow();
+            if v.len() == 1 && v[0] == id {
+                return vec![id];
+            }
+        }
         let base = crate::mux::base_id(id);
         let mut v: Vec<PaneId> = self.panes.keys().copied().filter(|p| crate::mux::base_id(*p) == base).collect();
         v.sort();

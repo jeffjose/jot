@@ -3090,13 +3090,14 @@ impl App {
             });
             match out {
                 // What a terminal printed, to each pane showing it.
-                Output::Bytes(id, bytes) => {
+                Output::Bytes(id, mut bytes) => {
                     let views = self.views(id);
                     let single = views.len() == 1;
                     for (n, id) in views.into_iter().enumerate() {
-                        let watched = self.panes.get(&id).is_some_and(|p| p.tee.is_some() || p.filter.is_some());
+                        let watched = self.panes.get(&id).is_some_and(|p| p.filter.is_some());
                         let owned: Option<Vec<u8>> = if watched {
-                            Some(self.watch_output(id, if single { bytes.clone() } else { bytes.clone() }))
+                            let input = if single { std::mem::take(&mut bytes) } else { bytes.clone() };
+                            Some(self.watch_output(id, input))
                         } else {
                             None
                         };
@@ -3293,21 +3294,23 @@ impl App {
             exited.extend(self.taken_back(k, held));
             self.connected(k);
         }
-        for id in exited {
-            // Empty space's shell was ended on purpose: the space stays.
-            if self.panes.contains_key(&id) && !self.is_space(id) {
-                // Exited (exit, Ctrl D): ended, not to be listed as running
-                // on; what the pane showed before back in it (A|B|C, Alt N
-                // in A, exit: A|B|C again), else the pane closed.
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.pty.end = true;
-                }
-                if !self.back_under(id) {
-                    self.close(id, event_loop);
+        if !exited.is_empty() {
+            for id in exited {
+                // Empty space's shell was ended on purpose: the space stays.
+                if self.panes.contains_key(&id) && !self.is_space(id) {
+                    // Exited (exit, Ctrl D): ended, not to be listed as running
+                    // on; what the pane showed before back in it (A|B|C, Alt N
+                    // in A, exit: A|B|C again), else the pane closed.
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.pty.end = true;
+                    }
+                    if !self.back_under(id) {
+                        self.close(id, event_loop);
+                    }
                 }
             }
+            pty::reap();
         }
-        pty::reap();
         if any {
             self.redraw();
         }
@@ -3322,7 +3325,8 @@ impl App {
         self.captions_at = Instant::now();
         let mut changed = false;
         for p in self.panes.values_mut() {
-            let title = plain_title(&p.term.title()).to_string();
+            let raw_title = p.term.title();
+            let title = plain_title(&raw_title).to_string();
             let caption = if !title.trim().is_empty() {
                 title
             } else {
@@ -3336,7 +3340,7 @@ impl App {
             // its name for the terminal, in the sidebar and on the quake bar
             // as in its caption.
             let running = !p.shell.at_prompt && (p.shell.running.is_some() || p.pty.busy());
-            let titled = (running && !p.term.title().trim().is_empty()).then(|| caption.clone());
+            let titled = (running && !raw_title.trim().is_empty()).then(|| caption.clone());
             if titled != p.program_title {
                 p.program_title = titled;
                 changed = true;

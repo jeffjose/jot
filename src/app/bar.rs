@@ -671,6 +671,15 @@ impl App {
     /// session types each at the prompt when it comes, window or not.
     pub(super) fn sync_queue(&mut self, id: PaneId) {
         let Some(p) = self.panes.get_mut(&id) else { return };
+        // Fast path: nothing queued or changed (99.9% of ticks and output chunks).
+        if p.shell.paused == p.shell.synced.paused
+            && p.shell.restarting == p.shell.synced.restarting
+            && p.shell.after.is_empty()
+            && p.shell.synced.after.is_empty()
+            && p.shell.queue == p.shell.synced.items
+        {
+            return;
+        }
         // In the session's names; waits on a pane on another machine are the
         // window's alone.
         let m = p.pty.machine;

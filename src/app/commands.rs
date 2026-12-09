@@ -117,6 +117,11 @@ impl App {
 
     /// The shell's marks since last time, made into blocks and notices.
     pub(super) fn shell_events(&mut self, id: PaneId) {
+        // Fast path: 99.9%+ of PTY output chunks emit zero shell events; skip
+        // pane_label(), cwd(), badge_of(), Instant::now(), and layout walks.
+        if !self.panes.get(&id).is_some_and(|p| p.term.has_events()) {
+            return;
+        }
         // When this happened: now, or when replayed output was printed.
         let now = self.replay_at.unwrap_or_else(Instant::now);
         let shown = self.focused_window && (self.ws().root.contains(id) && !self.roam_shown || self.roam == Some(id) && self.roam_shown || self.popout_of(id).is_some());
