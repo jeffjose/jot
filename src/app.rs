@@ -32,6 +32,9 @@ pub(crate) mod automate;
 mod bar;
 mod commands;
 mod copymode;
+#[cfg(test)]
+pub(crate) mod editor;
+#[cfg(not(test))]
 mod editor;
 mod edges;
 mod titlebar;
@@ -66,17 +69,29 @@ mod card;
 mod draft;
 mod recent;
 mod toast;
+#[cfg(test)]
+pub(crate) mod watch;
+#[cfg(not(test))]
 mod watch;
 mod activity;
 mod machines;
 mod transfers;
 mod chipdrag;
 mod chipmenu;
+#[cfg(test)]
+pub(crate) mod promptchips;
+#[cfg(not(test))]
 mod promptchips;
+#[cfg(test)]
+pub(crate) mod places;
+#[cfg(not(test))]
 mod places;
 mod agent;
 mod ports;
 mod clips;
+#[cfg(test)]
+pub(crate) mod finder;
+#[cfg(not(test))]
 mod finder;
 mod hosts;
 mod looks;
@@ -158,6 +173,12 @@ pub struct Pane {
     program_title: Option<String>,
     /// The TCP ports its programs listen on, a machine here's (ports.rs).
     ports: Vec<u16>,
+    /// Per-row identity/content cache for exact scroll-blitting.
+    scroll_cache: vt::ScrollCache,
+    /// True when GPU VRAM scroll-copy shifted this pane's pixels on the GPU
+    /// without running the 33 MB CPU `scroll_rect` memmove; cleared on next full
+    /// pane paint or whenever an overlay/scrollbar/snapshot needs CPU pixels.
+    pub(super) canvas_stale: bool,
 }
 
 /// What a pane is doing, as its header says it (App::pane_doing).
@@ -316,6 +337,8 @@ pub struct App {
     /// once, when it stops, the panes reflowing here meanwhile.
     size_settle: Option<Instant>,
     damage: Vec<Rect>,
+    /// Vertical pixel scroll copies to execute in GPU VRAM before uploading damage.
+    scroll_copies: Vec<crate::gpu::ScrollCopy>,
     mods: ModifiersState,
     pointer: (i32, i32),
     drag: Option<Drag>,
@@ -812,6 +835,7 @@ impl App {
             gpu_settle: None,
             size_settle: None,
             damage: Vec::new(),
+            scroll_copies: Vec::new(),
             mods: ModifiersState::empty(),
             pointer: (0, 0),
             drag: None,
@@ -1132,7 +1156,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new() },
+            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -3395,6 +3419,17 @@ impl App {
                 self.tip_quiet = None;
             }
         }
+        // If any floating overlay, tooltip, toast, or CPU fallback is active,
+        // materialize any panes whose CPU canvas pixels were deferred during GPU
+        // VRAM scroll-blitting before `floats_off` / overlays blend over them.
+        if self.has_any_overlay() {
+            for p in self.panes.values_mut() {
+                if p.canvas_stale {
+                    p.full = true;
+                    p.canvas_stale = false;
+                }
+            }
+        }
         let asked = std::mem::take(&mut self.full);
         // The sidebar alone drawn again would go over the palette, a menu
         // or the settings, when one is up: the window then.
@@ -3612,9 +3647,18 @@ impl App {
         // The paths and links on the line typed at its prompt (promptchips.rs).
         let prompt_sp = self.prompt_chip_spans(id);
         let ring_w = self.px(1.5).max(1);
+        let card_radius = self.card_radius();
+        let has_float_btn = self.float_pane == Some(id);
+        let has_cmd_bars = self.config.command_bars;
+        let prev_bar = self.scrollbars.get(&id).map(|b| (b.shown, b.down));
+        let bar_will_draw = self.scroll_up(id) || self.scrolled_back(id);
+        let gpu_only_scroll = !self.has_any_overlay() && !bar_will_draw;
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let mut full = full || p.full;
+        let mut full = full || p.full || (p.canvas_stale && bar_will_draw);
         p.full = false;
+        if full {
+            p.canvas_stale = false;
+        }
         let dirty = p.term.update();
         // The cursor moved with nothing written, as a shell moves it back
         // a word with backspaces: its old row and its new are drawn again.
@@ -3633,6 +3677,7 @@ impl App {
         let (dfg, dbg) = p.term.colors();
         let rect = p.rect;
         let view = p.view;
+        let prior_damage_overlaps = !full && self.damage.iter().any(|d| d.x < rect.x + rect.w && d.x + d.w > rect.x && d.y < rect.y + rect.h && d.y + d.h > rect.y);
         if full {
             let whole = Rect { x: rect.x, y: rect.y + cap_h, w: rect.w, h: rect.h - cap_h };
             self.canvas.fill(whole, dbg);
@@ -3640,8 +3685,9 @@ impl App {
             // where a scrollbar's foot or its ↓ was drawn).
             self.damage.push(whole);
         }
+        let prev_cursor_was = p.cursor_was;
         let mut extra = Vec::new();
-        extra.extend(p.cursor_was.map(|(_, y)| y));
+        extra.extend(prev_cursor_was.map(|(_, y)| y));
         if cursor.visible {
             extra.push(cursor.y);
         }
@@ -3653,6 +3699,7 @@ impl App {
         let canvas = &mut self.canvas;
         let fonts = &mut self.fonts;
         let damage = &mut self.damage;
+        let scroll_copies = &mut self.scroll_copies;
         let cols_n = p.cols as usize;
         let lines = &mut p.lines;
         if lines.len() != p.rows as usize {
@@ -3679,7 +3726,7 @@ impl App {
         let mut hide_buf: Vec<bool> = Vec::new();
         let mut ligs_buf: Vec<u16> = Vec::with_capacity(cols_n);
         let mut run_buf: String = String::with_capacity(cols_n);
-        let mut paint = |top: i32, y: u16, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
+        let mut paint = |canvas: &mut Canvas, top: i32, y: u16, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
             if top < view.y || top + ch > view.y + view.h.max(ch) || top + ch > rect.y + rect.h {
                 return;
             }
@@ -4015,18 +4062,102 @@ impl App {
         // A colour found wrapped over rows: drawn as the rows next to it were
         // last drawn, which may be older than this frame's.
         let mut wrapped = false;
-        p.term.rows(full || dirty == 2 || !placements.is_empty(), &extra, &mut row, |y, cells: &[Cell], (wraps, goes_on)| {
-            // The row's characters, one a column, for finding links in.
-            if let Some(l) = lines.get_mut(y as usize) {
-                l.clear();
-                l.extend(cells.iter().take(cols_n).map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
+        let prev_bar_too_big = prev_bar.and_then(|b| b.0).is_some_and(|sr| sr.h * 2 > view.h);
+        let can_scroll = !prior_damage_overlaps
+            && above == 0
+            && content.x == view.x
+            && content.y == view.y
+            && placements.is_empty()
+            && !p.has_images
+            && hl_all.is_empty()
+            && hl_pick.is_empty()
+            && link_sp.is_empty()
+            && prompt_sp.is_empty()
+            && copy_cur.is_none()
+            && !has_float_btn
+            && !has_cmd_bars
+            && !prev_bar_too_big
+            && p.rows >= 4;
+        let pane_rows = p.rows;
+        let mut scrolled_gpu_only = false;
+        p.term.rows_smart(full || !placements.is_empty(), can_scroll, dirty, &extra, &mut p.scroll_cache, &mut row, |ev, invalidated| match ev {
+            vt::RowEvent::Scroll(delta) => {
+                let scroll_h = (pane_rows as i32 * ch).min(rect.y + rect.h - content.y);
+                let scroll_area = Rect { x: rect.x, y: content.y, w: rect.w, h: scroll_h };
+                let dy_px = -(delta as i32) * ch;
+                if gpu_only_scroll {
+                    scrolled_gpu_only = true;
+                } else {
+                    canvas.scroll_rect(scroll_area, dy_px);
+                }
+                scroll_copies.push(crate::gpu::ScrollCopy { rect: scroll_area, dy: dy_px });
+                // Keep cached row chars in lockstep with the shifted canvas rows.
+                let d = delta.unsigned_abs();
+                if d < lines.len() {
+                    if delta > 0 {
+                        lines.rotate_left(d);
+                        let start = lines.len() - d;
+                        for l in &mut lines[start..] {
+                            l.clear();
+                        }
+                    } else {
+                        lines.rotate_right(d);
+                        for l in &mut lines[..d] {
+                            l.clear();
+                        }
+                    }
+                }
+                // Repaint shifted old-cursor row so the previous cursor disappears cleanly.
+                if let Some((_, old_cy)) = prev_cursor_was {
+                    let new_cy = old_cy as isize - delta;
+                    if new_cy >= 0 && new_cy < pane_rows as isize {
+                        invalidated.push(new_cy as u16);
+                    }
+                }
+                // Repaint any shifted rows that previously carried scrollbar thumb or ↓ button pixels.
+                for ov in [prev_bar.and_then(|b| b.0), prev_bar.and_then(|b| b.1)].into_iter().flatten() {
+                    for old_y in 0..pane_rows {
+                        let old_top = content.y + old_y as i32 * ch;
+                        if old_top < ov.y + ov.h && old_top + ch > ov.y {
+                            let new_y = old_y as isize - delta;
+                            if new_y >= 0 && new_y < pane_rows as isize {
+                                invalidated.push(new_y as u16);
+                            }
+                        }
+                    }
+                }
+                // Repaint any row that carried (or now carries) bottom rounded card corners.
+                let corner_y = rect.y + rect.h - card_radius;
+                for old_y in 0..pane_rows {
+                    let old_top = content.y + old_y as i32 * ch;
+                    if old_top + ch > corner_y {
+                        let new_y = old_y as isize - delta;
+                        if new_y >= 0 && new_y < pane_rows as isize {
+                            invalidated.push(new_y as u16);
+                        }
+                        if delta < 0 {
+                            // Bottom row now receives interior content and needs rounded corners repainted + uploaded.
+                            invalidated.push(old_y);
+                        }
+                    }
+                }
             }
-            let rows_now: &Vec<Vec<char>> = lines;
-            // The rows it is one line with, as the terminal wrapped it.
-            let prev = (goes_on && y > 0).then(|| rows_now.get(y as usize - 1)).flatten().map(|r| r.as_slice());
-            let next = wraps.then(|| rows_now.get(y as usize + 1)).flatten().map(|r| r.as_slice());
-            paint(content.y + y as i32 * ch, y, cells, prev, next, &mut wrapped);
+            vt::RowEvent::Row { y, cells, wraps: (wraps, goes_on) } => {
+                // The row's characters, one a column, for finding links in.
+                if let Some(l) = lines.get_mut(y as usize) {
+                    l.clear();
+                    l.extend(cells.iter().take(cols_n).map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
+                }
+                let rows_now: &Vec<Vec<char>> = lines;
+                // The rows it is one line with, as the terminal wrapped it.
+                let prev = (goes_on && y > 0).then(|| rows_now.get(y as usize - 1)).flatten().map(|r| r.as_slice());
+                let next = wraps.then(|| rows_now.get(y as usize + 1)).flatten().map(|r| r.as_slice());
+                paint(canvas, content.y + y as i32 * ch, y, cells, prev, next, &mut wrapped);
+            }
         });
+        if scrolled_gpu_only {
+            p.canvas_stale = true;
+        }
         // The pane taller than its terminal (another window's size): the
         // rows from over its top, from the scrollback, fill it above.
         if above > 0 && (full || dirty != 0) {
@@ -4034,7 +4165,7 @@ impl App {
             let mut hist = Vec::new();
             for i in 0..above {
                 p.term.screen_row(offset - (above - i) as u64, p.cols, &mut hist);
-                paint(view.y + i * ch, NOT_GRID, &hist, None, None, &mut wrapped);
+                paint(canvas, view.y + i * ch, NOT_GRID, &hist, None, None, &mut wrapped);
             }
         }
         // A wrapped colour drawn in part of the rows: all of them again next
@@ -4536,12 +4667,46 @@ impl App {
         self.damage.push(bar);
     }
 
+    /// True when any floating UI overlay, tooltip, toast, drag, or CPU fallback
+    /// may read back pixels from `self.canvas` (disabling GPU-only deferred scroll).
+    fn has_any_overlay(&self) -> bool {
+        self.gpu.is_none()
+            || self.gpu_settle.is_some()
+            || !self.toasts.is_empty()
+            || self.tip_shown.is_some()
+            || self.palette.is_some()
+            || self.menu.is_some()
+            || self.settings.is_some()
+            || self.roam_shown
+            || self.find.is_some()
+            || self.switcher.is_some()
+            || self.clips_panel.is_some()
+            || self.hosts.is_some()
+            || self.slash.is_some()
+            || self.bar.is_some()
+            || self.float_pane.is_some()
+            || self.side_preview_drawn
+            || self.drag.is_some()
+            || !self.editors.is_empty()
+            || self.card.is_some()
+            || self.pchips.picked.is_some()
+            || self.pchips.at.is_some()
+            || self.chip_panel.is_some()
+            || self.copied_flash.is_some()
+            || self.sel_copy.is_some()
+            || self.offered.is_some()
+            || self.carried.is_some()
+            || !self.floats_under.is_empty()
+            || !self.carry_under.is_empty()
+    }
+
     fn present(&mut self) {
-        let damage = std::mem::take(&mut self.damage);
+        let mut damage = std::mem::take(&mut self.damage);
+        let scrolls = std::mem::take(&mut self.scroll_copies);
         // Mid-resize, the CPU's way, as without a GPU.
         let settling = self.gpu_settle.is_some();
         if let Some(g) = self.gpu.as_mut().filter(|_| !settling) {
-            if g.present(&self.canvas, &damage) {
+            if g.present(&self.canvas, &damage, &scrolls) {
                 return;
             }
             // Not drawn this time: all of it goes up the other way.
@@ -4550,6 +4715,13 @@ impl App {
                 present_frame(surface, window, &self.canvas, vec![whole]);
             }
             return;
+        }
+        // CPU softbuffer has no VRAM texture copy, so include scrolled rects in damage.
+        if !scrolls.is_empty() {
+            for s in &scrolls {
+                damage.push(s.rect);
+            }
+            coalesce_damage(&mut damage, self.canvas.width, self.canvas.height);
         }
         if let (Some(surface), Some(window)) = (self.surface.as_mut(), self.window.as_ref()) {
             present_frame(surface, window, &self.canvas, damage);

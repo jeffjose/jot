@@ -16,7 +16,7 @@ pub(super) struct Bar {
     offset: u64,
     moved: Option<Instant>,
     /// The pill as drawn, to be drawn over when it goes.
-    shown: Option<Rect>,
+    pub(super) shown: Option<Rect>,
     /// Whether the view was at the bottom, following what is printed.
     bottom: bool,
     /// The rows it held when last drawn, and whether more have come since
@@ -25,7 +25,7 @@ pub(super) struct Bar {
     news: bool,
     /// The ↓ at its foot while scrolled back, as drawn: clicked, to the
     /// bottom.
-    down: Option<Rect>,
+    pub(super) down: Option<Rect>,
 }
 
 impl Bar {
@@ -74,7 +74,7 @@ impl App {
     /// Whether pane `id`'s bar is up: held, pointed at, the pane scrolled
     /// a moment ago, or scrolled back (it stays while the view is off the
     /// bottom: where it is in what the pane holds).
-    fn scroll_up(&self, id: PaneId) -> bool {
+    pub(super) fn scroll_up(&self, id: PaneId) -> bool {
         let held = matches!(self.drag, Some(Drag::Scroll { pane, .. }) if pane == id);
         let near = self.scroll_geometry(id).is_some_and(|g| g.track.contains(self.pointer.0, self.pointer.1));
         let recent = self.scrollbars.get(&id).and_then(|b| b.moved).is_some_and(|t| t.elapsed() < LINGER);

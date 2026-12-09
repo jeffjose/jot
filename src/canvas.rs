@@ -180,6 +180,50 @@ impl Canvas {
         }
     }
 
+    /// Shifts pixels inside `r` vertically by `dy` pixels (`dy < 0` moves content
+    /// up, `dy > 0` moves content down). Uncovered edge rows are left untouched
+    /// for the caller to paint.
+    pub fn scroll_rect(&mut self, r: Rect, dy: i32) {
+        if dy == 0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.bounds(r);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let shift = dy.abs();
+        if w <= 0 || h <= 0 || shift >= h {
+            return;
+        }
+        let stride = self.width as usize;
+        let x0u = x0 as usize;
+        let x1u = x1 as usize;
+        if x0 == 0 && x1 == self.width {
+            // Contiguous block — single memmove.
+            let rows = (h - shift) as usize;
+            if dy < 0 {
+                let src = (y0 + shift) as usize * stride;
+                let dst = y0 as usize * stride;
+                self.pixels.copy_within(src..src + rows * stride, dst);
+            } else {
+                let src = y0 as usize * stride;
+                let dst = (y0 + shift) as usize * stride;
+                self.pixels.copy_within(src..src + rows * stride, dst);
+            }
+        } else if dy < 0 {
+            for y in y0..(y1 - shift) {
+                let src = (y + shift) as usize * stride;
+                let dst = y as usize * stride;
+                self.pixels.copy_within(src + x0u..src + x1u, dst + x0u);
+            }
+        } else {
+            for y in ((y0 + shift)..y1).rev() {
+                let src = (y - shift) as usize * stride;
+                let dst = y as usize * stride;
+                self.pixels.copy_within(src + x0u..src + x1u, dst + x0u);
+            }
+        }
+    }
+
     /// What `r` holds now, kept to be put back with `restore`.
     pub fn save(&self, r: Rect) -> (Rect, Vec<u32>) {
         let (x0, y0, x1, y1) = (r.x.max(0), r.y.max(0), (r.x + r.w).min(self.width), (r.y + r.h).min(self.height));

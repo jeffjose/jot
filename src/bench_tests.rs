@@ -684,3 +684,332 @@ fn bench_mux_e2e() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore]
+fn bench_round2() {
+    println!("\n==================== JOT ROUND 2 BENCHMARK ====================");
+
+    // 1. VT rows_extract (styled 200x60) & plain unstyled 200x60
+    let theme = Theme::by_name("dark");
+    let mut term = Terminal::new(200, 60, 10_000, theme, Box::new(|_| {}));
+    let screen_bytes = sample_ansi_screen(200, 60);
+    term.write(&screen_bytes);
+    let mut row_buf: Vec<Cell> = Vec::new();
+    let vt_styled_ms = measure_median(5, 50, || {
+        term.update();
+        let mut total = 0usize;
+        term.rows(true, &[], &mut row_buf, |_y, cells, _| {
+            total += cells.len();
+        });
+        black_box(total);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       rows_extract_styled (200x60):        {:8.3} ms", vt_styled_ms);
+
+    let mut term_plain = Terminal::new(200, 60, 10_000, theme, Box::new(|_| {}));
+    let mut plain_screen = Vec::new();
+    plain_screen.extend_from_slice(b"\x1b[2J\x1b[H");
+    for r in 0..60 {
+        plain_screen.extend_from_slice(format!("line {r:04}: the quick brown fox jumps over the lazy dog 0123456789 abcdefghijklmnopqrstuvwxyz\r\n").as_bytes());
+    }
+    term_plain.write(&plain_screen);
+    let vt_plain_ms = measure_median(5, 50, || {
+        term_plain.update();
+        let mut total = 0usize;
+        term_plain.rows(true, &[], &mut row_buf, |_y, cells, _| {
+            total += cells.len();
+        });
+        black_box(total);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       rows_extract_plain (200x60):         {:8.3} ms", vt_plain_ms);
+
+    // 2. prompt_read (screen_row vs screen_row_chars on 200 cols)
+    let mut srow_buf: Vec<Cell> = Vec::new();
+    let srow_ms = measure_median(10, 200, || {
+        term.screen_row(0, 200, &mut srow_buf);
+        black_box(srow_buf.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       screen_row_full (200 cols):          {:8.3} ms", srow_ms);
+    let mut schar_buf: Vec<char> = Vec::new();
+    let schar_ms = measure_median(10, 200, || {
+        term.screen_row_chars(0, 200, &mut schar_buf);
+        black_box(schar_buf.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       screen_row_chars (200 cols):         {:8.3} ms", schar_ms);
+
+    // 2b. Scroll-by-1 & scroll-by-3 frame render (200x60 @1x and @4K HiDPI 2x): full redraw vs scroll-blit
+    {
+        for (label, scale) in [("1x", 1.0f32), ("4k_2x", 2.0f32)] {
+            let mut f = Fonts::new(&default_choice(Some(Lcd::Rgb)), scale);
+            let (cw, ch) = (f.cell_w, f.cell_h);
+            let ww = (200 * cw).max((1920.0 * scale) as i32);
+            let hh = (60 * ch).max((1080.0 * scale) as i32);
+            let mut cv = Canvas::new();
+            cv.resize(ww, hh);
+            let pane_rect = Rect { x: 0, y: 0, w: ww, h: 60 * ch };
+            let mut sterm = Terminal::new(200, 60, 10_000, theme, Box::new(|_| {}));
+            sterm.write(&screen_bytes);
+            // Warm glyph cache
+            let mut rbuf = Vec::new();
+            sterm.update();
+            sterm.rows(true, &[], &mut rbuf, |_, cells, _| {
+                for c in cells {
+                    if c.ch != '\0' && c.ch != ' ' {
+                        let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
+                        let _ = f.glyph(c.ch, style);
+                    }
+                }
+            });
+            let scroll_line = b"\x1b[38;5;75mpub fn\x1b[0m \x1b[1;33mscroll_step\x1b[0m(x: usize) -> Result<usize, Err> { total += 1; } // #3E63DD => ok != err\r\n";
+
+            // Baseline: full-pane redraw on 1-line scroll (no scroll-blit)
+            let full_1_ms = measure_median(3, 20, || {
+                sterm.write(scroll_line);
+                sterm.update();
+                let (dfg, dbg) = sterm.colors();
+                cv.fill(pane_rect, dbg);
+                sterm.rows(true, &[], &mut rbuf, |y, cells, _| {
+                    let top = y as i32 * ch;
+                    let line = Rect { x: 0, y: top, w: ww, h: ch };
+                    let mut last_pair = (u32::MAX, u32::MAX, 0u32);
+                    for (x, c) in cells.iter().enumerate() {
+                        if c.ch == '\0' || c.ch == ' ' { continue; }
+                        let (rfg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
+                        let fg = if last_pair.0 == rfg && last_pair.1 == bg { last_pair.2 } else { let r = readable(rfg, bg, 4.5); last_pair = (rfg, bg, r); r };
+                        let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
+                        let g = f.glyph(c.ch, style);
+                        cv.glyph(g, x as i32 * cw, top, fg, line);
+                    }
+                });
+                black_box(cv.pixels[0]);
+            })
+            .as_secs_f64() * 1000.0;
+
+            // Optimized: Row-ID scroll-blit on 1-line scroll
+            let mut scache = vt::ScrollCache::default();
+            let d0 = sterm.update();
+            sterm.rows_smart(true, true, d0, &[], &mut scache, &mut rbuf, |_, _| {});
+            let mut uploaded_px_smart = 0i64;
+            let smart_1_ms = measure_median(3, 20, || {
+                sterm.write(scroll_line);
+                let dirty = sterm.update();
+                let (dfg, dbg) = sterm.colors();
+                let mut dmg_px = 0i64;
+                sterm.rows_smart(false, true, dirty, &[], &mut scache, &mut rbuf, |ev, _| match ev {
+                    vt::RowEvent::Scroll(delta) => {
+                        cv.scroll_rect(pane_rect, -(delta as i32) * ch);
+                    }
+                    vt::RowEvent::Row { y, cells, .. } => {
+                        let top = y as i32 * ch;
+                        let line = Rect { x: 0, y: top, w: ww, h: ch };
+                        cv.fill(line, dbg);
+                        dmg_px += line.w as i64 * line.h as i64;
+                        let mut last_pair = (u32::MAX, u32::MAX, 0u32);
+                        for (x, c) in cells.iter().enumerate() {
+                            if c.ch == '\0' || c.ch == ' ' { continue; }
+                            let (rfg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
+                            let fg = if last_pair.0 == rfg && last_pair.1 == bg { last_pair.2 } else { let r = readable(rfg, bg, 4.5); last_pair = (rfg, bg, r); r };
+                            let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
+                            let g = f.glyph(c.ch, style);
+                            cv.glyph(g, x as i32 * cw, top, fg, line);
+                        }
+                    }
+                });
+                uploaded_px_smart = dmg_px;
+                black_box(cv.pixels[0]);
+            })
+            .as_secs_f64() * 1000.0;
+
+            // Optimized GPU-path: VRAM scroll-copy (no 33 MB CPU memmove) + only new rows rendered
+            let mut scache_gpu = vt::ScrollCache::default();
+            let d1 = sterm.update();
+            sterm.rows_smart(true, true, d1, &[], &mut scache_gpu, &mut rbuf, |_, _| {});
+            let gpu_smart_1_ms = measure_median(3, 20, || {
+                sterm.write(scroll_line);
+                let dirty = sterm.update();
+                let (dfg, dbg) = sterm.colors();
+                sterm.rows_smart(false, true, dirty, &[], &mut scache_gpu, &mut rbuf, |ev, _| match ev {
+                    vt::RowEvent::Scroll(delta) => {
+                        black_box(delta);
+                    }
+                    vt::RowEvent::Row { y, cells, .. } => {
+                        let top = y as i32 * ch;
+                        let line = Rect { x: 0, y: top, w: ww, h: ch };
+                        cv.fill(line, dbg);
+                        let mut last_pair = (u32::MAX, u32::MAX, 0u32);
+                        for (x, c) in cells.iter().enumerate() {
+                            if c.ch == '\0' || c.ch == ' ' { continue; }
+                            let (rfg, bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
+                            let fg = if last_pair.0 == rfg && last_pair.1 == bg { last_pair.2 } else { let r = readable(rfg, bg, 4.5); last_pair = (rfg, bg, r); r };
+                            let style = (c.flags & vt::BOLD != 0) as u8 | (((c.flags & vt::ITALIC != 0) as u8) << 1);
+                            let g = f.glyph(c.ch, style);
+                            cv.glyph(g, x as i32 * cw, top, fg, line);
+                        }
+                    }
+                });
+                black_box(cv.pixels[0]);
+            })
+            .as_secs_f64() * 1000.0;
+
+            let full_px = pane_rect.w as i64 * pane_rect.h as i64;
+            println!(
+                "SCROLL   pane_scroll_1line_{label:<5} CPU: {:6.3} -> {:6.3} ms ({:4.2}x) | GPU-VRAM: {:6.3} ms ({:5.1}x) | upload: {} -> {} kpx ({:.1}x)",
+                full_1_ms,
+                smart_1_ms,
+                full_1_ms / smart_1_ms,
+                gpu_smart_1_ms,
+                full_1_ms / gpu_smart_1_ms,
+                full_px / 1000,
+                uploaded_px_smart / 1000,
+                full_px as f64 / uploaded_px_smart.max(1) as f64
+            );
+        }
+    }
+
+    // 3. @ fuzzy search: promptchips::deep_offers over 20,000 realistic project paths
+    let below_20k: Vec<(String, bool)> = {
+        let dirs = ["src/app", "src/mux", "vendor/ghostty/src/terminal", "tests/integration", "assets/themes", "crates/core/src/render", "docs/design/notes", "scripts/bench"];
+        let files = ["main.rs", "canvas.rs", "font.rs", "promptchips.rs", "sidebar.rs", "finder.rs", "render.zig", "page.zig", "server.rs", "config.toml", "session.rs", "links.rs"];
+        (0..20_000)
+            .map(|i| {
+                let d = dirs[i % dirs.len()];
+                let sub = i / (dirs.len() * files.len());
+                let f = files[(i / dirs.len()) % files.len()];
+                (format!("{d}/mod_{sub}/{f}"), i % 17 == 0)
+            })
+            .collect()
+    };
+    let deep_ms = measure_median(2, 10, || {
+        let out = crate::app::promptchips::deep_offers("prch", &below_20k);
+        black_box(out.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("SEARCH   promptchips_deep_offers (20k paths): {:8.3} ms", deep_ms);
+
+    // 4. Ctrl+K output search: count_in + find_in across 25,000 scrollback lines
+    let sb_lines: Vec<String> = (0..25_000)
+        .map(|i| {
+            if i % 137 == 0 {
+                format!("2026-12-09T09:12:{:02}Z ERROR [worker-{i}] failed to connect to upstream Socket timeout after 3000ms", i % 60)
+            } else {
+                format!("2026-12-09T09:12:{:02}Z INFO  [worker-{i}] processed request /api/v2/items/{i} in 1.4ms status=200 ok", i % 60)
+            }
+        })
+        .collect();
+    let finder_ms = measure_median(2, 10, || {
+        let mut hits = 0usize;
+        for line in &sb_lines {
+            let n = crate::app::finder::count_in(line, "socket");
+            if n > 0 {
+                let lit = crate::app::finder::find_in(line, "socket");
+                black_box(lit);
+                hits += n;
+            }
+        }
+        black_box(hits);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("SEARCH   finder_output_search (25k lines):    {:8.3} ms", finder_ms);
+
+    // 5. palette::score over 500 items x 20 queries
+    let pal_items: Vec<String> = (0..500).map(|i| format!("Workspace Project #{i} — Split Right Terminal Command")).collect();
+    let pal_ms = measure_median(3, 20, || {
+        let mut sum = 0i64;
+        for item in &pal_items {
+            if let Some(s) = crate::palette::score(item, "split term", true) {
+                sum += s as i64;
+            }
+        }
+        black_box(sum);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("SEARCH   palette_score (500 items):           {:8.3} ms", pal_ms);
+
+    // 6. watch::Filter::pass on 4 MB burst (~40,000 ANSI lines)
+    let filter_burst: Vec<u8> = {
+        let mut v = Vec::with_capacity(4 * 1024 * 1024);
+        for i in 0..40_000 {
+            if i % 50 == 0 {
+                v.extend_from_slice(format!("\x1b[31mERROR\x1b[0m line {i}: connection refused to database shard {i}\n").as_bytes());
+            } else {
+                v.extend_from_slice(format!("\x1b[32mINFO\x1b[0m  line {i}: normal heartbeat ok latency=0.4ms seq={i}\n").as_bytes());
+            }
+        }
+        v
+    };
+    let filter_ms = measure_median(1, 5, || {
+        let mut f = crate::app::watch::Filter::new_active("error");
+        let (out, _) = f.pass(&filter_burst);
+        black_box(out.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("WATCH    filter_pass (40k lines / ~3 MB):     {:8.3} ms", filter_ms);
+
+    // 7. Editor syntax::tokens on 20-line complex shell command
+    let ed_lines: Vec<Vec<char>> = [
+        "FOO=bar BAZ=123 cargo test --release --manifest-path ~/scripts/jot/Cargo.toml -- --nocapture \\",
+        "  | grep -E 'bench|FRAME|CANVAS' 2>&1 \\",
+        "  && echo \"done: ${USER} $(date +%s)\" > /tmp/out.log # run full benchmark",
+    ]
+    .iter()
+    .cycle()
+    .take(24)
+    .map(|s| s.chars().collect())
+    .collect();
+    let syntax_ms = measure_median(5, 50, || {
+        let toks = crate::app::editor::syntax::tokens(&ed_lines);
+        black_box(toks.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("EDITOR   syntax_tokens (24 shell lines):      {:8.3} ms", syntax_ms);
+
+    // 8. Canvas::ring (1000x800) and Canvas::round_gradient (600x400)
+    let mut canvas = Canvas::new();
+    canvas.resize(1920, 1080);
+    let ring_ms = measure_median(3, 20, || {
+        canvas.ring(Rect { x: 100, y: 100, w: 1000, h: 800 }, 10, 2, 0x3E63DD);
+        black_box(canvas.pixels[100]);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("CANVAS   ring (1000x800, r=10, w=2):          {:8.3} ms", ring_ms);
+
+    let grad_ms = measure_median(3, 20, || {
+        canvas.round_gradient(Rect { x: 100, y: 100, w: 600, h: 400 }, 10, 0x3E63DD, 0x1E293B, true);
+        black_box(canvas.pixels[100]);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("CANVAS   round_gradient (600x400, sheen):     {:8.3} ms", grad_ms);
+
+    // 9. TextField::draw (100 draws of 60-char field with selection + caret)
+    let mut ui_fonts = Fonts::new(&default_choice(Some(Lcd::Rgb)), 1.0);
+    let mut tf = crate::field::TextField::new("cargo test --release --manifest-path ~/scripts/jot/Cargo.toml");
+    tf.anchor = Some(10);
+    tf.cursor = 45;
+    let tf_clip = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+    let field_ms = measure_median(5, 50, || {
+        for _ in 0..100 {
+            let end = tf.draw(&mut canvas, &mut ui_fonts.ui, 20, 20, 0xE6E6E8, 0x3E63DD, true, tf_clip);
+            black_box(end);
+        }
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("UI       textfield_draw (100x with sel):      {:8.3} ms", field_ms);
+
+    println!("===============================================================\n");
+}

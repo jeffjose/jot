@@ -786,10 +786,9 @@ impl App {
             return None;
         }
         let cols = p.cols;
-        let mut cells = Vec::new();
-        let norm = |c: char| if c == '\0' { ' ' } else { c };
-        p.term.screen_row(r0, cols, &mut cells);
-        let shown: String = cells.iter().take(x0 as usize).map(|c| norm(c.ch)).collect();
+        let mut chars = Vec::new();
+        p.term.screen_row_chars(r0, cols, &mut chars);
+        let shown: String = chars.iter().take(x0 as usize).copied().collect();
         if shown.trim_end() != p.shell.prompt_shown.trim_end() {
             return None;
         }
@@ -797,17 +796,17 @@ impl App {
         let mut row = r0;
         loop {
             if row != r0 {
-                p.term.screen_row(row, cols, &mut cells);
+                p.term.screen_row_chars(row, cols, &mut chars);
             }
             let from = if row == r0 { x0 as usize } else { 0 };
-            for (x, c) in cells.iter().enumerate().skip(from) {
-                line.text.push(norm(c.ch));
+            for (x, &ch) in chars.iter().enumerate().skip(from) {
+                line.text.push(ch);
                 line.cells.push((row, x as u16));
             }
             // The line goes on in the next row: the cursor is there, or this
             // one is full to its edge.
-            let full = cells.last().is_some_and(|c| norm(c.ch) != ' ');
-            if row >= crow && !full || row > crow + 4 || cells.is_empty() {
+            let full = chars.last().is_some_and(|&c| c != ' ');
+            if row >= crow && !full || row > crow + 4 || chars.is_empty() {
                 break;
             }
             row += 1;

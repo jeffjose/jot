@@ -27,6 +27,15 @@ fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// A vertical pixel shift inside `rect` (`dy < 0` moves content up, `dy > 0`
+/// moves content down) executed directly in GPU VRAM before uploading only the
+/// newly exposed damage rows.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollCopy {
+    pub rect: Rect,
+    pub dy: i32,
+}
+
 pub struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -35,6 +44,7 @@ pub struct Gpu {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     texture: wgpu::Texture,
+    scroll_tmp: Option<wgpu::Texture>,
     bind: wgpu::BindGroup,
     /// What the card has, and a name for it, for --debug.
     pub name: String,
@@ -156,7 +166,7 @@ impl Gpu {
         });
         let (texture, bind) = Self::frame(&ready.device, &ready.layout, config.width, config.height);
         let name = format!("{} ({:?}, {:?})", ready.info.name, ready.info.backend, config.present_mode);
-        Some(Gpu { surface, device: ready.device, queue: ready.queue, config, pipeline, layout: ready.layout, texture, bind, name })
+        Some(Gpu { surface, device: ready.device, queue: ready.queue, config, pipeline, layout: ready.layout, texture, scroll_tmp: None, bind, name })
     }
 
     /// A GPU to draw `window` with, or None when there is none to use.
@@ -239,7 +249,7 @@ impl Gpu {
         });
         let (texture, bind) = Self::frame(&device, &layout, config.width, config.height);
         let name = format!("{} ({:?}, {:?})", info.name, info.backend, config.present_mode);
-        Some(Gpu { surface, device, queue, config, pipeline, layout, texture, bind, name })
+        Some(Gpu { surface, device, queue, config, pipeline, layout, texture, scroll_tmp: None, bind, name })
     }
 
     fn frame(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, width: u32, height: u32) -> (wgpu::Texture, wgpu::BindGroup) {
@@ -251,7 +261,7 @@ impl Gpu {
             dimension: wgpu::TextureDimension::D2,
             // The canvas's 0x00RRGGBB, little-endian, is B, G, R, then 0.
             format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -282,12 +292,73 @@ impl Gpu {
     /// The parts of `canvas` that changed sent to the card, and the whole
     /// of it drawn to the window. False when the window could not be drawn
     /// to this time.
-    pub fn present(&mut self, canvas: &Canvas, damage: &[Rect]) -> bool {
-        if damage.is_empty() {
+    pub fn present(&mut self, canvas: &Canvas, damage: &[Rect], scrolls: &[ScrollCopy]) -> bool {
+        if damage.is_empty() && scrolls.is_empty() {
             return true;
         }
         if (canvas.width as u32, canvas.height as u32) != (self.config.width, self.config.height) {
             self.resize(canvas.width as u32, canvas.height as u32);
+        }
+        // Apply any vertical VRAM scroll copies BEFORE uploading the newly exposed
+        // damage rows (wgpu executes queue.write_texture before the next submit).
+        if !scrolls.is_empty() {
+            let mut max_w = 0u32;
+            let mut max_h = 0u32;
+            for s in scrolls {
+                let x0 = s.rect.x.clamp(0, canvas.width);
+                let x1 = (s.rect.x + s.rect.w).clamp(0, canvas.width);
+                let y0 = s.rect.y.clamp(0, canvas.height);
+                let y1 = (s.rect.y + s.rect.h).clamp(0, canvas.height);
+                let shift = s.dy.abs();
+                if x1 > x0 && y1 - y0 > shift && shift > 0 {
+                    max_w = max_w.max((x1 - x0) as u32);
+                    max_h = max_h.max((y1 - y0 - shift) as u32);
+                }
+            }
+            if max_w > 0 && max_h > 0 {
+                let need_alloc = self.scroll_tmp.as_ref().is_none_or(|t| t.width() < max_w || t.height() < max_h);
+                if need_alloc {
+                    let most = self.device.limits().max_texture_dimension_2d;
+                    let tw = max_w.next_multiple_of(256).min(most).max(max_w);
+                    let th = max_h.next_multiple_of(256).min(most).max(max_h);
+                    self.scroll_tmp = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("scroll_tmp"),
+                        size: wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    }));
+                }
+                if let Some(tmp) = &self.scroll_tmp {
+                    let mut scroll_enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scroll") });
+                    for s in scrolls {
+                        let x0 = s.rect.x.clamp(0, canvas.width);
+                        let x1 = (s.rect.x + s.rect.w).clamp(0, canvas.width);
+                        let y0 = s.rect.y.clamp(0, canvas.height);
+                        let y1 = (s.rect.y + s.rect.h).clamp(0, canvas.height);
+                        let shift = s.dy.abs();
+                        if x1 <= x0 || y1 - y0 <= shift || shift == 0 {
+                            continue;
+                        }
+                        let (src_y, dst_y) = if s.dy < 0 { ((y0 + shift) as u32, y0 as u32) } else { (y0 as u32, (y0 + shift) as u32) };
+                        let size = wgpu::Extent3d { width: (x1 - x0) as u32, height: (y1 - y0 - shift) as u32, depth_or_array_layers: 1 };
+                        scroll_enc.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: x0 as u32, y: src_y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                            wgpu::TexelCopyTextureInfo { texture: tmp, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                            size,
+                        );
+                        scroll_enc.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo { texture: tmp, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                            wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: x0 as u32, y: dst_y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                            size,
+                        );
+                    }
+                    self.queue.submit([scroll_enc.finish()]);
+                }
+            }
         }
         let bytes = unsafe { std::slice::from_raw_parts(canvas.pixels.as_ptr() as *const u8, canvas.pixels.len() * 4) };
         let row = canvas.width as u32 * 4;

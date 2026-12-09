@@ -82,7 +82,7 @@ fn command_group(a: &Action) -> &'static str {
 }
 
 /// Where `q` is in `text`, case aside: its bytes.
-fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
     let (t, q) = (text.to_lowercase(), q.to_lowercase());
     // Lowercasing keeps ASCII where it was; a match is lit only when it
     // keeps every byte where it was.
@@ -93,7 +93,7 @@ fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
 }
 
 /// How many times `q` is in `text`, case aside.
-fn count_in(text: &str, q: &str) -> usize {
+pub(crate) fn count_in(text: &str, q: &str) -> usize {
     text.to_lowercase().matches(&q.to_lowercase()).count()
 }
 

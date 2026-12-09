@@ -30,6 +30,11 @@ fn mark(bytes: &[u8], which: &[u8]) -> Option<usize> {
 }
 
 impl Filter {
+    #[cfg(test)]
+    pub(crate) fn new_active(text: &str) -> Self {
+        Self { text: text.to_string(), armed: false, partial: Vec::new(), hidden: 0 }
+    }
+
     /// Whether a line of plain text is one to show: case aside, unless
     /// the text asked for has capitals (as a smart case search).
     fn keeps(&self, line: &str) -> bool {

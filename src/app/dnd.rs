@@ -138,6 +138,9 @@ impl App {
         }
         if !c.moving {
             // A picture of the pane, taken as the drag starts, to carry.
+            if self.panes.get(&c.pane).is_some_and(|p| p.canvas_stale) {
+                self.draw_pane(c.pane, 0, true, false);
+            }
             if let Some(r) = self.panes.get(&c.pane).map(|p| p.rect) {
                 self.ghost = Some(self.canvas.snapshot(r, self.px(260.0)));
             }

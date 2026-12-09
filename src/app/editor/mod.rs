@@ -10,6 +10,9 @@
 //! command is (`syntax`, which colors it now and is there for more:
 //! completing, explaining, linking), and its drawing (`view`).
 
+#[cfg(test)]
+pub(crate) mod syntax;
+#[cfg(not(test))]
 pub(super) mod syntax;
 mod view;
 
