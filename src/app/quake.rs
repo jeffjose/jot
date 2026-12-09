@@ -240,6 +240,12 @@ fn x11_id(window: &Window) -> Option<u64> {
     }
 }
 
+/// Where the pointer is on the whole screen (X11), for when winit does not
+/// say: while a file from the desktop is held over the window.
+pub(super) fn screen_pointer() -> Option<(i32, i32)> {
+    x11::X::open()?.pointer()
+}
+
 /// What winit does not say to the window manager: on every workspace, out
 /// of the taskbar and pager, and given the keys when shown.
 mod x11 {

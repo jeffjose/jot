@@ -354,8 +354,12 @@ impl App {
         }
         self.transfers.seen = gen;
         let mut paste: Vec<(PaneId, String)> = Vec::new();
+        let mut waiting: Vec<PaneId> = Vec::new();
         if let Ok(mut l) = self.transfers.list.lock() {
             for t in l.iter_mut() {
+                if let Some(id) = t.paste {
+                    waiting.push(id);
+                }
                 if t.state == XState::Done && !t.pasted {
                     if let Some(id) = t.paste {
                         paste.push((id, t.dest.clone()));
@@ -364,16 +368,22 @@ impl App {
                 }
             }
         }
+        // All of it there: its path pasted where it was dropped, not sent.
         for (id, path) in paste {
             if let Some(p) = self.panes.get(&id) {
-                let shown = path.replace(' ', "\\ ");
-                p.pty.write(&p.term.encode_paste(&shown));
+                p.pty.write(&p.term.encode_paste(&shell_word(&path)));
             }
         }
-        for p in self.panes.values_mut() {
-            p.full = true;
+        // The headers of the panes waiting for one, and the title bar and
+        // the list (drawn as their words change), drawn again.
+        for id in waiting {
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.full = true;
+            }
         }
-        self.full = true;
+        if self.transfers.open {
+            self.full = true;
+        }
         self.redraw();
     }
 
@@ -651,5 +661,39 @@ impl App {
             out.push(Some(Item { label: "Machines…".into(), hint: String::new(), action: Action::MachinesSettings }));
         }
         out
+    }
+}
+
+/// `path` as written from `cwd`: relative when it is under it ("src/a.rs",
+/// "./a.rs" never), else as it is.
+pub(super) fn relative_to(path: &std::path::Path, cwd: &std::path::Path) -> String {
+    match path.strip_prefix(cwd) {
+        Ok(rest) if !rest.as_os_str().is_empty() => rest.display().to_string(),
+        _ => path.display().to_string(),
+    }
+}
+
+/// A path written to be pasted at a prompt: spaces and the like escaped.
+pub(super) fn shell_word(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-~+:@%,=".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::{relative_to, shell_word};
+    use std::path::Path;
+
+    #[test]
+    fn a_path_under_the_panes_folder_is_relative() {
+        assert_eq!(relative_to(Path::new("/home/jj/proj/src/a.rs"), Path::new("/home/jj/proj")), "src/a.rs");
+        assert_eq!(relative_to(Path::new("/home/jj/other/b.rs"), Path::new("/home/jj/proj")), "/home/jj/other/b.rs");
+        assert_eq!(relative_to(Path::new("/home/jj/proj"), Path::new("/home/jj/proj")), "/home/jj/proj");
+        assert_eq!(shell_word("~/Downloads/shot.png"), "~/Downloads/shot.png");
+        assert_eq!(shell_word("/tmp/my file.png"), "'/tmp/my file.png'");
+        assert_eq!(shell_word("it's.txt"), "'it'\\''s.txt'");
     }
 }

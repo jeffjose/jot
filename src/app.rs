@@ -67,6 +67,7 @@ mod watch;
 mod activity;
 mod machines;
 mod transfers;
+mod chipdrag;
 mod agent;
 mod ports;
 mod clips;
@@ -508,6 +509,9 @@ pub struct App {
     ports_at: Instant,
     /// Files sent to and from other machines (transfers.rs).
     transfers: transfers::Transfers,
+    /// A chip, or a file from the desktop, being dragged over the panes
+    /// (chipdrag.rs).
+    carried: Option<chipdrag::Carried>,
     sidebar_open: bool,
     sidebar_width: f32,
     side_hits: Vec<(Rect, sidebar::SideHit)>,
@@ -889,6 +893,7 @@ impl App {
             typed_runs: Vec::new(),
             ports_at: Instant::now(),
             transfers: Default::default(),
+            carried: None,
             // The quake window starts without it; its bar has the button.
             sidebar_open: persist::load_sidebar().0 && !crate::quake_mode(),
             sidebar_width: persist::load_sidebar().1,
@@ -2725,6 +2730,14 @@ impl App {
                 let (id, b) = self.mouse_held.unwrap();
                 self.send_mouse(id, sys::GHOSTTY_MOUSE_ACTION_MOTION, Some(b));
             }
+            Some(Drag::Select { .. }) if self.carried.is_some() => self.redraw(),
+            // Pressed on a chip and moved past a few pixels: the chip is
+            // carried, not text selected (chipdrag.rs).
+            Some(Drag::Select { .. }) if self.link_press.as_ref().is_some_and(|((px, py), _)| (x - px).abs().max((y - py).abs()) > self.px(5.0)) => {
+                if let Some((_, link)) = self.link_press.take() {
+                    self.chip_drag_start(link);
+                }
+            }
             Some(Drag::Select { pane, from }) => {
                 let (pane, from) = (*pane, *from);
                 if let Some(p) = self.panes.get_mut(&pane) {
@@ -2827,6 +2840,11 @@ impl App {
         }
         self.settings_release();
         let pressed = self.link_press.take();
+        // A chip carried: dropped where it is let go (chipdrag.rs).
+        if self.carried.is_some() {
+            self.drag = None;
+            return self.carried_drop();
+        }
         if let Some(Drag::Select { .. }) = self.drag.take() {
             // A click on a link, let go where it was pressed: it is copied.
             // Dragged away from it, the press selected. The link is the one
@@ -3403,6 +3421,7 @@ impl App {
         self.draw_side_preview();
         self.draw_card();
         self.draw_transfers();
+        self.draw_carried();
         self.draw_copied();
         self.draw_sel_copy();
         self.draw_switcher();
@@ -3978,6 +3997,18 @@ impl App {
             }
             right = r.x - self.px(2.0);
         }
+        // A file on its way to it, its path to be pasted here when all of it
+        // is (transfers.rs): "↓ name · 43%", and a thin bar along the foot.
+        let coming = self.transfers.list.lock().ok().and_then(|l| l.iter().rev().find(|t| t.paste == Some(id) && t.state == transfers::XState::Going).map(|t| (t.name.clone(), t.pct.unwrap_or(0))));
+        if let Some((name, pct)) = &coming {
+            let label = format!("↓ {name} · {pct}%");
+            let w = (self.px(14.0) + self.fonts.ui.width(&label)).min(bar.w / 2);
+            let r = Rect { x: right - w, y: bar.y + (h - b) / 2, w, h: b };
+            self.canvas.round_fill(r, self.px(5.0), lift, 18);
+            let (lx, room) = (r.x + self.px(7.0), w - self.px(14.0));
+            self.canvas.text_fit(&mut self.fonts.ui, &label, lx, ty, room, mix(dim, fg, 140), r);
+            right = r.x - self.px(4.0);
+        }
         // The ports its programs listen on, two at most: a quiet chip each,
         // ":5173" and the open mark, a click opening it (ports.rs).
         let ports: Vec<u16> = self.panes.get(&id).map(|p| p.ports.iter().take(2).copied().collect()).unwrap_or_default();
@@ -4199,7 +4230,7 @@ impl App {
         }
         // How far along its program says it is (OSC 7501): a thin bar along
         // the header's foot, gray, as far across as it is done.
-        if let Some(pct) = self.panes.get(&id).and_then(|p| p.shell.progress) {
+        if let Some(pct) = coming.as_ref().map(|c| c.1).or_else(|| self.panes.get(&id).and_then(|p| p.shell.progress)) {
             let t = self.px(2.0).max(2);
             let track = Rect { x: bar.x, y: bar.y + h - t, w: bar.w, h: t };
             self.canvas.fill(track, mix(bg, lift, 14));
@@ -4553,6 +4584,11 @@ impl ApplicationHandler<()> for App {
         }
         match event {
 
+            // A file from the desktop, held over a pane and dropped on it
+            // (chipdrag.rs).
+            WindowEvent::HoveredFile(path) => self.file_hovered(Some(path)),
+            WindowEvent::HoveredFileCancelled => self.file_hovered(None),
+            WindowEvent::DroppedFile(path) => self.file_dropped(path),
             WindowEvent::CloseRequested => {
                 self.save_scrollback();
                 self.save();
@@ -4690,7 +4726,8 @@ impl ApplicationHandler<()> for App {
         let printing = self.print_tick();
         // Scrollbars to go: when the soonest is.
         let bars = self.scrollbars_tick().map(|at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
-        let soon = if !due.is_empty() || printing { Duration::from_millis(50) } else if self.unsaved { SAVE_AFTER } else { Duration::from_secs(1) };
+        let holding = self.follow_desk_file();
+        let soon = if !due.is_empty() || printing || holding { Duration::from_millis(50) } else if self.unsaved { SAVE_AFTER } else { Duration::from_secs(1) };
         let soon = bars.map_or(soon, |b| b.min(soon));
         // A sidebar row's card, due once the pointer has rested on it: drawn
         // then, the window woken for it.

@@ -1,0 +1,179 @@
+//! A chip dragged ("jot: send to, and machines" canvas, board 2, and the
+//! chip drag on the chip menus canvas): a path, a link, a hash, pressed on
+//! and moved past a few pixels, follows the pointer. Over a pane of the
+//! same machine the pane says "Insert path" and a drop puts the path at its
+//! cursor (relative to its folder when the file is under it); over a pane on
+//! another machine a file says "Send to skyfall" and a drop sends it there,
+//! its path pasted at that pane once it has all come. A file dropped from
+//! the desktop does the same.
+
+use super::*;
+use std::path::PathBuf;
+
+/// What is being dragged over the panes.
+#[derive(Clone)]
+pub(super) enum Carried {
+    Chip(links::Link),
+    /// A file from the desktop, held over the window.
+    File(PathBuf),
+}
+
+/// What a drop on a pane does.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum DropDo {
+    /// This text put at its cursor.
+    Insert(String),
+    /// The file at this path, on machine `from`, sent to the pane's
+    /// machine and its path pasted there.
+    Send(usize, String),
+}
+
+impl App {
+    /// What dropping `what` on pane `on` does, and what the pane says of it.
+    pub(super) fn drop_on(&self, what: &Carried, on: PaneId) -> Option<(DropDo, String)> {
+        let to = crate::mux::split_id(on).0;
+        let cwd = self.panes.get(&on).and_then(|p| p.pty.cwd());
+        let as_path = |path: &std::path::Path| {
+            let written = match &cwd {
+                Some(c) => transfers::relative_to(path, c),
+                None => path.display().to_string(),
+            };
+            transfers::shell_word(&written)
+        };
+        match what {
+            Carried::File(path) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if to == 0 {
+                    Some((DropDo::Insert(as_path(path)), "Insert path".into()))
+                } else if path.is_file() {
+                    Some((DropDo::Send(0, path.display().to_string()), format!("Send {name} to {}", self.machine_name(to))))
+                } else {
+                    None
+                }
+            }
+            Carried::Chip(link) => {
+                let from = crate::mux::split_id(link.pane).0;
+                match &link.target {
+                    links::Target::File(path, _) | links::Target::Folder(path) if from == to => Some((DropDo::Insert(as_path(path)), "Insert path".into())),
+                    links::Target::File(path, _) => Some((DropDo::Send(from, path.display().to_string()), format!("Send to {}", self.machine_name(to)))),
+                    links::Target::Folder(_) => None,
+                    links::Target::Url(u) => Some((DropDo::Insert(u.clone()), "Insert link".into())),
+                    links::Target::Text(t, _) => Some((DropDo::Insert(t.clone()), "Insert".into())),
+                }
+            }
+        }
+    }
+
+    /// The pane under the pointer, while something is carried over it.
+    fn drop_target(&self) -> Option<PaneId> {
+        self.pane_at(self.pointer.0, self.pointer.1).map(|(id, _)| id)
+    }
+
+    /// A press on a chip, moved past a few pixels: the chip is carried, and
+    /// the selection the press began is not made.
+    pub(super) fn chip_drag_start(&mut self, link: links::Link) {
+        if let Some(p) = self.panes.get_mut(&link.pane) {
+            p.term.clear_selection();
+            p.full = true;
+        }
+        self.close_card();
+        self.carried = Some(Carried::Chip(link));
+        self.redraw();
+    }
+
+    /// Let go: dropped on the pane under the pointer.
+    pub(super) fn carried_drop(&mut self) {
+        let Some(what) = self.carried.take() else { return };
+        self.full = true;
+        self.redraw();
+        let Some(on) = self.drop_target() else { return };
+        match self.drop_on(&what, on).map(|(d, _)| d) {
+            Some(DropDo::Insert(text)) => {
+                if let Some(p) = self.panes.get(&on) {
+                    p.pty.write(&p.term.encode_paste(&text));
+                }
+                self.set_focus(on);
+            }
+            Some(DropDo::Send(from, path)) => {
+                self.send_file(from, &path, crate::mux::split_id(on).0, Some(on));
+                self.set_focus(on);
+            }
+            None => {}
+        }
+    }
+
+    /// The pane under the pointer said what a drop on it does, and the
+    /// chip by the pointer.
+    pub(super) fn draw_carried(&mut self) {
+        let Some(what) = self.carried.clone() else { return };
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        if let Some(on) = self.drop_target() {
+            if let (Some((_, say)), Some(r)) = (self.drop_on(&what, on), self.panes.get(&on).map(|p| p.rect)) {
+                let inner = Rect { x: r.x + px(10.0), y: r.y + px(10.0), w: r.w - px(20.0), h: r.h - px(20.0) };
+                self.float_save(inner);
+                self.canvas.round_fill(inner, px(8.0), 0x000000, 110);
+                self.canvas.ring(inner, px(8.0), px(1.5).max(1), c.dim);
+                let tw = self.fonts.ui.width(&say);
+                let ty = inner.y + (inner.h - self.fonts.ui.height) / 2;
+                self.canvas.text(&mut self.fonts.ui, &say, (inner.x + (inner.w - tw) / 2) as f32, ty, c.text, inner);
+                self.damage.push(inner);
+            }
+        }
+        if let Carried::Chip(link) = &what {
+            let label = match &link.target {
+                links::Target::File(p, _) | links::Target::Folder(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                other => other.text(),
+            };
+            let w = (self.fonts.ui.width(&label) + px(18.0)).min(px(320.0));
+            let h = self.fonts.ui.height + px(10.0);
+            let r = Rect { x: self.pointer.0 + px(12.0), y: self.pointer.1 + px(10.0), w, h };
+            self.float_save(r);
+            self.canvas.round_fill(r, px(6.0), mix(c.panel, c.text, 40), 255);
+            self.canvas.text_fit(&mut self.fonts.ui, &label, r.x + px(9.0), r.y + px(5.0), w - px(18.0), c.text, r);
+            self.damage.push(r);
+        }
+    }
+
+    /// A file from the desktop held over the window, dropped, or taken away.
+    pub(super) fn file_hovered(&mut self, path: Option<PathBuf>) {
+        self.carried = path.map(Carried::File);
+        self.desk_pointer();
+        self.full = true;
+        self.redraw();
+    }
+
+    pub(super) fn file_dropped(&mut self, path: PathBuf) {
+        self.desk_pointer();
+        self.carried = Some(Carried::File(path));
+        self.carried_drop();
+    }
+
+    /// While a file from the desktop is held over the window winit says
+    /// nothing of the pointer: where it is is asked of X, and the window
+    /// drawn again as it moves (follow_desk_file).
+    fn desk_pointer(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        let (Some((sx, sy)), Ok(at)) = (quake::screen_pointer(), w.inner_position()) else { return };
+        let p = (sx - at.x, sy - at.y);
+        if p != self.pointer {
+            self.pointer = p;
+            self.full = true;
+        }
+    }
+
+    /// While a file is held over the window: the pointer asked after again,
+    /// and the window drawn again when it moved. True while one is.
+    pub(super) fn follow_desk_file(&mut self) -> bool {
+        if !matches!(self.carried, Some(Carried::File(_))) {
+            return false;
+        }
+        let was = self.pointer;
+        self.desk_pointer();
+        if self.pointer != was {
+            self.redraw();
+        }
+        true
+    }
+}
