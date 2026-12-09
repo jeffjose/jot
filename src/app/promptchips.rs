@@ -494,6 +494,71 @@ impl Flyout {
     }
 }
 
+/// Whether an @ typed after `before` (the line up to the cursor) opens
+/// its list: only where a word starts, at the line's start or after a
+/// space. One inside a word (jj@skyfall, logo@2x.png) is text.
+pub fn at_opens(before: &[char]) -> bool {
+    before.last().is_none_or(|c| c.is_whitespace())
+}
+
+/// How well `q` matches `s`: its start (0), in it (1), its letters in
+/// order (2), or not at all. Without minding case.
+pub fn fuzzy(q: &str, s: &str) -> Option<u8> {
+    let (q, s) = (q.to_lowercase(), s.to_lowercase());
+    if s.starts_with(&q) {
+        return Some(0);
+    }
+    if s.contains(&q) {
+        return Some(1);
+    }
+    let mut it = s.chars();
+    q.chars().all(|c| it.any(|x| x == c)).then_some(2)
+}
+
+/// A thing @ offers: what it puts on the line (unquoted), and what it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub text: String,
+    pub kind: ChipKind,
+    /// Seen in a pane (true), or a file in the pane's folder.
+    pub shown: bool,
+}
+
+/// What @ lists for `typed`: those seen in panes, then the pane's own
+/// files, each the best matches first, the seen ones also by how new.
+pub fn offers(typed: &str, shown: &[Offer], here: &[Offer]) -> Vec<Offer> {
+    let pick = |list: &[Offer]| -> Vec<Offer> {
+        let mut v: Vec<(u8, usize, Offer)> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                let name = o.text.trim_end_matches('/').rsplit('/').next().unwrap_or(&o.text);
+                let rank = fuzzy(typed, name).or_else(|| fuzzy(typed, &o.text).map(|r| r.max(1)))?;
+                Some((rank, i, o.clone()))
+            })
+            .collect();
+        v.sort_by_key(|(r, i, _)| (*r, *i));
+        v.into_iter().map(|(_, _, o)| o).collect()
+    };
+    let mut out = pick(shown);
+    out.extend(pick(here).into_iter().filter(|o| !shown.iter().any(|s| s.text == o.text)));
+    out
+}
+
+/// The list @ opened: what has been typed after it, and what it offers.
+#[derive(Clone, Debug)]
+pub struct At {
+    pub pane: PaneId,
+    pub typed: String,
+    pub selected: usize,
+    pub first: usize,
+    pub shown: Vec<Offer>,
+    pub here: Vec<Offer>,
+}
+
+/// Rows of @'s list shown at once.
+const AT_SHOWN: usize = 10;
+
 /// A chip picked by Backspace: ringed, its flyout open.
 #[derive(Clone, Debug)]
 pub struct Picked {
@@ -512,6 +577,8 @@ pub struct Picked {
 #[derive(Default)]
 pub struct State {
     pub picked: Option<Picked>,
+    /// An @ typed where a word starts: its list open.
+    pub at: Option<At>,
     /// The chips found last, a pane's line at a time: a word looked for
     /// on disk once, not each frame.
     found: HashMap<PaneId, (String, Vec<Chip>)>,
@@ -937,6 +1004,290 @@ impl App {
     }
 }
 
+impl App {
+    /// What @ offers in pane `id`: the paths and links seen in the panes'
+    /// output, this one's first, each from its foot up (newest first);
+    /// and the files in its folder.
+    fn at_gather(&self, id: PaneId) -> (Vec<Offer>, Vec<Offer>) {
+        let mut ids: Vec<PaneId> = vec![id];
+        ids.extend(self.panes.keys().copied().filter(|k| *k != id));
+        let here_cwd = self.panes.get(&id).and_then(|p| p.pty.cwd());
+        let mut shown: Vec<Offer> = Vec::new();
+        for k in ids {
+            let Some(p) = self.panes.get(&k) else { continue };
+            let remote = crate::mux::split_id(k).0 != 0 || p.pty.remote();
+            let cwd = p.pty.cwd();
+            // Its rows as last drawn; in this pane, not the line being typed.
+            let (_, offset, _) = p.term.scrollbar();
+            let upto = if k == id { p.shell.prompt_end.map_or(p.lines.len(), |(_, r)| r.saturating_sub(offset) as usize) } else { p.lines.len() };
+            for (y, row) in p.lines.iter().enumerate().take(upto).rev() {
+                let mut found: Vec<Offer> = Vec::new();
+                // A name in what `ls sub` printed is in sub.
+                let at_row = offset + y as u64;
+                let listed = cwd.as_ref().and_then(|cwd| p.shell.blocks.iter().rev().find(|b| b.row < at_row && at_row <= b.end).and_then(|b| super::links::listing_dir(&b.command, cwd)));
+                for (s, e) in super::links::urls(row) {
+                    found.push(Offer { text: row[s..e].iter().collect(), kind: ChipKind::Url, shown: true });
+                }
+                if let (Some(cwd), false) = (&cwd, remote) {
+                    let mut i = 0;
+                    while i < row.len() {
+                        if row[i].is_whitespace() || (i > 0 && !row[i - 1].is_whitespace()) {
+                            i += 1;
+                            continue;
+                        }
+                        match listed.as_ref().and_then(|dir| super::links::path_at(row, i, dir)).or_else(|| super::links::path_at(row, i, cwd)) {
+                            Some((_, e, target)) => {
+                                let (path, kind) = match target {
+                                    super::links::Target::File(p, _) => (p, ChipKind::File),
+                                    super::links::Target::Folder(p) => (p, ChipKind::Folder),
+                                    _ => {
+                                        i = e.max(i + 1);
+                                        continue;
+                                    }
+                                };
+                                // Not the pane's own folder (its prompt says it);
+                                // a folder with its slash, as Here has it.
+                                if here_cwd.as_ref() == Some(&path) {
+                                    i = e.max(i + 1);
+                                    continue;
+                                }
+                                let mut text = match &here_cwd {
+                                    Some(h) => super::transfers::relative_to(&path, h),
+                                    None => path.display().to_string(),
+                                };
+                                if kind == ChipKind::Folder && !text.ends_with('/') {
+                                    text.push('/');
+                                }
+                                if !found.iter().any(|f| f.kind == ChipKind::Url && f.text.contains(&text)) {
+                                    found.push(Offer { text, kind, shown: true });
+                                }
+                                i = e.max(i + 1);
+                            }
+                            None => i += 1,
+                        }
+                    }
+                }
+                // A row's own, left to right, after those of the rows under it.
+                for o in found {
+                    if !shown.iter().any(|s| s.text == o.text) {
+                        shown.push(o);
+                    }
+                }
+                if shown.len() >= 60 {
+                    break;
+                }
+            }
+        }
+        let remote = crate::mux::split_id(id).0 != 0 || self.panes.get(&id).is_some_and(|p| p.pty.remote());
+        let here = match (&here_cwd, remote) {
+            (Some(cwd), false) => listing(cwd, "", false)
+                .into_iter()
+                .map(|e| Offer { text: if e.dir { format!("{}/", e.name) } else { e.name }, kind: if e.dir { ChipKind::Folder } else { ChipKind::File }, shown: false })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (shown, here)
+    }
+
+    /// What @'s list offers now.
+    fn at_offers(&self) -> Vec<Offer> {
+        self.pchips.at.as_ref().map(|a| offers(&a.typed, &a.shown, &a.here)).unwrap_or_default()
+    }
+
+    pub(super) fn close_at(&mut self) {
+        if self.pchips.at.take().is_some() {
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// A key at a prompt, for @: an @ where a word starts opens its list
+    /// (the @ going to the shell); with it open, what is typed narrows it
+    /// (and goes to the shell too), ↑ ↓ pick, Tab or Enter take the pick
+    /// in place of the @ and what follows it, Esc closes it with what was
+    /// typed left as text, and a second @ straight after the first is one
+    /// @, no list. True when the key was the list's.
+    pub(super) fn at_key(&mut self, id: PaneId, code: KeyCode, text: &str) -> bool {
+        let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
+        if self.pchips.at.as_ref().is_some_and(|a| a.pane != id) {
+            self.close_at();
+        }
+        let Some(at) = self.pchips.at.clone() else {
+            if text == "@" && plain {
+                if let Some(line) = self.prompt_read(id) {
+                    // The line as followed key by key when it is known: the
+                    // screen may not show the last keys yet.
+                    let typed: Option<Vec<char>> = self.panes.get(&id).and_then(|p| p.shell.line.as_ref()).map(|l| l.chars().collect());
+                    let before = typed.unwrap_or_else(|| line.text[..line.cursor.min(line.text.len())].to_vec());
+                    if at_opens(&before) {
+                        let (shown, here) = self.at_gather(id);
+                        self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here });
+                        self.full = true;
+                        self.redraw();
+                    }
+                }
+            }
+            return false;
+        };
+        let n = self.at_offers().len();
+        match code {
+            KeyCode::Escape => {
+                self.close_at();
+                true
+            }
+            KeyCode::ArrowDown | KeyCode::ArrowUp if plain => {
+                if let Some(a) = &mut self.pchips.at {
+                    a.selected = if code == KeyCode::ArrowDown { (a.selected + 1).min(n.saturating_sub(1)) } else { a.selected.saturating_sub(1) };
+                    a.first = a.first.min(a.selected).max((a.selected + 1).saturating_sub(AT_SHOWN));
+                }
+                self.full = true;
+                self.redraw();
+                true
+            }
+            KeyCode::Tab | KeyCode::Enter | KeyCode::NumpadEnter if plain && n > 0 => {
+                self.at_take();
+                true
+            }
+            KeyCode::Backspace => {
+                match self.pchips.at.as_mut() {
+                    Some(a) if !a.typed.is_empty() => {
+                        a.typed.pop();
+                        a.selected = 0;
+                        a.first = 0;
+                        self.full = true;
+                        self.redraw();
+                    }
+                    _ => self.close_at(),
+                }
+                false
+            }
+            // @@: one @, typed; no list.
+            _ if text == "@" && at.typed.is_empty() => {
+                self.close_at();
+                true
+            }
+            _ if plain && !text.is_empty() && !text.chars().any(|c| c.is_control() || c.is_whitespace()) => {
+                if let Some(a) = &mut self.pchips.at {
+                    a.typed.push_str(text);
+                    a.selected = 0;
+                    a.first = 0;
+                }
+                self.full = true;
+                self.redraw();
+                false
+            }
+            _ => {
+                self.close_at();
+                false
+            }
+        }
+    }
+
+    /// The pick taken: the @ and what was typed after it rubbed out, and
+    /// the pick typed in their place, quoted for the pane's shell. On
+    /// the line it is a chip.
+    fn at_take(&mut self) {
+        let offers = self.at_offers();
+        let Some(at) = self.pchips.at.take() else { return };
+        let Some(o) = offers.get(at.selected) else { return };
+        let shell = self.panes.get(&at.pane).and_then(|p| p.pty.foreground()).unwrap_or_default();
+        self.send_key_times(at.pane, KeyCode::Backspace, at.typed.chars().count() + 1);
+        self.send_text(at.pane, &quote_for(&shell, &o.text));
+        self.full = true;
+        self.redraw();
+    }
+
+    /// @'s list, under the cursor (over it near the pane's foot), and the
+    /// pick's rest in grey after the cursor.
+    pub(super) fn draw_at(&mut self) {
+        let Some(at) = self.pchips.at.clone() else { return };
+        if self.prompt_read(at.pane).is_none() {
+            self.pchips.at = None;
+            return;
+        }
+        let offers = self.at_offers();
+        let Some(p) = self.panes.get(&at.pane) else { return };
+        let cur = p.term.cursor();
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let content = p.content;
+        let dbg = p.term.colors().1;
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        let (uh, sh) = (self.fonts.ui.height, self.fonts.small.height);
+        // The pick's rest, after the cursor: what is typed already left off.
+        if let Some(o) = offers.get(at.selected) {
+            let lower = o.text.to_lowercase();
+            let ghost: String = if lower.starts_with(&at.typed.to_lowercase()) { o.text.chars().skip(at.typed.chars().count()).collect() } else { format!(" {}", o.text) };
+            let gx = content.x + cur.x as i32 * cw;
+            let gy = content.y + cur.y as i32 * ch;
+            let n = ghost.chars().count() as i32;
+            let r = Rect { x: gx, y: gy, w: (n * cw).min(content.x + content.w - gx).max(0), h: ch };
+            if r.w > 0 {
+                self.float_save(r);
+                self.canvas.fill(r, dbg);
+                let color = mix(dbg, self.cur_theme.fg, 110);
+                for (i, chr) in ghost.chars().enumerate() {
+                    let g = self.fonts.glyph(chr, 0);
+                    self.canvas.glyph(g, gx + i as i32 * cw, gy, color, r);
+                }
+                // The cursor stays, over the first of it.
+                self.canvas.fill(Rect { x: gx, y: gy, w: (cw / 6).max(2), h: ch }, self.cur_theme.fg);
+                self.damage.push(r);
+            }
+        }
+        if offers.is_empty() {
+            return;
+        }
+        // The rows shown, a group's name over each group's first.
+        let row_h = uh + px(10.0);
+        let head_h = sh + px(10.0);
+        let shown: Vec<(usize, Offer)> = offers.iter().cloned().enumerate().skip(at.first).take(AT_SHOWN).collect();
+        let mut heads = 0;
+        let mut last: Option<bool> = None;
+        for (_, o) in &shown {
+            if last != Some(o.shown) {
+                heads += 1;
+                last = Some(o.shown);
+            }
+        }
+        let w = px(440.0).min(self.canvas.width - px(16.0));
+        let h = px(8.0) + shown.len() as i32 * row_h + heads * head_h;
+        let x = (content.x + (cur.x as i32 - 1 - at.typed.chars().count() as i32).max(0) * cw).min(self.canvas.width - w - px(8.0)).max(px(8.0));
+        let below = content.y + (cur.y as i32 + 1) * ch + px(4.0);
+        let above = content.y + cur.y as i32 * ch - px(4.0);
+        let y = if below + h <= self.canvas.height - px(8.0) { below } else { (above - h).max(px(8.0)) };
+        let r = Rect { x, y, w, h };
+        let area = Rect { x: r.x - px(20.0), y: r.y - px(20.0), w: r.w + px(40.0), h: r.h + px(40.0) };
+        self.float_save(area);
+        self.canvas.panel(r, px(10.0), c.panel, c.edge);
+        let mut top = r.y + px(4.0);
+        let mut last: Option<bool> = None;
+        for (i, o) in &shown {
+            if last != Some(o.shown) {
+                let head = if o.shown { "Shown in your panes" } else { "Here" };
+                self.canvas.text(&mut self.fonts.small, head, (r.x + px(12.0)) as f32, top + (head_h - sh) / 2, c.dim, r);
+                top += head_h;
+                last = Some(o.shown);
+            }
+            let rr = Rect { x: r.x + px(4.0), y: top, w: r.w - px(8.0), h: row_h };
+            if *i == at.selected {
+                self.canvas.round_fill(rr, px(5.0), c.hover, 255);
+            }
+            let kind = match o.kind {
+                ChipKind::Url => "link",
+                ChipKind::File => "file",
+                ChipKind::Folder => "folder",
+            };
+            let kw = self.fonts.small.width(kind);
+            self.canvas.text_fit(&mut self.fonts.ui, &o.text, rr.x + px(8.0), top + (row_h - uh) / 2, rr.w - kw - px(28.0), c.text, rr);
+            self.canvas.text(&mut self.fonts.small, kind, (rr.x + rr.w - px(8.0) - kw) as f32, top + (row_h - sh) / 2, c.faint, rr);
+            top += row_h;
+        }
+        self.damage.push(area);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,6 +1307,30 @@ mod tests {
         assert_eq!(quote_for("fish", "it's"), "'it\\'s'");
         assert_eq!(quote_for("bash", "https://example.com/a?b=1&c=2"), "'https://example.com/a?b=1&c=2'");
         assert_eq!(quote_for("bash", "https://example.com/a/b"), "https://example.com/a/b");
+    }
+
+    /// @ opens its list where a word starts, not inside one.
+    #[test]
+    fn an_at_where_a_word_starts_opens_the_list() {
+        let c = |s: &str| s.chars().collect::<Vec<char>>();
+        assert!(at_opens(&c("")));
+        assert!(at_opens(&c("cat ")));
+        assert!(!at_opens(&c("ssh jj")));
+        assert!(!at_opens(&c("cp logo")));
+        assert_eq!(fuzzy("not", "notes.txt"), Some(0));
+        assert_eq!(fuzzy("tes", "notes.txt"), Some(1));
+        assert_eq!(fuzzy("nt", "notes.txt"), Some(2));
+        assert_eq!(fuzzy("NOTES", "notes.txt"), Some(0));
+        assert_eq!(fuzzy("xyz", "notes.txt"), None);
+        let o = |t: &str, shown: bool| Offer { text: t.into(), kind: ChipKind::File, shown };
+        let shown = vec![o("sub/two.txt", true), o("notes.txt", true), o("https://x.io/n", true)];
+        let here = vec![o("design.bin", false), o("notes.txt", false), o("sub/", false)];
+        let texts = |v: Vec<Offer>| v.into_iter().map(|o| o.text).collect::<Vec<_>>();
+        // Nothing typed: all, those seen first, newest first; none twice.
+        assert_eq!(texts(offers("", &shown, &here)), vec!["sub/two.txt", "notes.txt", "https://x.io/n", "design.bin", "sub/"]);
+        // A name's start before a match inside it.
+        assert_eq!(texts(offers("n", &shown, &here)), vec!["notes.txt", "https://x.io/n", "design.bin"]);
+        assert_eq!(texts(offers("tw", &shown, &here)), vec!["sub/two.txt"]);
     }
 
     #[test]

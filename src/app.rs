@@ -2297,10 +2297,14 @@ impl App {
             _ => "",
         };
         let text = event.text.as_deref().filter(|t| !t.is_empty()).unwrap_or(if m.alt_key() { logical } else { "" });
-        // A chip on the line typed at a prompt sees the key first
-        // (promptchips.rs): at its edge, the keys for all of it.
-        if event.state == ElementState::Pressed && !modifier && self.slash.is_none() && self.prompt_key(id, code) {
-            return;
+        // An @ where a word starts at a prompt, and its list, see the key
+        // first; then a chip on the line (promptchips.rs): at its edge,
+        // the keys for all of it.
+        if event.state == ElementState::Pressed && !modifier && self.slash.is_none() {
+            let listing = self.pchips.at.is_some();
+            if self.at_key(id, code, text) || (!listing && self.prompt_key(id, code)) {
+                return;
+            }
         }
         // Slash commands at a prompt see the key first.
         if event.state == ElementState::Pressed && self.slash_key(id, code, text, event_loop) {
@@ -2382,6 +2386,7 @@ impl App {
         self.tip_quiet = Some(self.pointer);
         // A prompt chip picked: a press anywhere lets it go.
         self.prompt_unpick();
+        self.close_at();
         // A chip menu's QR code or picture up: a press puts it away.
         if self.close_chip_panel() {
             return;
@@ -3479,6 +3484,7 @@ impl App {
         self.draw_offer();
         self.draw_slash();
         self.draw_flyout();
+        self.draw_at();
         self.draw_bar_list();
         self.menu_relit = false;
         if self.menu.is_none() {
