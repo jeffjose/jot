@@ -142,29 +142,13 @@ fn bench_all() {
     // 3. Ligature shaping (cold & warm) on 60x200 rows
     let shape_cold_ms = {
         let mut times = Vec::new();
+        let mut run_buf = String::with_capacity(200);
         for _ in 0..5 {
             let mut fonts = Fonts::new(&default_choice(Some(Lcd::Rgb)), 1.0);
             let t0 = Instant::now();
             let mut hits = 0usize;
             for row in &rows_chars {
-                let mut i = 0;
-                while i < row.len() {
-                    if !row[i].is_ascii_graphic() {
-                        i += 1;
-                        continue;
-                    }
-                    let mut j = i;
-                    while j < row.len() && row[j].is_ascii_graphic() {
-                        j += 1;
-                    }
-                    if j - i >= 2 && row[i..j].iter().any(|&c| "=<>!-|&*/:.+~#_%^?;\\[]{}()w".contains(c)) {
-                        let run: String = row[i..j].iter().collect();
-                        if let Some(ids) = fonts.shape(&run, false) {
-                            hits += ids.len();
-                        }
-                    }
-                    i = j;
-                }
+                fonts.shape_chars_row(row, false, &mut run_buf, |_, _| hits += 1);
             }
             black_box(hits);
             times.push(t0.elapsed());
@@ -175,27 +159,11 @@ fn bench_all() {
     println!("FRAME    ligature_shape_cold (60x200 rows):   {:8.3} ms", shape_cold_ms);
 
     let mut fonts_warm = Fonts::new(&default_choice(Some(Lcd::Rgb)), 1.0);
+    let mut run_buf_warm = String::with_capacity(200);
     let shape_warm_ms = measure_median(5, 30, || {
         let mut hits = 0usize;
         for row in &rows_chars {
-            let mut i = 0;
-            while i < row.len() {
-                if !row[i].is_ascii_graphic() {
-                    i += 1;
-                    continue;
-                }
-                let mut j = i;
-                while j < row.len() && row[j].is_ascii_graphic() {
-                    j += 1;
-                }
-                if j - i >= 2 && row[i..j].iter().any(|&c| "=<>!-|&*/:.+~#_%^?;\\[]{}()w".contains(c)) {
-                    let run: String = row[i..j].iter().collect();
-                    if let Some(ids) = fonts_warm.shape(&run, false) {
-                        hits += ids.len();
-                    }
-                }
-                i = j;
-            }
+            fonts_warm.shape_chars_row(row, false, &mut run_buf_warm, |_, _| hits += 1);
         }
         black_box(hits);
     })
@@ -312,16 +280,7 @@ fn bench_all() {
     println!("CANVAS   panel_with_shadow (600x420):         {:8.3} ms", panel_ms);
 
     // 6. Full simulated draw_pane pipeline (200x60, warm caches, all features on)
-    const LIG_SYM: [bool; 128] = {
-        let mut t = [false; 128];
-        let s = b"=<>!-|&*/:.+~#_%^?;\\[]{}()";
-        let mut i = 0;
-        while i < s.len() {
-            t[s[i] as usize] = true;
-            i += 1;
-        }
-        t
-    };
+    use crate::font::LIG_SYM;
     let mut chars_b: Vec<char> = Vec::with_capacity(200);
     let mut ligs_b: Vec<u16> = Vec::with_capacity(200);
     let mut run_b: String = String::with_capacity(200);

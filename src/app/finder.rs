@@ -554,7 +554,7 @@ fn count_in_slow(text: &str, q: &str) -> usize {
 }
 
 /// How many times `q` is in `text`, case aside.
-#[inline]
+#[inline(always)]
 pub(crate) fn count_in(text: &str, q: &str) -> usize {
     if q.is_ascii() {
         let hb = text.as_bytes();

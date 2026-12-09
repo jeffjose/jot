@@ -70,17 +70,55 @@ struct ShapeSlot {
 #[inline(always)]
 fn fx_hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in chunks.by_ref() {
-        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    // Fast 1-multiply path for short tokens (2..=8 bytes — most code/ligature runs).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (len as u64);
+    if len <= 8 {
+        let w = if len >= 4 {
+            // SAFETY: len in 4..=8, so both 0..4 and (len-4)..len are in bounds.
+            let lo = unsafe { (ptr as *const u32).read_unaligned() } as u64;
+            let hi = unsafe { (ptr.add(len - 4) as *const u32).read_unaligned() } as u64;
+            lo | (hi << 32)
+        } else if len >= 2 {
+            // SAFETY: len in 2..=3.
+            let lo = unsafe { (ptr as *const u16).read_unaligned() } as u64;
+            let hi = unsafe { *ptr.add(len - 1) } as u64;
+            lo | (hi << 16)
+        } else if len == 1 {
+            unsafe { *ptr as u64 }
+        } else {
+            0
+        };
+        h = (h ^ w).wrapping_mul(K);
+        return if h == 0 { 1 } else { h };
     }
-    for &b in chunks.remainder() {
-        h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = unsafe { (ptr.add(i) as *const u64).read_unaligned() };
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        i += 8;
+    }
+    if i < len {
+        // Overlapping final 8-byte word (safe since len > 8).
+        let w = unsafe { (ptr.add(len - 8) as *const u64).read_unaligned() };
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
     }
     if h == 0 { 1 } else { h }
 }
+
+/// Fast ASCII lookup table of characters that can participate in programming
+/// ligatures (plus `"ww"` handled inline). Shared by terminal rendering and benchmarks.
+pub const LIG_SYM: [bool; 128] = {
+    let mut t = [false; 128];
+    let s = b"=<>!-|&*/:.+~#_%^?;\\[]{}()";
+    let mut i = 0;
+    while i < s.len() {
+        t[s[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
 
 /// Runs of text shaped, by text and boldness: only the `(char_idx, glyph_id)`
 /// entries whose shaped glyph differs from the plain glyph.
@@ -893,6 +931,54 @@ impl Fonts {
         entry.key.push_str(text);
         entry.diffs = result;
         entry.diffs.as_deref()
+    }
+
+    /// Scans a slice of row characters for ASCII symbol runs (reusing `run_buf`
+    /// with zero per-run heap allocations) and calls `on_diff(col, glyph_id)` for
+    /// each ligature substitution.
+    #[cfg(test)]
+    #[inline]
+    pub fn shape_chars_row(&mut self, row: &[char], bold: bool, run_buf: &mut String, mut on_diff: impl FnMut(usize, u16)) {
+        if !self.ligatures {
+            return;
+        }
+        let n = row.len();
+        let mut i = 0usize;
+        while i < n {
+            if !row[i].is_ascii_graphic() {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            let mut has_sym = false;
+            let mut prev_w = false;
+            while j < n && row[j].is_ascii_graphic() {
+                let b = row[j] as u8;
+                if LIG_SYM[b as usize] {
+                    has_sym = true;
+                } else if b == b'w' {
+                    if prev_w {
+                        has_sym = true;
+                    }
+                    prev_w = true;
+                } else {
+                    prev_w = false;
+                }
+                j += 1;
+            }
+            if j - i >= 2 && has_sym {
+                run_buf.clear();
+                for &c in &row[i..j] {
+                    run_buf.push(c);
+                }
+                if let Some(diffs) = self.shape(run_buf, bold) {
+                    for &(k, id) in diffs {
+                        on_diff(i + k as usize, id);
+                    }
+                }
+            }
+            i = j;
+        }
     }
 
     /// The glyph number a character has without ligatures.

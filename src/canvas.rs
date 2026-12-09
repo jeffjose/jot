@@ -185,20 +185,129 @@ fn fill_u32_single(dst: &mut [u32], color: u32, stream: bool) {
 }
 
 /// Lightweight lazily-spawned worker pool for multi-megapixel full-screen canvas
-/// clears (>= 4 MB). Workers spin briefly (~2 us) for back-to-back frames, then
-/// sleep on a `Condvar` (0% idle CPU). 100% portable std Rust.
-struct FillJob {
-    ptr: usize,
-    len: usize,
-    color: u32,
-    stream: bool,
-    n_threads: usize,
+/// clears and vertical scrolls (>= 2–4 MB). Workers spin briefly (~250 us) for
+/// back-to-back frames, then sleep on a `Condvar` (0% idle CPU). 100% portable std Rust.
+#[derive(Clone, Copy)]
+enum PoolJob {
+    Fill {
+        ptr: usize,
+        len: usize,
+        color: u32,
+        stream: bool,
+        n_threads: usize,
+    },
+    /// Column-striped vertical scroll: each thread owns a disjoint horizontal
+    /// slice of columns `[col0..col1)` across all rows, making parallel in-place
+    /// scrolling 100% race-free for ANY vertical shift `dy` (even `dy = ±1`).
+    Scroll {
+        ptr: usize,
+        stride: usize,
+        x0: usize,
+        w: usize,
+        y0: usize,
+        y1: usize,
+        dy: i32,
+        stream: bool,
+        n_threads: usize,
+    },
+}
+
+/// Fast AVX2 copy for a single horizontal row segment (uses non-temporal stores
+/// when `stream` is true on huge 4K scrolls to avoid DRAM RFO write-allocate).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_u32_span_avx2(src: *const u32, dst: *mut u32, len: usize, stream: bool) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    if stream {
+        while i < len && ((dst.add(i) as usize) & 31) != 0 {
+            *dst.add(i) = *src.add(i);
+            i += 1;
+        }
+        while i + 32 <= len {
+            let v0 = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let v1 = _mm256_loadu_si256(src.add(i + 8) as *const __m256i);
+            let v2 = _mm256_loadu_si256(src.add(i + 16) as *const __m256i);
+            let v3 = _mm256_loadu_si256(src.add(i + 24) as *const __m256i);
+            _mm256_stream_si256(dst.add(i) as *mut __m256i, v0);
+            _mm256_stream_si256(dst.add(i + 8) as *mut __m256i, v1);
+            _mm256_stream_si256(dst.add(i + 16) as *mut __m256i, v2);
+            _mm256_stream_si256(dst.add(i + 24) as *mut __m256i, v3);
+            i += 32;
+        }
+        while i + 8 <= len {
+            let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            _mm256_stream_si256(dst.add(i) as *mut __m256i, v);
+            i += 8;
+        }
+        while i < len {
+            *dst.add(i) = *src.add(i);
+            i += 1;
+        }
+        return;
+    }
+    while i + 32 <= len {
+        let v0 = _mm256_loadu_si256(src.add(i) as *const __m256i);
+        let v1 = _mm256_loadu_si256(src.add(i + 8) as *const __m256i);
+        let v2 = _mm256_loadu_si256(src.add(i + 16) as *const __m256i);
+        let v3 = _mm256_loadu_si256(src.add(i + 24) as *const __m256i);
+        _mm256_storeu_si256(dst.add(i) as *mut __m256i, v0);
+        _mm256_storeu_si256(dst.add(i + 8) as *mut __m256i, v1);
+        _mm256_storeu_si256(dst.add(i + 16) as *mut __m256i, v2);
+        _mm256_storeu_si256(dst.add(i + 24) as *mut __m256i, v3);
+        i += 32;
+    }
+    while i + 8 <= len {
+        let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+        _mm256_storeu_si256(dst.add(i) as *mut __m256i, v);
+        i += 8;
+    }
+    while i < len {
+        *dst.add(i) = *src.add(i);
+        i += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn scroll_band(base: *mut u32, stride: usize, col0: usize, band_w: usize, y0: usize, y1: usize, dy: i32, stream: bool) {
+    let shift = dy.unsigned_abs() as usize;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = band_w >= 32 && has_avx2();
+    if dy < 0 {
+        for y in y0..(y1 - shift) {
+            let s = base.add((y + shift) * stride + col0);
+            let d = base.add(y * stride + col0);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                copy_u32_span_avx2(s, d, band_w, stream);
+                continue;
+            }
+            let _ = stream;
+            std::ptr::copy_nonoverlapping(s, d, band_w);
+        }
+    } else {
+        for y in ((y0 + shift)..y1).rev() {
+            let s = base.add((y - shift) * stride + col0);
+            let d = base.add(y * stride + col0);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                copy_u32_span_avx2(s, d, band_w, stream);
+                continue;
+            }
+            let _ = stream;
+            std::ptr::copy_nonoverlapping(s, d, band_w);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2 && stream {
+        std::arch::x86_64::_mm_sfence();
+    }
 }
 
 struct FillPool {
     caller: std::sync::Mutex<()>,
     n_threads: usize,
-    job: std::cell::UnsafeCell<FillJob>,
+    job: std::cell::UnsafeCell<PoolJob>,
     gen: std::sync::atomic::AtomicU64,
     done: std::sync::atomic::AtomicUsize,
     parked: std::sync::atomic::AtomicUsize,
@@ -209,7 +318,7 @@ struct FillPool {
 // SAFETY: `job` is written ONLY while `caller` is held and `gen` has not yet been
 // published (Release), and read by workers ONLY after observing the new `gen`
 // (Acquire) and before incrementing `done` (Release). Main thread waits until
-// all workers finish before releasing `caller` or returning from `fill_u32_parallel`.
+// all workers finish before releasing `caller` or returning.
 unsafe impl Sync for FillPool {}
 
 impl FillPool {
@@ -220,7 +329,7 @@ impl FillPool {
             FillPool {
                 caller: std::sync::Mutex::new(()),
                 n_threads,
-                job: std::cell::UnsafeCell::new(FillJob { ptr: 0, len: 0, color: 0, stream: false, n_threads }),
+                job: std::cell::UnsafeCell::new(PoolJob::Fill { ptr: 0, len: 0, color: 0, stream: false, n_threads }),
                 gen: std::sync::atomic::AtomicU64::new(0),
                 done: std::sync::atomic::AtomicUsize::new(0),
                 parked: std::sync::atomic::AtomicUsize::new(0),
@@ -228,6 +337,41 @@ impl FillPool {
                 park_cv: std::sync::Condvar::new(),
             }
         })
+    }
+
+    fn run_slice(job: PoolJob, tid: usize) {
+        match job {
+            PoolJob::Fill { ptr, len, color, stream, n_threads } => {
+                if tid < n_threads {
+                    let chunk = ((len / n_threads) + 31) & !31;
+                    let start = (tid * chunk).min(len);
+                    let end = if tid + 1 == n_threads { len } else { ((tid + 1) * chunk).min(len) };
+                    if start < end {
+                        let slice = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u32).add(start), end - start) };
+                        // Hybrid L3-preserving strategy on huge 4K buffers (>= 16 MB):
+                        // keep the first ~16 MB warm in L3 for upcoming top-down glyph
+                        // writes while streaming the remainder directly to DRAM so it
+                        // neither RFOs nor evicts the top half from L3.
+                        let chunk_stream = stream && start >= 4_000_000;
+                        fill_u32_single(slice, color, chunk_stream);
+                    }
+                }
+            }
+            PoolJob::Scroll { ptr, stride, x0, w, y0, y1, dy, stream, n_threads } => {
+                if tid < n_threads {
+                    // Align column band boundaries to 32 pixels (128 bytes = 2 cache lines)
+                    // to eliminate false sharing between threads.
+                    let band = ((w / n_threads) + 31) & !31;
+                    let c0 = (tid * band).min(w);
+                    let c1 = if tid + 1 == n_threads { w } else { ((tid + 1) * band).min(w) };
+                    if c0 < c1 {
+                        unsafe {
+                            scroll_band(ptr as *mut u32, stride, x0 + c0, c1 - c0, y0, y1, dy, stream);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn ensure_started(&'static self) {
@@ -262,21 +406,8 @@ impl FillPool {
                         }
                         last_gen = g;
                         // SAFETY: `job` is immutable while `gen == g` until all workers increment `done`.
-                        let job = unsafe { &*self.job.get() };
-                        if tid < job.n_threads {
-                            let chunk = ((job.len / job.n_threads) + 31) & !31;
-                            let start = (tid * chunk).min(job.len);
-                            let end = if tid + 1 == job.n_threads { job.len } else { ((tid + 1) * chunk).min(job.len) };
-                            if start < end {
-                                let slice = unsafe { std::slice::from_raw_parts_mut((job.ptr as *mut u32).add(start), end - start) };
-                                // Hybrid L3-preserving strategy on huge 4K buffers (>= 16 MB):
-                                // keep the first ~16 MB warm in L3 for upcoming top-down glyph
-                                // writes while streaming the remainder directly to DRAM so it
-                                // neither RFOs nor evicts the top half from L3.
-                                let chunk_stream = job.stream && start >= 4_000_000;
-                                fill_u32_single(slice, job.color, chunk_stream);
-                            }
-                        }
+                        let job = unsafe { *self.job.get() };
+                        Self::run_slice(job, tid);
                         self.done.fetch_add(1, Ordering::Release);
                     }
                 });
@@ -284,20 +415,14 @@ impl FillPool {
         });
     }
 
-    fn fill(&'static self, dst: &mut [u32], color: u32, stream: bool) {
-        if self.n_threads <= 1 {
-            fill_u32_single(dst, color, stream);
-            return;
-        }
+    fn dispatch(&'static self, job: PoolJob) {
         self.ensure_started();
         use std::sync::atomic::Ordering;
         let _caller_guard = self.caller.lock().unwrap();
         let n_workers = self.n_threads - 1;
-        let active_threads = if dst.len() >= 4_000_000 { self.n_threads } else { self.n_threads.min(4) };
-        let len = dst.len();
         // SAFETY: `caller` lock guarantees exclusive access and no workers are running.
         unsafe {
-            *self.job.get() = FillJob { ptr: dst.as_mut_ptr() as usize, len, color, stream, n_threads: active_threads };
+            *self.job.get() = job;
         }
         self.done.store(0, Ordering::Relaxed);
         let next_gen = self.gen.load(Ordering::Relaxed).wrapping_add(1);
@@ -307,14 +432,28 @@ impl FillPool {
             *g = next_gen;
             self.park_cv.notify_all();
         }
-        // Main thread fills chunk 0 concurrently with workers 1..active_threads.
-        // Chunk 0 starts at offset 0 so keep it L3-resident (stream = false).
-        let chunk = ((len / active_threads) + 31) & !31;
-        let end0 = chunk.min(len);
-        fill_u32_single(&mut dst[..end0], color, false);
+        Self::run_slice(job, 0);
         while self.done.load(Ordering::Acquire) < n_workers {
             std::hint::spin_loop();
         }
+    }
+
+    fn fill(&'static self, dst: &mut [u32], color: u32, stream: bool) {
+        if self.n_threads <= 1 {
+            fill_u32_single(dst, color, stream);
+            return;
+        }
+        self.dispatch(PoolJob::Fill { ptr: dst.as_mut_ptr() as usize, len: dst.len(), color, stream, n_threads: self.n_threads });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scroll(&'static self, pixels: &mut [u32], stride: usize, x0: usize, w: usize, y0: usize, y1: usize, dy: i32, stream: bool) {
+        let active_threads = if w * (y1 - y0) >= 4_000_000 { self.n_threads } else { self.n_threads.min(4) };
+        if active_threads <= 1 || w < 128 {
+            unsafe { scroll_band(pixels.as_mut_ptr(), stride, x0, w, y0, y1, dy, stream) };
+            return;
+        }
+        self.dispatch(PoolJob::Scroll { ptr: pixels.as_mut_ptr() as usize, stride, x0, w, y0, y1, dy, stream, n_threads: active_threads });
     }
 }
 
@@ -505,15 +644,10 @@ unsafe fn blend_ui_glyph_avx2<const PREFER_LIFTED: bool>(
     use std::arch::x86_64::*;
     let zero256 = _mm256_setzero_si256();
     let v128_256 = _mm256_set1_epi16(128);
+    let v257_256 = _mm256_set1_epi16(257);
     let vsrc_ge256 = _mm256_set1_epi32(color as i32);
     let vsrc_le256 = _mm256_set1_epi32((color | 0xFF00_0000) as i32);
     let vsrc16_256 = _mm256_unpacklo_epi8(vsrc_ge256, zero256);
-
-    let zero = _mm_setzero_si128();
-    let v128 = _mm_set1_epi16(128);
-    let vsrc_ge = _mm_set1_epi32(color as i32);
-    let vsrc_le = _mm_set1_epi32((color | 0xFF00_0000) as i32);
-    let vsrc16 = _mm_unpacklo_epi8(vsrc_ge, zero);
     let (sr, sg, sb) = ((color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
 
     let base_dst = pixels.as_mut_ptr();
@@ -576,8 +710,8 @@ unsafe fn blend_ui_glyph_avx2<const PREFER_LIFTED: bool>(
                     let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
                     let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
                     let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                    let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-                    let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                    let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                    let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
                     _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
                 } else {
                     for k in 0..count {
@@ -628,8 +762,8 @@ unsafe fn blend_ui_glyph_avx2<const PREFER_LIFTED: bool>(
                     let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
                     let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
                     let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                    let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-                    let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                    let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                    let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
                     _mm256_storeu_si256(dst_ptr.add(off) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
                 }
             } else {
@@ -640,6 +774,12 @@ unsafe fn blend_ui_glyph_avx2<const PREFER_LIFTED: bool>(
         }
         return;
     }
+
+    let zero = _mm_setzero_si128();
+    let v128 = _mm_set1_epi16(128);
+    let vsrc_ge = _mm_set1_epi32(color as i32);
+    let vsrc_le = _mm_set1_epi32((color | 0xFF00_0000) as i32);
+    let vsrc16 = _mm_unpacklo_epi8(vsrc_ge, zero);
 
     for row in gy0..gy1 {
         let dst_ptr = base_dst.add((gy + row as i32) as usize * width + x_off);
@@ -1267,6 +1407,16 @@ impl Canvas {
         let stride = self.width as usize;
         let x0u = x0 as usize;
         let x1u = x1 as usize;
+        let wu = w as usize;
+        let moved_px = wu * (h - shift) as usize;
+        // Parallel column-striped AVX2 scroll for large panes (>= 500k px):
+        // every thread owns a disjoint vertical column band, so in-place vertical
+        // shifts are 100% race-free for any `dy` and saturate memory bandwidth.
+        if moved_px >= 500_000 && wu >= 128 && self.pixels.len() >= y1 as usize * stride {
+            let stream = moved_px >= 4_000_000;
+            FillPool::global().scroll(&mut self.pixels, stride, x0u, wu, y0 as usize, y1 as usize, dy, stream);
+            return;
+        }
         if x0 == 0 && x1 == self.width {
             // Contiguous block — single memmove.
             let rows = (h - shift) as usize;
@@ -3541,6 +3691,35 @@ mod program_mark_tests {
                 }
             }
             assert_eq!(c_fast.pixels, c_ref.pixels, "picture mismatch dest={dest:?}");
+        }
+
+        // 4. Parallel column-striped scroll_rect (up & down, full-width & sub-rect) matches reference.
+        for &(dy, sub) in &[(-20i32, Rect { x: 0, y: 0, w: 1200, h: 600 }), (20, Rect { x: 0, y: 0, w: 1200, h: 600 }), (-1, Rect { x: 17, y: 11, w: 1100, h: 550 }), (7, Rect { x: 17, y: 11, w: 1100, h: 550 })] {
+            let mut c_fast = Canvas::new();
+            let mut c_ref = Canvas::new();
+            c_fast.resize(1200, 600);
+            c_ref.resize(1200, 600);
+            for i in 0..c_fast.pixels.len() {
+                let v = ((i * 2654435761) as u32) & 0x00FF_FFFF;
+                c_fast.pixels[i] = v;
+                c_ref.pixels[i] = v;
+            }
+            c_fast.scroll_rect(sub, dy);
+            let shift = dy.abs();
+            if dy < 0 {
+                for y in sub.y..(sub.y + sub.h - shift) {
+                    let s = ((y + shift) * 1200 + sub.x) as usize;
+                    let d = (y * 1200 + sub.x) as usize;
+                    c_ref.pixels.copy_within(s..s + sub.w as usize, d);
+                }
+            } else {
+                for y in ((sub.y + shift)..(sub.y + sub.h)).rev() {
+                    let s = ((y - shift) * 1200 + sub.x) as usize;
+                    let d = (y * 1200 + sub.x) as usize;
+                    c_ref.pixels.copy_within(s..s + sub.w as usize, d);
+                }
+            }
+            assert_eq!(c_fast.pixels, c_ref.pixels, "scroll_rect mismatch dy={dy} sub={sub:?}");
         }
     }
 }

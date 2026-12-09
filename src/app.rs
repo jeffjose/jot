@@ -3718,16 +3718,7 @@ impl App {
         if lines.len() != p.rows as usize {
             lines.resize(p.rows as usize, Vec::new());
         }
-        const LIG_SYM: [bool; 128] = {
-            let mut t = [false; 128];
-            let s = b"=<>!-|&*/:.+~#_%^?;\\[]{}()";
-            let mut i = 0;
-            while i < s.len() {
-                t[s[i] as usize] = true;
-                i += 1;
-            }
-            t
-        };
+        use crate::font::LIG_SYM;
         // A row drawn with its top at `top`: row `y` of the grid, or one
         // from the scrollback over it (y NOT_GRID: no cursor, link or match
         // is on it).
