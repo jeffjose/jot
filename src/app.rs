@@ -68,6 +68,7 @@ mod activity;
 mod machines;
 mod transfers;
 mod chipdrag;
+mod chipmenu;
 mod agent;
 mod ports;
 mod clips;
@@ -512,6 +513,10 @@ pub struct App {
     /// A chip, or a file from the desktop, being dragged over the panes
     /// (chipdrag.rs).
     carried: Option<chipdrag::Carried>,
+    /// A QR code, a picture or a video's frames shown from a chip's menu,
+    /// and what its threads have to say (chipmenu.rs).
+    chip_panel: Option<chipmenu::Panel>,
+    chip_news: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     sidebar_open: bool,
     sidebar_width: f32,
     side_hits: Vec<(Rect, sidebar::SideHit)>,
@@ -894,6 +899,8 @@ impl App {
             ports_at: Instant::now(),
             transfers: Default::default(),
             carried: None,
+            chip_panel: None,
+            chip_news: Default::default(),
             // The quake window starts without it; its bar has the button.
             sidebar_open: persist::load_sidebar().0 && !crate::quake_mode(),
             sidebar_width: persist::load_sidebar().1,
@@ -2166,6 +2173,10 @@ impl App {
         if event.state == ElementState::Pressed && !modifier && self.sel_copy.is_some() {
             self.sel_copy_off();
         }
+        // A chip menu's QR code or picture up: a key puts it away.
+        if event.state == ElementState::Pressed && !modifier && self.close_chip_panel() {
+            return;
+        }
         if self.settings.is_some() {
             if event.state == ElementState::Pressed {
                 self.settings_key(&event);
@@ -2336,6 +2347,10 @@ impl App {
 
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         self.tip_quiet = Some(self.pointer);
+        // A chip menu's QR code or picture up: a press puts it away.
+        if self.close_chip_panel() {
+            return;
+        }
         // The clipboard history up: a press is its (outside it, it shuts).
         if self.clips_panel.is_some() {
             if button == MouseButton::Left {
@@ -2530,6 +2545,10 @@ impl App {
                 if !self.roam_shown {
                     self.set_focus(id);
                 }
+            }
+            // On a chip: its own menu; anywhere else the pane's.
+            if let Some(link) = self.link_at_point((x, y)) {
+                return self.open_chip_menu(link);
             }
             self.open_menu();
             return;
@@ -3420,6 +3439,7 @@ impl App {
         self.draw_toasts();
         self.draw_side_preview();
         self.draw_card();
+        self.draw_chip_panel();
         self.draw_transfers();
         self.draw_carried();
         self.draw_copied();
@@ -4693,6 +4713,7 @@ impl ApplicationHandler<()> for App {
         }
         // Files going to or coming from other machines (transfers.rs).
         self.transfers_tick();
+        self.chip_news_tick();
         // The ports the panes listen on, for their headers (ports.rs).
         if self.ports_at.elapsed() >= ports::PORTS_EVERY {
             self.scan_ports();

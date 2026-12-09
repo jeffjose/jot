@@ -524,7 +524,7 @@ impl App {
         items.push(Some(crate::palette::Item { label: "New project…".into(), hint: String::new(), action: crate::palette::Action::NewProject }));
         self.palette = None;
         self.menu_at = at;
-        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: Vec::new(), open: None, icons, cogs });
+        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: Vec::new(), open: None, icons, cogs, head: None });
         self.full = true;
         self.redraw();
     }
@@ -599,7 +599,7 @@ impl App {
         }
         self.palette = None;
         self.menu_at = at;
-        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: vec![themes], open: None, icons: Vec::new(), cogs: Vec::new() });
+        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: vec![themes], open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
         self.full = true;
         self.redraw();
     }
@@ -634,7 +634,7 @@ impl App {
             icons.push(Some((*glyph, ink)));
         }
         let at = self.menu_at;
-        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: Vec::new(), open: None, icons, cogs: Vec::new() });
+        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: Vec::new(), open: None, icons, cogs: Vec::new(), head: None });
         self.full = true;
         self.redraw();
     }
@@ -654,7 +654,7 @@ impl App {
             icons.push(Some((badge.icon, color)));
         }
         let at = self.menu_at;
-        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: Vec::new(), open: None, icons, cogs: Vec::new() });
+        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: Vec::new(), open: None, icons, cogs: Vec::new(), head: None });
         self.full = true;
         self.redraw();
     }

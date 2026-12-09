@@ -518,7 +518,7 @@ impl App {
         ];
         self.palette = None;
         self.menu_at = self.pointer;
-        self.menu = Some(overlay::Menu { items, at: self.pointer, hover: None, children: vec![colors], open: None, icons: Vec::new(), cogs: Vec::new() });
+        self.menu = Some(overlay::Menu { items, at: self.pointer, hover: None, children: vec![colors], open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
         self.full = true;
         self.redraw();
         true

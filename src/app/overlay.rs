@@ -21,7 +21,22 @@ pub struct Menu {
     /// the row puts the pane in it).
     pub icons: Vec<Option<(char, u32)>>,
     pub cogs: Vec<Option<Action>>,
+    /// A chip's menu: a row at the top saying what it is (chipmenu.rs).
+    pub head: Option<MenuHead>,
 }
+
+/// The row at the top of a chip's menu: its name, what it is (dim after
+/// it), and a colour's swatch before them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuHead {
+    pub title: String,
+    pub sub: String,
+    pub swatch: Option<u32>,
+}
+
+/// The widest a value at the right of a row is drawn (a path, a link),
+/// cut with … where it would be wider.
+const HINT_ROOM: f32 = 260.0;
 
 thread_local! {
     /// Whether the pointer was on a menu row's cog, last it moved.
@@ -36,6 +51,24 @@ fn hint_glyph(hint: &str) -> Option<char> {
     (chars.next().is_none() && ('\u{e000}'..='\u{f8ff}').contains(&c)).then_some(c)
 }
 
+/// A value at the right of a row, cut to `room` with …: a path from its
+/// front, so its name stays, anything else at its end.
+fn fit_hint(ui: &mut crate::font::UiFont, s: &str, room: i32) -> String {
+    if ui.width(s) <= room {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let path = s.starts_with('/') || s.starts_with('~') || s.starts_with("..");
+    for n in (1..chars.len()).rev() {
+        let cut: String = if path { format!("…{}", chars[chars.len() - n..].iter().collect::<String>()) } else { format!("{}…", chars[..n].iter().collect::<String>()) };
+        if ui.width(&cut) <= room {
+            return cut;
+        }
+    }
+    "…".into()
+}
+
+
 /// Where a menu, or a submenu, is drawn.
 #[derive(Clone, Copy)]
 pub struct MenuBox {
@@ -43,12 +76,14 @@ pub struct MenuBox {
     pub pad: i32,
     pub row_h: i32,
     pub sep_h: i32,
+    /// The height of the head row and the line under it (0 without one).
+    pub head: i32,
 }
 
 impl MenuBox {
     /// The top of each row.
     fn tops(&self, items: &[Option<Item>]) -> Vec<i32> {
-        let mut top = self.rect.y + self.pad / 2;
+        let mut top = self.rect.y + self.pad / 2 + self.head;
         items
             .iter()
             .map(|i| {
@@ -418,15 +453,6 @@ impl App {
             Action::PopOut => self.pop_out(event_loop),
             Action::CopyOutput => self.copy_output_at(self.menu_at),
             Action::CopyCommand => self.copy_command_at(self.menu_at),
-            Action::OpenLinkAt => {
-                self.link = self.link_at_point(self.menu_at);
-                self.open_link();
-            }
-            Action::CopyLinkAt => {
-                if let Some(l) = self.link_at_point(self.menu_at) {
-                    self.clip_set(l.target.text(), false);
-                }
-            }
             Action::Rerun => self.rerun_at(self.menu_at),
             Action::Pin => {
                 if let (Some(cmd), Some((id, _))) = (self.command_at(self.menu_at), self.pane_at(self.menu_at.0, self.menu_at.1)) {
@@ -504,6 +530,7 @@ impl App {
                 };
                 self.send_file(from, &path, to, None);
             }
+            Action::Chip(d) => return self.chip_do(d),
             Action::MachinesSettings => {
                 self.open_settings();
                 if let Some(s) = &mut self.settings {
@@ -614,29 +641,6 @@ impl App {
         // The pane under the pointer running a command: not one to rerun.
         let busy = self.pane_at(self.pointer.0, self.pointer.1).and_then(|(id, _)| self.panes.get(&id)).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
         let mut items = Vec::new();
-        // A file's Send to ›: the other machines, one level.
-        let mut send_items: Vec<Option<Item>> = Vec::new();
-        // A link or path under the pointer: opened, or copied, first.
-        if let Some(l) = self.link_at_point(self.pointer) {
-            let (open, copy) = match l.target {
-                super::links::Target::Url(_) => (Some("Open link"), "Copy link"),
-                super::links::Target::File(..) => (Some("Open file"), "Copy path"),
-                super::links::Target::Folder(_) => (Some("Open folder in a pane"), "Copy path"),
-                // A size, a hash...: nothing to open.
-                super::links::Target::Text(..) => (None, "Copy"),
-            };
-            // A path on another machine: not here to open.
-            let away = crate::mux::split_id(l.pane).0 != 0 && !matches!(l.target, super::links::Target::Url(_));
-            let open = open.filter(|_| !away);
-            items.extend([open.and_then(|o| c(o, "Ctrl click", Action::OpenLinkAt)), c(copy, "", Action::CopyLinkAt)]);
-            if let super::links::Target::File(path, _) = &l.target {
-                send_items = self.send_to_items(crate::mux::split_id(l.pane).0, &path.display().to_string());
-                if !send_items.is_empty() {
-                    items.push(c("Send to", "›", Action::Submenu(3)));
-                }
-            }
-            items.push(None);
-        }
         if has_selection {
             items.push(c("Copy", "Ctrl Shift C", Action::Copy));
         }
@@ -683,7 +687,6 @@ impl App {
                 c("Toggle roaming terminal", "Alt `", Action::Roam),
             ],
             theme_items,
-            send_items,
         ];
         self.palette = None;
         // No line where the menu starts, or two in a row.
@@ -694,23 +697,29 @@ impl App {
             }
         }
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items: tidy, at: self.pointer, hover: None, children, open: None, icons: Vec::new(), cogs: Vec::new() });
+        self.menu = Some(Menu { items: tidy, at: self.pointer, hover: None, children, open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
         self.full = true;
         self.redraw();
     }
 
     /// Where a list of items goes: at a point, kept inside the window; a
     /// submenu beside its parent, on the left when there is no room right.
-    fn menu_box(&mut self, items: &[Option<Item>], at: (i32, i32), beside: Option<Rect>, extra: i32) -> MenuBox {
+    /// `head`: a chip's row at the top, as wide as its words.
+    fn menu_box(&mut self, items: &[Option<Item>], at: (i32, i32), beside: Option<Rect>, extra: i32, head: Option<&MenuHead>) -> MenuBox {
         let ui = &mut self.fonts.ui;
         let pad = (self.scale * 8.0).round() as i32;
         let row_h = ui.height + pad;
         let sep_h = pad;
         let glyph_w = (self.scale * 13.0).round() as i32;
+        let room = (self.scale * HINT_ROOM).round() as i32;
         let ui = &mut self.fonts.ui;
-        let widest = items.iter().flatten().map(|i| ui.width(&i.label) + if i.hint.is_empty() { 0 } else { (if hint_glyph(&i.hint).is_some() { glyph_w } else { ui.width(&i.hint) }) + 3 * pad }).max().unwrap_or(0);
-        let w = widest + 4 * pad + extra;
-        let h = items.iter().map(|i| if i.is_some() { row_h } else { sep_h }).sum::<i32>() + pad;
+        let widest = items.iter().flatten().map(|i| ui.width(&i.label) + if i.hint.is_empty() { 0 } else { (if hint_glyph(&i.hint).is_some() { glyph_w } else { ui.width(&i.hint).min(room) }) + 3 * pad }).max().unwrap_or(0);
+        let (head_w, head_h) = match head {
+            Some(h) => (ui.width(&h.title).min(room * 3 / 2) + if h.sub.is_empty() { 0 } else { pad + ui.width(&h.sub).min(room) } + if h.swatch.is_some() { ui.height + pad } else { 0 }, row_h + sep_h),
+            None => (0, 0),
+        };
+        let w = widest.max(head_w) + 4 * pad + extra;
+        let h = items.iter().map(|i| if i.is_some() { row_h } else { sep_h }).sum::<i32>() + pad + head_h;
         let (mut x, mut y) = at;
         match beside {
             Some(p) => {
@@ -729,7 +738,7 @@ impl App {
                 }
             }
         }
-        MenuBox { rect: Rect { x, y, w, h }, pad, row_h, sep_h }
+        MenuBox { rect: Rect { x, y, w, h }, pad, row_h, sep_h, head: head_h }
     }
 
     /// The menu's box, and the open submenu's with its items.
@@ -742,10 +751,11 @@ impl App {
             Action::Submenu(k) => Some((row, m.children.get(k)?.clone())),
             _ => None,
         });
-        let main = self.menu_box(&items, at, None, extra);
+        let head = m.head.clone();
+        let main = self.menu_box(&items, at, None, extra, head.as_ref());
         let sub = sub.map(|(row, kids)| {
             let top = main.tops(&items)[row];
-            (self.menu_box(&kids, (0, top), Some(main.rect), 0), kids)
+            (self.menu_box(&kids, (0, top), Some(main.rect), 0, None), kids)
         });
         Some((main, sub))
     }
@@ -781,7 +791,7 @@ impl App {
         };
         let marks = icons.iter().any(Option::is_some);
         let c = self.cur_theme.chrome();
-        let MenuBox { rect: r, pad, row_h, sep_h } = b;
+        let MenuBox { rect: r, pad, row_h, sep_h, .. } = b;
         if whole {
             self.canvas.panel(r, pad, c.panel, c.edge);
         } else {
@@ -790,7 +800,11 @@ impl App {
             // them again would darken the shadow.
             self.canvas.fill(Rect { x: r.x + pad / 2, y: r.y + pad / 2, w: r.w - pad, h: r.h - pad }, c.panel);
         }
+        if let Some(head) = self.menu.as_ref().filter(|_| own).and_then(|m| m.head.clone()) {
+            self.draw_menu_head(&b, &head);
+        }
         let (mark, gap, cog_icon) = (self.px(14.0), self.px(8.0), self.px(13.0));
+        let room = self.px(HINT_ROOM);
         let dark = self.cur_theme.dark;
         let pointer = self.pointer;
         let ui = &mut self.fonts.ui;
@@ -830,10 +844,38 @@ impl App {
                 let s = cog_icon;
                 self.canvas.icon_in(g, Rect { x: hint_right - s, y: top + (row_h - s) / 2, w: s, h: s }, s, if picked { main } else { c.text });
             } else if !item.hint.is_empty() {
-                let hw = ui.width(&item.hint);
-                self.canvas.text(ui, &item.hint, (hint_right - hw) as f32, ty, dim, r);
+                let shown = fit_hint(ui, &item.hint, room);
+                let hw = ui.width(&shown);
+                self.canvas.text(ui, &shown, (hint_right - hw) as f32, ty, dim, r);
             }
         }
+    }
+
+    /// A chip menu's head: a colour's swatch, the name, what it is dim
+    /// after it, and a line under them.
+    fn draw_menu_head(&mut self, b: &MenuBox, head: &MenuHead) {
+        let c = self.cur_theme.chrome();
+        let MenuBox { rect: r, pad, row_h, sep_h, .. } = *b;
+        let room = self.px(HINT_ROOM);
+        let top = r.y + pad / 2;
+        let ui = &mut self.fonts.ui;
+        let ty = top + (row_h - ui.height) / 2;
+        let mut lx = r.x + pad * 3 / 2;
+        if let Some(rgb) = head.swatch {
+            let s = ui.height;
+            let sq = Rect { x: lx, y: top + (row_h - s) / 2, w: s, h: s };
+            self.canvas.round_fill(sq, pad / 3, rgb, 255);
+            self.canvas.ring(sq, pad / 3, 1, c.edge);
+            lx += s + pad;
+        }
+        let right = r.x + r.w - pad * 3 / 2;
+        let sub_w = if head.sub.is_empty() { 0 } else { ui.width(&head.sub).min(room) + pad };
+        let end = self.canvas.text_fit(ui, &head.title, lx, ty, right - lx - sub_w, c.text, r);
+        if !head.sub.is_empty() {
+            let shown = fit_hint(ui, &head.sub, room);
+            self.canvas.text(ui, &shown, (end + pad) as f32, ty, c.faint, r);
+        }
+        self.canvas.fill(Rect { x: r.x + pad, y: top + row_h + sep_h / 2, w: r.w - 2 * pad, h: 1 }, c.edge);
     }
 
     /// The menu, and its open submenu: drawn `whole` in a full frame, or
@@ -1072,7 +1114,7 @@ impl App {
             Tag::TeeStop => vec![c("Stop", "", Action::TeeStop(id))],
             Tag::Focus => vec![c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom)],
             Tag::Minimize => vec![c("Minimize", "", Action::Minimize)],
-            Tag::Port(port) => vec![c("Open in browser", "click", Action::OpenUrl(format!("http://localhost:{port}/"))), c("Copy link", "", Action::CopyText(format!("http://localhost:{port}/")))],
+            Tag::Port(port) => return self.open_port_menu(id, port),
             Tag::SplitRight | Tag::SplitDown => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
             Tag::Close => vec![c("Close pane (it runs on)", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
@@ -1084,7 +1126,7 @@ impl App {
         self.palette = None;
 
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new() });
+        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
         self.full = true;
         self.redraw();
     }
@@ -1119,7 +1161,7 @@ impl App {
         }
         self.palette = None;
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new() });
+        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
         self.full = true;
         self.redraw();
     }

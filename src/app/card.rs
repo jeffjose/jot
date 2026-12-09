@@ -439,7 +439,7 @@ impl App {
             Some(due) => next = Some(next.map_or(due, |n| n.min(due))),
             None => {}
         }
-        if changed && self.card.is_some() {
+        if changed && (self.card.is_some() || self.chip_panel.is_some()) {
             self.full = true;
             self.redraw();
         }

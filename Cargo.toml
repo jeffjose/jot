@@ -19,6 +19,8 @@ rustybuzz = "0.20"
 ttf-parser = "0.25"
 ab_glyph_rasterizer = "0.1"
 png = "0.18"
+# Show QR code, on a chip's menu (chipmenu.rs): the code alone, no image crate.
+qrcode = { version = "0.14", default-features = false }
 regex = "1"
 wgpu = { version = "30.0.1", default-features = false, features = ["wgsl", "vulkan", "gles", "dx12", "metal"] }
 pollster = "0.4"

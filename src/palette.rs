@@ -120,9 +120,6 @@ pub enum Action {
     PopOut,
     CopyOutput,
     CopyCommand,
-    /// The link or path under the right click: opened, or copied.
-    OpenLinkAt,
-    CopyLinkAt,
     /// The command under the menu: again, or into the editor first.
     Rerun,
     /// The command under the menu pinned to its pane; a pin run, edited
@@ -206,6 +203,46 @@ pub enum Action {
     Theme(usize),
     /// Asked first in Ctrl K: done.
     Confirmed(Box<Action>),
+    /// A row of a chip's own menu (chipmenu.rs).
+    Chip(ChipDo),
+}
+
+/// What a chip's menu does (app/chipmenu.rs). Machines by their index
+/// (0 this computer), panes by their id.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChipDo {
+    /// Text on the clipboard.
+    Copy(String),
+    /// A picture on the clipboard, as image/png; a video's first frame;
+    /// a file's text.
+    CopyImage(PathBuf),
+    CopyFrame(PathBuf),
+    CopyContents(PathBuf),
+    /// Text at a pane's cursor, pasted, no Enter.
+    Insert(u64, String),
+    /// The folder that has it, or the folder itself, in the file manager
+    /// (here) or in a pane on that machine.
+    ShowInFolder(usize, PathBuf),
+    /// A folder in a new pane beside, a pane's shell gone to it, a new
+    /// workspace there.
+    OpenPane(usize, PathBuf),
+    Cd(u64, PathBuf),
+    NewWorkspace(usize, PathBuf),
+    /// A command run in a new pane beside, in this folder: git log -p,
+    /// git diff, git blame, git show.
+    Split(PathBuf, String),
+    /// Opened with what opens it (xdg-open), in jog, with a program
+    /// named by its .desktop file.
+    Open(String),
+    OpenJog(PathBuf),
+    OpenWith(PathBuf, PathBuf),
+    /// Shown in a panel over the window: a QR code of this text, a
+    /// picture, a video's frames.
+    Qr(String),
+    Preview(PathBuf),
+    Frames(PathBuf),
+    /// A video made a GIF beside it (ffmpeg).
+    Gif(PathBuf),
 }
 
 #[derive(Clone, Debug)]
