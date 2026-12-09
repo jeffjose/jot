@@ -565,6 +565,9 @@ pub struct At {
     pub shown: Vec<Offer>,
     pub here: Vec<Offer>,
     pub place: Place,
+    /// The folders gone into with Tab, as typed after the @ ("Downloads/",
+    /// "src/app/"): the list is that folder's then.
+    pub dir: String,
 }
 
 /// Rows of @'s list shown at once.
@@ -1189,7 +1192,7 @@ impl App {
                     let before = typed.unwrap_or_else(|| line.text[..line.cursor.min(line.text.len())].to_vec());
                     if at_opens(&before) {
                         let (shown, here) = self.at_gather(id);
-                        self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Prompt });
+                        self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Prompt, dir: String::new() });
                         self.full = true;
                         self.redraw();
                     }
@@ -1212,11 +1215,19 @@ impl App {
                 self.redraw();
                 true
             }
-            KeyCode::Tab | KeyCode::Enter | KeyCode::NumpadEnter if plain && n > 0 => {
+            KeyCode::Tab if plain && n > 0 => {
+                self.at_tab();
+                true
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter if plain && n > 0 => {
                 self.at_take();
                 true
             }
             KeyCode::Backspace => {
+                if at.typed.is_empty() && !at.dir.is_empty() {
+                    self.at_up();
+                    return true;
+                }
                 match self.pchips.at.as_mut() {
                     Some(a) if !a.typed.is_empty() => {
                         a.typed.pop();
@@ -1230,18 +1241,12 @@ impl App {
                 false
             }
             // @@: one @, typed; no list.
-            _ if text == "@" && at.typed.is_empty() => {
+            _ if text == "@" && at.typed.is_empty() && at.dir.is_empty() => {
                 self.close_at();
                 true
             }
             _ if plain && !text.is_empty() && !text.chars().any(|c| c.is_control() || c.is_whitespace()) => {
-                if let Some(a) = &mut self.pchips.at {
-                    a.typed.push_str(text);
-                    a.selected = 0;
-                    a.first = 0;
-                }
-                self.full = true;
-                self.redraw();
+                self.at_typed(text);
                 false
             }
             _ => {
@@ -1259,16 +1264,98 @@ impl App {
         let Some(at) = self.pchips.at.take() else { return };
         let Some(o) = offers.get(at.selected) else { return };
         let shell = self.panes.get(&at.pane).and_then(|p| p.pty.foreground()).unwrap_or_default();
-        let n = at.typed.chars().count() + 1;
+        let n = 1 + at.dir.chars().count() + at.typed.chars().count();
+        let whole = format!("{}{}", at.dir, o.text);
+        self.at_retype(&at, n, &quote_for(&shell, &whole));
+        self.full = true;
+        self.redraw();
+    }
+
+    /// The last `n` characters before the cursor, where @'s list is, put
+    /// as `text`.
+    fn at_retype(&mut self, at: &At, n: usize, text: &str) {
         match at.place {
             Place::Prompt | Place::Output => {
-                self.send_key_times(at.pane, KeyCode::Backspace, n);
-                self.send_text(at.pane, &quote_for(&shell, &o.text));
+                if n > 0 {
+                    self.send_key_times(at.pane, KeyCode::Backspace, n);
+                }
+                if !text.is_empty() {
+                    self.send_text(at.pane, text);
+                }
             }
             Place::Editor(row) => {
                 let col = self.editors.iter().find(|e| e.pane == at.pane).map_or(0, |e| e.col);
-                self.editor_replace(at.pane, row, col.saturating_sub(n), n, &quote_for(&shell, &o.text));
+                self.editor_replace(at.pane, row, col.saturating_sub(n), n, text);
             }
+        }
+    }
+
+    /// What is in the folder `dir` (as typed after the @) of the pane's
+    /// own folder, for @'s list: none on another machine.
+    fn at_dir_offers(&self, pane: PaneId, dir: &str) -> Vec<Offer> {
+        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
+        let Some(cwd) = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote) else { return Vec::new() };
+        let base = match dir.strip_prefix("~/") {
+            Some(rest) => crate::pty::home().join(rest),
+            None => cwd.join(dir),
+        };
+        listing(&base, "", false)
+            .into_iter()
+            .map(|e| Offer { text: if e.dir { format!("{}/", e.name) } else { e.name }, kind: if e.dir { ChipKind::Folder } else { ChipKind::File }, shown: false })
+            .collect()
+    }
+
+    /// @'s list now on the folder `dir`: what was typed after it gone.
+    fn at_into(&mut self, dir: String) {
+        let (shown, here) = if dir.is_empty() { self.pchips.at.as_ref().map(|a| self.at_gather(a.pane)).unwrap_or_default() } else { (Vec::new(), self.pchips.at.as_ref().map(|a| self.at_dir_offers(a.pane, &dir)).unwrap_or_default()) };
+        if let Some(a) = &mut self.pchips.at {
+            a.dir = dir;
+            a.typed.clear();
+            a.shown = shown;
+            a.here = here;
+            a.selected = 0;
+            a.first = 0;
+        }
+        self.full = true;
+        self.redraw();
+    }
+
+    /// Tab: a folder picked is gone into, its name typed after the @
+    /// and the list its contents, to narrow and Tab again; anything else
+    /// taken, as Enter takes it.
+    fn at_tab(&mut self) {
+        let offers = self.at_offers();
+        let Some(at) = self.pchips.at.clone() else { return };
+        let Some(o) = offers.get(at.selected).filter(|o| o.kind == ChipKind::Folder) else { return self.at_take() };
+        let n = at.typed.chars().count();
+        self.at_retype(&at, n, &o.text);
+        self.at_into(format!("{}{}", at.dir, o.text));
+    }
+
+    /// Backspace with nothing typed in a folder gone into: back out of it,
+    /// its name rubbed out after the @.
+    fn at_up(&mut self) {
+        let Some(at) = self.pchips.at.clone() else { return };
+        let up = at.dir.trim_end_matches('/').rfind('/').map_or(String::new(), |i| at.dir[..=i].to_string());
+        let n = at.dir.chars().count() - up.chars().count();
+        self.at_retype(&at, n, "");
+        self.at_into(up);
+    }
+
+    /// A key's text typed with the list open: it narrows the list; a /
+    /// after a folder's whole name goes into it.
+    fn at_typed(&mut self, text: &str) {
+        let Some(at) = self.pchips.at.clone() else { return };
+        if text == "/" && !at.typed.is_empty() {
+            let into = format!("{}/", at.typed);
+            if self.at_offers().iter().any(|o| o.kind == ChipKind::Folder && o.text == into) {
+                return self.at_into(format!("{}{}", at.dir, into));
+            }
+        }
+        if let Some(a) = &mut self.pchips.at {
+            a.typed.push_str(text);
+            a.selected = 0;
+            a.first = 0;
         }
         self.full = true;
         self.redraw();
@@ -1357,7 +1444,8 @@ impl App {
         let mut last: Option<bool> = None;
         for (i, o) in &shown {
             if last != Some(o.shown) {
-                let head = if o.shown { "Shown in your panes" } else { "Here" };
+                let in_dir = format!("In {}", at.dir.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
+                let head = if o.shown { "Shown in your panes" } else if at.dir.is_empty() { "Here" } else { in_dir.as_str() };
                 self.canvas.text(&mut self.fonts.small, head, (r.x + px(12.0)) as f32, top + (head_h - sh) / 2, c.dim, r);
                 top += head_h;
                 last = Some(o.shown);
@@ -1456,11 +1544,19 @@ impl App {
                     self.redraw();
                     return true;
                 }
-                KeyCode::Tab | KeyCode::Enter | KeyCode::NumpadEnter if plain && n > 0 => {
+                KeyCode::Tab if plain && n > 0 => {
+                    self.at_tab();
+                    return true;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter if plain && n > 0 => {
                     self.at_take();
                     return true;
                 }
                 KeyCode::Backspace => {
+                    if at.typed.is_empty() && !at.dir.is_empty() {
+                        self.at_up();
+                        return true;
+                    }
                     match self.pchips.at.as_mut() {
                         Some(a) if !a.typed.is_empty() => {
                             a.typed.pop();
@@ -1471,16 +1567,12 @@ impl App {
                     }
                     return false;
                 }
-                _ if text == "@" && at.typed.is_empty() => {
+                _ if text == "@" && at.typed.is_empty() && at.dir.is_empty() => {
                     self.close_at();
                     return true;
                 }
                 _ if plain && !text.is_empty() && !text.chars().any(|c| c.is_control() || c.is_whitespace()) => {
-                    if let Some(a) = &mut self.pchips.at {
-                        a.typed.push_str(text);
-                        a.selected = 0;
-                        a.first = 0;
-                    }
+                    self.at_typed(text);
                     return false;
                 }
                 _ => {
@@ -1491,7 +1583,7 @@ impl App {
         }
         if text == "@" && plain && at_opens(&line[..col.min(line.len())]) {
             let (shown, here) = self.at_gather(id);
-            self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Editor(row) });
+            self.pchips.at = Some(At { pane: id, typed: String::new(), selected: 0, first: 0, shown, here, place: Place::Editor(row), dir: String::new() });
             return false;
         }
         let press = match code {
