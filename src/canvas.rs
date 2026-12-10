@@ -3151,6 +3151,9 @@ pub mod icons {
     pub const EYE: char = '\u{e349}';
     /// A pane scrolled back: back to the bottom.
     pub const ARROW_DOWN: char = '\u{e34a}';
+    pub const PIN: char = '\u{e34b}';
+    pub const BOOKMARK: char = '\u{e34c}';
+    pub const TRASH: char = '\u{e34d}';
     /// The marks of programs a terminal runs, from Simple Icons (CC0):
     /// claude, cargo, git, nvim, vim, pytest, python, node, docker, go,
     /// codex, gemini, agy. See `program_mark`.
