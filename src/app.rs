@@ -686,8 +686,9 @@ pub struct App {
     foot_plus: Option<Rect>,
     /// The pointer over it.
     foot_lit: foot::FootHot,
-    /// The workspace you were in last on each machine, to go back to.
-    foot_last: HashMap<usize, usize>,
+    /// The workspace you were in last on each machine (its id, which stays
+    /// as others come, go and move), to go back to.
+    foot_last: HashMap<usize, u64>,
     /// When the debug log was last given its counts.
     dbg_at: Instant,
     /// Panes the session had when this window took it up, until the

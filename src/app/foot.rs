@@ -53,6 +53,15 @@ impl App {
         self.ws_machine(self.current)
     }
 
+    /// The workspace you are in, kept as its machine's last: switching
+    /// back to the machine comes back to it, not to its first.
+    pub(super) fn note_machine_workspace(&mut self) {
+        if let Some(ws) = self.workspaces.get(self.current) {
+            let id = ws.id;
+            self.foot_last.insert(self.foot_machine(), id);
+        }
+    }
+
     /// The mark of the workspace you are in, as the foot bar has it.
     pub(super) fn cur_mark(&self) -> Option<char> {
         let set = self.machine_set(self.foot_machine());
@@ -239,7 +248,10 @@ impl App {
             let name = self.machine_name(k);
             return self.toast(&format!("{name} can't be reached"), "Its workspaces show again when it can be", None, None);
         }
-        let last = self.foot_last.get(&k).copied().filter(|&wi| wi < self.workspaces.len() && self.ws_machine(wi) == k);
+        // The one you are leaving, kept for coming back to this machine;
+        // and, going to that one, the one you were in there last.
+        self.note_machine_workspace();
+        let last = self.foot_last.get(&k).and_then(|id| self.workspaces.iter().position(|w| w.id == *id)).filter(|&wi| self.ws_machine(wi) == k);
         let first = (0..self.workspaces.len()).find(|&wi| self.ws_machine(wi) == k);
         if let Some(wi) = last.or(first) {
             return self.go_to(wi);
@@ -267,7 +279,7 @@ impl App {
             return;
         }
         let k = self.foot_machine();
-        self.foot_last.insert(k, self.current);
+        self.note_machine_workspace();
         let set = self.machine_set(k);
         let ws = self.ws();
         let name = ws.name.clone();
