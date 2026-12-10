@@ -2955,6 +2955,9 @@ impl App {
     }
 
     fn mouse_release(&mut self) {
+        if self.clips_release() {
+            return;
+        }
         if self.title_drag_end() {
             return;
         }

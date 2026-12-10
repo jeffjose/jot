@@ -570,7 +570,7 @@ impl App {
             Some(due) => next = Some(next.map_or(due, |n| n.min(due))),
             None => {}
         }
-        if changed && (self.card.is_some() || self.chip_panel.is_some()) {
+        if changed && (self.card.is_some() || self.chip_panel.is_some() || self.clips_panel.is_some()) {
             self.full = true;
             self.redraw();
         }
@@ -1032,7 +1032,7 @@ impl App {
 }
 
 /// The part of a picture that fills `d` as its middle, the rest cut.
-fn cover(t: &Pic, d: Rect) -> (u32, u32, u32, u32) {
+pub(super) fn cover(t: &Pic, d: Rect) -> (u32, u32, u32, u32) {
     let want = d.w as f32 / d.h.max(1) as f32;
     let have = t.w as f32 / t.h.max(1) as f32;
     if have > want {
