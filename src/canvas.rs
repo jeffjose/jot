@@ -307,6 +307,9 @@ unsafe fn scroll_band(base: *mut u32, stride: usize, col0: usize, band_w: usize,
 struct FillPool {
     caller: std::sync::Mutex<()>,
     n_threads: usize,
+    /// Workers actually running (tids `1..=workers`). A spawn that fails stops
+    /// the spawning there, so `dispatch` never waits on a worker that is not.
+    workers: std::sync::atomic::AtomicUsize,
     job: std::cell::UnsafeCell<PoolJob>,
     gen: std::sync::atomic::AtomicU64,
     done: std::sync::atomic::AtomicUsize,
@@ -329,6 +332,7 @@ impl FillPool {
             FillPool {
                 caller: std::sync::Mutex::new(()),
                 n_threads,
+                workers: std::sync::atomic::AtomicUsize::new(0),
                 job: std::cell::UnsafeCell::new(PoolJob::Fill { ptr: 0, len: 0, color: 0, stream: false, n_threads }),
                 gen: std::sync::atomic::AtomicU64::new(0),
                 done: std::sync::atomic::AtomicUsize::new(0),
@@ -374,11 +378,17 @@ impl FillPool {
         }
     }
 
+    /// Threads a job can be split over: the caller and the workers that started.
+    fn threads(&'static self) -> usize {
+        self.ensure_started();
+        self.workers.load(std::sync::atomic::Ordering::Acquire) + 1
+    }
+
     fn ensure_started(&'static self) {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             for tid in 1..self.n_threads {
-                let _ = std::thread::Builder::new().name(format!("canvas-fill-{tid}")).spawn(move || {
+                let spawned = std::thread::Builder::new().name(format!("canvas-fill-{tid}")).spawn(move || {
                     use std::sync::atomic::Ordering;
                     let mut last_gen = 0u64;
                     loop {
@@ -411,15 +421,23 @@ impl FillPool {
                         self.done.fetch_add(1, Ordering::Release);
                     }
                 });
+                // A worker that did not start would never count itself done, and
+                // `dispatch` would spin forever waiting on it: stop at the first
+                // failure and split jobs over the workers that are running.
+                if spawned.is_err() {
+                    break;
+                }
+                self.workers.store(tid, std::sync::atomic::Ordering::Release);
             }
         });
     }
 
+    /// Runs `job` on the caller and every running worker; `job`'s `n_threads`
+    /// must be at most `threads()` (workers past it count themselves done).
     fn dispatch(&'static self, job: PoolJob) {
-        self.ensure_started();
         use std::sync::atomic::Ordering;
+        let n_workers = self.threads() - 1;
         let _caller_guard = self.caller.lock().unwrap();
-        let n_workers = self.n_threads - 1;
         // SAFETY: `caller` lock guarantees exclusive access and no workers are running.
         unsafe {
             *self.job.get() = job;
@@ -439,16 +457,18 @@ impl FillPool {
     }
 
     fn fill(&'static self, dst: &mut [u32], color: u32, stream: bool) {
-        if self.n_threads <= 1 {
+        let n_threads = self.threads();
+        if n_threads <= 1 {
             fill_u32_single(dst, color, stream);
             return;
         }
-        self.dispatch(PoolJob::Fill { ptr: dst.as_mut_ptr() as usize, len: dst.len(), color, stream, n_threads: self.n_threads });
+        self.dispatch(PoolJob::Fill { ptr: dst.as_mut_ptr() as usize, len: dst.len(), color, stream, n_threads });
     }
 
     #[allow(clippy::too_many_arguments)]
     fn scroll(&'static self, pixels: &mut [u32], stride: usize, x0: usize, w: usize, y0: usize, y1: usize, dy: i32, stream: bool) {
-        let active_threads = if w * (y1 - y0) >= 4_000_000 { self.n_threads } else { self.n_threads.min(4) };
+        let n_threads = self.threads();
+        let active_threads = if w * (y1 - y0) >= 4_000_000 { n_threads } else { n_threads.min(4) };
         if active_threads <= 1 || w < 128 {
             unsafe { scroll_band(pixels.as_mut_ptr(), stride, x0, w, y0, y1, dy, stream) };
             return;
