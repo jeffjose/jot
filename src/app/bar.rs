@@ -24,6 +24,10 @@ pub struct Bar {
     pub selected: usize,
     /// The suggestion picked with ↑ ↓, if any (jobrow.rs).
     pub pick: Option<usize>,
+    /// It has the keys. A click outside it gives them back to the pane,
+    /// the line staying open (not greedy); a click in it, or Alt ;, takes
+    /// them again.
+    pub focused: bool,
 }
 
 /// What can be clicked on a bar.
@@ -105,14 +109,21 @@ impl App {
         self.bar_drawn_h(id)
     }
 
-    /// Alt ;: the focused pane's command line, open; open already, shut.
+    /// Alt ;: the focused pane's command line, open; open but without the
+    /// keys, given them; open with them, shut.
     pub(super) fn toggle_bar(&mut self) {
+        let mine = self.bar.as_ref().is_some_and(|b| Some(b.pane) == self.focused());
+        if let Some(b) = self.bar.as_mut().filter(|b| !b.focused && mine) {
+            b.focused = true;
+            self.bar_changed();
+            return;
+        }
         if let Some(b) = self.bar.take() {
             self.forget_ran(b.pane);
         } else {
             let Some(id) = self.focused() else { return };
             self.close_slash();
-            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0, pick: None });
+            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0, pick: None, focused: true });
         }
         self.relayout();
         self.full = true;
@@ -734,14 +745,15 @@ impl App {
         }
         // The line typed into.
         let Some(b) = &self.bar else { return };
-        let (field, selected) = (b.field.clone(), b.selected);
+        let (field, selected, focused) = (b.field.clone(), b.selected, b.focused);
+        self.bar_area = Some(area);
         let ty = y + (row_h - uh) / 2;
         let gx = self.canvas.text(&mut self.fonts.ui, "›", (area.x + pad) as f32, ty, accent, area) + px(8.0);
         // The rest of the newest command starting so, faint after the
         // cursor: → takes it.
         let typed = field.string();
         let at_end = field.cursor == field.text.len() && field.selection().is_none();
-        let ghost = super::jobrow::ghost(&history, &typed).filter(|_| at_end).map(str::to_string);
+        let ghost = super::jobrow::ghost(&history, &typed).filter(|_| at_end && focused).map(str::to_string);
         use super::jobrow::Job;
         let (hint, place) = match self.running_job(id) {
             Some((Job::Keys { full_screen: true }, _, cmd)) => {
@@ -752,13 +764,22 @@ impl App {
             _ if busy => ("Enter queues · Ctrl Enter now".to_string(), "Queue a command to run when this one ends · / for commands".to_string()),
             _ => ("Enter runs".to_string(), "Run a command · / for commands".to_string()),
         };
-        let hint = if ghost.is_some() { format!("→ accept · {hint}") } else { hint };
+        let hint = if !focused {
+            "Click or Alt ; to type here".to_string()
+        } else if ghost.is_some() {
+            format!("→ accept · {hint}")
+        } else {
+            hint
+        };
+        // In a narrow pane the line comes first: no hint where it would
+        // take half of it.
+        let hint = if self.fonts.small.width(&hint) * 2 > area.w - pad * 2 { String::new() } else { hint };
         let hw = self.fonts.small.width(&hint);
         let field_clip = Rect { x: gx, y, w: area.x + area.w - pad - hw - px(12.0) - gx, h: row_h };
         if field.text.is_empty() {
             self.canvas.text_fit(&mut self.fonts.ui, &place, gx, ty, field_clip.w, c.faint, field_clip);
         }
-        let end = field.draw(&mut self.canvas, &mut self.fonts.ui, gx, ty, c.text, mix(accent, c.side, 140), true, field_clip);
+        let end = field.draw(&mut self.canvas, &mut self.fonts.ui, gx, ty, if focused { c.text } else { c.dim }, mix(accent, c.side, 140), focused, field_clip);
         if let Some(g) = &ghost {
             self.canvas.text_fit(&mut self.fonts.ui, g, end + px(1.0), ty, (field_clip.x + field_clip.w - end).max(0), c.faint, field_clip);
         }
@@ -894,7 +915,16 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::expand_bang;
+    use super::{bar_offers, expand_bang};
+
+    /// Opening the line shows nothing over the pane: its suggestions come
+    /// once something is typed, or ↑ goes into them.
+    #[test]
+    fn suggestions_wait_for_typing() {
+        assert!(!bar_offers("", None));
+        assert!(bar_offers("g", None));
+        assert!(bar_offers("", Some(2)));
+    }
 
     #[test]
     fn bangs() {
@@ -908,27 +938,41 @@ mod tests {
     }
 }
 
+/// Whether the command line shows its suggestions: once something is
+/// typed in it, or ↑ has gone into them; not merely for being open.
+fn bar_offers(typed: &str, pick: Option<usize>) -> bool {
+    !typed.is_empty() || pick.is_some()
+}
+
 impl App {
     /// The bar's slash commands, rising from its line, over everything.
     pub(super) fn draw_bar_list(&mut self) {
         let Some(b) = &self.bar else { return };
+        if !b.focused {
+            return;
+        }
         let (id, text, selected, pick) = (b.pane, b.field.string(), b.selected, b.pick);
         let Some((x, y)) = self.bar_list_at else { return };
+        let Some(bounds) = self.panes.get(&id).map(|p| p.rect) else { return };
         let rows = self.bar_rows_for(&text);
         if !rows.is_empty() {
             let first = selected.saturating_sub(7);
-            self.draw_command_list(&rows, selected, first, x, y, y, true);
+            self.draw_command_list(&rows, selected, first, x, y, y, true, bounds);
             return;
         }
         // What it offers from the pane's history (jobrow.rs): the best by
-        // the line, nothing picked until ↑.
+        // the line, nothing picked until ↑. Only once something is typed,
+        // or ↑ pressed: opening the line alone shows nothing over the pane.
+        if !bar_offers(&text, pick) {
+            return;
+        }
         let offered = self.bar_suggestions(id, &text);
         if offered.is_empty() {
             return;
         }
         let rows: Vec<Row> = offered.into_iter().map(|(cmd, next)| Row { label: cmd, what: String::new(), kind: if next { "suggested" } else { "history" }, bare: true }).collect();
         let first = rows.len().saturating_sub(8);
-        self.draw_command_list(&rows, pick.unwrap_or(usize::MAX), first, x, y, y, true);
+        self.draw_command_list(&rows, pick.unwrap_or(usize::MAX), first, x, y, y, true, bounds);
     }
 }
 

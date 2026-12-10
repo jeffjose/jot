@@ -432,19 +432,22 @@ impl App {
         }
         let cur = p.term.cursor();
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
-        let content = p.content;
+        let (content, bounds) = (p.content, p.rect);
         let rows = self.slash_rows(&typed, mid);
         // Its left at the slash, one column back from the cursor.
         let x = content.x + (cur.x as i32 - 1 - typed.chars().count() as i32).max(0) * cw;
         let below = content.y + (cur.y as i32 + 1) * ch + self.px(4.0);
         let above = content.y + cur.y as i32 * ch - self.px(4.0);
-        self.draw_command_list(&rows, selected, first, x, below, above, false);
+        self.draw_command_list(&rows, selected, first, x, below, above, false, bounds);
     }
 
     /// A list of slash commands at `x`: its top at `below`, or its bottom
     /// at `above` when it is asked to rise or would not fit under.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_command_list(&mut self, rows: &[Row], selected: usize, first: usize, x: i32, below: i32, above: i32, rise: bool) {
+    /// Kept inside `bounds` (its pane): in a narrow one, the group at the
+    /// right goes first, then what each does is cut short, then the names.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_command_list(&mut self, rows: &[Row], selected: usize, first: usize, x: i32, below: i32, above: i32, rise: bool, bounds: Rect) {
         let c = self.cur_theme.chrome();
         let scale = self.scale;
         let px = |v: f32| (v * scale).round() as i32;
@@ -454,12 +457,31 @@ impl App {
         if shown.is_empty() {
             return;
         }
-        let name_w = shown.iter().map(|(_, r)| if r.bare { self.fonts.mono.width(&r.label) } else { self.fonts.ui.width(&format!("/{}", r.label)) }).max().unwrap_or(0);
-        let what_w = shown.iter().map(|(_, r)| self.fonts.small.width(&r.what)).max().unwrap_or(0);
-        let kind_w = shown.iter().map(|(_, r)| self.fonts.small.width(r.kind)).max().unwrap_or(0);
-        let w = (px(12.0) + name_w + px(16.0) + what_w + px(16.0) + kind_w + px(12.0)).min(self.canvas.width - px(16.0));
+        let mut name_w = shown.iter().map(|(_, r)| if r.bare { self.fonts.mono.width(&r.label) } else { self.fonts.ui.width(&format!("/{}", r.label)) }).max().unwrap_or(0);
+        let mut what_w = shown.iter().map(|(_, r)| self.fonts.small.width(&r.what)).max().unwrap_or(0);
+        let mut kind_w = shown.iter().map(|(_, r)| self.fonts.small.width(r.kind)).max().unwrap_or(0);
+        // The room it has: its pane, less a margin, and the window.
+        let room = (bounds.w - px(16.0)).min(self.canvas.width - px(16.0)).max(px(120.0));
+        let gap = px(16.0);
+        let width = |n: i32, w: i32, k: i32| px(12.0) + n + if w > 0 { gap + w } else { 0 } + if k > 0 { gap + k } else { 0 } + px(12.0);
+        if width(name_w, what_w, kind_w) > room {
+            kind_w = 0;
+        }
+        if width(name_w, what_w, kind_w) > room {
+            // What each does gets what is left, if that is worth showing.
+            what_w = (room - width(name_w, 0, 0) - gap).max(0);
+            if what_w < px(60.0) {
+                what_w = 0;
+            }
+        }
+        if width(name_w, what_w, kind_w) > room {
+            name_w = room - px(24.0);
+        }
+        let w = width(name_w, what_w, kind_w).min(room);
         let h = shown.len() as i32 * row_h + px(8.0);
-        let x = x.min(self.canvas.width - w - px(8.0)).max(px(8.0));
+        let lo = bounds.x.max(0) + px(8.0);
+        let hi = (bounds.x + bounds.w).min(self.canvas.width) - w - px(8.0);
+        let x = x.min(hi).max(lo);
         let fits_below = below + h <= self.canvas.height - px(8.0);
         let y = if !rise && fits_below { below } else { (above - h).max(px(8.0)) };
         let r = Rect { x, y, w, h };
@@ -480,14 +502,19 @@ impl App {
             let nx = r.x + px(12.0);
             if row.bare {
                 let mh = self.fonts.mono.height;
-                self.canvas.text(&mut self.fonts.mono, &row.label, nx as f32, top + (row_h - mh) / 2, main, r);
+                self.canvas.text_fit(&mut self.fonts.mono, &row.label, nx, top + (row_h - mh) / 2, name_w, main, r);
             } else {
-                self.canvas.text(&mut self.fonts.ui, &format!("/{}", row.label), nx as f32, ty, main, r);
+                self.canvas.text_fit(&mut self.fonts.ui, &format!("/{}", row.label), nx, ty, name_w, main, r);
             }
-            let wx = nx + name_w + px(16.0);
-            self.canvas.text_fit(&mut self.fonts.small, &row.what, wx, top + (row_h - sh) / 2, (r.x + r.w - px(28.0) - kind_w - wx).max(0), dim, r);
-            let kw = self.fonts.small.width(row.kind);
-            self.canvas.text(&mut self.fonts.small, row.kind, (r.x + r.w - px(12.0) - kw) as f32, top + (row_h - sh) / 2, if picked { dim } else { c.faint }, r);
+            if what_w > 0 {
+                let wx = nx + name_w + gap;
+                let room = (r.x + r.w - px(12.0) - if kind_w > 0 { kind_w + gap } else { 0 } - wx).max(0);
+                self.canvas.text_fit(&mut self.fonts.small, &row.what, wx, top + (row_h - sh) / 2, room, dim, r);
+            }
+            if kind_w > 0 {
+                let kw = self.fonts.small.width(row.kind);
+                self.canvas.text(&mut self.fonts.small, row.kind, (r.x + r.w - px(12.0) - kw) as f32, top + (row_h - sh) / 2, if picked { dim } else { c.faint }, r);
+            }
         }
         self.damage.push(area);
     }

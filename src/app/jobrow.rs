@@ -160,7 +160,7 @@ impl App {
         self.close_slash();
         let mut field = crate::field::TextField::new(text);
         field.anchor = None;
-        self.bar = Some(bar::Bar { pane: id, field, back: None, selected: 0, pick: None });
+        self.bar = Some(bar::Bar { pane: id, field, back: None, selected: 0, pick: None, focused: true });
         self.relayout();
         true
     }
@@ -229,14 +229,21 @@ impl App {
             app.bar_hits.push((b, id, hit));
             right = b.x - px(4.0);
         };
+        // In a narrow pane the buttons are their marks alone; in a very
+        // narrow one only Stop, + Next and ⌄ are left. The line always
+        // keeps some room.
+        let (compact, tiny) = (r.w < px(560.0), r.w < px(300.0));
+        let word = |w: &'static str| if compact { "" } else { w };
         button(self, bar::BarHit::Hide, Some(crate::canvas::icons::CHEVRON_DOWN), "", "", false);
         if dock {
-            button(self, bar::BarHit::Notify, Some(crate::canvas::icons::BELL), if notify { "Notifying" } else { "Notify" }, "", notify);
-            button(self, bar::BarHit::Restart, Some(crate::canvas::icons::RESTART), "Restart", "", false);
+            if !tiny {
+                button(self, bar::BarHit::Notify, Some(crate::canvas::icons::BELL), word(if notify { "Notifying" } else { "Notify" }), "", notify);
+                button(self, bar::BarHit::Restart, Some(crate::canvas::icons::RESTART), word("Restart"), "", false);
+            }
         } else {
-            button(self, bar::BarHit::Next, Some(crate::canvas::icons::PLUS), "Next", "Alt ;", true);
+            button(self, bar::BarHit::Next, Some(crate::canvas::icons::PLUS), word("Next"), if compact { "" } else { "Alt ;" }, true);
         }
-        button(self, bar::BarHit::Stop, None, if shift { "Kill" } else { "Stop" }, "", false);
+        button(self, bar::BarHit::Stop, None, word(if shift { "Kill" } else { "Stop" }), "", false);
         // The dot: amber while it runs; a ring filled as far as its
         // program says it has got, when it says.
         let d = px(8.0);

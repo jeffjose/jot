@@ -374,6 +374,8 @@ pub struct App {
     /// whether a drag in it is selecting; its last clicks, for double
     /// and triple ones.
     bar_field: Option<(Rect, i32)>,
+    /// Where the open command line is drawn, for a press in it or out.
+    bar_area: Option<Rect>,
     bar_drag: bool,
     bar_clicks: Option<(Instant, u8)>,
     /// The MULTI tags on captions, to click, and the one the pointer is on.
@@ -870,6 +872,7 @@ impl App {
             job_stats: HashMap::new(),
             job_clock: Instant::now(),
             bar_field: None,
+            bar_area: None,
             bar_drag: false,
             bar_clicks: None,
             multi_tags: Vec::new(),
@@ -2291,7 +2294,9 @@ impl App {
         }
         // A pane's command line open: the keys are its, all but its own key
         // and the other bindings, which shut it or act over it.
-        if self.bar.is_some() && self.editor().is_none() && event.state == ElementState::Pressed {
+        // Without the keys (a click went to the pane), it lets them by:
+        // the pane is typed into, the line staying open.
+        if self.bar.as_ref().is_some_and(|b| b.focused) && self.editor().is_none() && event.state == ElementState::Pressed {
             if self.mods.alt_key() && code == KeyCode::Semicolon {
                 self.toggle_bar();
                 return;
@@ -2522,6 +2527,22 @@ impl App {
                 return;
             }
             self.inline_done(true);
+        }
+        // The command line open: a press in it gives it the keys; one
+        // anywhere else gives them back to the pane, the line staying open
+        // (its suggestions go), and goes on to what it is on.
+        if button == MouseButton::Left && self.menu.is_none() {
+            let inside = self.bar_area.is_some_and(|r| r.contains(self.pointer.0, self.pointer.1));
+            if let Some(b) = self.bar.as_mut().filter(|b| b.focused != inside) {
+                b.focused = inside;
+                b.pick = None;
+                let id = b.pane;
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.full = true;
+                }
+                self.full = true;
+                self.redraw();
+            }
         }
         // A side of the quake window: held to drag, or double-clicked.
         if button == MouseButton::Left && self.menu.is_none() && self.quake_side_press() {
