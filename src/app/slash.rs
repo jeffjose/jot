@@ -51,6 +51,8 @@ pub struct Row {
     pub what: String,
     /// The group it is from, shown at the right.
     pub kind: &'static str,
+    /// A command line, not a slash command: shown without the `/`, in mono.
+    pub bare: bool,
 }
 
 /// The list open for a pane: what has been typed after the `/`.
@@ -127,7 +129,7 @@ impl App {
                 _ => "Find it: n N between matches, q to leave",
             };
             let label = if arg.is_empty() { c.name.clone() } else { format!("{} {arg}", c.name) };
-            return vec![Row { label, what: what.to_string(), kind: kind_of(&c.does) }];
+            return vec![Row { label, what: what.to_string(), kind: kind_of(&c.does), bare: false }];
         }
         if typed.contains(' ') {
             return Vec::new();
@@ -140,7 +142,7 @@ impl App {
                 if mid && !(matches!(c.does, Does::Insert(_)) && c.name.starts_with(typed)) {
                     return None;
                 }
-                rank(&c.name, typed).map(|r| (r, Row { label, what: c.what.clone(), kind: kind_of(&c.does) }))
+                rank(&c.name, typed).map(|r| (r, Row { label, what: c.what.clone(), kind: kind_of(&c.does), bare: false }))
             })
             .collect();
         rows.sort_by_key(|(r, _)| *r);
@@ -454,7 +456,7 @@ impl App {
         if shown.is_empty() {
             return;
         }
-        let name_w = shown.iter().map(|(_, r)| self.fonts.ui.width(&format!("/{}", r.label))).max().unwrap_or(0);
+        let name_w = shown.iter().map(|(_, r)| if r.bare { self.fonts.mono.width(&r.label) } else { self.fonts.ui.width(&format!("/{}", r.label)) }).max().unwrap_or(0);
         let what_w = shown.iter().map(|(_, r)| self.fonts.small.width(&r.what)).max().unwrap_or(0);
         let kind_w = shown.iter().map(|(_, r)| self.fonts.small.width(r.kind)).max().unwrap_or(0);
         let w = (px(12.0) + name_w + px(16.0) + what_w + px(16.0) + kind_w + px(12.0)).min(self.canvas.width - px(16.0));
@@ -475,7 +477,12 @@ impl App {
             let (main, dim) = if picked { (on(accent), mix(accent, on(accent), 190)) } else { (c.text, c.dim) };
             let ty = top + (row_h - uh) / 2;
             let nx = r.x + px(12.0);
-            self.canvas.text(&mut self.fonts.ui, &format!("/{}", row.label), nx as f32, ty, main, r);
+            if row.bare {
+                let mh = self.fonts.mono.height;
+                self.canvas.text(&mut self.fonts.mono, &row.label, nx as f32, top + (row_h - mh) / 2, main, r);
+            } else {
+                self.canvas.text(&mut self.fonts.ui, &format!("/{}", row.label), nx as f32, ty, main, r);
+            }
             let wx = nx + name_w + px(16.0);
             self.canvas.text_fit(&mut self.fonts.small, &row.what, wx, top + (row_h - sh) / 2, (r.x + r.w - px(28.0) - kind_w - wx).max(0), dim, r);
             let kw = self.fonts.small.width(row.kind);

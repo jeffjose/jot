@@ -221,7 +221,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl Shift Z", "Undo the last layout change in this workspace"),
     ("Ctrl Shift N", "New window"),
     ("Alt Shift M", "Multi: type into every pane; click a MULTI tag to skip one"),
-    ("Alt ;", "Pane command line: run now, or queue behind the running command"),
+    ("Alt ;", "Pane command line: queue behind the running command (or just type while it runs); ↑ for history, → takes the grey suggestion"),
     ("Ctrl R", "Restart the running command, or run the last again (Ctrl Shift R: kill it first)"),
     ("Alt P", "Scroll mode: j k to move, / to find, n N, v to select, y to copy, q to leave"),
     ("Alt Shift O", "Move pane to a new window, and back"),

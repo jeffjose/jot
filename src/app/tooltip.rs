@@ -65,6 +65,8 @@ impl App {
                 watch::Tag::TeeStop => "Stop writing to the file".to_string(),
                 watch::Tag::Filter => "Only the lines that match  ·  click to stop".to_string(),
                 watch::Tag::Notify => "Told when it ends  ·  click to stop".to_string(),
+                watch::Tag::Job if self.job_row_hidden(*id) => "Show its row again".to_string(),
+                watch::Tag::Job => "Queue what runs next  ·  Alt ;".to_string(),
             };
             return Some((*r, words));
         }

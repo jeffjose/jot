@@ -22,6 +22,8 @@ pub struct Bar {
     pub back: Option<usize>,
     /// The slash command picked, when a `/` is typed.
     pub selected: usize,
+    /// The suggestion picked with ↑ ↓, if any (jobrow.rs).
+    pub pick: Option<usize>,
 }
 
 /// What can be clicked on a bar.
@@ -29,6 +31,14 @@ pub struct Bar {
 pub enum BarHit {
     /// Opens the bar, from the strip a closed one leaves.
     Open,
+    /// On the job's row (jobrow.rs): Ctrl C to it (with Shift, killed);
+    /// the command line opened; the row hidden; the command run again;
+    /// told when it ends.
+    Stop,
+    Next,
+    Hide,
+    Restart,
+    Notify,
     Remove(usize),
     /// A command waiting on another pane, taken out.
     RemoveAfter(usize),
@@ -47,17 +57,30 @@ impl App {
         self.fonts.ui.height + self.px(8.0)
     }
 
+    /// The job's row (jobrow.rs), a little taller than the bar's own.
+    fn job_row_h(&self) -> i32 {
+        self.bar_row_h() + self.px(10.0)
+    }
+
     /// The rows the bar takes at the bottom of a pane: its own rows (the
-    /// strip a waiting queue leaves, or the open bar's), and the lines of
-    /// output it shows, which are set closer, as a terminal's.
-    fn bar_rows(&self, id: PaneId) -> (usize, usize) {
-        let Some(p) = self.panes.get(&id) else { return (0, 0) };
+    /// strip a waiting queue leaves, or the open bar's), the lines of
+    /// output it shows, which are set closer, as a terminal's, and whether
+    /// the job's row is on top. Over a program that takes the keyboard,
+    /// nothing but the open bar, which floats.
+    fn bar_rows(&self, id: PaneId) -> (usize, usize, bool) {
+        let Some(p) = self.panes.get(&id) else { return (0, 0, false) };
         let s = &p.shell;
+        let floats = self.bar_floats(id);
         if self.bar.as_ref().is_some_and(|b| b.pane == id) {
             let (head, out) = s.ran.as_ref().map_or((0, 0), |(_, text, _)| (1, text.lines().count().clamp(1, OUTPUT_SHOWN)));
-            (1 + s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + head, out)
+            let job = matches!(self.running_job(id), Some((super::jobrow::Job::Prints, ..)));
+            (1 + s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + head, out, job)
+        } else if floats || self.job_row_hidden(id) {
+            // Hidden (⌄): its queue goes with the row; the header says how
+            // many wait.
+            (0, 0, false)
         } else {
-            (s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN), 0)
+            (s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN), 0, self.job_row_shown(id))
         }
     }
 
@@ -66,12 +89,20 @@ impl App {
         self.fonts.mono.height + self.px(4.0)
     }
 
-    /// The height the bar takes from a pane.
-    pub(super) fn bar_height(&self, id: PaneId) -> i32 {
+    /// The height the bar is drawn, laid out or floating.
+    fn bar_drawn_h(&self, id: PaneId) -> i32 {
         match self.bar_rows(id) {
-            (0, 0) => 0,
-            (rows, out) => rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 12.0 } else { 6.0 }),
+            (0, 0, false) => 0,
+            (rows, out, job) => rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 12.0 } else { 6.0 }) + if job { self.job_row_h() } else { 0 },
         }
+    }
+
+    /// The height the bar takes from a pane: none when it floats.
+    pub(super) fn bar_height(&self, id: PaneId) -> i32 {
+        if self.bar_floats(id) {
+            return 0;
+        }
+        self.bar_drawn_h(id)
     }
 
     /// Alt ;: the focused pane's command line, open; open already, shut.
@@ -81,9 +112,11 @@ impl App {
         } else {
             let Some(id) = self.focused() else { return };
             self.close_slash();
-            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0 });
+            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0, pick: None });
         }
         self.relayout();
+        self.full = true;
+        self.redraw();
     }
 
     /// The bar shut: what a finished run printed goes with it.
@@ -120,13 +153,39 @@ impl App {
         }
         let text = b.field.string();
         let rows = self.bar_rows_for(&text);
+        // Without a `/`: what the pane ran after this command, and its
+        // history, as a list rising from the line (jobrow.rs).
+        let offered = if rows.is_empty() { self.bar_suggestions(b.pane, &text) } else { Vec::new() };
+        let pick = b.pick.filter(|i| *i < offered.len());
+        let at_end = b.field.cursor == b.field.text.len() && b.field.selection().is_none();
+        let ghost = self.panes.get(&b.pane).and_then(|p| super::jobrow::ghost(&p.shell.history, &text)).map(str::to_string);
+        let set = |app: &mut App, line: &str| {
+            if let Some(b) = &mut app.bar {
+                b.field = TextField::new(line);
+                b.pick = None;
+                b.selected = 0;
+            }
+        };
         match code {
+            // A suggestion picked: back to the line first.
+            KeyCode::Escape if pick.is_some() => {
+                if let Some(b) = &mut self.bar {
+                    b.pick = None;
+                }
+            }
             KeyCode::Escape => return self.close_bar(),
             KeyCode::Enter | KeyCode::NumpadEnter => {
                 if let Some(row) = rows.get(b.selected).cloned() {
                     return self.bar_slash(&row, event_loop);
                 }
+                if let Some(i) = pick {
+                    set(self, &offered[i].0);
+                }
                 return self.bar_submit();
+            }
+            KeyCode::Tab if pick.is_some() => {
+                let line = offered[pick.unwrap_or(0)].0.clone();
+                set(self, &line);
             }
             KeyCode::Tab => {
                 // The pick's name filled in, and a space after one that
@@ -143,6 +202,24 @@ impl App {
                 if let Some(b) = &mut self.bar {
                     b.selected = if code == KeyCode::ArrowDown { (b.selected + 1).min(rows.len() - 1) } else { b.selected.saturating_sub(1) };
                 }
+            }
+            // Up into the suggestions (the best is nearest the line), down
+            // out of them again.
+            KeyCode::ArrowUp | KeyCode::ArrowDown if !offered.is_empty() => {
+                let n = offered.len();
+                if let Some(b) = &mut self.bar {
+                    b.pick = match (code, pick) {
+                        (KeyCode::ArrowUp, None) => Some(n - 1),
+                        (KeyCode::ArrowUp, Some(i)) => Some(i.saturating_sub(1)),
+                        (_, Some(i)) if i + 1 < n => Some(i + 1),
+                        _ => None,
+                    };
+                }
+            }
+            // → at the end of the line: the ghost taken, as fish does.
+            KeyCode::ArrowRight if at_end && pick.is_none() && ghost.is_some() && !self.mods.control_key() && !self.mods.alt_key() => {
+                let line = format!("{text}{}", ghost.unwrap_or_default());
+                set(self, &line);
             }
             KeyCode::ArrowUp | KeyCode::ArrowDown => {
                 // Back through what was run from here, and forth again.
@@ -182,6 +259,7 @@ impl App {
                     let copied = &copied;
                     if b.field.key(code, mods, event.text.as_deref(), &mut || pasted.clone(), &mut |t| *copied.borrow_mut() = Some(t)) == crate::field::Outcome::Changed {
                         b.selected = 0;
+                        b.pick = None;
                     }
                 }
                 if let Some(t) = copied.into_inner() {
@@ -249,6 +327,11 @@ impl App {
             return self.bar_changed();
         }
         let waiting = self.pane_waiting(id);
+        // Beside a program that takes the keyboard and runs for hours
+        // (claude, a REPL): run now, beside it, rather than queued behind
+        // it; Shift queues it all the same. A full-screen one (vim) is
+        // waited for.
+        let beside = !waiting && !self.mods.shift_key() && !self.mods.control_key() && matches!(self.running_job(id), Some((super::jobrow::Job::Keys { full_screen: false }, ..)));
         let Some(p) = self.panes.get_mut(&id) else { return };
         p.shell.history.retain(|h| *h != cmd);
         p.shell.history.push(cmd.clone());
@@ -263,6 +346,11 @@ impl App {
             if let Some(b) = &mut self.bar {
                 b.field = TextField::default();
                 b.back = None;
+                b.pick = None;
+            }
+            if beside {
+                self.run_now(id, last);
+                return self.bar_changed();
             }
             // Ctrl Enter: not behind the command running, but now, as a
             // message sent while one is being answered.
@@ -363,7 +451,6 @@ impl App {
 
     /// The running job killed: SIGTERM, and SIGKILL if asked again within
     /// a few seconds.
-    #[allow(dead_code)] // parked with /kill
     pub(super) fn kill_job(&mut self, id: PaneId) {
         if self.job(id).is_none() {
             return self.toast("Nothing running", "The shell has the pane to itself", None, Some(id));
@@ -432,6 +519,21 @@ impl App {
                     self.toggle_bar();
                 }
             }
+            BarHit::Stop if self.mods.shift_key() => self.kill_job(id),
+            BarHit::Stop => self.stop_job(id),
+            BarHit::Next => {
+                self.set_focus(id);
+                if self.bar.as_ref().is_none_or(|b| b.pane != id) {
+                    self.bar = None;
+                    self.toggle_bar();
+                }
+            }
+            BarHit::Hide => self.hide_job_row(id, true),
+            BarHit::Restart => self.restart(id),
+            BarHit::Notify => {
+                let on = self.panes.get(&id).is_some_and(|p| p.shell.notify);
+                self.set_notify(id, !on);
+            }
             BarHit::Remove(i) => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     if i < p.shell.queue.len() {
@@ -484,13 +586,41 @@ impl App {
     /// The bar of a pane, or the strip its waiting queue leaves, at the
     /// bottom of the pane above its caption.
     pub(super) fn draw_bar(&mut self, id: PaneId) {
+        if self.bar_floats(id) {
+            return;
+        }
         let h = self.bar_height(id);
         if h == 0 {
             return;
         }
         let Some(p) = self.panes.get(&id) else { return };
         let area = Rect { x: p.rect.x, y: p.rect.y + p.rect.h - h, w: p.rect.w, h };
+        self.draw_bar_in(id, area, false);
+    }
+
+    /// The command line over a program that takes the keyboard (vim,
+    /// claude): floating at the pane's bottom, drawn again each frame over
+    /// what changed, the program not resized (jobrow.rs).
+    pub(super) fn draw_bar_float(&mut self) {
+        let Some(id) = self.bar.as_ref().map(|b| b.pane) else { return };
+        if !self.bar_floats(id) {
+            return;
+        }
+        let h = self.bar_drawn_h(id);
+        let Some(rect) = self.panes.get(&id).map(|p| p.rect) else { return };
+        let m = self.px(10.0);
+        let area = Rect { x: rect.x + m, y: rect.y + rect.h - h - m, w: rect.w - 2 * m, h };
+        let s = self.px(20.0);
+        self.float_save(Rect { x: area.x - s, y: area.y - s, w: area.w + 2 * s, h: area.h + 2 * s });
+        let c = self.cur_theme.chrome();
+        self.canvas.panel(area, self.px(8.0), c.panel, self.cur_accent);
+        self.draw_bar_in(id, area, true);
+    }
+
+    fn draw_bar_in(&mut self, id: PaneId, area: Rect, floating: bool) {
+        let Some(p) = self.panes.get(&id) else { return };
         let (queue, paused, ran, after) = (p.shell.queue.clone(), p.shell.paused, p.shell.ran.clone(), p.shell.after.clone());
+        let history = p.shell.history.clone();
         // Each pane waited on, named as @ names it.
         let after: Vec<(String, String)> = after.into_iter().map(|(t, cmd)| (self.pane_number(t), cmd)).collect();
         let busy = !self.pane_waiting(id);
@@ -503,11 +633,24 @@ impl App {
         let (mh, line_h) = (self.fonts.mono.height, self.bar_line_h());
         let open = self.bar.as_ref().is_some_and(|b| b.pane == id);
         self.bar_hits.retain(|(_, p, _)| *p != id);
-        self.canvas.fill(area, c.side);
-        self.canvas.fill(Rect { h: 1, ..area }, c.edge);
+        if !floating {
+            self.canvas.fill(area, c.side);
+            self.canvas.fill(Rect { h: 1, ..area }, c.edge);
+        }
         let pad = px(12.0);
         let mut y = area.y + px(4.0);
         let ib = row_h - px(8.0);
+        // The job's row on top (jobrow.rs): in the dock, with its Restart
+        // and Notify; alone, with + Next.
+        let (_, _, job) = self.bar_rows(id);
+        if job {
+            let jh = self.job_row_h();
+            self.draw_job_row(id, Rect { x: area.x, y: area.y, w: area.w, h: jh }, open);
+            y = area.y + jh;
+            if open || !queue.is_empty() || !after.is_empty() {
+                self.canvas.fill(Rect { x: area.x, y: y - 1, w: area.w, h: 1 }, mix(c.edge, c.side, 120));
+            }
+        }
         // A small square button at the right of a row, with its glyph.
         let button = |app: &mut App, x: i32, y: i32, hit: BarHit, play: bool| {
             let r = Rect { x, y: y + (row_h - ib) / 2, w: ib, h: ib };
@@ -594,15 +737,32 @@ impl App {
         let (field, selected) = (b.field.clone(), b.selected);
         let ty = y + (row_h - uh) / 2;
         let gx = self.canvas.text(&mut self.fonts.ui, "›", (area.x + pad) as f32, ty, accent, area) + px(8.0);
-        let hint = if busy { "Enter queues · Ctrl Enter now" } else { "Enter runs" };
-        let hw = self.fonts.small.width(hint);
+        // The rest of the newest command starting so, faint after the
+        // cursor: → takes it.
+        let typed = field.string();
+        let at_end = field.cursor == field.text.len() && field.selection().is_none();
+        let ghost = super::jobrow::ghost(&history, &typed).filter(|_| at_end).map(str::to_string);
+        use super::jobrow::Job;
+        let (hint, place) = match self.running_job(id) {
+            Some((Job::Keys { full_screen: true }, _, cmd)) => {
+                let prog = commands::program_word(&cmd).unwrap_or(cmd);
+                (format!("Runs when {prog} exits · Esc back"), format!("Queue a command for when {prog} exits · / for commands"))
+            }
+            Some((Job::Keys { full_screen: false }, ..)) => ("Enter runs beside · Shift Enter queues".to_string(), "Run a command beside it · / for commands".to_string()),
+            _ if busy => ("Enter queues · Ctrl Enter now".to_string(), "Queue a command to run when this one ends · / for commands".to_string()),
+            _ => ("Enter runs".to_string(), "Run a command · / for commands".to_string()),
+        };
+        let hint = if ghost.is_some() { format!("→ accept · {hint}") } else { hint };
+        let hw = self.fonts.small.width(&hint);
         let field_clip = Rect { x: gx, y, w: area.x + area.w - pad - hw - px(12.0) - gx, h: row_h };
         if field.text.is_empty() {
-            let place = if busy { "Queue a command to run when this one ends · / for commands" } else { "Run a command · / for commands" };
-            self.canvas.text_fit(&mut self.fonts.ui, place, gx, ty, field_clip.w, c.faint, field_clip);
+            self.canvas.text_fit(&mut self.fonts.ui, &place, gx, ty, field_clip.w, c.faint, field_clip);
         }
-        field.draw(&mut self.canvas, &mut self.fonts.ui, gx, ty, c.text, mix(accent, c.side, 140), true, field_clip);
-        self.canvas.text(&mut self.fonts.small, hint, (area.x + area.w - pad - hw) as f32, y + (row_h - sh) / 2, c.faint, area);
+        let end = field.draw(&mut self.canvas, &mut self.fonts.ui, gx, ty, c.text, mix(accent, c.side, 140), true, field_clip);
+        if let Some(g) = &ghost {
+            self.canvas.text_fit(&mut self.fonts.ui, g, end + px(1.0), ty, (field_clip.x + field_clip.w - end).max(0), c.faint, field_clip);
+        }
+        self.canvas.text(&mut self.fonts.small, &hint, (area.x + area.w - pad - hw) as f32, y + (row_h - sh) / 2, c.faint, area);
         self.damage.push(area);
         // Where the slash commands rise from: drawn over everything, after
         // the panes, so that what the pane prints does not cover them.
@@ -752,13 +912,23 @@ impl App {
     /// The bar's slash commands, rising from its line, over everything.
     pub(super) fn draw_bar_list(&mut self) {
         let Some(b) = &self.bar else { return };
-        let (text, selected) = (b.field.string(), b.selected);
+        let (id, text, selected, pick) = (b.pane, b.field.string(), b.selected, b.pick);
         let Some((x, y)) = self.bar_list_at else { return };
         let rows = self.bar_rows_for(&text);
         if !rows.is_empty() {
             let first = selected.saturating_sub(7);
             self.draw_command_list(&rows, selected, first, x, y, y, true);
+            return;
         }
+        // What it offers from the pane's history (jobrow.rs): the best by
+        // the line, nothing picked until ↑.
+        let offered = self.bar_suggestions(id, &text);
+        if offered.is_empty() {
+            return;
+        }
+        let rows: Vec<Row> = offered.into_iter().map(|(cmd, next)| Row { label: cmd, what: String::new(), kind: if next { "suggested" } else { "history" }, bare: true }).collect();
+        let first = rows.len().saturating_sub(8);
+        self.draw_command_list(&rows, pick.unwrap_or(usize::MAX), first, x, y, y, true);
     }
 }
 

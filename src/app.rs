@@ -30,6 +30,7 @@ use crate::vt::{self, sys, Cell, Terminal};
 mod overlay;
 pub(crate) mod automate;
 mod bar;
+mod jobrow;
 mod commands;
 mod copymode;
 #[cfg(test)]
@@ -182,6 +183,11 @@ pub struct Pane {
     /// without running the 33 MB CPU `scroll_rect` memmove; cleared on next full
     /// pane paint or whenever an overlay/scrollbar/snapshot needs CPU pixels.
     pub(super) canvas_stale: bool,
+    /// When it last printed: a key typed soon after, at a line's start, is
+    /// for the command line, not the command (jobrow.rs).
+    pub(super) printed: Instant,
+    /// The height its command line and job row had when it was laid out.
+    pub(super) bar_h: i32,
 }
 
 /// What a pane is doing, as its header says it (App::pane_doing).
@@ -358,6 +364,12 @@ pub struct App {
     bar_lit: Option<usize>,
     /// Where an open bar's slash commands rise from.
     bar_list_at: Option<(i32, i32)>,
+    /// Commands whose job row was hidden (⌄), by their line (jobrow.rs).
+    job_hidden: std::collections::HashSet<String>,
+    /// Each job's processes and memory, and when they were read.
+    job_stats: HashMap<PaneId, (Instant, String)>,
+    /// When the job rows' clocks last moved on.
+    job_clock: Instant,
     /// Where an open bar's text field is, and where its text starts;
     /// whether a drag in it is selecting; its last clicks, for double
     /// and triple ones.
@@ -853,6 +865,9 @@ impl App {
             bar_hits: Vec::new(),
             bar_lit: None,
             bar_list_at: None,
+            job_hidden: Default::default(),
+            job_stats: HashMap::new(),
+            job_clock: Instant::now(),
             bar_field: None,
             bar_drag: false,
             bar_clicks: None,
@@ -1165,7 +1180,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false },
+            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0 },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -1562,7 +1577,9 @@ impl App {
         let roam_on = if self.roam_shown { self.roam } else { None };
         let on_screen: Vec<PaneId> = shown.iter().take(here).map(|(id, _)| *id).chain(roam_on).collect();
         for (id, rect, content, cols, rows) in sized {
+            let bar_h = self.bar_height(id);
             let Some(p) = self.panes.get_mut(&id) else { continue };
+            p.bar_h = bar_h;
             if !on_screen.contains(&id) {
                 p.rect = rect;
                 p.content = content;
@@ -2360,6 +2377,11 @@ impl App {
                 return;
             }
         }
+        // Typed while a command that only prints runs: the command line,
+        // with the key in it (jobrow.rs).
+        if event.state == ElementState::Pressed && self.catch_key(id, text) {
+            return;
+        }
         // Slash commands at a prompt see the key first.
         if event.state == ElementState::Pressed && self.slash_key(id, code, text, event_loop) {
             return;
@@ -2570,6 +2592,15 @@ impl App {
             if let Some((id, kind)) = tag.or(bare) {
                 match kind {
                     watch::Tag::Port(port) => self.open_port(port),
+                    watch::Tag::Job => {
+                        self.set_focus(id);
+                        if self.job_row_hidden(id) {
+                            self.hide_job_row(id, false);
+                        } else if self.bar.as_ref().is_none_or(|b| b.pane != id) {
+                            self.bar = None;
+                            self.toggle_bar();
+                        }
+                    }
                     watch::Tag::Multi => self.toggle_multi_pane(id),
                     watch::Tag::Tee => self.open_tag_menu(id, kind),
                     watch::Tag::TeeStop => self.stop_tee(id),
@@ -3107,6 +3138,7 @@ impl App {
                         let news = self.scrollbars.get(&id).is_some_and(|b| !b.news_seen()) && self.scrolled_back(id);
                         if let Some(p) = self.panes.get_mut(&id) {
                             p.term.write(slice);
+                            p.printed = Instant::now();
                             p.full |= news;
                             search_again |= searched == Some(id);
                             if !p.has_images && has_kitty_graphics(slice) {
@@ -3559,6 +3591,8 @@ impl App {
         if self.copy_mode.is_some() {
             self.draw_scroll_hint();
         }
+        // The command line over a program that takes the keyboard.
+        self.draw_bar_float();
         // The overlays float too (see floats_off): each drawn every frame
         // over what changed, none making the window draw whole. The menu
         // has its own way (draw_menu).
@@ -4253,6 +4287,7 @@ impl App {
             self.draw_pins(id);
             self.draw_handle(id);
             self.draw_bar(id);
+            self.draw_job_thread(id);
         }
         self.draw_blocks(id);
         self.draw_float(id);
@@ -4447,9 +4482,12 @@ impl App {
             let took_w = if doing.took.is_empty() { 0 } else { gap + self.fonts.ui.width(&doing.took) };
             let worded = !doing.words.is_empty();
             let fixed = doing.mark.map_or(0, |_| iw + if worded { gap } else { 0 }) + doing.ok.map_or(0, |_| gap + iw) + took_w;
-            let words_w = self.fonts.ui.width(&doing.words).min((bar.w / 3 - fixed).max(0));
+            let full_w = self.fonts.ui.width(&doing.words);
+            let words_w = full_w.min((bar.w / 3 - fixed).max(0));
             let start = right - self.px(8.0) - fixed - words_w;
-            if (!worded || words_w > self.px(24.0)) && start > bar.x + bar.w / 3 {
+            // Words cut to under 24 px say nothing; a short word (vim) whole
+            // is fine.
+            if (!worded || words_w >= full_w.min(self.px(24.0))) && start > bar.x + bar.w / 3 {
                 let mut cx = start;
                 if let Some(m) = doing.mark {
                     self.canvas.icon_in(m, Rect { x: cx, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, dim);
@@ -4466,6 +4504,11 @@ impl App {
                 }
                 if !doing.took.is_empty() {
                     self.canvas.text(&mut self.fonts.ui, &doing.took, (cx + gap) as f32, ty, dim, bar);
+                }
+                // A command running: a click on it opens its command line,
+                // or shows its hidden row again.
+                if doing.ok.is_none() && self.running_job(id).is_some() {
+                    self.multi_tags.push((Rect { x: start - self.px(4.0), y: bar.y, w: right - start + self.px(4.0), h }, id, watch::Tag::Job));
                 }
                 right = start - self.px(4.0);
             }
@@ -4652,7 +4695,20 @@ impl App {
                 let cmd = commands::without_cd(cmd);
                 let word = commands::program_word(cmd)?;
                 let t = since.elapsed();
-                let took = if t.as_secs() >= 60 { commands::short_time(t) } else { String::new() };
+                // Its row hidden, the header keeps its clock as the row had it.
+                let mut took = if self.job_row_hidden(id) {
+                    jobrow::clock(t)
+                } else if t.as_secs() >= 60 {
+                    commands::short_time(t)
+                } else {
+                    String::new()
+                };
+                // What waits behind it, said here when its row is not
+                // (a program that takes the keyboard, or the row hidden).
+                let waiting = s.queue.len() + s.after.len();
+                if waiting > 0 && !self.job_row_shown(id) {
+                    took = if took.is_empty() { format!("{waiting} next") } else { format!("{took} · {waiting} next") };
+                }
                 return Some(Doing { mark: crate::canvas::icons::program_mark(cmd), words: word, ok: None, took });
             }
             let fg = p.pty.foreground().filter(|_| p.pty.busy())?;
@@ -5231,6 +5287,8 @@ impl ApplicationHandler<()> for App {
             None => soon,
         };
         // Scroll mode's hint, lit for a key it had no use for, gone dark.
+        // Job rows come and go, and their clocks move on (jobrow.rs).
+        self.job_rows_tick();
         let soon = match self.scroll_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,

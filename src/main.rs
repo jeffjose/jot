@@ -118,7 +118,7 @@ Keys:
   Ctrl Shift t         reopen closed pane
   Alt Shift f          focus pane / show all
   Alt Shift m          multi: type into every pane
-  Alt ;                pane command line: run, or queue behind what runs
+  Alt ;                pane command line: run, queue behind what runs, or (beside a REPL) run beside it
                        (Ctrl Enter there: stop what runs, run this now)
   Ctrl r               restart the running command (Ctrl Shift r: kill it first)
   Alt Shift o          move pane to a new window, and back

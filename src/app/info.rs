@@ -24,7 +24,7 @@ fn cmdline(pid: i32) -> Option<String> {
 }
 
 /// A field of /proc/PID/status, as it is written there.
-fn status(pid: i32, key: &str) -> Option<String> {
+pub(super) fn status(pid: i32, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':').map(|v| v.trim().to_string()))
 }
@@ -41,7 +41,7 @@ fn age(pid: i32) -> Option<Duration> {
 }
 
 /// Memory in kB as /proc writes it, more readably.
-fn memory(kb: &str) -> String {
+pub(super) fn memory(kb: &str) -> String {
     let n: f64 = kb.trim_end_matches(" kB").trim().parse().unwrap_or(0.0);
     if n >= 1024.0 * 1024.0 {
         format!("{:.1} GB", n / 1024.0 / 1024.0)
@@ -274,7 +274,7 @@ fn children(pid: i32) -> Vec<i32> {
 }
 
 /// A process and all it started, each with how deep it is.
-fn tree(root: i32) -> Vec<(usize, i32)> {
+pub(super) fn tree(root: i32) -> Vec<(usize, i32)> {
     let mut out = Vec::new();
     let mut stack = vec![(0, root)];
     while let Some((depth, pid)) = stack.pop() {

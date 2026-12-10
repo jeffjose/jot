@@ -843,6 +843,9 @@ pub enum Tag {
     PaneCog,
     /// A pane shown for a look (draft.rs): kept, its workspace saved so.
     Keep,
+    /// The command running, in its header: its command line opened, or
+    /// its hidden row shown again (jobrow.rs).
+    Job,
 }
 
 impl App {
