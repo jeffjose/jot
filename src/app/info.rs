@@ -1,6 +1,10 @@
 //! /info: what a pane is running and what it is, read from /proc. At a
 //! prompt it is printed into the terminal as if a command had printed it;
 //! in a pane's command line, it is shown there.
+//!
+//! Parked with the slash commands that used it (/info /tree /ports
+//! /files), to come back one at a time.
+#![allow(dead_code)]
 
 use super::*;
 

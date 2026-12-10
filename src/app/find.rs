@@ -70,7 +70,7 @@ impl App {
         self.redraw();
     }
 
-    fn find_step(&mut self, older: bool) {
+    pub(super) fn find_step(&mut self, older: bool) {
         if let Some(f) = &mut self.find {
             f.search.step(older);
         }

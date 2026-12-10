@@ -80,6 +80,7 @@ pub struct Shell {
     /// far, and its exit status once it ended.
     pub ran: Option<(String, String, Option<i32>)>,
     /// When the running job was last sent SIGTERM, to send SIGKILL next.
+    #[allow(dead_code)] // parked with /kill
     pub killed_at: Option<Instant>,
     /// /notify: the command running, or the next, told of when it ends.
     pub notify: bool,

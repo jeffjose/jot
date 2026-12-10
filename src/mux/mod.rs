@@ -924,6 +924,7 @@ impl Client {
         self.send(ToServer::Layout { text });
     }
 
+    #[allow(dead_code)] // parked with /tee
     pub fn tee(&self, pane: u64, tee: TeeState) {
         self.send(ToServer::Tee { pane, tee });
     }

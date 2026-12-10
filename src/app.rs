@@ -3556,6 +3556,9 @@ impl App {
         if self.find.is_some() {
             self.draw_find();
         }
+        if self.copy_mode.is_some() {
+            self.draw_scroll_hint();
+        }
         // The overlays float too (see floats_off): each drawn every frame
         // over what changed, none making the window draw whole. The menu
         // has its own way (draw_menu).
@@ -4331,7 +4334,7 @@ impl App {
             self.multi_tags.push((r, id, kind));
             right = r.x - self.px(2.0);
         }
-        // The pane's tags: copy mode, typing into several, its watchers,
+        // The pane's tags: scroll mode, typing into several, its watchers,
         // each a colored dot and a word; a click stops or toggles it.
         let copying = self.copy_mode.as_ref().is_some_and(|c| self.panes.get(&c.pane).is_some_and(|p| p.rect == rect));
         let (tee, filter) = self.panes.get(&id).map_or((None, None), |p| (p.tee.as_ref().map(|t| format!("{} ({})", t.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), t.lines)), p.filter.as_ref().map(|f| (f.text.clone(), f.armed))));
@@ -4341,7 +4344,7 @@ impl App {
             tags.push((Some(watch::Tag::Keep), "keep".into(), 0x8B8D98));
         }
         if copying {
-            tags.push((None, "copy".into(), 0xFFC53D));
+            tags.push((None, "scroll".into(), 0xFFC53D));
         }
         if let Some(included) = into {
             tags.push((Some(watch::Tag::Multi), if included { "multi" } else { "skipped" }.into(), if included { 0xE5484D } else { 0x6F6F6F }));
@@ -4712,6 +4715,7 @@ impl App {
             || self.settings.is_some()
             || self.roam_shown
             || self.find.is_some()
+            || self.copy_mode.is_some()
             || self.switcher.is_some()
             || self.clips_panel.is_some()
             || self.hosts.is_some()
@@ -5223,6 +5227,11 @@ impl ApplicationHandler<()> for App {
         // A card due once the pointer has rested on a link, or a "Copied" to
         // let go: the window woken then (card.rs).
         let soon = match self.card_tick() {
+            Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
+            None => soon,
+        };
+        // Scroll mode's hint, lit for a key it had no use for, gone dark.
+        let soon = match self.scroll_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,
         };

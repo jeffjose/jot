@@ -129,7 +129,7 @@ Keys:
   Alt '                show another terminal in this pane
   Ctrl n, Alt Shift n  new workspace, in this pane's folder
   Alt `                toggle roaming terminal
-  Alt p                copy mode
+  Alt p                scroll mode (also /scroll, /grep)
   Ctrl f               find in pane (Enter: previous match, Shift Enter: next)
   Ctrl k               go to workspace, pane or folder
   Ctrl p               command palette

@@ -688,6 +688,7 @@ impl App {
     /// well, until it ends; at a prompt, the next command's. With --all,
     /// everything the pane prints, until stopped. With no file, a new one
     /// in /tmp/jot named for the command; with one going, it stops.
+    #[allow(dead_code)] // parked with /tee
     pub(super) fn tee(&mut self, id: PaneId, arg: &str) {
         let mut words: Vec<&str> = arg.split_whitespace().collect();
         let all = words.iter().any(|w| *w == "--all");
@@ -717,6 +718,7 @@ impl App {
 
     /// A new file for a tee with none named: /tmp/jot/COMMAND-TIME.log,
     /// the command as the line has it, its first word.
+    #[allow(dead_code)] // parked with /tee
     fn tee_file(&self, id: PaneId) -> PathBuf {
         let word = self
             .panes
@@ -779,6 +781,7 @@ impl App {
     /// /filter TEXT: only the running command's lines with the text in
     /// them shown, until it ends; at a prompt, the next command's.
     /// /filter alone: stopped.
+    #[allow(dead_code)] // parked with /filter
     pub(super) fn filter(&mut self, id: PaneId, arg: &str) {
         let text = arg.trim();
         if text.is_empty() {

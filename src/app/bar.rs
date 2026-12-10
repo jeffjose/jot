@@ -302,55 +302,6 @@ impl App {
                 put(self, &cmd);
                 self.bar_submit();
             }
-            Does::Stop => {
-                self.stop_job(id);
-                self.close_bar();
-            }
-            Does::Edit => {
-                self.close_bar();
-                let text = self.prompt_line(id);
-                self.open_editor_with(id, &text, false);
-            }
-            Does::Pin => {
-                // What follows it, else the command running, else the last.
-                let p = self.panes.get(&id);
-                let running = p.and_then(|p| p.shell.running.as_ref().filter(|_| !p.shell.at_prompt)).map(|r| r.2.trim().to_string());
-                let last = p.and_then(|p| p.shell.blocks.iter().rev().map(|b| b.command.trim().to_string()).find(|c| !c.is_empty()));
-                let cmd = Some(arg.trim().to_string()).filter(|a| !a.is_empty()).or(running).or(last);
-                self.close_bar();
-                if let Some(cmd) = cmd {
-                    self.pin_add(id, &cmd);
-                }
-            }
-            Does::Tree | Does::Ports | Does::Files => {
-                let (title, lines) = match c.does {
-                    Does::Tree => ("/tree", self.report_tree(id)),
-                    Does::Ports => ("/ports", self.report_ports(id)),
-                    _ => ("/files", self.report_files(id)),
-                };
-                self.bar_report(id, title, lines);
-                if let Some(b) = &mut self.bar {
-                    b.field = TextField::default();
-                    b.selected = 0;
-                }
-                self.bar_changed();
-            }
-            Does::Notify => {
-                self.set_notify(id, true);
-                self.close_bar();
-            }
-            Does::Info => {
-                self.bar_info(id);
-                if let Some(b) = &mut self.bar {
-                    b.field = TextField::default();
-                    b.selected = 0;
-                }
-                self.bar_changed();
-            }
-            Does::Kill => {
-                self.kill_job(id);
-                self.close_bar();
-            }
             other => {
                 self.close_bar();
                 self.slash_apply(id, other, &arg, event_loop);
@@ -412,6 +363,7 @@ impl App {
 
     /// The running job killed: SIGTERM, and SIGKILL if asked again within
     /// a few seconds.
+    #[allow(dead_code)] // parked with /kill
     pub(super) fn kill_job(&mut self, id: PaneId) {
         if self.job(id).is_none() {
             return self.toast("Nothing running", "The shell has the pane to itself", None, Some(id));

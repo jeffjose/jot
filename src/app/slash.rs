@@ -4,48 +4,26 @@
 //! rubbing out the `/…` typed and doing the command. A second `/`, or
 //! nothing left that matches, and the list goes, the line being a path.
 
-use super::settings::Hit;
 use super::*;
 use crate::canvas::on;
 use crate::palette::Action;
-use crate::theme::THEMES;
 
 /// What a slash command does.
 #[derive(Clone, Debug)]
 pub enum Does {
     /// One of jot's own, as the palette and the menu run them.
     Act(Action),
-    /// A theme, chosen from a list after a space.
-    Theme,
     /// Text put on the command line, not run.
     Insert(String),
     /// A command line typed and run.
     Run(String),
-    /// The pane's running job: Ctrl C to it, or killed.
-    Stop,
-    /// What is running in the pane, and the pane itself.
-    Info,
-    /// The command line in the long-command editor.
-    Edit,
-    /// Output to a file too; only lines with some text shown; matches
-    /// found and lit, as Ctrl F does. Each takes what follows it.
-    Tee,
-    Filter,
-    Grep,
-    /// The workspace given the name that follows.
+    /// This terminal, or this workspace, given the name that follows.
     Rename,
-    /// The pane made a shell on the machine that follows.
-    Connect,
-    /// A command pinned to the top of the pane.
-    Pin,
-    /// Told when the command ends; its processes; its ports; its files.
-    Notify,
-    Tree,
-    Ports,
-    Files,
-    Kill,
-    /// The running command stopped and run again.
-    Restart,
+    RenameWs,
+    /// Scroll mode on the pane (see copymode.rs).
+    Scroll,
+    /// Scroll mode with what follows found and lit.
+    Grep,
 }
 
 #[derive(Clone, Debug)]
@@ -62,7 +40,7 @@ impl Command {
 
     /// Whether it takes a word after it, picked from a list.
     fn takes_arg(&self) -> bool {
-        matches!(self.does, Does::Theme | Does::Tee | Does::Filter | Does::Grep | Does::Rename | Does::Pin | Does::Connect)
+        matches!(self.does, Does::Grep | Does::Rename | Does::RenameWs)
     }
 }
 
@@ -91,43 +69,15 @@ const SHOWN: usize = 8;
 impl App {
     /// The commands there are: jot's, then the config's own.
     pub(super) fn slash_commands(&self) -> Vec<Command> {
+        // Few on purpose: each earns its place. A bare verb is about this
+        // pane; -ws, this workspace. Everything else is a key or the palette.
         let mut all = vec![
-            Command::new("settings", "Open settings", Does::Act(Action::Settings)),
-            Command::new("info", "What this pane is running: pid, time, memory", Does::Info),
-            Command::new("notify", "Tell me when this command ends", Does::Notify),
-            Command::new("tree", "The running command's processes", Does::Tree),
-            Command::new("ports", "Ports the running command listens on", Does::Ports),
-            Command::new("files", "Files the running command has open", Does::Files),
-            Command::new("split", "Split right", Does::Act(Action::Split(Dir::Across))),
-            Command::new("split-down", "Split down", Does::Act(Action::Split(Dir::Down))),
-            Command::new("min", "Minimize this pane to a row", Does::Act(Action::Minimize)),
-            if self.ws().zoom.is_some() {
-                Command::new("unfocus", "Restore: every pane shown", Does::Act(Action::Zoom))
-            } else {
-                Command::new("focus", "Maximize: this pane alone", Does::Act(Action::Zoom))
-            },
-            if self.ws().broadcast {
-                Command::new("multi", "Stop multi", Does::Act(Action::Broadcast))
-            } else {
-                Command::new("multi", "Start multi: type into every pane", Does::Act(Action::Broadcast))
-            },
-            Command::new("new-workspace", "New workspace in this folder", Does::Act(Action::NewWorkspace)),
+            Command::new("clear", "Clear this terminal", Does::Act(Action::Clear)),
             Command::new("rename", "Rename this terminal", Does::Rename),
-            Command::new("connect", "Make this pane a shell on another machine", Does::Connect),
-            Command::new("clear", "Clear terminal", Does::Act(Action::Clear)),
-            Command::new("theme", "Set the color theme", Does::Theme),
-            Command::new("edit", "Edit this command in a larger editor", Does::Edit),
-            Command::new("pin", "Pin a command to the top of this pane", Does::Pin),
-            Command::new("tee", "Write this pane's output to a file as well", Does::Tee),
-            Command::new("filter", "Show only the running command's lines with some text", Does::Filter),
-            Command::new("grep", "Find and light matches, as Ctrl F", Does::Grep),
+            Command::new("rename-ws", "Rename this workspace", Does::RenameWs),
+            Command::new("scroll", "Scroll mode: j k to move, q to leave", Does::Scroll),
+            Command::new("grep", "Find mode: n N between matches, q to leave", Does::Grep),
         ];
-        // For a pane's own command line: its running job stopped or killed.
-        if self.bar.is_some() {
-            all.insert(0, Command::new("stop", "Ctrl C to the running job", Does::Stop));
-            all.insert(1, Command::new("kill", "Kill the running job (again: kill -9)", Does::Kill));
-            all.insert(2, Command::new("restart", "Stop the running command and run it again", Does::Restart));
-        }
         // The config's: "name" = "text" puts the text on the line; a name
         // starting with ! runs it.
         for (name, text) in &self.config.slash {
@@ -146,14 +96,6 @@ impl App {
         let (name, arg) = typed.split_once(' ')?;
         let c = self.slash_commands().into_iter().find(|c| c.name == name && c.takes_arg())?;
         Some((c, arg.to_string()))
-    }
-
-    /// The values a command takes, with what each is.
-    fn slash_values(&self, does: &Does) -> Vec<(String, String)> {
-        match does {
-            Does::Theme => THEMES.iter().map(|t| (t.name.to_lowercase().replace(' ', "-"), String::new())).collect(),
-            _ => Vec::new(),
-        }
     }
 
     /// The rows for what has been typed: commands whose names start with
@@ -175,33 +117,17 @@ impl App {
         }
         if let Some((c, arg)) = self.slash_arg_command(typed).filter(|_| !mid) {
             // Free text after it: one row, saying what it will do.
-            if matches!(c.does, Does::Tee | Does::Filter | Does::Grep | Does::Rename | Does::Pin | Does::Connect) {
-                let arg = arg.trim();
-                let what = match (&c.does, arg.is_empty()) {
-                    (Does::Tee, true) if self.focused().and_then(|id| self.panes.get(&id)).is_some_and(|p| p.tee.is_some()) => "Stop".to_string(),
-                    (Does::Tee, true) => "Save the next command's output to a new file".to_string(),
-                    (Does::Tee, false) => "Save the command's output here too (--all: everything)".to_string(),
-                    (Does::Filter, true) => "Stop filtering".to_string(),
-                    (Does::Filter, false) => "Show only lines with this".to_string(),
-                    (Does::Pin, true) => "Pin the last command".to_string(),
-                    (Does::Pin, false) => "Pin this command".to_string(),
-                    (Does::Connect, true) => "Type a machine: a name from ~/.ssh/config, or user@host".to_string(),
-                    (Does::Connect, false) => "Make this pane a shell there".to_string(),
-                    (Does::Rename, true) => "Type the new name, or Enter for the rename box".to_string(),
-                    (Does::Rename, false) => "The new name for this terminal".to_string(),
-                    (_, true) => "Type what to find".to_string(),
-                    _ => "Find and light it".to_string(),
-                };
-                let label = if arg.is_empty() { c.name.clone() } else { format!("{} {arg}", c.name) };
-                return vec![Row { label, what, kind: kind_of(&c.does) }];
-            }
-            let mut rows: Vec<(u8, Row)> = self
-                .slash_values(&c.does)
-                .into_iter()
-                .filter_map(|(v, what)| rank(&v, &arg).map(|r| (r, Row { label: format!("{} {v}", c.name), what, kind: kind_of(&c.does) })))
-                .collect();
-            rows.sort_by_key(|(r, _)| *r);
-            return rows.into_iter().map(|(_, r)| r).collect();
+            let arg = arg.trim();
+            let what = match (&c.does, arg.is_empty()) {
+                (Does::Rename, true) => "Type the new name, or Enter to rename it in place",
+                (Does::Rename, false) => "The new name for this terminal",
+                (Does::RenameWs, true) => "Type the new name, or Enter to rename it in its tab",
+                (Does::RenameWs, false) => "The new name for this workspace",
+                (_, true) => "Type what to find, or Enter to type it in the mode",
+                _ => "Find it: n N between matches, q to leave",
+            };
+            let label = if arg.is_empty() { c.name.clone() } else { format!("{} {arg}", c.name) };
+            return vec![Row { label, what: what.to_string(), kind: kind_of(&c.does) }];
         }
         if typed.contains(' ') {
             return Vec::new();
@@ -210,9 +136,8 @@ impl App {
             .slash_commands()
             .into_iter()
             .filter_map(|c| {
-                // Mid-line, /tee takes no word: it is the line's own command.
                 let label = if c.takes_arg() && !mid { format!("{} …", c.name) } else { c.name.clone() };
-                if mid && !(matches!(c.does, Does::Insert(_) | Does::Edit | Does::Tee | Does::Pin) && c.name.starts_with(typed)) {
+                if mid && !(matches!(c.does, Does::Insert(_)) && c.name.starts_with(typed)) {
                     return None;
                 }
                 rank(&c.name, typed).map(|r| (r, Row { label, what: c.what.clone(), kind: kind_of(&c.does) }))
@@ -265,7 +190,7 @@ impl App {
             }
             KeyCode::Tab | KeyCode::Enter | KeyCode::NumpadEnter if plain && n > 0 => {
                 restore(self);
-                self.slash_take(event_loop, code != KeyCode::Tab);
+                self.slash_take(event_loop);
                 true
             }
             KeyCode::Backspace => {
@@ -394,7 +319,7 @@ impl App {
     /// The pick taken. A command that wants a word, taken with only its
     /// name typed, is filled in on the line for the word to be picked;
     /// anything else rubs out the `/…` and is done.
-    fn slash_take(&mut self, event_loop: &ActiveEventLoop, enter: bool) {
+    fn slash_take(&mut self, event_loop: &ActiveEventLoop) {
         let Some(s) = &self.slash else { return };
         let (id, typed, selected, mid) = (s.pane, s.typed.clone(), s.selected, s.mid);
         let rows = self.slash_rows(&typed, mid);
@@ -437,15 +362,7 @@ impl App {
         self.full = true;
         let (name, arg) = label.split_once(' ').map(|(n, a)| (n.to_string(), a.to_string())).unwrap_or((label.clone(), String::new()));
         let Some(c) = self.slash_commands().into_iter().find(|c| c.name == name) else { return };
-        // /tee at the end of a line, taken with Enter: the line run, teed.
-        let run = mid && enter && matches!(c.does, Does::Tee);
         self.slash_apply(id, c.does, &arg, event_loop);
-        if run {
-            write(self, b"\r");
-            if let Some(p) = self.panes.get_mut(&id) {
-                p.shell.entered = p.shell.line.take();
-            }
-        }
     }
 
     /// A slash command done, for pane `id`; `arg` is the word after it.
@@ -459,70 +376,33 @@ impl App {
         };
         match does {
             Does::Act(a) => self.run(a, event_loop),
-            Does::Theme => {
-                if let Some(i) = THEMES.iter().position(|t| t.name.to_lowercase().replace(' ', "-") == *arg) {
-                    self.settings_do(Hit::Theme(i));
-                }
-            }
             Does::Insert(text) => self.slash_insert(id, &text),
             Does::Run(cmd) => write(self, format!("{cmd}\r").as_bytes()),
-            Does::Stop => self.stop_job(id),
-            Does::Info => self.print_info(id),
-            Does::Notify => self.set_notify(id, true),
-            Does::Tree => {
-                let lines = self.report_tree(id);
-                self.print_report(id, "/tree", lines);
-            }
-            Does::Ports => {
-                let lines = self.report_ports(id);
-                self.print_report(id, "/ports", lines);
-            }
-            Does::Files => {
-                let lines = self.report_files(id);
-                self.print_report(id, "/files", lines);
-            }
-            Does::Tee => self.tee(id, arg),
-            Does::Filter => self.filter(id, arg),
-            Does::Grep => self.find_text(id, arg),
-            Does::Pin => {
-                // What follows it, else the line it ends (left there to run or
-                // not), else the last command.
-                let line = self.prompt_line(id);
-                let line = line.trim_end().rsplit_once(" /p").map_or(line.trim().to_string(), |(head, _)| head.trim().to_string());
-                let last = self.panes.get(&id).and_then(|p| p.shell.blocks.iter().rev().map(|b| b.command.trim().to_string()).find(|c| !c.is_empty()));
-                let cmd = if !arg.trim().is_empty() { Some(arg.trim().to_string()) } else if !line.is_empty() && !line.starts_with('/') { Some(line) } else { last };
-                if let Some(cmd) = cmd {
-                    self.pin_add(id, &cmd);
-                }
-            }
-            Does::Connect => {
-                let host = arg.trim();
-                if !host.is_empty() {
-                    self.connect_pane_at(id, host);
-                }
-            }
             // The terminal in this pane renamed, in every window and the
-            // sidebar, whatever title its program sets.
+            // sidebar, whatever title its program sets; with no name, in
+            // place where its name is shown.
             Does::Rename => {
                 let (k, sid) = crate::mux::split_id(id);
                 match arg.trim() {
-                    "" => self.rename_terminal_prompt(k, sid),
+                    "" => self.rename_terminal(k, sid),
                     name => self.name_terminal(k, sid, name),
                 }
             }
-            Does::Edit => {
-                // Read off the screen, the slash command may still be there,
-                // the shell not having rubbed it out yet.
-                let mut text = self.prompt_line(id);
-                if let Some(at) = text.trim_end().rfind(char::is_whitespace) {
-                    if text[at..].trim().starts_with("/e") {
-                        text.truncate(at);
+            // The workspace you are in: in its tab, or named outright.
+            Does::RenameWs => match arg.trim() {
+                "" => self.run(Action::Rename, event_loop),
+                name => {
+                    let cur = self.current;
+                    if let Some(ws) = self.workspaces.get_mut(cur) {
+                        ws.name = name.to_string();
+                        self.unsaved = true;
+                        self.set_title();
+                        self.full = true;
                     }
                 }
-                self.open_editor_with(id, &text, false);
-            }
-            Does::Kill => self.kill_job(id),
-            Does::Restart => self.restart(id),
+            },
+            Does::Scroll => self.open_scroll_mode(id, None),
+            Does::Grep => self.open_scroll_mode(id, Some(arg.trim())),
         }
         self.redraw();
     }
@@ -607,15 +487,9 @@ impl App {
 
 fn kind_of(d: &Does) -> &'static str {
     match d {
-        Does::Act(_) => "jot",
-        Does::Theme => "setting",
-        Does::Insert(_) => "insert",
-        Does::Edit => "edit",
-        Does::Tee | Does::Filter => "watch",
-        Does::Grep => "find",
-        Does::Rename | Does::Pin | Does::Connect => "jot",
-        Does::Run(_) => "run",
-        Does::Stop | Does::Kill | Does::Restart | Does::Info | Does::Notify | Does::Tree | Does::Ports | Does::Files => "job",
+        Does::Act(_) | Does::Rename | Does::Scroll | Does::Grep => "pane",
+        Does::RenameWs => "workspace",
+        Does::Insert(_) | Does::Run(_) => "yours",
     }
 }
 
