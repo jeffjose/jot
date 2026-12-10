@@ -218,6 +218,8 @@ pub enum ChipDo {
     CopyImage(PathBuf),
     CopyFrame(PathBuf),
     CopyContents(PathBuf),
+    /// The picture a link points at, fetched, on the clipboard.
+    CopyUrlImage(String),
     /// Text at a pane's cursor, pasted, no Enter.
     Insert(u64, String),
     /// The folder that has it, or the folder itself, in the file manager

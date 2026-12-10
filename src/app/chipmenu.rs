@@ -4,19 +4,21 @@
 //! rows are what can be done with that kind of thing, one level of
 //! submenus, each submenu row showing the value it copies dim at its right.
 //!
-//!   File     Copy · Copy as › · Insert path ─ Show in folder · Send to ›
+//!   File     Copy · Copy contents · Copy as › · Insert path ─ Show in folder ·
+//!            Send to ›
 //!   Folder   Open in a pane · cd here · New workspace here ─ Copy ·
 //!            Copy as › · Insert path ─ Show in folder
-//!   Link     Open in browser · Show QR code ─ Copy · Copy as › · Insert link
+//!   Link     Open in browser · Show QR code ─ Copy · (a picture's: Copy image,
+//!            fetched) · Copy as › · Insert link
 //!   Server   Open in browser · Show QR code ─ Copy · Copy as ›
-//!   Picture  Preview · Open in jog · Open with › ─ Copy · Copy as › ·
+//!   Picture  Preview · Open in jog · Open with › ─ Copy · Copy image · Copy as › ·
 //!            Insert path ─ Show in folder · Send to ›
-//!   Video    Play in jog · Show frames · Save as GIF ─ Copy · Copy as › ·
-//!            Insert path ─ Show in folder · Send to ›
+//!   Video    Play in jog · Show frames · Save as GIF ─ Copy · Copy frame ·
+//!            Copy as › · Insert path ─ Show in folder · Send to ›
 //!   Commit   Copy · Copy as › Short hash, Full hash, Subject
 //!   Colour   Copy · Copy as rgb() · Copy as hsl()
 //!
-//! What needs a program not there (jog, ffmpeg, xclip, git, gio) is left
+//! What needs a program not there (jog, ffmpeg, xclip, curl, git, gio) is left
 //! out; so is what needs the file here, for a path on another machine.
 //! The picture, the frames and the QR code are shown in a panel over the
 //! window (`Panel`), gone with a click or a key.
@@ -76,6 +78,9 @@ pub(super) struct Facts {
     pub port_chip: bool,
     /// Copy as › ends in Edit…: the prompt-chips setting is on.
     pub edit: bool,
+    /// A link to a picture (its path ends .png, .jpg…), and curl to fetch it.
+    pub image_url: bool,
+    pub curl: bool,
 }
 
 fn row(label: &str, hint: &str, d: ChipDo) -> Option<Item> {
@@ -199,16 +204,14 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
                 _ => {}
             }
             items.push(row("Copy", "click", ChipDo::Copy(full.clone())));
-            // The thing itself, above its names: a picture, a video's
-            // frame, a file's text.
-            let own = match kind {
-                Kind::Picture if here && f.clip_image => vec![row("Image", "", ChipDo::CopyImage(path.clone())), None],
-                Kind::Video if here && f.clip_image && f.ffmpeg => vec![row("Frame", "", ChipDo::CopyFrame(path.clone())), None],
-                _ => Vec::new(),
-            };
-            forms.splice(0..0, own);
-            if kind == Kind::File && here {
-                forms.extend([None, row("Contents", "", ChipDo::CopyContents(path.clone()))]);
+            // The thing itself, right under its name, not in Copy as ›: a
+            // picture (a PNG as it is, else made one with ffmpeg), a
+            // video's frame, a file's text.
+            match kind {
+                Kind::Picture if here && f.clip_image && (is_png(&full) || f.ffmpeg) => items.push(row("Copy image", "", ChipDo::CopyImage(path.clone()))),
+                Kind::Video if here && f.clip_image && f.ffmpeg => items.push(row("Copy frame", "", ChipDo::CopyFrame(path.clone()))),
+                Kind::File if here => items.push(row("Copy contents", "", ChipDo::CopyContents(path.clone()))),
+                _ => {}
             }
             // Last, the path in a flyout to change before it is copied.
             if f.edit {
@@ -231,6 +234,10 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
         Kind::Link => {
             let url = f.text.clone();
             items.extend([row("Open in browser", "", ChipDo::Open(url.clone())), row("Show QR code", "", ChipDo::Qr(url.clone())), None, row("Copy", "click", ChipDo::Copy(url.clone()))]);
+            // A link to a picture: the picture itself, fetched (curl).
+            if f.image_url && f.clip_image && f.curl && (is_png(url_path(&url)) || f.ffmpeg) {
+                items.push(row("Copy image", "", ChipDo::CopyUrlImage(url.clone())));
+            }
             let md = markdown_link(&url);
             let mut forms = vec![row("Link", &url, ChipDo::Copy(url.clone())), row("Markdown link", &md, ChipDo::Copy(md.clone()))];
             if f.edit {
@@ -299,6 +306,63 @@ fn on_path(name: &str) -> bool {
 fn ffmpeg() -> bool {
     static FOUND: OnceLock<bool> = OnceLock::new();
     *FOUND.get_or_init(|| on_path("ffmpeg"))
+}
+
+fn curl() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    *FOUND.get_or_init(|| on_path("curl"))
+}
+
+/// A link's path, without its query or fragment: what its name ends in.
+fn url_path(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['?', '#']).next().unwrap_or(rest)
+}
+
+/// Whether a path or a link's path names a PNG.
+fn is_png(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+/// The picture a link points at, fetched, as a PNG: as it came, or made
+/// one with ffmpeg.
+fn fetch_picture(url: &str) -> Result<PathBuf, String> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("jot-clip");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ext = Path::new(url_path(url)).extension().and_then(|e| e.to_str()).unwrap_or("img").to_ascii_lowercase();
+    let out = dir.join(format!("download.{ext}"));
+    let got = std::process::Command::new("curl")
+        .args(["-sSfL", "--max-time", "30", "--max-filesize", "50000000", "-o"])
+        .arg(&out)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !got.status.success() {
+        let why = String::from_utf8_lossy(&got.stderr).trim().trim_start_matches("curl: ").to_string();
+        return Err(if why.is_empty() { "The download failed".into() } else { why });
+    }
+    if ext == "png" {
+        return Ok(out);
+    }
+    to_png(&out, false).ok_or_else(|| "It could not be made a PNG".into())
+}
+
+/// A PNG put on the clipboard as a picture (xclip, wl-copy), which go on
+/// in the background holding it.
+fn put_picture(png: &Path) -> Result<(), String> {
+    let (exe, args) = image_clipper().ok_or("Needs xclip or wl-copy")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // xclip reads the file named; wl-copy what it is given.
+    if exe == "xclip" {
+        cmd.arg(png).stdin(std::process::Stdio::null());
+    } else {
+        cmd.stdin(std::fs::File::open(png).map_err(|e| e.to_string())?);
+    }
+    let ok = cmd.status().is_ok_and(|s| s.success());
+    if ok { Ok(()) } else { Err(format!("{exe} failed")) }
 }
 
 /// The program that puts a picture on the clipboard, and its arguments.
@@ -485,6 +549,8 @@ impl App {
                     f.lan = lan_address();
                 }
                 f.kind = Some(if server { Kind::Server } else { Kind::Link });
+                f.image_url = matches!(media_of(Path::new(url_path(url))), Some(Media::Picture));
+                f.curl = curl();
                 f.head = Some(MenuHead { title: shown, sub: if server { "Local server".into() } else { "Link".into() }, swatch: None });
                 f.text = url.clone();
             }
@@ -539,6 +605,7 @@ impl App {
                 let png = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { Some(p.clone()) } else { to_png(&p, false) };
                 self.clip_picture(png);
             }
+            ChipDo::CopyUrlImage(url) => self.clip_url_picture(url),
             ChipDo::CopyFrame(p) => {
                 let png = to_png(&p, true);
                 self.clip_picture(png);
@@ -582,22 +649,25 @@ impl App {
 
     /// A PNG put on the clipboard as a picture.
     fn clip_picture(&mut self, png: Option<PathBuf>) {
-        let (Some(png), Some((exe, args))) = (png, image_clipper()) else {
+        let Some(png) = png else {
             return self.toast("Can't copy the picture", "", None, None);
         };
-        let file = std::fs::File::open(&png);
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        // xclip reads the file named; wl-copy what it is given.
-        if exe == "xclip" {
-            cmd.arg(&png).stdin(std::process::Stdio::null());
-        } else if let Ok(f) = file {
-            cmd.stdin(f);
+        match put_picture(&png) {
+            // The clipboard is a picture now, not the text jot put there last.
+            Ok(()) => self.copied.0 = None,
+            Err(why) => self.toast("Can't copy the picture", &why, None, None),
         }
-        // Both go on in the background holding it; the first returns.
-        let _ = cmd.status();
-        // The clipboard is a picture now, not the text jot put there last.
-        self.copied.0 = None;
+    }
+
+    /// A link's picture fetched and put on the clipboard, away from the
+    /// window; said when it is there, or why not (card.rs takes it in).
+    fn clip_url_picture(&mut self, url: String) {
+        let (tx, proxy) = (self.card_tx.clone(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let done = fetch_picture(&url).and_then(|png| put_picture(&png)).map(|()| url.clone());
+            let _ = tx.send(super::card::Made::Clipped(done));
+            let _ = proxy.send_event(());
+        });
     }
 
     /// A picture, or a video's frames, in a panel over the window.
@@ -833,10 +903,11 @@ mod tests {
         let mut f = file(Kind::File, "/home/jj/proj/src/a b.rs");
         f.send = vec![Some(Item { label: "skyfall".into(), hint: "~/Downloads".into(), action: Action::MachinesSettings })];
         let (items, kids) = build(&f);
-        assert_eq!(labels(&items), ["Copy", "Copy as", "Insert path", "─", "Show in folder", "Send to"]);
-        assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder", "─", "Contents"]);
+        assert_eq!(labels(&items), ["Copy", "Copy contents", "Copy as", "Insert path", "─", "Show in folder", "Send to"]);
+        assert_eq!(items[1].as_ref().unwrap().action, Action::Chip(ChipDo::CopyContents("/home/jj/proj/src/a b.rs".into())));
+        assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder"]);
         assert_eq!(kids[0][1].as_ref().unwrap().hint, "src/a b.rs");
-        assert_eq!(items[2].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "'src/a b.rs'".into())));
+        assert_eq!(items[3].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "'src/a b.rs'".into())));
     }
 
     /// With prompt chips on, Copy as › ends in Edit…, its flyout given the
@@ -846,11 +917,28 @@ mod tests {
         let mut f = file(Kind::File, "/home/jj/proj/notes.txt");
         f.edit = true;
         let (_, kids) = build(&f);
-        assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder", "─", "Contents", "─", "Edit…"]);
-        assert_eq!(kids[0][7].as_ref().unwrap().action, Action::Chip(ChipDo::Edit(7, "/home/jj/proj/notes.txt".into())));
+        assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder", "─", "Edit…"]);
+        assert_eq!(kids[0][5].as_ref().unwrap().action, Action::Chip(ChipDo::Edit(7, "/home/jj/proj/notes.txt".into())));
         let link = Facts { kind: Some(Kind::Link), pane: 1, text: "https://example.com/a".into(), edit: true, ..Default::default() };
         let (_, kids) = build(&link);
         assert_eq!(labels(&kids[0]), ["Link", "Markdown link", "─", "Edit…"]);
+    }
+
+    /// A link to a picture: Copy image, under Copy, fetched with curl.
+    #[test]
+    fn a_link_to_a_picture_copies_the_picture() {
+        let mut f = Facts { kind: Some(Kind::Link), pane: 1, text: "https://foo.example/a/foo.png?v=2#top".into(), clip_image: true, curl: true, ..Default::default() };
+        f.image_url = matches!(media_of(Path::new(url_path(&f.text))), Some(Media::Picture));
+        assert!(f.image_url);
+        let (items, _) = build(&f);
+        assert_eq!(labels(&items), ["Open in browser", "Show QR code", "─", "Copy", "Copy image", "Copy as", "Insert link"]);
+        assert_eq!(items[4].as_ref().unwrap().action, Action::Chip(ChipDo::CopyUrlImage(f.text.clone())));
+        // Not without curl; nor for a page.
+        f.curl = false;
+        assert!(!labels(&build(&f).0).contains(&"Copy image".to_string()));
+        assert_eq!(url_path("https://foo.example/page?x=1.png"), "foo.example/page");
+        assert!(media_of(Path::new(url_path("https://foo.example/page?x=1.png"))).is_none());
+        assert!(is_png(url_path("https://foo.example/A.PNG#x")));
     }
 
     #[test]
@@ -865,16 +953,20 @@ mod tests {
     #[test]
     fn pictures_videos_and_folders_lead_with_what_they_are_for() {
         let (items, kids) = build(&file(Kind::Picture, "/home/jj/proj/shot.png"));
-        assert_eq!(labels(&items), ["Preview", "Open in jog", "─", "Copy", "Copy as", "Insert path", "─", "Show in folder"]);
-        assert_eq!(labels(&kids[0]), ["Image", "─", "Full path", "Relative path", "Name", "Parent folder"]);
+        assert_eq!(labels(&items), ["Preview", "Open in jog", "─", "Copy", "Copy image", "Copy as", "Insert path", "─", "Show in folder"]);
+        assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder"]);
         let (items, kids) = build(&file(Kind::Video, "/home/jj/proj/clip.mp4"));
-        assert_eq!(labels(&items), ["Play in jog", "Show frames", "Save as GIF", "─", "Copy", "Copy as", "Insert path", "─", "Show in folder"]);
-        assert_eq!(labels(&kids[0])[0], "Frame");
+        assert_eq!(labels(&items), ["Play in jog", "Show frames", "Save as GIF", "─", "Copy", "Copy frame", "Copy as", "Insert path", "─", "Show in folder"]);
+        assert_eq!(labels(&kids[0])[0], "Full path");
         let mut no_ffmpeg = file(Kind::Video, "/home/jj/proj/clip.mp4");
         no_ffmpeg.ffmpeg = false;
-        let (items, kids) = build(&no_ffmpeg);
+        let (items, _) = build(&no_ffmpeg);
         assert_eq!(labels(&items)[..2], ["Play in jog", "─"]);
-        assert_eq!(labels(&kids[0])[0], "Full path");
+        assert!(!labels(&items).contains(&"Copy frame".to_string()));
+        // A JPEG is made a PNG with ffmpeg; without it, not offered.
+        let mut jpg = file(Kind::Picture, "/home/jj/proj/shot.jpg");
+        jpg.ffmpeg = false;
+        assert!(!labels(&build(&jpg).0).contains(&"Copy image".to_string()));
         let (items, _) = build(&file(Kind::Folder, "/home/jj/proj/src"));
         assert_eq!(labels(&items), ["Open in a pane", "cd here", "New workspace here", "─", "Copy", "Copy as", "Insert path", "─", "Show in folder"]);
     }
