@@ -780,7 +780,9 @@ impl App {
                     let on = hover == Some(n);
                     let is_picked = picked.contains(&clip.text);
                     if is_picked {
-                        self.canvas.round_fill(row, px(6.0), mix(c.panel, 0x3E63DD, 60), 255);
+                        // Ticked: the menus' soft grey, a step stronger
+                        // than hover; the tick itself says it.
+                        self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, if self.cur_theme.dark { 36 } else { 22 }), 255);
                     } else if on {
                         self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 18), 255);
                     }
@@ -810,8 +812,8 @@ impl App {
                         let boxr = Rect { x: right - b, y: y + (ih - b) / 2, w: b, h: b };
                         let cbx = Rect { x: boxr.x + (b - px(13.0)) / 2, y: boxr.y + (b - px(13.0)) / 2, w: px(13.0), h: px(13.0) };
                         if is_picked {
-                            self.canvas.round_fill(cbx, px(3.0), 0x3E63DD, 255);
-                            self.canvas.icon_in(icons::CHECK, cbx, px(10.0), 0xFFFFFF);
+                            self.canvas.round_fill(cbx, px(3.0), self.cur_accent, 255);
+                            self.canvas.icon_in(icons::CHECK, cbx, px(10.0), crate::canvas::on(self.cur_accent));
                         } else {
                             self.canvas.ring(cbx, px(3.0), 1, c.dim);
                         }

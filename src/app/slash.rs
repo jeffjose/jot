@@ -5,7 +5,6 @@
 //! nothing left that matches, and the list goes, the line being a path.
 
 use super::*;
-use crate::canvas::on;
 use crate::palette::Action;
 
 /// What a slash command does.
@@ -447,7 +446,6 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_command_list(&mut self, rows: &[Row], selected: usize, first: usize, x: i32, below: i32, above: i32, rise: bool) {
         let c = self.cur_theme.chrome();
-        let accent = self.cur_accent;
         let scale = self.scale;
         let px = |v: f32| (v * scale).round() as i32;
         let (uh, sh) = (self.fonts.ui.height, self.fonts.small.height);
@@ -468,13 +466,16 @@ impl App {
         let area = Rect { x: r.x - px(20.0), y: r.y - px(20.0), w: r.w + px(40.0), h: r.h + px(40.0) };
         self.float_save(area);
         self.canvas.panel(r, px(8.0), c.panel, c.edge);
+        let lit_row = mix(c.panel, c.text, if self.cur_theme.dark { 36 } else { 22 });
         for (k, (i, row)) in shown.iter().enumerate() {
             let top = r.y + px(4.0) + k as i32 * row_h;
             let picked = *i == selected;
+            // The row picked: the right-click menu's soft grey, its text as
+            // it was; never the accent.
             if picked {
-                self.canvas.round_fill(Rect { x: r.x + px(4.0), y: top, w: r.w - px(8.0), h: row_h }, px(6.0), accent, 255);
+                self.canvas.round_fill(Rect { x: r.x + px(4.0), y: top, w: r.w - px(8.0), h: row_h }, px(6.0), lit_row, 255);
             }
-            let (main, dim) = if picked { (on(accent), mix(accent, on(accent), 190)) } else { (c.text, c.dim) };
+            let (main, dim) = (c.text, c.dim);
             let ty = top + (row_h - uh) / 2;
             let nx = r.x + px(12.0);
             if row.bare {

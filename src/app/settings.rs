@@ -2207,12 +2207,14 @@ impl App {
             };
             for (k, (i, name)) in shown.iter().enumerate().skip(d.first).take(rows) {
                 let rr = Rect { x: list.x + px(6.0), y: filter.y + field_h + px(6.0) + (k - d.first) as i32 * row, w: list.w - px(12.0), h: row };
+                // The row picked: the right-click menu's soft grey, never
+                // the accent; the font in use keeps its accent text.
                 if k == d.selected {
-                    canvas.round_fill(rr, px(6.0), accent, 255);
+                    canvas.round_fill(rr, px(6.0), mix(c.panel, c.text, if dark { 36 } else { 22 }), 255);
                 } else if hover == Some(Hit::Item(*i)) {
                     canvas.round_fill(rr, px(6.0), c.field, 255);
                 }
-                let fg = if k == d.selected { on(accent) } else if name.eq_ignore_ascii_case(current) { accent_text } else { c.text };
+                let fg = if name.eq_ignore_ascii_case(current) { accent_text } else { c.text };
                 canvas.text_fit(&mut fonts.ui, name, rr.x + px(10.0), rr.y + (row - uh) / 2, rr.w - px(20.0), fg, rr);
                 hits.push((rr, Hit::Item(*i)));
             }
