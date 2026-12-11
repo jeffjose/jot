@@ -38,7 +38,8 @@ impl App {
                 Some(c) => transfers::relative_to(path, c),
                 None => path.display().to_string(),
             };
-            transfers::shell_word(&written)
+            // (Quoted, as the pane needs, when it is dropped: drop_word.)
+            written
         };
         match what {
             Carried::File(path) => {
@@ -89,6 +90,7 @@ impl App {
         let Some(on) = self.drop_target() else { return };
         match self.drop_on(&what, on).map(|(d, _)| d) {
             Some(DropDo::Insert(text)) => {
+                let text = self.drop_word(on, &text);
                 if let Some(p) = self.panes.get(&on) {
                     p.pty.write(&p.term.encode_paste(&text));
                 }
@@ -175,5 +177,61 @@ impl App {
             self.redraw();
         }
         true
+    }
+}
+
+impl App {
+    /// What a drop types at pane `on`: at a shell's prompt, quoted as that
+    /// shell needs, and only when it would read it otherwise (a link's ?
+    /// and &, a path's space); not inside a quote already opened on the
+    /// line; in a program that is not the shell (claude, vim), as it is.
+    pub(super) fn drop_word(&self, on: PaneId, raw: &str) -> String {
+        let Some(p) = self.panes.get(&on) else { return raw.to_string() };
+        if !self.at_shell(on) || p.term.alt_screen() {
+            return raw.to_string();
+        }
+        let shell = p.pty.foreground().or_else(|| std::env::var("SHELL").ok()).unwrap_or_default();
+        smart_quote(raw, &shell, p.shell.line.as_deref().unwrap_or(""))
+    }
+}
+
+/// `raw` as a word for `shell`, typed after `before` on its line: as it
+/// is when nothing in it means anything to a shell, or when `before`
+/// leaves a quote open (the drop is inside it); else quoted for it.
+pub(super) fn smart_quote(raw: &str, shell: &str, before: &str) -> String {
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    for c in before.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if !single => escaped = true,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            _ => {}
+        }
+    }
+    if single || double {
+        return raw.to_string();
+    }
+    super::promptchips::quote_for(shell, raw)
+}
+
+#[cfg(test)]
+mod smart_quote_tests {
+    use super::smart_quote;
+
+    #[test]
+    fn only_what_a_shell_would_read_otherwise_is_quoted() {
+        assert_eq!(smart_quote("https://github.com/jeffjose/jot", "bash", "git clone "), "https://github.com/jeffjose/jot");
+        assert_eq!(smart_quote("src/app/chip.rs", "tcsh", "vim "), "src/app/chip.rs");
+        assert_eq!(smart_quote("https://x.com/s?q=a&page=2", "bash", "curl "), "'https://x.com/s?q=a&page=2'");
+        assert_eq!(smart_quote("My Docs/a b.txt", "zsh", "cat "), "'My Docs/a b.txt'");
+        assert_eq!(smart_quote("https://x.com/#!/a", "tcsh", ""), "'https://x.com/#'\\!'/a'");
+    }
+
+    #[test]
+    fn inside_a_quote_already_open_it_goes_as_it_is() {
+        assert_eq!(smart_quote("https://x.com/s?q=a&b=2", "bash", "curl \""), "https://x.com/s?q=a&b=2");
+        assert_eq!(smart_quote("https://x.com/s?q=a&b=2", "bash", "curl '"), "https://x.com/s?q=a&b=2");
+        assert_eq!(smart_quote("a&b", "bash", "echo 'x' "), "'a&b'");
     }
 }
