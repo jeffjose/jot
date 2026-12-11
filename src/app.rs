@@ -2694,6 +2694,10 @@ impl App {
                         let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::Job).map(|(r, ..)| *r).unwrap_or_default();
                         self.chip_history(id, r);
                     }
+                    watch::Tag::Bell => {
+                        let on = self.panes.get(&id).is_some_and(|p| p.shell.notify);
+                        self.set_notify(id, !on);
+                    }
                     watch::Tag::Multi => self.toggle_multi_pane(id),
                     watch::Tag::Tee => self.open_tag_menu(id, kind),
                     watch::Tag::TeeStop => self.stop_tee(id),
@@ -4508,7 +4512,8 @@ impl App {
         if let Some(name) = tee {
             tags.push((Some(watch::Tag::Tee), format!("tee {name}"), 0x12A594));
         }
-        if self.panes.get(&id).is_some_and(|p| p.shell.notify) {
+        // (While a command runs, its bell in the chip says it.)
+        if self.panes.get(&id).is_some_and(|p| p.shell.notify && (p.shell.at_prompt || p.shell.running.is_none())) {
             tags.push((Some(watch::Tag::Notify), "notify".into(), 0xFFC53D));
         }
         if let Some((text, armed)) = filter {
@@ -4630,6 +4635,24 @@ impl App {
                 let iw = self.px(12.0);
                 self.canvas.icon_in(crate::canvas::icons::CLOSE, Rect { x: right - iw, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, mix(dim, fg, 140));
                 right -= iw + self.px(4.0);
+            }
+            // A command running, the chip pointed at (or told of already):
+            // the bell, a click to be told when it ends (Bell on the "jot:
+            // not built yet" canvas, A).
+            let running = doing.as_ref().is_some_and(|d| d.ok.is_none());
+            let armed = self.panes.get(&id).is_some_and(|p| p.shell.notify);
+            let pointed = matches!(self.multi_lit, Some((p, watch::Tag::Job | watch::Tag::Bell)) if p == id);
+            if running && (pointed || armed) {
+                let bb = b - self.px(4.0);
+                let r = Rect { x: right - bb, y: bar.y + (h - bb) / 2, w: bb, h: bb };
+                let on = self.multi_lit == Some((id, watch::Tag::Bell));
+                if on || armed {
+                    self.canvas.round_fill(r, self.px(5.0), lift, if on { 36 } else { 22 });
+                }
+                let iw = self.px(14.0);
+                self.canvas.icon_in(crate::canvas::icons::BELL, r, iw, if armed || on { fg } else { dim });
+                self.multi_tags.push((r, id, watch::Tag::Bell));
+                right = r.x - self.px(4.0);
             }
             end
         });

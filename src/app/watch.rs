@@ -846,6 +846,9 @@ pub enum Tag {
     /// The command running, in its header: its command line opened, or
     /// its hidden row shown again (jobrow.rs).
     Job,
+    /// The bell beside a running command's clock, on the pointer or while
+    /// armed: told when it ends (one click), or no longer.
+    Bell,
 }
 
 impl App {
