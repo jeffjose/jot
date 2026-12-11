@@ -106,6 +106,11 @@ pub struct WorkspaceSpec {
     pub mark: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint: Option<String>,
+    /// The pane you were in, by its terminal's name in its session: the
+    /// focus where it was after a restart (jot restart --all) or a reopen.
+    /// None from a jot before: the first pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<u64>,
 }
 
 /// A pane to be started: its command and folder.

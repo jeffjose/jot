@@ -1327,7 +1327,10 @@ impl App {
                 }
             }
         }
-        let focus = ids.iter().copied().find(|i| !spaces.contains(i)).unwrap_or(ids[0]);
+        // The pane you were in (spec.focus, by its terminal), else the first
+        // that is not empty space.
+        let was = spec.focus.and_then(|sid| ids.iter().copied().find(|i| crate::mux::split_id(crate::mux::base_id(*i)).1 == sid && !spaces.contains(i)));
+        let focus = was.or_else(|| ids.iter().copied().find(|i| !spaces.contains(i))).unwrap_or(ids[0]);
         // Named as written, else two words picked at random.
         let name = match (spec.name.is_empty(), &spec.host) {
             // "Kept" was what an older jot called panes it gathered up.
@@ -5123,7 +5126,7 @@ impl App {
             }
         };
         let describe = describe_for(0);
-        let spec_of = |ws: &Workspace, d: &dyn Fn(PaneId) -> (String, Option<PathBuf>, Vec<String>, bool, Option<String>)| WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &d)), saved: ws.saved.as_ref().map(|n| persist::spec(n, &d)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), mark: ws.mark, tint: ws.tint.clone(), ..Default::default() };
+        let spec_of = |ws: &Workspace, d: &dyn Fn(PaneId) -> (String, Option<PathBuf>, Vec<String>, bool, Option<String>)| WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &d)), saved: ws.saved.as_ref().map(|n| persist::spec(n, &d)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), mark: ws.mark, tint: ws.tint.clone(), focus: Some(crate::mux::split_id(crate::mux::base_id(ws.focus)).1), ..Default::default() };
         // Every one, to be brought back; each marked with its home when it is
         // not this machine (its home's session shares it, not this one).
         let mut workspaces: Vec<WorkspaceSpec> = self

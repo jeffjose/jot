@@ -183,7 +183,7 @@ impl App {
             }
         };
         let saved = ws.saved.as_ref().map(|n| persist::spec(n, &describe));
-        WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &describe)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), saved, mark: ws.mark, tint: ws.tint.clone(), ..Default::default() }
+        WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &describe)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), saved, mark: ws.mark, tint: ws.tint.clone(), focus: Some(crate::mux::split_id(crate::mux::base_id(ws.focus)).1), ..Default::default() }
     }
 
     /// Remembered as said to the session: told back, it is this window's.
@@ -209,7 +209,7 @@ impl App {
         let name = if spec.name.is_empty() { sidebar::random_name() } else { spec.name.clone() };
         // As saved where it was made (a draft there is one here), else as it is.
         let saved = spec.saved.as_ref().and_then(|s| self.saved_from_spec(s, k)).or_else(|| Some(super::draft::base_node(&root)));
-        self.workspaces.push(Workspace { id, rev: spec.rev.unwrap_or(0), home: k, name, focus: ids[0], root, zoom: None, accent: spec.accent.clone(), theme: spec.theme.clone(), on_open: spec.on_open.clone(), on_focus: spec.on_focus.clone(), broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved, mark: spec.mark, tint: spec.tint.clone() });
+        self.workspaces.push(Workspace { id, rev: spec.rev.unwrap_or(0), home: k, name, focus: spec.focus.and_then(|sid| ids.iter().copied().find(|i| crate::mux::split_id(crate::mux::base_id(*i)).1 == sid)).unwrap_or(ids[0]), root, zoom: None, accent: spec.accent.clone(), theme: spec.theme.clone(), on_open: spec.on_open.clone(), on_focus: spec.on_focus.clone(), broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved, mark: spec.mark, tint: spec.tint.clone() });
         self.infer_peeks(self.workspaces.len() - 1);
     }
 
