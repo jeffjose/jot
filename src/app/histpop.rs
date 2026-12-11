@@ -1,6 +1,6 @@
 //! The history under a pane header's ⌄ (A on the "jot: not built yet"
 //! canvas, the mock on the pane header canvas): a filter at the top, the
-//! pane's commands newest first, the lit one's actions on a row under it
+//! pane's commands newest first, the lit one's actions as icons in place of its time
 //! (Copy, Output, Go to, Rerun), the keys at the foot. Typing filters; ↑ ↓
 //! move; Enter runs it again; Ctrl C copies it; a click on a command
 //! scrolls to it; Esc or a click outside closes.
@@ -211,7 +211,7 @@ impl App {
         let scale = self.scale;
         let px = move |v: f32| (v * scale).round() as i32;
         let (uh, sh, mh) = (self.fonts.ui.height, self.fonts.small.height, self.fonts.mono.height);
-        let (row_h, act_h, head_h, foot_h) = (px(34.0), px(34.0), px(40.0), px(30.0));
+        let (row_h, head_h, foot_h) = (px(34.0), px(40.0), px(30.0));
         // Keep the lit one in view.
         let h = self.histpop.as_mut().unwrap();
         h.sel = h.sel.min(rows.len().saturating_sub(1));
@@ -224,8 +224,8 @@ impl App {
         let (sel, top) = (h.sel, h.top);
         let lit = h.lit;
         let shown = rows.len().saturating_sub(top).min(SHOWN);
-        let w = px(400.0).min(self.canvas.width - px(16.0));
-        let body = shown as i32 * row_h + if shown > 0 { act_h } else { row_h };
+        let w = px(520.0).min(self.canvas.width - px(16.0));
+        let body = shown.max(1) as i32 * row_h + px(4.0);
         let rh = head_h + body + foot_h + px(8.0);
         let x = (under.x + under.w - w).clamp(px(8.0), (self.canvas.width - w - px(8.0)).max(px(8.0)));
         let y = (under.y + under.h + px(4.0)).min((self.canvas.height - rh - px(8.0)).max(0));
@@ -269,36 +269,48 @@ impl App {
                 (_, Some(false)) => self.canvas.icon_in(icons::CLOSE, mark, px(12.0), mix(c.dim, c.text, 140)),
                 _ => {}
             }
-            let rw = self.fonts.small.width(&row.right);
-            self.canvas.text(&mut self.fonts.small, &row.right, (rr.x + rr.w - px(8.0) - rw) as f32, rr.y + (row_h - sh) / 2, c.faint, rr);
             let tx = mark.x + mw + px(10.0);
-            self.canvas.text_fit(&mut self.fonts.mono, &row.cmd, tx, rr.y + (row_h - mh) / 2, (rr.x + rr.w - px(16.0) - rw - tx).max(0), c.text, rr);
-            hits.push((rr, Hit::Row(n)));
-            ty += row_h;
-            if n == sel {
-                // Its actions: only what it has (a line typed has no output
-                // or place; what runs has no place yet).
-                let mut ax = tx;
-                let acts: Vec<(Act, &str)> = [(Act::Copy, "Copy"), (Act::Output, "Output"), (Act::GoTo, "Go to"), (Act::Rerun, "Rerun")]
+            // The lit one: its actions where its time was, icons a tooltip
+            // names (only what it has: a line typed has no output or place,
+            // what runs has no place yet). The others: when, how long.
+            let edge = if n == sel {
+                let acts: Vec<Act> = [Act::Copy, Act::Output, Act::GoTo, Act::Rerun]
                     .into_iter()
-                    .filter(|(a, _)| match a {
+                    .filter(|a| match a {
                         Act::Output => row.output,
                         Act::GoTo => row.block.is_some(),
                         Act::Rerun => !row.running,
                         Act::Copy => true,
                     })
                     .collect();
-                for (a, label) in acts {
-                    let bw = self.fonts.small.width(label) + px(18.0);
-                    let br = Rect { x: ax, y: ty + px(4.0), w: bw, h: act_h - px(10.0) };
+                let (bw, iw) = (px(28.0), px(16.0));
+                let mut ax = rr.x + rr.w - px(3.0) - bw * acts.len() as i32;
+                let edge = ax;
+                for a in acts {
+                    let br = Rect { x: ax, y: rr.y + (row_h - bw) / 2, w: bw, h: bw };
                     let on = lit == Some(Hit::Act(n, a));
-                    self.canvas.round_fill(br, px(6.0), mix(c.panel, c.text, if on { 46 } else { 26 }), 255);
-                    self.canvas.text(&mut self.fonts.small, label, (br.x + px(9.0)) as f32, br.y + (br.h - sh) / 2, if on { c.text } else { mix(c.dim, c.text, 120) }, br);
+                    if on {
+                        self.canvas.round_fill(br, px(6.0), mix(c.panel, c.text, 52), 255);
+                    }
+                    let icon = match a {
+                        Act::Copy => icons::COPY,
+                        Act::Output => icons::FILE,
+                        Act::GoTo => icons::EYE,
+                        Act::Rerun => icons::RESTART,
+                    };
+                    self.canvas.icon_in(icon, Rect { x: br.x + (bw - iw) / 2, y: br.y + (bw - iw) / 2, w: iw, h: iw }, iw, if on { c.text } else { mix(c.dim, c.text, 120) });
                     hits.push((br, Hit::Act(n, a)));
-                    ax += bw + px(6.0);
+                    ax += bw;
                 }
-                ty += act_h;
-            }
+                edge
+            } else {
+                let rw = self.fonts.small.width(&row.right);
+                self.canvas.text(&mut self.fonts.small, &row.right, (rr.x + rr.w - px(8.0) - rw) as f32, rr.y + (row_h - sh) / 2, c.faint, rr);
+                rr.x + rr.w - px(8.0) - rw
+            };
+            self.canvas.text_fit(&mut self.fonts.mono, &row.cmd, tx, rr.y + (row_h - mh) / 2, (edge - px(8.0) - tx).max(0), c.text, rr);
+            hits.push((rr, Hit::Row(n)));
+            ty += row_h;
         }
         // The keys.
         let fy = r.y + r.h - foot_h;
@@ -311,5 +323,24 @@ impl App {
         self.damage.push(Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s });
         // In from 6 px above, fading (appear.rs).
         self.appear_float("histpop", Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s }, 0, -6);
+    }
+}
+
+impl App {
+    /// What an action under the pointer does, for its tooltip.
+    pub(super) fn histpop_tip(&self) -> Option<(Rect, String)> {
+        let h = self.histpop.as_ref()?;
+        let (x, y) = self.pointer;
+        let (r, a) = h.hits.iter().find_map(|(r, hit)| match hit {
+            Hit::Act(_, a) if r.contains(x, y) => Some((*r, *a)),
+            _ => None,
+        })?;
+        let words = match a {
+            Act::Copy => "Copy the command  ·  Ctrl C",
+            Act::Output => "Copy its output",
+            Act::GoTo => "Scroll to it",
+            Act::Rerun => "Run it again  ·  Enter",
+        };
+        Some((r, words.to_string()))
     }
 }

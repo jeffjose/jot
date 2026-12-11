@@ -298,21 +298,24 @@ impl App {
         let began = p.shell.input_at.or(p.shell.prompt_end);
         let (x, from) = began.unwrap_or((0, p.shell.prompt_row));
         let last = to.saturating_sub(1).max(from);
-        p.term.select_rows((x, from), (p.cols.saturating_sub(1), last));
-        let text = p.term.selection_text().unwrap_or_default();
-        p.term.clear_selection();
+        let mut read = |a: (u16, u64), b: (u16, u64)| {
+            p.term.select_rows(a, b);
+            let text = p.term.selection_text().unwrap_or_default();
+            p.term.clear_selection();
+            text
+        };
         if began.is_some() {
-            return text.trim().to_string();
+            return read((x, from), (p.cols.saturating_sub(1), last)).trim().to_string();
         }
         // Where the typing began is not known (the shell marks its prompt,
-        // not its end, and nothing was typed here: another window's keys):
-        // the prompt is read with it. Its last line, without the prompt
-        // as it read the last time it was known, or its sign ("# claude" is
-        // claude).
-        let line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-        let shown = p.shell.prompt_shown.trim();
-        let line = line.strip_prefix(shown).filter(|_| !shown.is_empty()).map_or(line, str::trim_start);
-        strip_prompt(line).to_string()
+        // not its end, and nothing was typed here: played back on attaching,
+        // or another window's keys): the prompt is read with it, a row at a
+        // time (a prompt filling its first line runs on into the next, as one
+        // line).
+        let cols = p.cols.saturating_sub(1);
+        let rows: Vec<String> = (from..=last).map(|r| read((0, r), (cols, r))).collect();
+        let shown = p.shell.prompt_shown.clone();
+        command_of(&rows, &shown)
     }
 
     /// Where the prompt ends, and its text on that row before it, kept.
@@ -507,9 +510,34 @@ fn strip_prompt(line: &str) -> &str {
     }
 }
 
+/// The command in the rows of a prompt and what was typed at it: from the
+/// last row that starts as the prompt's last line does (as it read the
+/// last time it was known, else a sign: "% ", "# ", "$ ", "❯ "), with the
+/// rows after it (the command running on past the edge); else the last
+/// row with anything on it.
+fn command_of(rows: &[String], shown: &str) -> String {
+    let shown = shown.trim();
+    let after_prompt = |row: &str| -> Option<String> {
+        let row = row.trim();
+        if let Some(rest) = row.strip_prefix(shown).filter(|_| !shown.is_empty()) {
+            return Some(rest.trim_start().to_string());
+        }
+        let rest = strip_prompt(row);
+        (rest.len() != row.len()).then(|| rest.to_string())
+    };
+    for (k, row) in rows.iter().enumerate().rev() {
+        if let Some(first) = after_prompt(row) {
+            let more: String = rows[k + 1..].iter().map(|r| r.trim_end()).collect();
+            return format!("{first}{more}").trim().to_string();
+        }
+    }
+    let line = rows.iter().rev().map(|r| r.trim()).find(|r| !r.is_empty()).unwrap_or("");
+    strip_prompt(line).to_string()
+}
+
 #[cfg(test)]
 mod prompt_tests {
-    use super::{program_word, short_time, strip_prompt, without_cd};
+    use super::{command_of, program_word, short_time, strip_prompt, without_cd};
 
     #[test]
     fn a_prompt_s_sign_is_not_the_command() {
@@ -519,6 +547,21 @@ mod prompt_tests {
         assert_eq!(strip_prompt("#"), "");
         assert_eq!(strip_prompt("git commit -m '#1'"), "git commit -m '#1'");
         assert_eq!(strip_prompt("cargo build"), "cargo build");
+    }
+
+    /// A prompt of two rows (its first filling the line, so the terminal
+    /// takes both for one line), then the command: the command alone.
+    #[test]
+    fn the_command_is_read_after_the_prompt_row() {
+        let rows = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(command_of(&rows(&["11:07:11 woodwind ~/scripts/jot main ~4?3      ", "% ls -d /tmp /usr"]), ""), "ls -d /tmp /usr");
+        assert_eq!(command_of(&rows(&["-(11:07 skyfall 10.0.0.2 /home/j)-", "# make"]), "#"), "make");
+        // As the prompt last read, whatever its sign.
+        assert_eq!(command_of(&rows(&["-(11:07 skyfall /home/j)-", "j@skyfall:~> make all"]), "j@skyfall:~>"), "make all");
+        // Running on past the edge.
+        assert_eq!(command_of(&rows(&["-(11:07)-", "% echo aaaa", "bbbb"]), ""), "echo aaaabbbb");
+        // No sign: the last row.
+        assert_eq!(command_of(&rows(&["prompt", "cargo build", ""]), ""), "cargo build");
     }
 
     /// What a pane's header says it is doing: the program, the command

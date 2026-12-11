@@ -21,6 +21,10 @@ impl App {
         if let Some(s) = self.sel_copy.as_ref().filter(|s| s.copied.is_none() && s.rect.contains(x, y)) {
             return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));
         }
+        // The history popover's icons (histpop.rs).
+        if let Some(tip) = self.histpop_tip() {
+            return Some(tip);
+        }
         // A pane's ↓, scrolled back (scrollbar.rs).
         if let Some(tip) = self.down_tip() {
             return Some(tip);
