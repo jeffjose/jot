@@ -81,6 +81,7 @@ impl App {
             self.menu_at = at;
             let head = super::overlay::MenuHead { title: "Nothing needs you".into(), sub: String::new(), swatch: None };
             self.menu = Some(super::overlay::Menu { items: Vec::new(), at, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), head: Some(head) });
+            self.hang_under(anchor);
             self.full = true;
             return self.redraw();
         }
@@ -130,11 +131,19 @@ impl App {
         if let Some(m) = &mut self.menu {
             m.icons = marks;
         }
-        let at = ((anchor.x + anchor.w - self.px(360.0)).max(0), anchor.y + anchor.h + self.px(4.0));
+        self.hang_under(anchor);
+        self.redraw();
+    }
+
+    /// The menu up, hung under the bell: its right edge on the bell's, as
+    /// wide as it measures.
+    fn hang_under(&mut self, anchor: Rect) {
+        let w = self.menu_boxes().map_or(0, |(b, _)| b.rect.w);
+        let at = ((anchor.x + anchor.w - w).max(0), anchor.y + anchor.h + self.px(4.0));
+        self.menu_at = at;
         if let Some(m) = &mut self.menu {
             m.at = at;
         }
-        self.redraw();
     }
 
     /// A row of Activity chosen: its pane, in its workspace.

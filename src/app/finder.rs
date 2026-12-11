@@ -1589,7 +1589,7 @@ impl App {
             _ => String::new(),
         };
         let kw = self.fonts.small.width(&keys);
-        self.canvas.text(&mut self.fonts.small, &keys, (r.x + r.w - pad - kw) as f32, fy + (foot_h - sh) / 2, c.faint, r);
+        self.canvas.text(&mut self.fonts.small, &keys, (r.x + r.w - pad - kw) as f32, fy + (foot_h - sh) / 2, c.dim, r);
 
         // The picked one shown at the right, when there is something to show.
         let picked = items.get(selected).cloned();
@@ -1644,9 +1644,9 @@ impl App {
             match item {
                 None => {
                     let ty = top + lh - sh - px(6.0);
-                    let end = self.canvas.text(&mut self.fonts.small, &l.group.to_uppercase(), (list.x + pad) as f32, ty, c.faint, list);
+                    let end = self.canvas.text(&mut self.fonts.small, &l.group.to_uppercase(), (list.x + pad) as f32, ty, c.dim, list);
                     if !l.note.is_empty() {
-                        let tone = if l.note == "offline" { 0xE5C07B } else { c.faint };
+                        let tone = if l.note == "offline" { 0xE5C07B } else { c.dim };
                         self.canvas.text(&mut self.fonts.small, &l.note, (end + px(8.0)) as f32, ty, tone, list);
                     }
                 }
@@ -1658,7 +1658,7 @@ impl App {
                         self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 26), 255);
                     }
                     hits.push((row, PalHit::Row(i)));
-                    let ink = if l.off { c.faint } else if picked { c.text } else { mix(c.dim, c.text, 150) };
+                    let ink = if l.off { c.faint } else if picked { c.text } else { c.text };
                     let mut x = row.x + px(10.0);
                     let ib = px(16.0);
                     let mr = Rect { x, y: top + (lh - ib) / 2, w: ib, h: ib };
@@ -1697,12 +1697,12 @@ impl App {
                         let hw = self.fonts.small.width(&it.hint) + px(10.0);
                         let hr = Rect { x: right - hw, y: top + (lh - sh - px(4.0)) / 2, w: hw, h: sh + px(4.0) };
                         self.canvas.ring(hr, px(4.0), 1, mix(c.panel, c.text, 50));
-                        self.canvas.text(&mut self.fonts.small, &it.hint, (hr.x + px(5.0)) as f32, hr.y + px(2.0), c.faint, row);
+                        self.canvas.text(&mut self.fonts.small, &it.hint, (hr.x + px(5.0)) as f32, hr.y + px(2.0), c.dim, row);
                         right = hr.x - px(10.0);
                     }
                     if !l.right.is_empty() {
                         let rw = self.fonts.small.width(&l.right).min(px(180.0));
-                        let tone = l.tone.filter(|_| l.right == "running").unwrap_or(c.faint);
+                        let tone = l.tone.filter(|_| l.right == "running").unwrap_or(c.dim);
                         self.canvas.text_fit(&mut self.fonts.small, &l.right, right - rw, top + (lh - sh) / 2, rw, tone, row);
                         right -= rw + px(6.0);
                     }
@@ -1735,7 +1735,7 @@ impl App {
                     let after = self.canvas.text_fit(font, &label, x, ly, lwid, ink, row);
                     let mut dx = after + px(8.0);
                     if !l.detail.is_empty() && dx < right {
-                        let tone = l.tone.filter(|_| l.right != "running").unwrap_or(c.faint);
+                        let tone = l.tone.filter(|_| l.right != "running").unwrap_or(c.dim);
                         dx = self.canvas.text_fit(&mut self.fonts.small, &l.detail, dx, top + (lh - sh) / 2, (right - dx).max(0), tone, row) + px(8.0);
                     }
                     if !l.run.is_empty() && dx + px(30.0) < right {
@@ -1745,7 +1745,7 @@ impl App {
                         self.canvas.text_fit(&mut self.fonts.mono, &l.run, rr.x + px(5.0), rr.y + px(2.0), rw - px(10.0), c.dim, row);
                         dx = rr.x + rr.w + px(6.0);
                         if !l.since.is_empty() && dx < right {
-                            self.canvas.text_fit(&mut self.fonts.small, &l.since, dx, top + (lh - sh) / 2, (right - dx).max(0), c.faint, row);
+                            self.canvas.text_fit(&mut self.fonts.small, &l.since, dx, top + (lh - sh) / 2, (right - dx).max(0), c.dim, row);
                         }
                     }
                 }
@@ -1821,7 +1821,7 @@ impl App {
         self.canvas.text_fit(&mut self.fonts.ui, &title, pv.x + pad, y, w, c.text, pv);
         y += self.fonts.ui.height + px(4.0);
         if !sub.is_empty() {
-            self.canvas.text_fit(&mut self.fonts.small, &sub, pv.x + pad, y, w, c.faint, pv);
+            self.canvas.text_fit(&mut self.fonts.small, &sub, pv.x + pad, y, w, c.dim, pv);
             y += sh + px(8.0);
         }
         let bh = px(28.0);

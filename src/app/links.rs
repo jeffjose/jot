@@ -927,7 +927,9 @@ impl App {
 
     /// The link or path at a point of the window, if any.
     pub(super) fn link_at_point(&self, (x, y): (i32, i32)) -> Option<Link> {
-        self.pane_at(x, y).and_then(|(id, (cx, cy))| self.link_at(id, cx, cy))
+        // On its text only: pane_at takes the header (and the edges) to the
+        // nearest cell, and the pencil there lit the first row's path.
+        self.pane_at(x, y).filter(|(id, _)| self.panes.get(id).is_some_and(|p| p.content.contains(x, y))).and_then(|(id, (cx, cy))| self.link_at(id, cx, cy))
     }
 
     /// The link under the pointer is the one lit: a chip behind it as the

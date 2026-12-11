@@ -436,7 +436,7 @@ impl App {
         let h = bar.h;
         // A tab being dragged: nothing lit under it (what was lit is behind).
         let lit = if self.title.drag.is_some_and(|d| d.2) { None } else { self.title.lit };
-        let (uh, sh) = (self.fonts.ui.height, self.fonts.side_small.height);
+        let uh = self.fonts.ui.height;
         let ty = (h - uh) / 2;
         let hover = mix(c.side, c.text, 10);
         // The machine's chip.
@@ -597,24 +597,18 @@ impl App {
                     self.draw_inline(target, nx, ty, (tab.x + tab.w - nx - px(10.0)).max(0), false, tab);
                 } else {
                     // What sits after the name, kept room for: the draft's
-                    // dot, the waiting ring, and Alt N while there is room.
+                    // dot and the waiting ring (no Alt N: Ctrl Tab and the
+                    // palette say it).
                     let draft = matches!(d, FootDot::Here(wi) if self.is_draft(*wi));
                     let waits = !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi));
                     // The one you are in has its × always: room kept for it.
                     let x_room = if here && closes(d) { xs + xpad } else { 0 };
                     let end = tab.x + tab.w - px(10.0) - x_room - if draft { px(12.0) } else { 0 } - if waits { px(16.0) } else { 0 };
-                    let alt = format!("Alt {}", i + 1);
-                    let alt_w = self.fonts.side_small.width(&alt) + px(8.0);
-                    let show_alt = here && i < 9 && end - alt_w - nx >= self.fonts.ui.width(name).min(px(60.0));
-                    let room_name = (end - nx - if show_alt { alt_w } else { 0 }).max(0);
-                    let mut ex = self.canvas.text_fit(&mut self.fonts.ui, name, nx, ty, room_name, if here { c.text } else { c.dim }, tab);
+                    let room_name = (end - nx).max(0);
+                    let ex = self.canvas.text_fit(&mut self.fonts.ui, name, nx, ty, room_name, if here { c.text } else { c.dim }, tab);
                     if draft {
                         let dd = px(6.0);
                         self.canvas.round_fill(Rect { x: ex + px(6.0), y: (h - dd) / 2, w: dd, h: dd }, dd / 2, c.text, 255);
-                        ex += px(12.0);
-                    }
-                    if show_alt {
-                        self.canvas.text(&mut self.fonts.side_small, &format!("Alt {}", i + 1), (ex + px(8.0)) as f32, (h - sh) / 2, c.faint, tab);
                     }
                 }
             }
