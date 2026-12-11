@@ -2010,6 +2010,11 @@ impl App {
             self.copied.1 = Some(text);
         } else {
             let _ = cb.set_text(text.clone());
+            // Copied on purpose (a link clicked, Copy): the selection too, so
+            // a middle click pastes it as Ctrl Shift V does.
+            use arboard::SetExtLinux;
+            let _ = cb.set().clipboard(arboard::LinuxClipboardKind::Primary).text(text.clone());
+            self.copied.1 = Some(text.clone());
             // Kept in the clipboard history (clips.rs).
             self.clip_record(&text);
             self.copied.0 = Some(text);
