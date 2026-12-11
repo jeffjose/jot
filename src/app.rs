@@ -188,6 +188,16 @@ pub struct Pane {
     pub(super) printed: Instant,
     /// The height its command line and job row had when it was laid out.
     pub(super) bar_h: i32,
+    /// The foreground process group as the session last said it, and
+    /// since when: how long a program found without the shell's marks has
+    /// run (tcsh's, a script), for its header's clock.
+    pub(super) fg_since: (i32, Instant),
+    /// Its header alone to be drawn again (its clock moved on), not the
+    /// whole pane.
+    pub(super) caption_due: bool,
+    /// Its header had a clock at the last tick: drawn once more when it
+    /// has none, the command done.
+    pub(super) clocked: bool,
 }
 
 /// What a pane is doing, as its header says it (App::pane_doing).
@@ -197,6 +207,11 @@ struct Doing {
     /// Back at the prompt: whether the last command worked.
     ok: Option<bool>,
     took: String,
+    /// A program the pane is (vim, claude, anything full screen): named at
+    /// the header's left with its mark. Else a command the terminal runs
+    /// (a script, echo): the terminal's mark stays, the command at the
+    /// right with its clock.
+    program: bool,
 }
 
 /// A pane closed, to bring back.
@@ -1196,7 +1211,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0 },
+            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -2640,7 +2655,9 @@ impl App {
                     watch::Tag::Port(port) => self.open_port(port),
                     watch::Tag::Job => {
                         self.set_focus(id);
-                        if self.job_row_hidden(id) {
+                        if self.running_job(id).is_none() {
+                            // Found without the shell's marks: nothing to queue behind.
+                        } else if self.job_row_hidden(id) {
                             self.hide_job_row(id, false);
                         } else if self.bar.as_ref().is_none_or(|b| b.pane != id) {
                             self.bar = None;
@@ -3262,9 +3279,18 @@ impl App {
                 Output::Proc(id, proc) => {
                     for v in self.views(id) {
                         if let Some(p) = self.panes.get_mut(&v) {
+                            // Another program in front, or the shell again: its
+                            // header says so now, and its clock starts.
+                            if p.fg_since.0 != proc.pgrp || p.pty.proc.busy != proc.busy || p.pty.proc.fg != proc.fg {
+                                p.caption_due = true;
+                            }
+                            if p.fg_since.0 != proc.pgrp {
+                                p.fg_since = (proc.pgrp, Instant::now());
+                            }
                             p.pty.proc = proc.clone();
                         }
                     }
+                    self.redraw();
                 }
                 Output::TeeLines(id, n) => self.views(id).into_iter().for_each(|v| self.tee_lines(v, n)),
                 Output::TeeEnd(id, n, e) => self.views(id).into_iter().for_each(|v| self.tee_ended(v, n, e.clone())),
@@ -3770,7 +3796,13 @@ impl App {
             p.content = content;
             full = true;
         }
+        // Its header alone due (its clock): drawn here when nothing else
+        // is, else with the rest below.
+        let caption_due = std::mem::take(&mut p.caption_due) && !full;
         if dirty == 0 && !full && cursor_now == p.cursor_was {
+            if caption_due {
+                self.draw_caption_of(id, n, focused, true);
+            }
             return;
         }
         let (dfg, dbg) = p.term.colors();
@@ -4319,18 +4351,9 @@ impl App {
             self.damage.push(dest);
         }
         // The caption: the name given to its terminal, if one was, over the
-        // title its program sets.
-        let caption = p.caption.clone();
-        let activity = p.activity;
-        let caption = {
-            let (k, sid) = crate::mux::split_id(id);
-            self.given_name(k, sid).unwrap_or(caption)
-        };
-        if full {
-            if self.config.captions {
-                let into = self.typed_into(id);
-                self.draw_caption(id, rect, n, &caption, focused, activity, into);
-            }
+        // title its program sets; alone, its clock having moved on.
+        if full || caption_due {
+            self.draw_caption_of(id, n, focused, !full);
         }
         if full {
             self.draw_pins(id);
@@ -4350,6 +4373,23 @@ impl App {
     /// the pane's tags, each a dot and a word; then restart (while a
     /// command runs), minimize and focus.
     #[allow(clippy::too_many_arguments)]
+    /// Pane `id`'s header drawn, as it is now; `damage`: drawn alone (its
+    /// clock, once a second), the strip said changed, not the pane.
+    fn draw_caption_of(&mut self, id: PaneId, n: usize, focused: bool, damage: bool) {
+        if !self.config.captions {
+            return;
+        }
+        let Some(p) = self.panes.get(&id) else { return };
+        let (rect, activity, caption) = (p.rect, p.activity, p.caption.clone());
+        let (k, sid) = crate::mux::split_id(id);
+        let caption = self.given_name(k, sid).unwrap_or(caption);
+        let into = self.typed_into(id);
+        self.draw_caption(id, rect, n, &caption, focused, activity, into);
+        if damage {
+            self.damage.push(Rect { x: rect.x, y: rect.y, w: rect.w, h: self.caption_h() });
+        }
+    }
+
     fn draw_caption(&mut self, id: PaneId, rect: Rect, n: usize, caption: &str, focused: bool, activity: bool, into: Option<bool>) {
         let h = self.caption_h();
         let bar = Rect { x: rect.x, y: rect.y, w: rect.w, h };
@@ -4516,7 +4556,7 @@ impl App {
         let bare_title = title_rest.is_empty() || self.badge_of(id).is_some_and(|(pr, _)| title_rest == pr.name);
         let mut lead: (Option<char>, Option<String>) = (None, None);
         let doing = self.pane_doing(id).map(|mut d| {
-            if d.ok.is_none() {
+            if d.ok.is_none() && d.program {
                 lead.0 = d.mark.take();
                 if bare_title {
                     lead.1 = Some(std::mem::take(&mut d.words));
@@ -4526,8 +4566,17 @@ impl App {
             }
             d
         });
-        // A shell at its prompt: a terminal's mark where a program's goes.
-        if doing.is_none() && self.at_shell(id) {
+        // A shell at its prompt, or running a command (a script, echo): a
+        // terminal's mark where a program's goes, the command at the right;
+        // a title that is only that command (the shell puts it there) not
+        // said again at the left.
+        let mut title_is_command = false;
+        if let Some(d) = doing.as_ref().filter(|d| !d.program) {
+            lead.0 = Some(crate::canvas::icons::TERMINAL);
+            let first = d.words.split_whitespace().next().unwrap_or_default();
+            let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_string();
+            title_is_command = !first.is_empty() && title_rest.split_whitespace().next().map(base) == Some(base(first));
+        } else if doing.is_none() && self.at_shell(id) {
             lead.0 = Some(crate::canvas::icons::TERMINAL);
         }
         if let Some(doing) = doing.filter(|d| !d.words.is_empty() || d.mark.is_some() || !d.took.is_empty()) {
@@ -4560,7 +4609,7 @@ impl App {
                 }
                 // A command running: a click on it opens its command line,
                 // or shows its hidden row again.
-                if doing.ok.is_none() && self.running_job(id).is_some() {
+                if doing.ok.is_none() {
                     self.multi_tags.push((Rect { x: start - self.px(4.0), y: bar.y, w: right - start + self.px(4.0), h }, id, watch::Tag::Job));
                 }
                 right = start - self.px(4.0);
@@ -4590,7 +4639,7 @@ impl App {
             if mach.client.connected() { (host, true) } else { (format!("{host} · reconnecting"), false) }
         });
         let project = self.badge_of(id);
-        let mut caption = caption.to_string();
+        let mut caption = if title_is_command { String::new() } else { caption.to_string() };
         if host.is_some() || project.is_some() {
             enum Part {
                 Mark(char),
@@ -4736,36 +4785,35 @@ impl App {
         self.canvas.card(r, radius, ground, edge);
     }
 
-    /// What a pane is doing, for its header: the program running (its mark,
-    /// its name, how long once a minute has gone), or, at the prompt, the
-    /// last command, whether it worked and how long it took.
+    /// What a pane is doing, for its header: the program running, its mark,
+    /// its name and how long, to the second, whatever its row does (a
+    /// click opening the row no longer took the clock away); at the
+    /// prompt, nothing.
     fn pane_doing(&self, id: PaneId) -> Option<Doing> {
         let p = self.panes.get(&id)?;
         let s = &p.shell;
+        // A program the pane is takes the keyboard (vim, claude, a REPL);
+        // one that only prints is run by the terminal (as the job row has
+        // them, jobrow.rs).
+        let program = p.term.alt_screen() || p.pty.raw;
         if !s.at_prompt {
             if let Some((since, _, cmd)) = s.running.as_ref().filter(|_| s.marked) {
                 // "cd ~ && python3": the program is python3.
-                let cmd = commands::without_cd(cmd);
+                let cmd = commands::without_cd(cmd).trim();
                 let word = commands::program_word(cmd)?;
-                let t = since.elapsed();
-                // Its row hidden, the header keeps its clock as the row had it.
-                let mut took = if self.job_row_hidden(id) {
-                    jobrow::clock(t)
-                } else if t.as_secs() >= 60 {
-                    commands::short_time(t)
-                } else {
-                    String::new()
-                };
+                let mut took = jobrow::clock(since.elapsed());
                 // What waits behind it, said here when its row is not
                 // (a program that takes the keyboard, or the row hidden).
                 let waiting = s.queue.len() + s.after.len();
                 if waiting > 0 && !self.job_row_shown(id) {
-                    took = if took.is_empty() { format!("{waiting} next") } else { format!("{took} · {waiting} next") };
+                    took = format!("{took} · {waiting} next");
                 }
-                return Some(Doing { mark: crate::canvas::icons::program_mark(cmd), words: word, ok: None, took });
+                let words = if program { word } else { cmd.to_string() };
+                return Some(Doing { mark: crate::canvas::icons::program_mark(cmd), words, ok: None, took, program });
             }
             let fg = p.pty.foreground().filter(|_| p.pty.busy())?;
-            return Some(Doing { mark: crate::canvas::icons::program_mark(&fg), words: fg, ok: None, took: String::new() });
+            let took = jobrow::clock(p.fg_since.1.elapsed());
+            return Some(Doing { mark: crate::canvas::icons::program_mark(&fg), words: fg, ok: None, took, program });
         }
         // Back at the prompt: nothing. The last command, ✓ and its time
         // read as if it still ran (the T6 header had them).

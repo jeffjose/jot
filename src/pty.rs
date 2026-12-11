@@ -245,12 +245,51 @@ impl Local {
         let cwd = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).map(|p| p.display().to_string()).unwrap_or_default();
         let kids = std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", self.pid)).unwrap_or_default();
         let busy = (pgrp > 0 && pgrp != self.pid) || !kids.trim().is_empty();
-        let comm = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim_end().to_string()).ok();
+        let comm = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| script_name(pid, c.trim_end())).ok();
         let who = if pgrp > 0 { pgrp } else { self.pid };
         // A command run by `shell -c` has no job control: look for it
         // among the shell's children instead.
         let fg = if who == self.pid { kids.split_whitespace().next().and_then(comm).or_else(|| comm(&who.to_string())) } else { comm(&who.to_string()) };
         Proc { cwd, fg: fg.unwrap_or_default(), pgrp, busy }
+    }
+}
+
+/// A shell running a script (`up`, a file starting `#!/bin/bash`): the
+/// script's name, not the shell's, which says nothing; any other program,
+/// or a shell given `-c` or nothing to run, as it is called.
+fn script_name(pid: &str, comm: &str) -> String {
+    const SHELLS: [&str; 8] = ["bash", "sh", "dash", "zsh", "ksh", "fish", "tcsh", "csh"];
+    if !SHELLS.contains(&comm) {
+        return comm.to_string();
+    }
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    script_of(&line).unwrap_or_else(|| comm.to_string())
+}
+
+/// The script a shell's command line (NUL-separated, as /proc has it)
+/// runs: its first word after the shell's own that is not an option, its
+/// folder and a .sh left off; none with -c, whose next word is a command.
+fn script_of(cmdline: &[u8]) -> Option<String> {
+    let mut args = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).skip(1);
+    let file = args.find(|a| a == "-c" || !a.starts_with('-'))?;
+    if file == "-c" {
+        return None;
+    }
+    let name = file.rsplit('/').next().unwrap_or(&file);
+    Some(name.strip_suffix(".sh").unwrap_or(name).to_string())
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::script_of;
+
+    #[test]
+    fn a_shell_running_a_script_is_named_by_it() {
+        assert_eq!(script_of(b"/bin/bash\0/home/me/bin/up\0").as_deref(), Some("up"));
+        assert_eq!(script_of(b"bash\0-e\0deploy.sh\0prod\0").as_deref(), Some("deploy"));
+        assert_eq!(script_of(b"bash\0-c\0echo hi\0"), None);
+        assert_eq!(script_of(b"-tcsh\0"), None);
+        assert_eq!(script_of(b"bash\0"), None);
     }
 }
 

@@ -89,6 +89,33 @@ impl App {
         matches!(self.running_job(id), Some((Job::Prints, _, cmd)) if self.job_hidden.contains(&cmd))
     }
 
+    /// The tooltip on what a pane's header says it runs: the whole command,
+    /// when it started and for how long, where, its processes and memory,
+    /// and what a click does.
+    pub(super) fn job_tip(&self, id: PaneId) -> String {
+        let Some(p) = self.panes.get(&id) else { return String::new() };
+        let job = self.running_job(id);
+        let (cmd, since) = match &job {
+            Some((_, since, cmd)) => (cmd.clone(), *since),
+            None => (p.pty.foreground().unwrap_or_default(), p.fg_since.1),
+        };
+        let t = since.elapsed();
+        let started = std::time::SystemTime::now().checked_sub(t).and_then(|s| s.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| hms(d.as_secs())).unwrap_or_default();
+        let mut lines = vec![cmd, format!("Started {started}  ·  running {}", clock(t))];
+        if let Some(cwd) = p.pty.cwd() {
+            lines.push(format!("In {}", super::promptchips::tilde(&cwd)));
+        }
+        if let Some((_, s)) = self.job_stats.get(&id).filter(|(_, s)| !s.is_empty()) {
+            lines.push(s.clone());
+        }
+        match job {
+            Some(_) if self.job_row_hidden(id) => lines.push("Click to show its row again".into()),
+            Some(_) => lines.push("Click to queue what runs next  ·  Alt ;".into()),
+            None => {}
+        }
+        lines.join("\n")
+    }
+
     /// Its processes and memory, read from /proc every few seconds: "3
     /// procs · 1.2 GB". Nothing for a pane on another machine.
     fn job_stats(&mut self, id: PaneId) -> String {
@@ -126,13 +153,32 @@ impl App {
         }
         if self.job_clock.elapsed() >= Duration::from_secs(1) {
             self.job_clock = Instant::now();
-            let ticking: Vec<PaneId> = ids.into_iter().filter(|id| self.job_row_shown(*id) || self.job_row_hidden(*id)).collect();
+            let ticking: Vec<PaneId> = ids.iter().copied().filter(|id| self.job_row_shown(*id) || self.job_row_hidden(*id)).collect();
             for id in &ticking {
                 if let Some(p) = self.panes.get_mut(id) {
                     p.full = true;
                 }
             }
-            if !ticking.is_empty() {
+            // A header's clock (a command running, row or not): its header
+            // alone drawn again, not the pane. Its tooltip's processes and
+            // memory read while it is pointed at.
+            let mut clocks: Vec<PaneId> = Vec::new();
+            for id in ids {
+                let now = self.pane_doing(id).is_some();
+                let Some(p) = self.panes.get_mut(&id) else { continue };
+                // Once more after its clock stops: the command done.
+                if (now || p.clocked) && !ticking.contains(&id) {
+                    p.caption_due = true;
+                    clocks.push(id);
+                }
+                p.clocked = now;
+            }
+            for id in &clocks {
+                if self.multi_lit == Some((*id, super::watch::Tag::Job)) {
+                    self.job_stats(*id);
+                }
+            }
+            if !ticking.is_empty() || !clocks.is_empty() {
                 self.redraw();
             }
         }
@@ -403,5 +449,16 @@ mod tests {
         assert_eq!(clock(Duration::from_secs(42)), "42s");
         assert_eq!(clock(Duration::from_secs(102)), "1:42");
         assert_eq!(clock(Duration::from_secs(3723)), "1:02:03");
+    }
+}
+
+/// A moment (seconds since the epoch) as the clock on the wall had it:
+/// "21:57:01".
+fn hms(at: u64) -> String {
+    let t = at as libc::time_t;
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
     }
 }

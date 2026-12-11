@@ -261,7 +261,7 @@ pub fn split_path(s: &str) -> (&str, &str) {
 }
 
 /// A folder as a person writes it: home as `~`.
-fn tilde(dir: &Path) -> String {
+pub(super) fn tilde(dir: &Path) -> String {
     match dir.strip_prefix(crate::pty::home()) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),

@@ -65,8 +65,7 @@ impl App {
                 watch::Tag::TeeStop => "Stop writing to the file".to_string(),
                 watch::Tag::Filter => "Only the lines that match  ·  click to stop".to_string(),
                 watch::Tag::Notify => "Told when it ends  ·  click to stop".to_string(),
-                watch::Tag::Job if self.job_row_hidden(*id) => "Show its row again".to_string(),
-                watch::Tag::Job => "Queue what runs next  ·  Alt ;".to_string(),
+                watch::Tag::Job => self.job_tip(*id),
             };
             return Some((*r, words));
         }
@@ -121,7 +120,12 @@ impl App {
         let c = self.cur_theme.chrome();
         let pad = self.px(7.0);
         let small = self.fonts.small.height;
-        let (w, h) = (self.fonts.small.width(&words) + pad * 2, small + pad);
+        // A line each, the first in full ink, the rest dimmer (a running
+        // command's: the command, then when, where and what it holds).
+        let lines: Vec<&str> = words.lines().collect();
+        let line_h = small + self.px(3.0);
+        let widest = lines.iter().map(|l| self.fonts.small.width(l)).max().unwrap_or(0);
+        let (w, h) = (widest.min(self.canvas.width / 2) + pad * 2, line_h * lines.len() as i32 - self.px(3.0) + pad);
         let margin = self.px(4.0);
         let x = (anchor.x + anchor.w / 2 - w / 2).clamp(margin, (self.canvas.width - w - margin).max(margin));
         // Under the button; over it when there is no room below.
@@ -134,7 +138,10 @@ impl App {
         let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
         self.float_save(area);
         self.canvas.panel(r, self.px(6.0), c.panel, c.edge);
-        self.canvas.text(&mut self.fonts.small, &words, (x + pad) as f32, y + (h - small) / 2, c.text, r);
+        for (i, line) in lines.iter().enumerate() {
+            let ink = if i == 0 || lines.len() == 1 { c.text } else { c.dim };
+            self.canvas.text_fit(&mut self.fonts.small, line, x + pad, y + pad / 2 + line_h * i as i32, w - pad * 2, ink, r);
+        }
         self.damage.push(area);
     }
 }
