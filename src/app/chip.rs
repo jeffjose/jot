@@ -115,30 +115,3 @@ impl App {
         self.redraw();
     }
 }
-
-/// How long ago, as a list says it: now, 42s, 3m, 2h, 4d.
-pub(super) fn ago(t: Duration) -> String {
-    let s = t.as_secs();
-    match s {
-        0..=4 => "now".into(),
-        5..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m", s / 60),
-        3600..=86_399 => format!("{}h", s / 3600),
-        _ => format!("{}d", s / 86_400),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ago;
-    use std::time::Duration;
-
-    #[test]
-    fn ago_reads_as_a_list_says_it() {
-        assert_eq!(ago(Duration::from_secs(2)), "now");
-        assert_eq!(ago(Duration::from_secs(42)), "42s");
-        assert_eq!(ago(Duration::from_secs(190)), "3m");
-        assert_eq!(ago(Duration::from_secs(7300)), "2h");
-        assert_eq!(ago(Duration::from_secs(200_000)), "2d");
-    }
-}
