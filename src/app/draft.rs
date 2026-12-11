@@ -382,7 +382,7 @@ impl App {
         let k = self.ws_machine(wi);
         let mut spec = self.ws_spec(wi, k);
         (spec.id, spec.rev) = (None, None);
-        self.closed_ws.push((k, spec));
+        self.closed_ws.push((k, spec, wi));
         if self.closed_ws.len() > 20 {
             self.closed_ws.remove(0);
         }
@@ -405,7 +405,7 @@ impl App {
         if crate::quake_mode() {
             return;
         }
-        let Some((k, spec)) = self.closed_ws.pop() else {
+        let Some((k, spec, at)) = self.closed_ws.pop() else {
             return self.toast("No closed workspace to reopen", "", None, None);
         };
         if !self.machines.get(k).is_some_and(|m| m.client.connected()) {
@@ -421,6 +421,11 @@ impl App {
         crate::debuglog::log(format!("workspace {}: reopened", spec.name));
         // As it was when closed, not as last saved; saved so, as a copy is.
         let mut spec = WorkspaceSpec { saved: None, ..spec };
+        // A new name in the session, and the place it had among the tabs
+        // to go back to when it comes (as Chrome brings a tab back).
+        let id = super::new_ws_id();
+        spec.id = Some(id);
+        self.reopen_at = Some((id, at));
         spec.host = (k > 0).then(|| self.machines[k].host.clone()).flatten();
         self.taking.push((k, spec, terminals::Place::Workspace));
         self.machines[k].client.take(mine);

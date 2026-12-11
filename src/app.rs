@@ -556,7 +556,10 @@ pub struct App {
     closed: Vec<Closed>,
     /// Workspaces closed, the last last, each with its machine, for Ctrl
     /// Shift T: their terminals ran on, to be taken back as they were.
-    closed_ws: Vec<(usize, WorkspaceSpec)>,
+    closed_ws: Vec<(usize, WorkspaceSpec, usize)>,
+    /// A closed workspace on its way back (Ctrl Shift T): its new id and
+    /// the place among the tabs it had, to go back to when it comes.
+    reopen_at: Option<(u64, usize)>,
     /// A newer jot installed, offered in the title bar (update.rs).
     update: update::Update,
     /// The sidebar tucked away and shown over the panes for a moment (the
@@ -989,6 +992,7 @@ impl App {
             pal_lit: None,
             closed: Vec::new(),
             closed_ws: Vec::new(),
+            reopen_at: None,
             update: Default::default(),
             side_peek: None,
             copied: (None, None),
@@ -6164,6 +6168,16 @@ impl App {
             self.add_workspace(&spec);
             if self.workspaces.len() > before {
                 self.go_to(before);
+                // A closed one brought back (Ctrl Shift T): in the place it
+                // had among the tabs, as Chrome brings a tab back.
+                if let Some((id, at)) = self.reopen_at.take() {
+                    if self.workspaces.last().is_some_and(|w| w.id == id) && at < before {
+                        let ws = self.workspaces.remove(before);
+                        self.workspaces.insert(at, ws);
+                        self.current = at;
+                        self.side_dirty = true;
+                    }
+                }
             }
         }
         self.replay_held();
