@@ -1141,3 +1141,14 @@ mod sharing_tests {
 pub fn unset_side() -> f32 {
     -1.0
 }
+
+/// The quake window's font size, as Ctrl = and Ctrl - left it (it keeps no
+/// window state of its own: where it shows is its settings').
+pub fn load_quake_font() -> Option<f32> {
+    std::fs::read_to_string(state_dir().join("quake-font")).ok()?.trim().parse().ok()
+}
+
+pub fn save_quake_font(size: f32) {
+    let _ = std::fs::create_dir_all(state_dir());
+    let _ = std::fs::write(state_dir().join("quake-font"), format!("{size}\n"));
+}

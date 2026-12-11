@@ -866,7 +866,9 @@ impl App {
         }
         let held: HashMap<u64, crate::mux::Held> = attached.panes.into_iter().map(|h| (h.pane, h)).collect();
         let notes = attached.notes;
-        let font_size = start_window.map_or(config.font_size, |s| s.font_size.clamp(6.0, 48.0));
+        // The quake window: its own font size kept apart (it has no window
+        // state); else the window's, as it was left.
+        let font_size = if crate::quake_mode() { persist::load_quake_font().unwrap_or(config.font_size) } else { start_window.map_or(config.font_size, |s| s.font_size) }.clamp(6.0, 48.0);
         let (sb_open, sb_width, sb_frac) = persist::load_sidebar();
         let theme = Theme::by_name(&config.theme);
         let accent = crate::theme::accent(&config.accent);
@@ -2019,7 +2021,10 @@ impl App {
 
     fn set_font_size(&mut self, size: f32) {
         self.font_size = size.clamp(6.0, 48.0);
-        // Kept for the next start (see save_window).
+        // Kept for the next start (see save_window; the quake window's apart).
+        if crate::quake_mode() {
+            persist::save_quake_font(self.font_size);
+        }
         self.unsaved = true;
         self.fonts = Fonts::new(&self.font_choice(), self.scale);
         // Its programs told the new size once the presses stop, not at each:
