@@ -102,6 +102,7 @@ mod looks;
 mod chip;
 mod update;
 mod ease;
+mod histpop;
 
 /// How long a pane's header says its last command ended (✓ 2:07) before
 /// it folds to the ⌄.
@@ -344,6 +345,8 @@ pub struct App {
     /// The clipboard history, and its panel when it is up (clips.rs).
     clips: Option<clips::Store>,
     clips_panel: Option<clips::Panel>,
+    /// The history under a pane header's ⌄ (histpop.rs).
+    histpop: Option<histpop::HistPop>,
     /// The machine chip's panel (hosts.rs).
     hosts: Option<hosts::HostPanel>,
     /// The pane whose caption the pointer is on: its pencil and cog shown.
@@ -883,6 +886,7 @@ impl App {
             switcher: None,
             clips: None,
             clips_panel: None,
+            histpop: None,
             hosts: None,
             caption_hover: None,
             theme_preview: None,
@@ -2403,6 +2407,13 @@ impl App {
             }
             return;
         }
+        // The history under a header's ⌄ up: the keys are its.
+        if self.histpop.is_some() {
+            if event.state == ElementState::Pressed {
+                self.histpop_key(&event);
+            }
+            return;
+        }
         // The clipboard history up: the keys are its.
         if self.clips_panel.is_some() {
             if event.state == ElementState::Pressed {
@@ -2556,6 +2567,15 @@ impl App {
             }
             return;
         }
+        // The history under a header's ⌄ up: a press is its (outside, it shuts).
+        if self.histpop.is_some() {
+            if button == MouseButton::Left {
+                self.histpop_click();
+            } else {
+                self.close_histpop();
+            }
+            return;
+        }
         // The clipboard history up: a press is its (outside it, it shuts).
         if self.clips_panel.is_some() {
             if button == MouseButton::Left {
@@ -2692,7 +2712,7 @@ impl App {
                     watch::Tag::Job => {
                         self.set_focus(id);
                         let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::Job).map(|(r, ..)| *r).unwrap_or_default();
-                        self.chip_history(id, r);
+                        self.open_histpop(id, r);
                     }
                     watch::Tag::Bell => {
                         let on = self.panes.get(&id).is_some_and(|p| p.shell.notify);
@@ -2850,7 +2870,7 @@ impl App {
         match &self.drag {
             Some(Drag::Divider(d)) => self.dividers.iter().find(|e| e.path == d.path && e.gap == d.gap).map(|e| e.rect),
             Some(_) => None,
-            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.clips_panel.is_some() || self.hosts.is_some() => None,
+            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.clips_panel.is_some() || self.histpop.is_some() || self.hosts.is_some() => None,
             None => self.divider_at(x, y).map(|d| d.rect),
         }
     }
@@ -2910,6 +2930,9 @@ impl App {
         self.float_track(x, y);
         // The sidebar tucked away: shown over the panes from the left edge.
         self.peek_track(x, y);
+        if self.histpop.is_some() {
+            return self.histpop_hover(x, y);
+        }
         // The workspace switcher up: the pointer is its.
         if self.clips_panel.is_some() {
             return self.clips_hover(x, y);
@@ -3149,6 +3172,9 @@ impl App {
     }
 
     fn scroll(&mut self, lines: isize) {
+        if self.histpop.is_some() {
+            return self.histpop_wheel(lines);
+        }
         // The clipboard history up: its list scrolls.
         if self.clips_panel.is_some() {
             return self.clips_wheel(lines);
@@ -3735,6 +3761,7 @@ impl App {
         self.draw_switcher();
         self.draw_clips();
         self.draw_hosts();
+        self.draw_histpop();
         self.draw_tooltip();
         let drawn = t0.elapsed();
         self.poll_gpu_ready();
@@ -4993,6 +5020,7 @@ impl App {
             || self.copy_mode.is_some()
             || self.switcher.is_some()
             || self.clips_panel.is_some()
+            || self.histpop.is_some()
             || self.hosts.is_some()
             || self.slash.is_some()
             || self.bar.is_some()
@@ -5336,6 +5364,11 @@ impl ApplicationHandler<()> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
+        // The last workspace closed: jot is on its way out (event_loop.exit);
+        // what the window still says meanwhile has no workspace to go to.
+        if self.workspaces.is_empty() {
+            return;
+        }
         // A popped-out pane's window: its own drawing, mouse and size;
         // its keys go where every key goes, to the pane with the keyboard.
         if self.window.as_ref().is_some_and(|w| w.id() != wid) {

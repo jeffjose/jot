@@ -269,8 +269,27 @@ impl App {
     fn follow_line(&mut self, id: PaneId, code: KeyCode, text: &str, plain: bool) {
         let ctrl = self.mods.control_key();
         let Some(p) = self.panes.get_mut(&id) else { return };
+        // A shell without marks (a plain bash, ssh to a box): followed from
+        // whenever it has the terminal to itself, and each line entered kept
+        // in its history, for the ⌄ (approximate: no exit, no place).
+        let unmarked = !p.shell.marked;
+        let enter = matches!(code, KeyCode::Enter | KeyCode::NumpadEnter);
+        if unmarked && p.shell.line.is_none() && !p.pty.busy() {
+            p.shell.line = Some(String::new());
+        }
+        if unmarked && enter {
+            if let Some(cmd) = p.shell.line.clone().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()) {
+                p.shell.history.retain(|h| *h != cmd);
+                p.shell.history.push(cmd);
+                // Its header's ⌄ shows, now there is something to list.
+                p.full = true;
+                if p.shell.history.len() > 500 {
+                    p.shell.history.remove(0);
+                }
+            }
+        }
         let line = &mut p.shell.line;
-        if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
+        if enter {
             p.shell.entered = line.clone();
         }
         let next = match code {

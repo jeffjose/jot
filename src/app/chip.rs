@@ -10,57 +10,7 @@ use super::overlay::{Menu, MenuHead};
 use super::*;
 use crate::palette::{Action, Item};
 
-/// How many of a pane's commands its ⌄ lists.
-const LISTED: usize = 20;
-
 impl App {
-    /// The chip clicked: the pane's commands, newest first, under it.
-    pub(super) fn chip_history(&mut self, id: PaneId, under: Rect) {
-        let Some(p) = self.panes.get(&id) else { return };
-        let item = |label: &str, action| Some(Item { label: label.into(), hint: String::new(), action });
-        let mut items: Vec<Option<Item>> = Vec::new();
-        let mut children: Vec<Vec<Option<Item>>> = Vec::new();
-        let short = |c: &str| commands::without_cd(c).trim().to_string();
-        let pane = id as u64;
-        // What runs now first, then what ended: with the shell's marks,
-        // each with how it ended, how long, when; else the lines run.
-        if let Some((since, _, cmd)) = p.shell.running.as_ref().filter(|_| !p.shell.at_prompt) {
-            let cmd = short(cmd);
-            items.push(Some(Item { label: cmd.clone(), hint: format!("● {}", jobrow::clock(since.elapsed())), action: Action::Submenu(children.len()) }));
-            children.push(vec![item("Copy", Action::CopyText(cmd.clone())), item("Output", Action::JobOutput(pane))]);
-        }
-        if p.shell.blocks.is_empty() {
-            for cmd in p.shell.history.iter().rev().take(LISTED) {
-                let cmd = short(cmd);
-                items.push(Some(Item { label: cmd.clone(), hint: String::new(), action: Action::Submenu(children.len()) }));
-                children.push(vec![item("Copy", Action::CopyText(cmd.clone())), item("Rerun", Action::RerunIn(pane, cmd))]);
-            }
-        } else {
-            for (i, b) in p.shell.blocks.iter().enumerate().rev().take(LISTED) {
-                let cmd = short(&b.command);
-                if cmd.is_empty() {
-                    continue;
-                }
-                let mark = match b.exit {
-                    Some(e) if e != 0 => "✗",
-                    _ => "✓",
-                };
-                let took = if b.took.as_millis() < 100 { String::new() } else { format!(" {}", commands::short_time(b.took)) };
-                let hint = format!("{mark}{took} · {}", ago(b.at.elapsed()));
-                items.push(Some(Item { label: cmd.clone(), hint, action: Action::Submenu(children.len()) }));
-                let output = (b.end > b.row).then(|| item("Output", Action::BlockOutput(pane, i))).flatten();
-                children.push(vec![item("Copy", Action::CopyText(cmd.clone())), output, item("Go to", Action::BlockGo(pane, i)), item("Rerun", Action::RerunIn(pane, cmd))]);
-            }
-        }
-        // Nothing to list (a shell without marks): what can be done to what
-        // runs instead.
-        if items.is_empty() {
-            return self.chip_menu(id, under);
-        }
-        let head = MenuHead { title: "History".into(), sub: String::new(), swatch: None };
-        self.show_chip_menu_at(items, children, Some(head), under);
-    }
-
     /// The chip right clicked: what can be done to the command running,
     /// or, at the prompt, to the last.
     pub(super) fn chip_menu(&mut self, id: PaneId, under: Rect) {
@@ -181,7 +131,7 @@ impl App {
 }
 
 /// How long ago, as a list says it: now, 42s, 3m, 2h, 4d.
-fn ago(t: Duration) -> String {
+pub(super) fn ago(t: Duration) -> String {
     let s = t.as_secs();
     match s {
         0..=4 => "now".into(),
