@@ -3,7 +3,11 @@
 //! (under it, the buttons being along the tops of panes), kept inside the
 //! window. Shown as soon as the pointer is on the button, gone as it leaves.
 
+use super::ease;
 use super::*;
+
+/// How long after a tooltip goes the next comes up without fading in.
+const TIP_WARM: Duration = Duration::from_millis(600);
 
 impl App {
     /// What the pointer is on that has a tooltip: the button's place, and
@@ -146,8 +150,13 @@ impl App {
             self.canvas.text_fit(&mut self.fonts.small, line, x + pad, y + pad / 2 + line_h * i as i32, w - pad * 2, ink, r);
         }
         self.damage.push(area);
-        // Faded in, not moved: it is read where it is (appear.rs).
-        let key = format!("tip:{}", lines.first().copied().unwrap_or_default());
-        self.appear_float(&key, area, 0, 0);
+        // Faded in, not moved: it is read where it is (appear.rs). Once: one
+        // up a moment ago (the pointer going along a row of buttons, through
+        // the gaps between them) means this one is simply there, as Chrome's.
+        let warm = self.tip_last.is_some_and(|t| t.elapsed() < TIP_WARM);
+        if warm && !self.appear_at.contains_key("tip") {
+            self.appear_at.insert("tip".into(), Instant::now() - ease::QUICK);
+        }
+        self.appear_float("tip", area, 0, 0);
     }
 }

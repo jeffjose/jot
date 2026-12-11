@@ -446,6 +446,9 @@ pub struct App {
     replaced: Vec<(PaneId, PaneId)>,
     /// The tooltip drawn: where its button is, and what it says.
     tip_shown: Option<(Rect, String)>,
+    /// When a tooltip was last up: another shown soon after (the pointer
+    /// moving along a row of buttons) does not fade in again.
+    tip_last: Option<Instant>,
     /// Where the pointer last pressed, and what it pressed there: no
     /// tooltip on that until the pointer has left it.
     tip_quiet: Option<(i32, i32)>,
@@ -940,6 +943,7 @@ impl App {
             stepping: None,
             replaced: Vec::new(),
             tip_shown: None,
+            tip_last: None,
             tip_quiet: None,
             tip_quiet_at: None,
             under: HashMap::new(),
@@ -3602,6 +3606,9 @@ impl App {
         // frame (what they covered put back) and drawn again at its end,
         // over whatever changed, so that one up does not have every frame
         // draw the whole window again.
+        if self.tip_shown.is_some() {
+            self.tip_last = Some(Instant::now());
+        }
         self.tip_shown = self.tooltip();
         // No tooltip on what was just clicked (its menu opened and shut,
         // say), until the pointer has left it.

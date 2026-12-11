@@ -134,7 +134,7 @@ impl App {
         let looking = self.focused_window && self.focused() == Some(id) || self.replaying;
         let self_replaying = self.replaying;
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let events = p.term.take_events();
+        let events = p.term.take_events_at();
         if events.is_empty() {
             return;
         }
@@ -146,7 +146,9 @@ impl App {
         // What /notify asked to be told, whatever the time it took.
         let mut told: Vec<(String, String, u32)> = Vec::new();
         let need_was = p.shell.need.as_ref().map(|n| (n.0, n.1.clone()));
-        for e in events {
+        for (e, at) in events {
+            // Where the cursor was as this mark came (the chunk may go on past it).
+            let (at_x, row) = at.unwrap_or((0, row));
             match e {
                 ShellEvent::Prompt => {
                     p.shell.marked = true;
@@ -160,8 +162,7 @@ impl App {
                 }
                 ShellEvent::Input => {
                     if p.shell.at_prompt {
-                        let at = Self::cursor_row(p);
-                        Self::note_prompt_end(p, at);
+                        Self::note_prompt_end(p, (at_x, row));
                     }
                 }
                 ShellEvent::Output(cmd) if p.shell.at_prompt => {
@@ -170,7 +171,7 @@ impl App {
                     // The command as the shell sent it, else as it was typed, else
                     // as it reads on the screen.
                     let entered = p.shell.entered.take().filter(|e| !e.trim().is_empty());
-                    let line = if !cmd.is_empty() { cmd } else { entered.unwrap_or_else(|| Self::typed(p, start, row)) };
+                    let line = if !cmd.is_empty() { cmd } else { entered.unwrap_or_else(|| Self::typed(p, row)) };
                     p.shell.running = Some((now, start, line));
                     // Its caption shows the restart button while it runs.
                     p.full = true;
@@ -226,9 +227,10 @@ impl App {
                     if crate::mux::holds_queue(exit) && !p.shell.queue.is_empty() && !restarting {
                         p.shell.paused = true;
                     }
-                    // The new prompt is drawn by now: the command's rows end
-                    // the row before it.
-                    let end = row.saturating_sub(1).max(start);
+                    // Its rows end where the shell said so: the row before the
+                    // cursor, or that row itself when the output did not end its
+                    // line.
+                    let end = if at_x > 0 { row } else { row.saturating_sub(1) }.max(start);
                     p.shell.blocks.push(Block { row: start, end, exit, took, command: line.trim().to_string(), at: now });
                     p.shell.ended += 1;
                     p.shell.progress = None;
@@ -289,20 +291,27 @@ impl App {
         }
     }
 
-    /// The text typed at a prompt, from `from` to the row before `to`.
-    fn typed(p: &mut Pane, from: u64, to: u64) -> String {
-        let x = p.shell.input_at.map_or(0, |(x, _)| x);
+    /// The text typed at a prompt: from where the typing began (the shell's
+    /// mark, else the first key) to the row before `to`, where its output
+    /// began.
+    fn typed(p: &mut Pane, to: u64) -> String {
+        let began = p.shell.input_at.or(p.shell.prompt_end);
+        let (x, from) = began.unwrap_or((0, p.shell.prompt_row));
         let last = to.saturating_sub(1).max(from);
         p.term.select_rows((x, from), (p.cols.saturating_sub(1), last));
         let text = p.term.selection_text().unwrap_or_default();
         p.term.clear_selection();
-        if p.shell.input_at.is_some() {
+        if began.is_some() {
             return text.trim().to_string();
         }
         // Where the typing began is not known (the shell marks its prompt,
-        // not its end: tcsh): the prompt is read with it. The last line, its
-        // prompt's sign left out ("# claude" is claude).
+        // not its end, and nothing was typed here: another window's keys):
+        // the prompt is read with it. Its last line, without the prompt
+        // as it read the last time it was known, or its sign ("# claude" is
+        // claude).
         let line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let shown = p.shell.prompt_shown.trim();
+        let line = line.strip_prefix(shown).filter(|_| !shown.is_empty()).map_or(line, str::trim_start);
         strip_prompt(line).to_string()
     }
 

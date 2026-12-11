@@ -125,6 +125,9 @@ pub struct Terminal {
 pub struct Hooks {
     reply: Reply,
     events: Vec<ShellEvent>,
+    /// Where the cursor was as each of the shell's marks came (the index
+    /// of its event): a chunk of output can hold a mark and much after it.
+    at: Vec<(usize, (u16, u64))>,
 }
 
 /// A step of a command, as the shell marks it (OSC 133).
@@ -147,7 +150,7 @@ pub enum ShellEvent {
     Status(u32, String, i8),
 }
 
-unsafe extern "C" fn on_semantic_prompt(_t: GhosttyTerminal, user: *mut c_void, ev: *const GhosttyTerminalSemanticPrompt) {
+unsafe extern "C" fn on_semantic_prompt(t: GhosttyTerminal, user: *mut c_void, ev: *const GhosttyTerminalSemanticPrompt) {
     if user.is_null() || ev.is_null() {
         return;
     }
@@ -163,9 +166,23 @@ unsafe extern "C" fn on_semantic_prompt(_t: GhosttyTerminal, user: *mut c_void, 
         GHOSTTY_SEMANTIC_PROMPT_COMMAND_END => ShellEvent::End(ev.has_exit_code.then_some(ev.exit_code)),
         _ => return,
     };
+    let i = hooks.events.len();
+    hooks.at.push((i, cursor_of(t)));
     hooks.events.push(event);
 }
 
+
+/// The cursor, counted from the top of the scrollback (as cursor_now), of
+/// a terminal in the middle of its write: where a mark was.
+unsafe fn cursor_of(t: GhosttyTerminal) -> (u16, u64) {
+    let (mut x, mut y, mut rows): (u16, u16, u16) = (0, 0, 0);
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut x as *mut u16 as *mut c_void);
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut y as *mut u16 as *mut c_void);
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_ROWS, &mut rows as *mut u16 as *mut c_void);
+    let mut s = GhosttyTerminalScrollbar { total: 0, offset: 0, len: 0 };
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &mut s as *mut _ as *mut c_void);
+    (x, s.total.saturating_sub(rows as u64) + y as u64)
+}
 
 unsafe fn ghostty_str(s: &GhosttyString) -> String {
     if s.ptr.is_null() || s.len == 0 {
@@ -234,7 +251,7 @@ impl Terminal {
             ghostty_mouse_encoder_new(null(), &mut mouse_encoder);
             let mut mouse_event = null_mut();
             ghostty_mouse_event_new(null(), &mut mouse_event);
-            let mut term = Terminal { raw, render, rows: row_iter, cells, encoder, event, mouse_encoder, mouse_event, hooks: Box::new(Hooks { reply, events: Vec::new() }), bold_bright: true, write_gen: 0 };
+            let mut term = Terminal { raw, render, rows: row_iter, cells, encoder, event, mouse_encoder, mouse_event, hooks: Box::new(Hooks { reply, events: Vec::new(), at: Vec::new() }), bold_bright: true, write_gen: 0 };
             let user: *mut Hooks = &mut *term.hooks;
             ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_USERDATA, user as *const c_void);
             let sp: GhosttyTerminalSemanticPromptFn = Some(on_semantic_prompt);
@@ -1431,8 +1448,17 @@ impl Terminal {
     }
 
     /// The shell's steps since this was last asked.
+    #[cfg(test)]
     pub fn take_events(&mut self) -> Vec<ShellEvent> {
+        self.hooks.at.clear();
         std::mem::take(&mut self.hooks.events)
+    }
+
+    /// The same, each with where the cursor was as it came, for the
+    /// shell's marks.
+    pub fn take_events_at(&mut self) -> Vec<(ShellEvent, Option<(u16, u64)>)> {
+        let at = std::mem::take(&mut self.hooks.at);
+        std::mem::take(&mut self.hooks.events).into_iter().enumerate().map(|(i, e)| (e, at.iter().find(|(k, _)| *k == i).map(|(_, p)| *p))).collect()
     }
 
     /// Scrolls the view to the prompt `by` prompts up (below zero) or down.
@@ -1731,6 +1757,17 @@ mod tests {
         assert!(ev.contains(&ShellEvent::Bell), "{ev:?}");
         assert!(ev.iter().any(|e| matches!(e, ShellEvent::Notify(_, b) if b == "Allow cargo publish?")), "{ev:?}");
         assert!(ev.iter().any(|e| matches!(e, ShellEvent::Notify(t, b) if t == "Claude Code" && b == "Waiting for input")), "{ev:?}");
+    }
+
+    /// A shell's marks come with where the cursor was as each came, not
+    /// where it is after the rest of the chunk: a two-line prompt, the
+    /// command, its output and the next prompt all in one write.
+    #[test]
+    fn each_mark_knows_its_row() {
+        let mut t = term();
+        t.write(b"\x1b]133;A\x07-(12:00 host ~)-\r\n# \x1b]133;B\x07ls -l\r\n\x1b]133;C\x07one\r\ntwo\r\n\x1b]133;D;0\x07\x1b]133;A\x07-(12:01 host ~)-\r\n# ");
+        let at: Vec<_> = t.take_events_at().into_iter().map(|(_, at)| at).collect();
+        assert_eq!(at, vec![Some((0, 0)), Some((2, 1)), Some((0, 2)), Some((0, 4)), Some((0, 4))]);
     }
 
     /// With the kitty keyboard protocol on (nvim turns it on), a key that
