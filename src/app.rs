@@ -352,6 +352,8 @@ pub struct App {
     /// those drawn this frame (appear.rs).
     appear_at: HashMap<String, Instant>,
     appear_seen: Vec<String>,
+    /// Each running command's load, sampled once a second (jobrow.rs).
+    job_load: HashMap<PaneId, jobrow::Load>,
     /// The machine chip's panel (hosts.rs).
     hosts: Option<hosts::HostPanel>,
     /// The pane whose caption the pointer is on: its pencil and cog shown.
@@ -894,6 +896,7 @@ impl App {
             histpop: None,
             appear_at: HashMap::new(),
             appear_seen: Vec::new(),
+            job_load: HashMap::new(),
             hosts: None,
             caption_hover: None,
             theme_preview: None,
@@ -4694,8 +4697,12 @@ impl App {
         if let Some(doing) = doing.filter(|d| !d.words.is_empty() || d.mark.is_some() || !d.took.is_empty() || d.ok.is_some()) {
             let (gap, iw) = (self.px(6.0), self.px(12.0));
             let took_w = if doing.took.is_empty() { 0 } else { gap + self.fonts.ui.width(&doing.took) };
+            // Heavy (its memory, or its CPU kept up): said before the clock,
+            // in amber; nothing while it is not (jobrow.rs heavy).
+            let heavy = if doing.ok.is_none() { self.heavy(id) } else { None };
+            let heavy_w = heavy.as_ref().map_or(0, |s| gap + self.fonts.ui.width(s));
             let worded = !doing.words.is_empty();
-            let fixed = doing.mark.map_or(0, |_| iw + if worded { gap } else { 0 }) + doing.ok.map_or(0, |_| gap + iw) + took_w;
+            let fixed = doing.mark.map_or(0, |_| iw + if worded { gap } else { 0 }) + doing.ok.map_or(0, |_| gap + iw) + took_w + heavy_w;
             let full_w = self.fonts.ui.width(&doing.words);
             let words_w = full_w.min((bar.w / 3 - fixed).max(0));
             let start = right - self.px(8.0) - fixed - words_w;
@@ -4715,6 +4722,9 @@ impl App {
                     let glyph = if ok { crate::canvas::icons::CHECK } else { crate::canvas::icons::CLOSE };
                     self.canvas.icon_in(glyph, Rect { x: cx + gap, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, if ok { dim } else { mix(dim, fg, 140) });
                     cx += gap + iw;
+                }
+                if let Some(s) = &heavy {
+                    cx = self.canvas.text(&mut self.fonts.ui, s, (cx + gap) as f32, ty, mix(dim, 0xFFB37A, 200), bar);
                 }
                 if !doing.took.is_empty() {
                     self.canvas.text(&mut self.fonts.ui, &doing.took, (cx + gap) as f32, ty, dim, bar);

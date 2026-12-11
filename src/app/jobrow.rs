@@ -174,10 +174,18 @@ impl App {
                 p.clocked = now;
             }
             for id in &clocks {
+                // Its load, for the header to say when it is heavy.
+                self.sample_load(*id);
                 if self.multi_lit == Some((*id, super::watch::Tag::Job)) {
                     self.job_stats(*id);
                 }
             }
+            // Those with their row shown too; and none kept for what ended.
+            for id in &ticking {
+                self.sample_load(*id);
+            }
+            let running: Vec<PaneId> = self.job_load.keys().copied().filter(|id| self.pane_doing(*id).is_some_and(|d| d.ok.is_none())).collect();
+            self.job_load.retain(|id, _| running.contains(id));
             if !ticking.is_empty() || !clocks.is_empty() {
                 self.redraw();
             }
@@ -472,3 +480,68 @@ pub(super) fn wall(ago: Duration) -> String {
         .unwrap_or_default()
 }
 
+
+/// A running command's load, sampled once a second (11 on the "jot: not
+/// built yet" canvas, B): its tree's CPU ticks then, the CPU it took since
+/// (100 a core), its memory, and since when it has kept to over HEAVY_CPU.
+pub(super) struct Load {
+    at: Instant,
+    ticks: u64,
+    pct: f32,
+    kb: f64,
+    high: Option<Instant>,
+}
+
+/// A command shows its load only past these: memory, or CPU kept up for
+/// HEAVY_FOR.
+const HEAVY_KB: f64 = 2.0 * 1024.0 * 1024.0;
+const HEAVY_CPU: f32 = 400.0;
+const HEAVY_FOR: Duration = Duration::from_secs(30);
+
+/// A process's CPU time so far, in clock ticks (utime + stime).
+fn cpu_ticks(pid: i32) -> u64 {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return 0 };
+    let rest = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    n(11) + n(12)
+}
+
+impl App {
+    /// The load of pane `id`'s command, read again: its process group's
+    /// tree on this machine (another's is not read).
+    pub(super) fn sample_load(&mut self, id: PaneId) {
+        let Some(group) = self.panes.get(&id).filter(|p| !p.pty.remote()).map(|p| p.pty.foreground_group()).filter(|g| *g > 0) else {
+            self.job_load.remove(&id);
+            return;
+        };
+        let procs = info::tree(group);
+        let ticks: u64 = procs.iter().map(|(_, pid)| cpu_ticks(*pid)).sum();
+        let kb: f64 = procs.iter().filter_map(|(_, pid)| info::status(*pid, "VmRSS")).map(|v| v.trim_end_matches(" kB").trim().parse::<f64>().unwrap_or(0.0)).sum();
+        let hz = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as f32;
+        let now = Instant::now();
+        let l = self.job_load.entry(id).or_insert(Load { at: now, ticks, pct: 0.0, kb, high: None });
+        let dt = now.duration_since(l.at).as_secs_f32();
+        if dt > 0.2 {
+            l.pct = ticks.saturating_sub(l.ticks) as f32 / hz / dt * 100.0;
+            l.at = now;
+            l.ticks = ticks;
+        }
+        l.kb = kb;
+        l.high = if l.pct >= HEAVY_CPU { l.high.or(Some(now)) } else { None };
+    }
+
+    /// What a heavy command says beside its clock: its memory past 2 GB,
+    /// its CPU kept past 400% for 30 s; nothing for one that is not.
+    pub(super) fn heavy(&self, id: PaneId) -> Option<String> {
+        let l = self.job_load.get(&id)?;
+        let mut said = Vec::new();
+        if l.high.is_some_and(|t| t.elapsed() >= HEAVY_FOR) {
+            said.push(format!("{:.0}%", l.pct));
+        }
+        if l.kb >= HEAVY_KB {
+            said.push(info::memory(&format!("{} kB", l.kb)));
+        }
+        (!said.is_empty()).then(|| said.join(" · "))
+    }
+}
