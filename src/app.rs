@@ -2592,6 +2592,10 @@ impl App {
             }
             return;
         }
+        // Restart to update's card: its Restart (update.rs).
+        if button == MouseButton::Left && self.update_card_click() {
+            return;
+        }
         // A running command's card up: a press on it is its; elsewhere it
         // goes, and the press goes on (jobcard.rs).
         if self.job_card.is_some() {
@@ -2966,6 +2970,8 @@ impl App {
         if self.histpop.is_some() {
             return self.histpop_hover(x, y);
         }
+        // Restart to update's card, up while the pointer is on it or the pill.
+        self.update_card_track(x, y);
         // A running command's card, up or due (jobcard.rs).
         if self.job_card_track(x, y) {
             return;
@@ -3805,6 +3811,7 @@ impl App {
         self.draw_hosts();
         self.draw_histpop();
         self.draw_job_card();
+        self.draw_update_card();
         self.draw_tooltip();
         self.appear_frame_end();
         let drawn = t0.elapsed();

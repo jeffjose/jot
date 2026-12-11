@@ -237,6 +237,9 @@ fn main() {
                 restore_from = args.next().map(std::path::PathBuf::from);
             }
             "-V" | "--version" => return println!("{}", version()),
+            // When the commit this jot is of was made (seconds since the
+            // epoch), asked of a newer jot by the one running (update.rs).
+            "--made-at" => return println!("{}", option_env!("JOT_COMMIT_TIME").unwrap_or("")),
             "-h" | "--help" => return println!("{HELP}"),
             other => {
                 eprintln!("jot: unknown option {other}\n\n{HELP}");

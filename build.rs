@@ -14,6 +14,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A new commit: the build told again which it is.
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs/heads");
+    // When the commit it is of was made, for how old a jot is (update.rs:
+    // "Restart to update" says how old this one is and the new one).
+    if let Ok(o) = Command::new("git").args(["log", "-1", "--format=%ct"]).output() {
+        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !t.is_empty() {
+            println!("cargo:rustc-env=JOT_COMMIT_TIME={t}");
+        }
+    }
 
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
     let ghostty = root.join("vendor/ghostty");

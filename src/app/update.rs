@@ -34,6 +34,14 @@ pub struct Update {
     pub ready: Option<i64>,
     /// Clicked: the restart under way.
     pub restarting: bool,
+    /// When this jot and the new one were made (seconds since the epoch),
+    /// read as it is offered.
+    pub made: Option<(i64, i64)>,
+    /// The card under the pill: up, where, its Restart, that lit.
+    pub card_up: bool,
+    pub card: Option<Rect>,
+    pub card_button: Option<Rect>,
+    pub card_lit: bool,
 }
 
 fn seen(path: &Path) -> Option<Seen> {
@@ -65,6 +73,10 @@ impl App {
             Some((was, since)) if was == now && since.elapsed() >= SETTLED => {
                 crate::debuglog::log(format!("update: a newer jot at {}", u.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
                 u.ready = Some(now.mtime);
+                let ours = option_env!("JOT_COMMIT_TIME").and_then(|t| t.parse::<i64>().ok());
+                let started = u.started.map_or(now.mtime, |s| s.mtime);
+                let new = u.path.as_deref().map_or(now.mtime, |p| made_at(p, now.mtime, ours));
+                u.made = Some((ours.unwrap_or(started), new));
                 self.redraw();
             }
             Some((was, _)) if was == now => {}
@@ -79,5 +91,128 @@ impl App {
         self.full = true;
         self.redraw();
         self.restart_all();
+    }
+}
+
+/// How old a jot is, in words: "4 minutes old", "5 hours old".
+pub(super) fn age_words(secs: i64) -> String {
+    let s = secs.max(0);
+    let (n, unit) = match s {
+        0..=59 => return "under a minute old".into(),
+        60..=3599 => (s / 60, "minute"),
+        3600..=86_399 => (s / 3600, "hour"),
+        _ => (s / 86_400, "day"),
+    };
+    format!("{n} {unit}{} old", if n == 1 { "" } else { "s" })
+}
+
+/// When a jot was made: its commit's time (`jot --made-at`), else (one too
+/// old to say, or of the same commit as this one) its file's.
+fn made_at(path: &Path, mtime: i64, ours: Option<i64>) -> i64 {
+    let said = std::process::Command::new(path).arg("--made-at").output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i64>().ok());
+    match (said, ours) {
+        (Some(t), Some(o)) if t > o => t,
+        (Some(t), None) => t,
+        _ => mtime,
+    }
+}
+
+impl App {
+    /// The pointer on the pill or its card: the card up (U4 on the "jot: not
+    /// built yet" canvas: how old this jot is, how old the new one, Restart);
+    /// off both, it goes.
+    pub(super) fn update_card_track(&mut self, x: i32, y: i32) {
+        if self.update.ready.is_none() {
+            return;
+        }
+        let pill = self.title.hits.iter().find(|(_, h)| *h == super::titlebar::TitleHit::Update).map(|(r, _)| *r);
+        let slack = self.px(6.0);
+        let grow = |r: Rect| Rect { x: r.x - slack, y: r.y - slack, w: r.w + 2 * slack, h: r.h + 2 * slack };
+        let on = pill.is_some_and(|p| grow(p).contains(x, y)) || self.update.card.is_some_and(|c| grow(c).contains(x, y));
+        let lit = self.update.card_button.is_some_and(|b| b.contains(x, y));
+        if on != self.update.card_up || lit != self.update.card_lit {
+            self.update.card_up = on;
+            self.update.card_lit = lit;
+            if !on {
+                self.update.card = None;
+                self.update.card_button = None;
+            }
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// A press on the card's Restart. True when it was on the card.
+    pub(super) fn update_card_click(&mut self) -> bool {
+        let (x, y) = self.pointer;
+        if !self.update.card_up || !self.update.card.is_some_and(|c| c.contains(x, y)) {
+            return false;
+        }
+        if self.update.card_button.is_some_and(|b| b.contains(x, y)) && !self.update.restarting {
+            self.update_restart();
+        }
+        true
+    }
+
+    /// The card, under the pill.
+    pub(super) fn draw_update_card(&mut self) {
+        if !self.update.card_up || self.update.ready.is_none() {
+            return;
+        }
+        let Some(pill) = self.title.hits.iter().find(|(_, h)| *h == super::titlebar::TitleHit::Update).map(|(r, _)| *r) else { return };
+        let (ours, new) = self.update.made.unwrap_or((0, 0));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
+        let (uh, sh) = (self.fonts.ui.height, self.fonts.small.height);
+        let pad = px(14.0);
+        let row_h = px(28.0);
+        let foot_h = px(46.0);
+        let w = px(260.0);
+        let h = px(8.0) + row_h * 2 + px(4.0) + foot_h;
+        let x = (pill.x + pill.w - w).max(px(4.0));
+        let y = pill.y + pill.h + px(6.0);
+        let r = Rect { x, y, w, h };
+        let s = px(18.0);
+        let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
+        self.float_save(area);
+        self.canvas.panel(r, px(10.0), c.panel, c.edge);
+        let green = 0x46C27A;
+        let rows = [("Yours", age_words(now - ours), c.text), ("New", age_words(now - new), mix(green, c.text, 120))];
+        let mut ty = r.y + px(8.0);
+        for (label, words, ink) in rows {
+            self.canvas.text(&mut self.fonts.ui, label, (r.x + pad) as f32, ty + (row_h - uh) / 2, c.dim, r);
+            let ww = self.fonts.ui.width(&words);
+            self.canvas.text(&mut self.fonts.ui, &words, (r.x + r.w - pad - ww) as f32, ty + (row_h - uh) / 2, ink, r);
+            ty += row_h;
+        }
+        ty += px(4.0);
+        self.canvas.fill(Rect { x: r.x + px(1.0), y: ty, w: r.w - px(2.0), h: 1 }, c.edge);
+        let label = "Restart";
+        let bw = self.fonts.small.width(label) + px(24.0);
+        let bh = px(28.0);
+        let b = Rect { x: r.x + r.w - pad - bw, y: ty + (foot_h - bh) / 2, w: bw, h: bh };
+        let lit = self.update.card_lit;
+        self.canvas.round_fill(b, px(6.0), mix(c.panel, green, if lit { 120 } else { 80 }), 255);
+        self.canvas.text(&mut self.fonts.small, label, (b.x + px(12.0)) as f32, b.y + (bh - sh) / 2, c.text, b);
+        self.update.card = Some(r);
+        self.update.card_button = Some(b);
+        self.damage.push(area);
+        self.appear_float("updatecard", area, 0, -6);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::age_words;
+
+    #[test]
+    fn ages_in_words() {
+        assert_eq!(age_words(20), "under a minute old");
+        assert_eq!(age_words(60), "1 minute old");
+        assert_eq!(age_words(4 * 60 + 10), "4 minutes old");
+        assert_eq!(age_words(5 * 3600 + 59), "5 hours old");
+        assert_eq!(age_words(86_400 * 2), "2 days old");
     }
 }
