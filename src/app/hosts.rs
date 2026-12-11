@@ -877,6 +877,7 @@ impl App {
             }
         }
         self.damage.push(area);
+        self.appear_float("hosts", area, 0, -8);
     }
 }
 

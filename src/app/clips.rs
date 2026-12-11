@@ -1504,6 +1504,7 @@ impl App {
             p.rect = r;
         }
         self.damage.push(area);
+        self.appear_float("clips", area, 0, -8);
     }
 }
 

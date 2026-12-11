@@ -1037,6 +1037,8 @@ impl App {
         card.hits = hits;
         self.card = Some(card);
         self.damage.push(area);
+        // In from 4 px toward its link, fading (appear.rs).
+        self.appear_float("card", area, 0, 4);
     }
 }
 

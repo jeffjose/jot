@@ -103,6 +103,7 @@ mod chip;
 mod update;
 mod ease;
 mod histpop;
+mod appear;
 
 /// How long a pane's header says its last command ended (✓ 2:07) before
 /// it folds to the ⌄.
@@ -347,6 +348,10 @@ pub struct App {
     clips_panel: Option<clips::Panel>,
     /// The history under a pane header's ⌄ (histpop.rs).
     histpop: Option<histpop::HistPop>,
+    /// Floating things coming into view: since when each has shown, and
+    /// those drawn this frame (appear.rs).
+    appear_at: HashMap<String, Instant>,
+    appear_seen: Vec<String>,
     /// The machine chip's panel (hosts.rs).
     hosts: Option<hosts::HostPanel>,
     /// The pane whose caption the pointer is on: its pencil and cog shown.
@@ -887,6 +892,8 @@ impl App {
             clips: None,
             clips_panel: None,
             histpop: None,
+            appear_at: HashMap::new(),
+            appear_seen: Vec::new(),
             hosts: None,
             caption_hover: None,
             theme_preview: None,
@@ -3763,6 +3770,7 @@ impl App {
         self.draw_hosts();
         self.draw_histpop();
         self.draw_tooltip();
+        self.appear_frame_end();
         let drawn = t0.elapsed();
         self.poll_gpu_ready();
         coalesce_damage(&mut self.damage, self.canvas.width, self.canvas.height);

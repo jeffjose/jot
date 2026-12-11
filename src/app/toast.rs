@@ -202,6 +202,8 @@ impl App {
             t.act_at = act;
             t.close_at = close;
             self.damage.push(Rect { x: r.x - px(18.0), y: r.y - px(18.0), w: r.w + px(36.0), h: r.h + px(36.0) });
+            // Up from 12 px below, fading (appear.rs); each its own.
+            self.appear_float(&format!("toast:{title}:{body}"), Rect { x: r.x - px(18.0), y: r.y - px(18.0), w: r.w + px(36.0), h: r.h + px(36.0) }, 0, 12);
             bottom = r.y - px(8.0);
         }
     }

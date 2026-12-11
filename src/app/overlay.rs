@@ -639,6 +639,7 @@ impl App {
             self.canvas.text(ui, &item.hint, (r.x + r.w - l.pad * 3 / 2 - hint_w) as f32, ty, dim, row_clip);
         }
         self.damage.push(area);
+        self.appear_float("palette", area, 0, -8);
     }
 
     fn palette_row_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -916,9 +917,22 @@ impl App {
             self.canvas.restore(u);
             self.damage.push(u.0);
         }
+        // New (its first moments, drawn whole): what is under it kept, to
+        // lay it back over in from 6 px above, fading (appear.rs).
+        let fresh = whole && self.appear_at.get("menu").is_none_or(|at| at.elapsed() < super::ease::QUICK);
+        let s = (self.scale * 24.0).round().max(24.0) as i32;
+        let area = Rect { x: main.rect.x - s, y: main.rect.y - s, w: main.rect.w + 2 * s, h: main.rect.h + 2 * s };
+        let under = fresh.then(|| self.canvas.save(area));
         self.draw_menu_box(main, &items, hover, whole, true);
         if !whole {
             self.damage.push(main.rect);
+        }
+        if let Some(u) = under {
+            self.appear("menu", area, Some(&u), 0, -6);
+            // (Drawn only on whole frames: whole ones, until it has come.)
+            if self.appear_at.get("menu").is_some_and(|at| at.elapsed() < super::ease::QUICK) {
+                self.full = true;
+            }
         }
         // The submenu drawn whole, its shadow too, over what is kept to
         // put back when it goes: opening or closing one is its own patch,

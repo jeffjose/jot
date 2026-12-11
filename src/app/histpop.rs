@@ -309,5 +309,7 @@ impl App {
             h.hits = hits;
         }
         self.damage.push(Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s });
+        // In from 6 px above, fading (appear.rs).
+        self.appear_float("histpop", Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s }, 0, -6);
     }
 }

@@ -198,6 +198,7 @@ impl App {
             sw.rect = r;
         }
         self.damage.push(area);
+        self.appear_float("switcher", area, 0, -8);
     }
 
     /// What in the switcher is at a point: a row's pencil or cog before

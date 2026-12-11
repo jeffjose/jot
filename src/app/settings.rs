@@ -2228,6 +2228,8 @@ impl App {
         st.hits = hits;
         self.settings = Some(st);
         self.damage.push(area);
+        // In from the right, fading (appear.rs).
+        self.appear_float("settings", area, 12, 0);
     }
 }
 

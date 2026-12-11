@@ -1766,6 +1766,8 @@ impl App {
         }
         self.pal_hits = hits;
         self.damage.push(area);
+        // In from 8 px above, fading (appear.rs).
+        self.appear_float("palette", area, 0, -8);
     }
 
     /// What is picked, shown at the right: a pane's last lines; a line

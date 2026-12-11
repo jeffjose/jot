@@ -146,5 +146,8 @@ impl App {
             self.canvas.text_fit(&mut self.fonts.small, line, x + pad, y + pad / 2 + line_h * i as i32, w - pad * 2, ink, r);
         }
         self.damage.push(area);
+        // Faded in, not moved: it is read where it is (appear.rs).
+        let key = format!("tip:{}", lines.first().copied().unwrap_or_default());
+        self.appear_float(&key, area, 0, 0);
     }
 }
