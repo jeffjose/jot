@@ -53,7 +53,32 @@ pub struct TitleBar {
     /// it has been dragged yet, and how far into the tab it was taken (it
     /// follows the pointer by that).
     drag: Option<(u64, i32, bool, i32)>,
+    /// A tab closed with the pointer, as Chrome does: the tabs kept as
+    /// wide as they were while the pointer stays on the bar, so the next
+    /// one's × comes under it (close, close, close); let go when the
+    /// pointer leaves, the tabs then growing into the room.
+    frozen: Option<i32>,
+    /// How wide the tabs were last drawn, to hold when one closes.
+    even_was: i32,
+    /// Each tab's place as last laid out and as last drawn, by workspace
+    /// (TabKey), and a slide under way from where they were drawn: a tab
+    /// closed or opened, or the tabs let go, they move to their new places.
+    targets_was: Vec<(TabKey, Rect)>,
+    drawn_was: Vec<(TabKey, Rect)>,
+    anim: Option<(Instant, Vec<(TabKey, Rect)>)>,
+    width_was: i32,
 }
+
+/// A tab, whatever its place: a workspace here by its id, one a machine
+/// holds by the machine and its place in the listing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TabKey {
+    Here(u64),
+    There(usize, usize),
+}
+
+/// How long tabs take to slide to their new places.
+const TAB_SLIDE: Duration = Duration::from_millis(150);
 
 impl App {
     /// The bar's height: none with the desktop's bar, in the quake window,
@@ -97,7 +122,9 @@ impl App {
             let drafts: Vec<bool> = set.iter().map(|(d, ..)| matches!(d, super::foot::FootDot::Here(wi) if self.is_draft(*wi))).collect();
             let typing = self.inline.as_ref().map(|i| (i.target, i.field.string(), i.field.selection()));
             let waiting: Vec<bool> = (0..self.workspaces.len()).map(|wi| self.ws_waiting(wi)).collect();
-            format!("{set:?}{drafts:?}{typing:?}{}{}{waiting:?}{}", self.current, self.machine_name(self.foot_machine()), self.waiting_count())
+            // A slide under way: drawn every frame until it is done.
+            let sliding = self.title.anim.as_ref().filter(|(at, _)| at.elapsed() < TAB_SLIDE).map(|(at, _)| at.elapsed().as_millis());
+            format!("{set:?}{drafts:?}{typing:?}{}{}{waiting:?}{}{:?}{sliding:?}", self.current, self.machine_name(self.foot_machine()), self.waiting_count(), self.title.frozen)
         } else {
             String::new()
         };
@@ -224,6 +251,10 @@ impl App {
     /// button. True when it is over the bar.
     pub(super) fn title_hover(&mut self, x: i32, y: i32) -> bool {
         let over = y < self.title_h();
+        // Off the bar: tabs held after a close let go, to grow into the room.
+        if !over && self.title.frozen.take().is_some() {
+            self.redraw();
+        }
         let lit = if over { self.title.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h) } else { None };
         if lit != self.title.lit {
             self.title.lit = lit;
@@ -240,7 +271,7 @@ impl App {
 
     /// The pointer gone from the window: no button lit.
     pub(super) fn title_leave(&mut self) {
-        if self.title.lit.take().is_some() {
+        if self.title.lit.take().is_some() | self.title.frozen.take().is_some() {
             self.redraw();
         }
     }
@@ -334,7 +365,12 @@ impl App {
                 self.go_dot(d);
             }
             // Its ×: closed at once, nothing asked; its terminals run on.
-            Some(TitleHit::TabClose(super::foot::FootDot::Here(wi))) => self.delete_workspace(wi, event_loop),
+            Some(TitleHit::TabClose(super::foot::FootDot::Here(wi))) => {
+                // The tabs held as wide as they are, so the next × comes
+                // under the pointer (TitleBar::frozen).
+                self.title.frozen = Some(self.title.even_was);
+                self.delete_workspace(wi, event_loop);
+            }
             Some(TitleHit::TabClose(_)) => {}
             Some(TitleHit::NewWorkspace) => self.new_workspace(),
             Some(TitleHit::Find) => self.open_palette(),
@@ -443,6 +479,10 @@ impl App {
         let n = set.len().max(1) as i32;
         let (widest, least) = (px(180.0), px(6.0) + ts + px(8.0) + px(40.0));
         let even = ((room + gap) / n - gap).min(widest);
+        // A tab just closed with the pointer: as wide as they were, until
+        // the pointer leaves the bar (never wider than fits).
+        let even = self.title.frozen.map_or(even, |f| f.min(even));
+        self.title.even_was = even;
         let current = self.current;
         let all_named = even >= least;
         let named = |i: usize| all_named || set[i].0 == FootDot::Here(current);
@@ -480,13 +520,45 @@ impl App {
             slots.push((i, Rect { x, y: (h - th) / 2, w, h: th }));
             x += w + gap;
         }
+        // Moved since last laid out (a tab closed or opened, the tabs let
+        // go): each slides from where it was drawn to its new place, eased
+        // out. Not for a window resized, nor while a tab is dragged.
+        let key = |app: &App, d: &FootDot| match d {
+            FootDot::Here(wi) => TabKey::Here(app.workspaces.get(*wi).map_or(0, |w| w.id)),
+            FootDot::There(k, i) => TabKey::There(*k, *i),
+        };
+        let targets: Vec<(TabKey, Rect)> = slots.iter().map(|(i, r)| (key(self, &set[*i].0), *r)).collect();
+        let dragging = self.title.drag.is_some_and(|d| d.2);
+        if targets != self.title.targets_was {
+            let resized = self.title.width_was != x1;
+            self.title.anim = (!resized && !dragging && !self.title.drawn_was.is_empty()).then(|| (Instant::now(), std::mem::take(&mut self.title.drawn_was)));
+            self.title.targets_was = targets.clone();
+            self.title.width_was = x1;
+        }
+        let slide = self.title.anim.as_ref().filter(|(at, _)| at.elapsed() < TAB_SLIDE).map(|(at, from)| {
+            let t = (at.elapsed().as_secs_f32() / TAB_SLIDE.as_secs_f32()).min(1.0);
+            (1.0 - (1.0 - t).powi(3), from.clone())
+        });
+        if let Some((e, from)) = &slide {
+            for (n, (_, r)) in slots.iter_mut().enumerate() {
+                if let Some((_, f)) = from.iter().find(|(k, _)| *k == targets[n].0) {
+                    let lerp = |a: i32, b: i32| a + ((b - a) as f32 * e).round() as i32;
+                    *r = Rect { x: lerp(f.x, r.x), w: lerp(f.w, r.w), ..*r };
+                }
+            }
+            self.redraw();
+        } else {
+            self.title.anim = None;
+        }
+        self.title.drawn_was = slots.iter().zip(&targets).map(|((_, r), (k, _))| (*k, *r)).collect();
         let held = self.title.drag.filter(|d| d.2).and_then(|(id, _, _, grab)| self.workspaces.iter().position(|w| w.id == id).map(|wi| (wi, grab)));
         let held_slot = held.and_then(|(wi, _)| slots.iter().position(|(i, _)| set[*i].0 == FootDot::Here(wi)));
         if let Some(s) = held_slot {
             let last = slots.remove(s);
             slots.push(last);
         }
-        let end_x = x;
+        // (The + after the last tab, sliding with it.)
+        let end_x = if slide.is_some() { slots.iter().map(|(_, r)| r.x + r.w + gap).max().unwrap_or(start) } else { x };
         for (n, &(i, slot)) in slots.iter().enumerate() {
             let (d, name, color) = (&set[i].0, &set[i].1, set[i].2);
             let here = *d == FootDot::Here(self.current);
@@ -520,7 +592,9 @@ impl App {
                     // dot, the waiting ring, and Alt N while there is room.
                     let draft = matches!(d, FootDot::Here(wi) if self.is_draft(*wi));
                     let waits = !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi));
-                    let end = tab.x + tab.w - px(10.0) - if draft { px(12.0) } else { 0 } - if waits { px(16.0) } else { 0 };
+                    // The one you are in has its × always: room kept for it.
+                    let x_room = if here && closes(d) { xs + xpad } else { 0 };
+                    let end = tab.x + tab.w - px(10.0) - x_room - if draft { px(12.0) } else { 0 } - if waits { px(16.0) } else { 0 };
                     let alt = format!("Alt {}", i + 1);
                     let alt_w = self.fonts.side_small.width(&alt) + px(8.0);
                     let show_alt = here && i < 9 && end - alt_w - nx >= self.fonts.ui.width(name).min(px(60.0));
@@ -548,11 +622,14 @@ impl App {
                 self.canvas.round_fill(Rect { x: rx + inner, y: ry + inner, w: rd - 2 * inner, h: rd - 2 * inner }, (rd - 2 * inner) / 2, c.side, 255);
             }
             // The ×, over the end of the name: the tab's own ground under
-            // it, the name fading into that a few pixels before.
+            // it, the name fading into that a few pixels before. The tab
+            // you are in has it always, in the text's ink, as Chrome's does
+            // (its name kept clear of it); the others with the pointer on
+            // them, dimmer.
             if let Some(xr) = close {
                 let on_x = lit == Some(TitleHit::TabClose(*d));
-                if on_tab {
-                    let ground = if here { mix(c.side, c.text, 18) } else { hover };
+                if on_tab || here {
+                    let ground = if here { mix(c.side, c.text, if on_tab { 18 } else { 14 }) } else { hover };
                     let (top, tall) = (tab.y + px(3.0), th - px(6.0));
                     let cover = xr.x - px(4.0);
                     let fade = px(10.0);
@@ -563,7 +640,7 @@ impl App {
                     if on_x {
                         self.canvas.round_fill(xr, px(4.0), mix(c.side, c.text, 24), 255);
                     }
-                    self.canvas.icon_in(icons::CLOSE, xr, px(10.0), if on_x { c.text } else { c.dim });
+                    self.canvas.icon_in(icons::CLOSE, xr, px(10.0), if on_x || here { c.text } else { c.dim });
                 }
                 self.title.hits.push((xr, TitleHit::TabClose(*d)));
             }
@@ -603,6 +680,7 @@ impl App {
         }
         match self.title.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h) {
             Some(TitleHit::Tab(super::foot::FootDot::Here(wi)) | TitleHit::TabClose(super::foot::FootDot::Here(wi))) => {
+                self.title.frozen = Some(self.title.even_was);
                 self.delete_workspace(wi, event_loop);
                 true
             }
