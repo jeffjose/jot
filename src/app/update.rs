@@ -91,6 +91,10 @@ impl App {
     pub(super) fn update_restart(&mut self) {
         self.update.restarting = true;
         self.update.restart_at = Some(Instant::now());
+        // Its card goes: the pill alone says it, turning.
+        self.update.card_up = false;
+        self.update.card = None;
+        self.update.card_button = None;
         self.full = true;
         self.redraw();
         self.restart_all();
@@ -157,6 +161,20 @@ impl App {
         true
     }
 
+    /// A turning arc in `icon`, since `at`: three quarters of a circle,
+    /// dot by dot (the canvas turns no icons).
+    pub(super) fn draw_spinner(&mut self, icon: Rect, at: Instant, ink: u32) {
+        let turn = at.elapsed().as_secs_f32() / 0.9 * std::f32::consts::TAU;
+        let (cx, cy) = (icon.x as f32 + icon.w as f32 / 2.0, icon.y as f32 + icon.h as f32 / 2.0);
+        let rad = icon.w as f32 * 0.36;
+        let d = self.px(2.0).max(2);
+        for i in 0..28 {
+            let a = turn + i as f32 / 28.0 * std::f32::consts::TAU * 0.75;
+            let (x, y) = (cx + rad * a.cos() - d as f32 / 2.0, cy + rad * a.sin() - d as f32 / 2.0);
+            self.canvas.round_fill(Rect { x: x.round() as i32, y: y.round() as i32, w: d, h: d }, d / 2, ink, 255);
+        }
+    }
+
     /// The card, under the pill.
     pub(super) fn draw_update_card(&mut self) {
         if !self.update.card_up || self.update.ready.is_none() {
@@ -192,13 +210,22 @@ impl App {
         }
         ty += px(4.0);
         self.canvas.fill(Rect { x: r.x + px(1.0), y: ty, w: r.w - px(2.0), h: 1 }, c.edge);
+        // Restarting: the button as the pill, darker green, its arc turning
+        // before its word; nothing more to click.
+        let spin = self.update.restart_at;
         let label = "Restart";
-        let bw = self.fonts.small.width(label) + px(24.0);
+        let iw = if spin.is_some() { px(14.0) + px(6.0) } else { 0 };
+        let bw = self.fonts.small.width(label) + px(24.0) + iw;
         let bh = px(28.0);
         let b = Rect { x: r.x + r.w - pad - bw, y: ty + (foot_h - bh) / 2, w: bw, h: bh };
-        let lit = self.update.card_lit;
-        self.canvas.round_fill(b, px(6.0), mix(c.panel, green, if lit { 120 } else { 80 }), 255);
-        self.canvas.text(&mut self.fonts.small, label, (b.x + px(12.0)) as f32, b.y + (bh - sh) / 2, c.text, b);
+        let lit = self.update.card_lit && spin.is_none();
+        let fill = if spin.is_some() { mix(c.panel, green, 50) } else { mix(c.panel, green, if lit { 120 } else { 80 }) };
+        self.canvas.round_fill(b, px(6.0), fill, 255);
+        if let Some(at) = spin {
+            let s = px(14.0);
+            self.draw_spinner(Rect { x: b.x + px(10.0), y: b.y + (bh - s) / 2, w: s, h: s }, at, mix(green, c.text, 90));
+        }
+        self.canvas.text(&mut self.fonts.small, label, (b.x + px(12.0) + iw) as f32, b.y + (bh - sh) / 2, c.text, b);
         self.update.card = Some(r);
         self.update.card_button = Some(b);
         self.damage.push(area);

@@ -739,18 +739,7 @@ impl App {
             self.canvas.round_fill(ur, px(6.0), fill, 255);
             let icon = Rect { x: ur.x + px(10.0), y: ur.y + (bh - ih) / 2, w: ih, h: ih };
             match self.update.restart_at {
-                Some(at) => {
-                    let turn = at.elapsed().as_secs_f32() / 0.9 * std::f32::consts::TAU;
-                    let (cx, cy) = (icon.x as f32 + icon.w as f32 / 2.0, icon.y as f32 + icon.h as f32 / 2.0);
-                    let rad = icon.w as f32 * 0.36;
-                    let d = px(2.0).max(2);
-                    // Three quarters of a circle, dot by dot, turning.
-                    for i in 0..28 {
-                        let a = turn + i as f32 / 28.0 * std::f32::consts::TAU * 0.75;
-                        let (x, y) = (cx + rad * a.cos() - d as f32 / 2.0, cy + rad * a.sin() - d as f32 / 2.0);
-                        self.canvas.round_fill(Rect { x: x.round() as i32, y: y.round() as i32, w: d, h: d }, d / 2, ink, 255);
-                    }
-                }
+                Some(at) => self.draw_spinner(icon, at, ink),
                 None => self.canvas.icon_in(icons::RESTART, icon, ih, ink),
             }
             self.canvas.text(&mut self.fonts.ui, words, (ur.x + px(10.0) + ih + px(7.0)) as f32, (h - uh) / 2, ink, bar);
