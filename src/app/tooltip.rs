@@ -21,6 +21,10 @@ impl App {
         if let Some(s) = self.sel_copy.as_ref().filter(|s| s.copied.is_none() && s.rect.contains(x, y)) {
             return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));
         }
+        // A machine's cog in the machines panel (hosts.rs).
+        if let Some(tip) = self.hosts_tip() {
+            return Some(tip);
+        }
         // A running command's card's bell (jobcard.rs).
         if let Some(tip) = self.job_card_tip() {
             return Some(tip);

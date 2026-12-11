@@ -493,7 +493,7 @@ impl App {
         let scale = self.scale;
         let px = move |v: f32| (v * scale).round() as i32;
         let (uh, sh) = (self.fonts.ui.height, self.fonts.small.height);
-        let row_h = px(32.0);
+        let row_h = px(34.0);
         let head_h = px(30.0);
         let (machines, later, folded) = self.host_list();
         let many = self.many();
@@ -525,7 +525,7 @@ impl App {
         };
         let left_rows = machines.len() + later.len() + usize::from(folded > 0) + 2 + usize::from(many);
         let left_h = head_h + left_rows as i32 * row_h + px(16.0);
-        let right_h = head_h + right_rows as i32 * row_h * 3 / 4 + px(70.0);
+        let right_h = head_h + right_rows as i32 * row_h * 3 / 4 + px(110.0);
         let h = left_h.max(right_h).min(self.canvas.height - anchor.y - anchor.h - px(12.0));
         let r = Rect { x: anchor.x, y: anchor.y + anchor.h + px(4.0), w, h };
         let s = px(20.0);
@@ -534,7 +534,7 @@ impl App {
         self.canvas.panel(r, px(10.0), c.panel, c.edge);
         hits.push((r, HostHit::Panel));
         let grp = |app: &mut App, text: &str, x: i32, y: i32, clip: Rect| {
-            app.canvas.text(&mut app.fonts.small, &text.to_uppercase(), x as f32, y + head_h - sh - px(6.0), c.faint, clip);
+            app.canvas.text(&mut app.fonts.small, text, x as f32, y + head_h - sh - px(6.0), c.dim, clip);
         };
         let dot = |app: &mut App, x: i32, y: i32, color: u32| {
             let d = px(7.0);
@@ -565,8 +565,7 @@ impl App {
             }
             y += row_h + px(8.0);
         } else {
-            grp(self, "Machines", left.x + px(12.0), y, left);
-            y += head_h;
+            y += px(6.0);
         }
         for &k in &machines {
             let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
@@ -583,22 +582,24 @@ impl App {
             }
             let n = self.machine_name(k);
             let shown = k == self.foot_machine();
-            let count = self.workspaces_on(k);
-            let why_k = self.machines.get(k).and_then(|m| m.why.clone()).unwrap_or_default();
-            let (right, tone) = match hl {
-                _ if k == 0 => (if count > 0 { format!("here · {count}") } else { "here".into() }, c.faint),
-                Health::Up => (if count > 0 { count.to_string() } else { String::new() }, c.faint),
-                Health::Down => (super::machines::short_why(&why_k).to_string(), 0xFF8B8F),
-                Health::Retrying if self.has_panes_on(k) => ("reconnecting…".into(), 0xE5C07B),
-                Health::Retrying => (format!("again {}", when(self.machines.get(k).and_then(|m| m.client.next_try()))), 0xE5C07B),
-                Health::Connecting if self.has_panes_on(k) => ("reconnecting…".into(), 0xE5C07B),
-                Health::Connecting => ("connecting…".into(), 0xE5C07B),
-                Health::Idle => ("when used".into(), c.faint),
-            };
-            let rw2 = self.fonts.small.width(&right);
-            self.canvas.text(&mut self.fonts.small, &right, (row.x + row.w - px(8.0) - rw2) as f32, y + (row_h - sh) / 2, tone, row);
-            self.canvas.text_fit(&mut self.fonts.ui, &n, tx, y + (row_h - uh) / 2, (row.x + row.w - px(16.0) - rw2 - tx).max(0), if shown || k == lit { c.text } else { c.dim }, row);
-            hits.push((row, HostHit::Machine(k)));
+            // Under the pointer: its cog (M4 on the "jot: not built yet"
+            // canvas), its settings; how it is, the dot and the card say.
+            let on_row = row.contains(self.pointer.0, self.pointer.1);
+            let cog_w = if on_row { px(26.0) } else { 0 };
+            if on_row {
+                let cr = Rect { x: row.x + row.w - px(4.0) - cog_w, y: y + (row_h - cog_w) / 2, w: cog_w, h: cog_w };
+                let on_cog = cr.contains(self.pointer.0, self.pointer.1);
+                if on_cog {
+                    self.canvas.round_fill(cr, px(6.0), mix(c.panel, c.text, 50), 255);
+                }
+                let ib = px(16.0);
+                self.canvas.icon_in(icons::SETTINGS, Rect { x: cr.x + (cr.w - ib) / 2, y: cr.y + (cr.h - ib) / 2, w: ib, h: ib }, ib, if on_cog { c.text } else { c.dim });
+                hits.push((row, HostHit::Machine(k)));
+                hits.push((cr, HostHit::Settings));
+            } else {
+                hits.push((row, HostHit::Machine(k)));
+            }
+            self.canvas.text_fit(&mut self.fonts.ui, &n, tx, y + (row_h - uh) / 2, (row.x + row.w - px(12.0) - cog_w - tx).max(0), if shown || k == lit { c.text } else { c.dim }, row);
             y += row_h;
         }
         // Those that connect when used, not reached yet: a click reaches it.
@@ -606,18 +607,15 @@ impl App {
             let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
             lift(self, row);
             dot(self, row.x + px(8.0), y, Health::Idle.color());
-            let rt = "when used";
-            let rw2 = self.fonts.small.width(rt);
-            self.canvas.text(&mut self.fonts.small, rt, (row.x + row.w - px(8.0) - rw2) as f32, y + (row_h - sh) / 2, c.faint, row);
-            let tx = row.x + px(24.0);
-            self.canvas.text_fit(&mut self.fonts.ui, h, tx, y + (row_h - uh) / 2, (row.x + row.w - px(16.0) - rw2 - tx).max(0), c.dim, row);
+            let tx = row.x + px(26.0);
+            self.canvas.text_fit(&mut self.fonts.ui, h, tx, y + (row_h - uh) / 2, (row.x + row.w - px(12.0) - tx).max(0), c.dim, row);
             hits.push((row, HostHit::Use(h.clone())));
             y += row_h;
         }
         if folded > 0 {
             let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
             lift(self, row);
-            self.canvas.text(&mut self.fonts.small, &format!("{folded} more, when used"), (row.x + px(24.0)) as f32, y + (row_h - sh) / 2, c.faint, row);
+            self.canvas.text(&mut self.fonts.small, &format!("{folded} more, when used"), (row.x + px(26.0)) as f32, y + (row_h - sh) / 2, c.dim, row);
             hits.push((row, HostHit::Unfold));
             y += row_h;
         }
@@ -629,17 +627,10 @@ impl App {
         } else {
             lift(self, add);
         }
-        let pi = px(12.0);
+        let pi = px(14.0);
         self.canvas.icon_in(icons::PLUS, Rect { x: add.x + px(6.0), y: y + (row_h - pi) / 2, w: pi, h: pi }, pi, c.dim);
-        self.canvas.text(&mut self.fonts.ui, "Add a machine", (add.x + px(24.0)) as f32, y + (row_h - uh) / 2, c.dim, add);
+        self.canvas.text(&mut self.fonts.ui, "Add a machine", (add.x + px(26.0)) as f32, y + (row_h - uh) / 2, c.dim, add);
         hits.push((add, HostHit::AddOpen));
-        y += row_h;
-        let set_row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
-        lift(self, set_row);
-        self.canvas.text(&mut self.fonts.ui, "Machines…", (set_row.x + px(24.0)) as f32, y + (row_h - uh) / 2, c.dim, set_row);
-        let sw = self.fonts.small.width("Settings");
-        self.canvas.text(&mut self.fonts.small, "Settings", (set_row.x + set_row.w - px(8.0) - sw) as f32, y + (row_h - sh) / 2, c.faint, set_row);
-        hits.push((set_row, HostHit::Settings));
 
         // The right column.
         let right = Rect { x: r.x + lw + 1, y: r.y, w: r.w - lw - 1, h: r.h };
@@ -740,18 +731,29 @@ impl App {
             let cw = self.fonts.small.width("Cancel") + px(18.0);
             button(self, &mut right_hits, bx - px(8.0) - cw, by, "Cancel", HostHit::AddCancel, None);
         } else {
-            let state = match health {
-                Health::Up if set.is_empty() && free.is_empty() => "nothing open yet".to_string(),
-                Health::Up => "workspaces".into(),
-                _ if dropped => format!("reconnecting… {}", when(next)),
-                Health::Down if why.as_deref().is_some_and(|w| w.contains("has changed since")) => "key changed".into(),
-                Health::Down => "can't connect".into(),
-                Health::Retrying => "trying again".into(),
-                Health::Connecting => "connecting…".into(),
-                Health::Idle => "connects when used".into(),
+            // The machine's card (M4): its name, how it is in words under it.
+            let count = self.workspaces_on(lit);
+            let spaces = match count {
+                0 => "nothing open yet".to_string(),
+                1 => "1 workspace".to_string(),
+                n => format!("{n} workspaces"),
             };
-            grp(self, &format!("{name} · {state}"), x0, y, right);
-            y += head_h;
+            let (state, tone) = match health {
+                Health::Up if lit == 0 => (format!("This machine · {spaces}"), c.dim),
+                Health::Up => (format!("Connected · {spaces}"), c.dim),
+                _ if dropped => (format!("Reconnecting… {}", when(next)), 0xE5C07B),
+                Health::Down if why.as_deref().is_some_and(|w| w.contains("has changed since")) => ("Its key changed".into(), 0xFF8B8F),
+                Health::Down => (format!("Can't connect: {}", super::machines::short_why(why.as_deref().unwrap_or(""))), 0xFF8B8F),
+                Health::Retrying => ("Trying again".into(), 0xE5C07B),
+                Health::Connecting => ("Connecting…".into(), 0xE5C07B),
+                Health::Idle => ("Connects when used".into(), c.dim),
+            };
+            let hh = self.fonts.heading.height;
+            self.canvas.text_fit(&mut self.fonts.heading, &name, x0, y + px(12.0), right.x + right.w - px(12.0) - x0, c.text, right);
+            self.canvas.text_fit(&mut self.fonts.small, &state, x0, y + px(12.0) + hh + px(3.0), right.x + right.w - px(12.0) - x0, tone, right);
+            y += px(12.0) + hh + px(3.0) + sh + px(12.0);
+            self.canvas.fill(Rect { x: right.x, y, w: right.w - 1, h: 1 }, c.edge);
+            y += px(6.0);
             if health == Health::Up || dropped {
                 // Its workspaces: as they are, or greyed as they were.
                 for ((d, wname, color), mark) in set.iter().zip(marks.iter()) {
@@ -769,7 +771,10 @@ impl App {
                         }
                         FootDot::There(..) => "not open here".to_string(),
                     };
-                    self.canvas.text(&mut self.fonts.small, &what, (after + px(8.0)) as f32, y + (row_h - sh) / 2, c.faint, row);
+                    let _ = after;
+                    let ww = self.fonts.small.width(&what);
+                    let wx = if dropped { row.x + row.w - px(8.0) - self.fonts.small.width("as it was") - px(10.0) } else { row.x + row.w - px(8.0) };
+                    self.canvas.text(&mut self.fonts.small, &what, (wx - ww) as f32, y + (row_h - sh) / 2, c.dim, row);
                     if dropped {
                         let aw = self.fonts.small.width("as it was");
                         self.canvas.text(&mut self.fonts.small, "as it was", (row.x + row.w - px(8.0) - aw) as f32, y + (row_h - sh) / 2, c.faint, row);
@@ -785,7 +790,7 @@ impl App {
                     }
                 } else {
                     if set.is_empty() {
-                        self.canvas.text(&mut self.fonts.small, "No workspaces there yet.", x0 as f32, y + (row_h - sh) / 2, c.faint, right);
+                        self.canvas.text(&mut self.fonts.small, "No workspaces there yet.", x0 as f32, y + (row_h - sh) / 2, c.dim, right);
                         y += row_h;
                     }
                     if !free.is_empty() {
@@ -801,9 +806,11 @@ impl App {
                             y += row_h;
                         }
                     }
-                    let by = (right.y + right.h - px(12.0) - sh - px(10.0)).max(y + px(8.0));
+                    // Its one main button, in a foot of its own.
+                    let by = (right.y + right.h - px(10.0) - sh - px(10.0)).max(y + px(16.0));
+                    self.canvas.fill(Rect { x: right.x, y: by - px(10.0), w: right.w - 1, h: 1 }, c.edge);
                     let label = format!("+ Terminal on {name}");
-                    button(self, &mut right_hits, x0, by, &label, HostHit::Do(Action::NewTerminalOn(lit)), None);
+                    button(self, &mut right_hits, x0, by, &label, HostHit::Do(Action::NewTerminalOn(lit)), Some(self.cur_accent));
                     if let Some(h) = &host {
                         let tw = self.fonts.small.width("Test") + px(18.0);
                         button(self, &mut right_hits, right.x + right.w - px(12.0) - tw, by, "Test", HostHit::Test(h.clone()), None);
@@ -878,6 +885,20 @@ impl App {
         }
         self.damage.push(area);
         self.appear_float("hosts", area, 0, -8);
+    }
+}
+
+impl App {
+    /// The cog on a machine's row: whose settings, for its tooltip.
+    pub(super) fn hosts_tip(&self) -> Option<(Rect, String)> {
+        let p = self.hosts.as_ref()?;
+        let (x, y) = self.pointer;
+        let (r, _) = p.hits.iter().rev().find(|(r, h)| *h == HostHit::Settings && r.contains(x, y))?;
+        let k = p.hits.iter().find_map(|(row, h)| match h {
+            HostHit::Machine(k) if row.contains(x, y) => Some(*k),
+            _ => None,
+        })?;
+        Some((*r, format!("{} settings", self.machine_name(k))))
     }
 }
 
