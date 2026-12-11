@@ -908,7 +908,8 @@ mod tests {
         assert_eq!(items[1].as_ref().unwrap().action, Action::Chip(ChipDo::CopyContents("/home/jj/proj/src/a b.rs".into())));
         assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder"]);
         assert_eq!(kids[0][1].as_ref().unwrap().hint, "src/a b.rs");
-        assert_eq!(items[3].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "'src/a b.rs'".into())));
+        // (Raw: quoted for the pane's shell as it is typed, insert_word.)
+        assert_eq!(items[3].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "src/a b.rs".into())));
     }
 
     /// With prompt chips on, Copy as › ends in Edit…, its flyout given the
