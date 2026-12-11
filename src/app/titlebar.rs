@@ -333,27 +333,8 @@ impl App {
                 }
                 self.go_dot(d);
             }
-            // Its ×: asked first, in a menu at the pointer; a click
-            // elsewhere (or Esc) keeps it.
-            Some(TitleHit::TabClose(super::foot::FootDot::Here(wi))) => {
-                use crate::palette::{Action, Item};
-                let mut ids = Vec::new();
-                self.workspaces[wi].root.panes(&mut ids);
-                let runs = match ids.len() {
-                    0 => String::new(),
-                    1 => "its terminal runs on".to_string(),
-                    n => format!("its {n} terminals run on"),
-                };
-                let label = format!("Close {}", self.workspaces[wi].name);
-                self.open_items_menu(vec![Some(Item { label, hint: runs, action: Action::WorkspaceDelete(wi) })]);
-                // Under the ×, not over the tabs.
-                let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::TabClose(super::foot::FootDot::Here(wi))).map(|(r, _)| *r).unwrap_or_default();
-                let below = r.y + r.h + self.px(4.0);
-                if let Some(m) = self.menu.as_mut() {
-                    m.at = (r.x, below);
-                }
-                return true;
-            }
+            // Its ×: closed at once, nothing asked; its terminals run on.
+            Some(TitleHit::TabClose(super::foot::FootDot::Here(wi))) => self.delete_workspace(wi, event_loop),
             Some(TitleHit::TabClose(_)) => {}
             Some(TitleHit::NewWorkspace) => self.new_workspace(),
             Some(TitleHit::Find) => self.open_palette(),
