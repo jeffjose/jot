@@ -472,6 +472,22 @@ impl App {
             }
             Action::MiniRestart(id) => self.restart(id),
             Action::MiniStop(id) => self.stop_job(id),
+            Action::JobStop(id) => self.stop_job(id),
+            Action::JobPause(id) => self.pause_job(id),
+            Action::JobKill(id) => self.kill_job(id),
+            Action::JobTee(id) => self.tee(id, ""),
+            Action::JobQueue(id) => {
+                self.set_focus(id);
+                if self.bar.as_ref().is_none_or(|b| b.pane != id) {
+                    self.bar = None;
+                    self.toggle_bar();
+                }
+            }
+            Action::JobShowRow(id) => self.hide_job_row(id, false),
+            Action::JobOutput(id) => self.copy_job_output(id),
+            Action::BlockOutput(id, i) => self.copy_block_output(id, i),
+            Action::BlockGo(id, i) => self.go_to_block(id, i),
+            Action::RerunIn(id, cmd) => self.run_or_queue(id, cmd),
             Action::MiniCopyLine(id) => {
                 if let Some(line) = self.panes.get(&id).map(|p| p.last_line.clone()) {
                     self.clip_set(line, false);
@@ -1097,6 +1113,11 @@ impl App {
         if kind == Tag::Project {
             let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == Tag::Project).map(|(r, ..)| *r).unwrap_or_default();
             return self.open_project_menu(id, (r.x, r.y + r.h + self.px(2.0)));
+        }
+        // The header's command chip: what can be done to its command (chip.rs).
+        if kind == Tag::Job {
+            let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == Tag::Job).map(|(r, ..)| *r).unwrap_or_default();
+            return self.chip_menu(id, r);
         }
         let mut items: Vec<Option<Item>> = match kind {
             Tag::Multi => {

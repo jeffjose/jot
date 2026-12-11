@@ -17,6 +17,9 @@ pub struct Block {
     pub took: Duration,
     /// Its command line.
     pub command: String,
+    /// When it ended, for "3m" in the header's history and its moment of
+    /// "done" there.
+    pub at: Instant,
 }
 
 /// The program a command line runs: its first word that is not a
@@ -226,7 +229,7 @@ impl App {
                     // The new prompt is drawn by now: the command's rows end
                     // the row before it.
                     let end = row.saturating_sub(1).max(start);
-                    p.shell.blocks.push(Block { row: start, end, exit, took, command: line.trim().to_string() });
+                    p.shell.blocks.push(Block { row: start, end, exit, took, command: line.trim().to_string(), at: now });
                     p.shell.ended += 1;
                     p.shell.progress = None;
                     // Every command the pane ran is in its history, however it

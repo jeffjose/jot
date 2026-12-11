@@ -196,6 +196,21 @@ pub enum Action {
     RestartPane(u64),
     CopyLastOutput(u64),
     NotifyPane(u64),
+    /// A pane header's command chip (chip.rs): its job stopped (Ctrl C),
+    /// paused (Ctrl Z), killed, written to a file, a command queued after
+    /// it, its row shown again, what it printed so far copied; a command
+    /// of its history, by its place in the pane's blocks: its output
+    /// copied, scrolled to; a command run again in a pane.
+    JobStop(u64),
+    JobPause(u64),
+    JobKill(u64),
+    JobTee(u64),
+    JobQueue(u64),
+    JobShowRow(u64),
+    JobOutput(u64),
+    BlockOutput(u64, usize),
+    BlockGo(u64, usize),
+    RerunIn(u64, String),
     /// A line a pane printed: the pane gone to, its find open on the word,
     /// the `n`-th match from the newest picked.
     OutputAt(u64, String, usize),

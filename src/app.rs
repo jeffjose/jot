@@ -99,6 +99,11 @@ pub(crate) mod finder;
 mod finder;
 mod hosts;
 mod looks;
+mod chip;
+
+/// How long a pane's header says its last command ended (✓ 2:07) before
+/// it folds to the ⌄.
+const DONE_FOR: Duration = Duration::from_secs(5);
 
 // Colors from Radix, as the screen setup has them.
 const STATUS_BG: u32 = 0x111111;
@@ -2653,16 +2658,12 @@ impl App {
             if let Some((id, kind)) = tag.or(bare) {
                 match kind {
                     watch::Tag::Port(port) => self.open_port(port),
+                    // The command chip: the pane's commands listed under it
+                    // (chip.rs); its command line is Alt ; and in its menu.
                     watch::Tag::Job => {
                         self.set_focus(id);
-                        if self.running_job(id).is_none() {
-                            // Found without the shell's marks: nothing to queue behind.
-                        } else if self.job_row_hidden(id) {
-                            self.hide_job_row(id, false);
-                        } else if self.bar.as_ref().is_none_or(|b| b.pane != id) {
-                            self.bar = None;
-                            self.toggle_bar();
-                        }
+                        let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::Job).map(|(r, ..)| *r).unwrap_or_default();
+                        self.chip_history(id, r);
                     }
                     watch::Tag::Multi => self.toggle_multi_pane(id),
                     watch::Tag::Tee => self.open_tag_menu(id, kind),
@@ -4579,7 +4580,29 @@ impl App {
         } else if doing.is_none() && self.at_shell(id) {
             lead.0 = Some(crate::canvas::icons::TERMINAL);
         }
-        if let Some(doing) = doing.filter(|d| !d.words.is_empty() || d.mark.is_some() || !d.took.is_empty()) {
+        // The ⌄ at the chip's end, while the pane has commands to list or
+        // one runs; at the prompt the ⌄ alone, a ✗ before it when the last
+        // one failed.
+        // (A shell without marks has nothing to list: its command's chip
+        // has no ⌄, a click on it its menu.)
+        let listed = self.has_history(id) || self.running_job(id).is_some();
+        let chip_end = (listed || doing.is_some()).then(|| {
+            let cv = self.px(10.0);
+            let end = right;
+            if listed {
+                self.canvas.icon_in(crate::canvas::icons::CHEVRON_DOWN, Rect { x: right - self.px(6.0) - cv, y: bar.y + (h - cv) / 2, w: cv, h: cv }, cv, dim);
+                right -= self.px(6.0) + cv + self.px(2.0);
+            } else {
+                right -= self.px(4.0);
+            }
+            if doing.is_none() && self.last_failed(id) {
+                let iw = self.px(10.0);
+                self.canvas.icon_in(crate::canvas::icons::CLOSE, Rect { x: right - iw, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, mix(dim, fg, 140));
+                right -= iw + self.px(4.0);
+            }
+            end
+        });
+        if let Some(doing) = doing.filter(|d| !d.words.is_empty() || d.mark.is_some() || !d.took.is_empty() || d.ok.is_some()) {
             let (gap, iw) = (self.px(6.0), self.px(11.0));
             let took_w = if doing.took.is_empty() { 0 } else { gap + self.fonts.ui.width(&doing.took) };
             let worded = !doing.words.is_empty();
@@ -4607,13 +4630,19 @@ impl App {
                 if !doing.took.is_empty() {
                     self.canvas.text(&mut self.fonts.ui, &doing.took, (cx + gap) as f32, ty, dim, bar);
                 }
-                // A command running: a click on it opens its command line,
-                // or shows its hidden row again.
-                if doing.ok.is_none() {
-                    self.multi_tags.push((Rect { x: start - self.px(4.0), y: bar.y, w: right - start + self.px(4.0), h }, id, watch::Tag::Job));
-                }
                 right = start - self.px(4.0);
             }
+        }
+        // The chip, command, clock and ⌄ together: a click lists the pane's
+        // commands, a right click what can be done to the one running (or
+        // the last); lit under the pointer.
+        if let Some(end) = chip_end.filter(|e| *e > right) {
+            let r = Rect { x: right, y: bar.y + (h - b) / 2, w: end - right, h: b };
+            if self.multi_lit == Some((id, watch::Tag::Job)) {
+                self.canvas.round_fill(r, self.px(5.0), lift, 24);
+            }
+            self.multi_tags.push((Rect { y: bar.y, h, ..r }, id, watch::Tag::Job));
+            right -= self.px(2.0);
         }
         // The project and the title, in what room is left (no number: P5a's
         // cards); the sidebar's button first, tucked away, in the pane at
@@ -4744,7 +4773,24 @@ impl App {
         let mut after = if caption.is_empty() { x } else { end + self.px(10.0) };
         if hovered {
             let mut bx = (if caption.is_empty() { x - self.px(4.0) } else { end + self.px(4.0) }).max(bar.x);
-            for (kind, glyph) in [(watch::Tag::Rename, crate::canvas::icons::PENCIL), (watch::Tag::PaneCog, crate::canvas::icons::SETTINGS)] {
+            // No name: no pencil on nothing, but where the name would go,
+            // "Name this pane…", faint; a click there names it.
+            let mut tools: &[(watch::Tag, char)] = &[(watch::Tag::Rename, crate::canvas::icons::PENCIL), (watch::Tag::PaneCog, crate::canvas::icons::SETTINGS)];
+            if caption.is_empty() {
+                let hint = "Name this pane…";
+                let w = self.fonts.ui.width(hint) + self.px(12.0);
+                let r = Rect { x: bx, y: bar.y + (h - b) / 2, w: w.min((right - bx - b).max(0)), h: b };
+                let lit = self.multi_lit == Some((id, watch::Tag::Rename));
+                if lit {
+                    self.canvas.round_fill(r, self.px(5.0), lift, 24);
+                }
+                let (hx, hw) = (r.x + self.px(5.0), r.w - self.px(10.0));
+                self.canvas.text_fit(&mut self.fonts.ui, hint, hx, ty, hw, if lit { mix(dim, fg, 140) } else { mix(bg, dim, 150) }, bar);
+                self.multi_tags.push((r, id, watch::Tag::Rename));
+                bx += r.w + self.px(2.0);
+                tools = &tools[1..];
+            }
+            for &(kind, glyph) in tools {
                 let r = Rect { x: bx, y: bar.y + (h - b) / 2, w: b, h: b };
                 let lit = self.multi_lit == Some((id, kind));
                 if lit {
@@ -4815,9 +4861,22 @@ impl App {
             let took = jobrow::clock(p.fg_since.1.elapsed());
             return Some(Doing { mark: crate::canvas::icons::program_mark(&fg), words: fg, ok: None, took, program });
         }
-        // Back at the prompt: nothing. The last command, ✓ and its time
-        // read as if it still ran (the T6 header had them).
-        None
+        // Back at the prompt: for a moment (DONE_FOR), ✓ or ✗ and how long
+        // it took; then nothing, the ⌄ alone (the last command named for
+        // good read as if it still ran).
+        let last = s.blocks.last().filter(|b| b.at.elapsed() < DONE_FOR)?;
+        let took = if last.took.as_secs() == 0 { String::new() } else { jobrow::clock(last.took) };
+        Some(Doing { mark: None, words: String::new(), ok: Some(last.exit.unwrap_or(0) == 0), took, program: false })
+    }
+
+    /// Whether the pane has commands to list under its header's ⌄.
+    pub(super) fn has_history(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_some_and(|p| !p.shell.blocks.is_empty() || !p.shell.history.is_empty())
+    }
+
+    /// Whether the pane's last command failed, for the ✗ by its ⌄.
+    fn last_failed(&self, id: PaneId) -> bool {
+        self.panes.get(&id).and_then(|p| p.shell.blocks.last()).is_some_and(|b| b.exit.is_some_and(|e| e != 0))
     }
 
     /// Whether the pane is a shell with nothing of its own running: at its

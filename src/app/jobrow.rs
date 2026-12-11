@@ -94,6 +94,10 @@ impl App {
     /// and what a click does.
     pub(super) fn job_tip(&self, id: PaneId) -> String {
         let Some(p) = self.panes.get(&id) else { return String::new() };
+        // Nothing running: the chip is its ⌄ (and ✓ for a moment).
+        if self.pane_doing(id).is_none_or(|d| d.ok.is_some()) {
+            return "History  ·  right click: the last command".into();
+        }
         let job = self.running_job(id);
         let (cmd, since) = match &job {
             Some((_, since, cmd)) => (cmd.clone(), *since),
@@ -108,11 +112,7 @@ impl App {
         if let Some((_, s)) = self.job_stats.get(&id).filter(|(_, s)| !s.is_empty()) {
             lines.push(s.clone());
         }
-        match job {
-            Some(_) if self.job_row_hidden(id) => lines.push("Click to show its row again".into()),
-            Some(_) => lines.push("Click to queue what runs next  ·  Alt ;".into()),
-            None => {}
-        }
+        lines.push("Click: history  ·  right click: Stop, Kill…".into());
         lines.join("\n")
     }
 
@@ -461,4 +461,13 @@ fn hms(at: u64) -> String {
         libc::localtime_r(&t, &mut tm);
         format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
     }
+}
+
+/// When something began, `ago` before now, as the wall clock had it: "21:57".
+pub(super) fn wall(ago: Duration) -> String {
+    std::time::SystemTime::now()
+        .checked_sub(ago)
+        .and_then(|s| s.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| hms(d.as_secs())[..5].to_string())
+        .unwrap_or_default()
 }
