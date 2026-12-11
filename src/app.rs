@@ -2725,8 +2725,8 @@ impl App {
                     watch::Tag::Keep => self.keep_pane(id),
                     watch::Tag::Rename => {
                         self.set_focus(id);
-                        let (k, sid) = crate::mux::split_id(id);
-                        self.rename_terminal_prompt(k, sid);
+                        // Typed in place, where its name goes (inline.rs).
+                        self.rename_pane(id);
                     }
                     watch::Tag::PaneCog => {
                         self.set_focus(id);
@@ -4847,9 +4847,19 @@ impl App {
         }
         // Under the pointer: a pencil to rename the pane and a cog for its
         // own settings after its name, room kept for them.
-        let hovered = self.caption_hover == Some(id) && n > 0;
+        // Being renamed: the field where the name goes (inline.rs), typed
+        // into in place; no pencil meanwhile.
+        let (tk, tsid) = crate::mux::split_id(id);
+        let renaming = self.inline.as_ref().is_some_and(|i| i.target == inline::Target::Pane(tk, tsid));
+        let hovered = self.caption_hover == Some(id) && n > 0 && !renaming;
         let tools = if hovered { 2 * b + self.px(6.0) } else { 0 };
         let room = right - self.px(8.0) - x - tools;
+        if renaming {
+            let w = (room.max(0)).min(self.px(260.0));
+            let _ = self.draw_inline(inline::Target::Pane(tk, tsid), x, ty, w, false, bar);
+            x += w + self.px(10.0);
+            caption = String::new();
+        }
         let end = self.canvas.text_fit(&mut self.fonts.ui, &caption, x, ty, room.max(0), fg, bar);
         let mut after = if caption.is_empty() { x } else { end + self.px(10.0) };
         if hovered {
@@ -4859,13 +4869,13 @@ impl App {
             let mut tools: &[(watch::Tag, char)] = &[(watch::Tag::Rename, crate::canvas::icons::PENCIL), (watch::Tag::PaneCog, crate::canvas::icons::SETTINGS)];
             if caption.is_empty() {
                 let hint = "Name this pane…";
-                let w = self.fonts.ui.width(hint) + self.px(12.0);
+                let w = self.fonts.ui.width(hint) + self.px(18.0);
                 let r = Rect { x: bx, y: bar.y + (h - b) / 2, w: w.min((right - bx - b).max(0)), h: b };
                 let lit = self.multi_lit == Some((id, watch::Tag::Rename));
                 if lit {
                     self.canvas.round_fill(r, self.px(5.0), lift, 24);
                 }
-                let (hx, hw) = (r.x + self.px(5.0), r.w - self.px(10.0));
+                let (hx, hw) = (r.x + self.px(5.0), r.w - self.px(6.0));
                 self.canvas.text_fit(&mut self.fonts.ui, hint, hx, ty, hw, if lit { mix(dim, fg, 140) } else { mix(bg, dim, 150) }, bar);
                 self.multi_tags.push((r, id, watch::Tag::Rename));
                 bx += r.w + self.px(2.0);

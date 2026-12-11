@@ -10,6 +10,8 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Target {
     Terminal(usize, u64),
+    /// A terminal renamed in its pane's header, where its name goes.
+    Pane(usize, u64),
     /// A workspace, by its id.
     Workspace(u64),
 }
@@ -94,7 +96,7 @@ impl App {
         }
         self.inline_clicked = None;
         match target {
-            Target::Terminal(k, sid) => self.rename_terminal(k, sid),
+            Target::Terminal(k, sid) | Target::Pane(k, sid) => self.rename_terminal(k, sid),
             Target::Workspace(id) => {
                 if let Some(wi) = self.workspaces.iter().position(|w| w.id == id) {
                     self.rename_workspace_at(wi);
@@ -135,7 +137,7 @@ impl App {
         if keep {
             let name = i.field.string().trim().to_string();
             match i.target {
-                Target::Terminal(k, sid) => self.name_terminal(k, sid, &name),
+                Target::Terminal(k, sid) | Target::Pane(k, sid) => self.name_terminal(k, sid, &name),
                 Target::Workspace(id) => {
                     if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id).filter(|_| !name.is_empty()) {
                         ws.name = name;
@@ -194,5 +196,15 @@ impl App {
         let end = i.field.draw(&mut self.canvas, font, x, y, c.text, selection, true, clip);
         self.damage.push(r);
         Some(end)
+    }
+}
+
+impl App {
+    /// Pane `id`'s terminal renamed in place, in its header where its name
+    /// goes ("Name this pane…" clicked, or its pencil).
+    pub(super) fn rename_pane(&mut self, id: PaneId) {
+        let (k, sid) = crate::mux::split_id(id);
+        let name = self.given_name(k, sid).unwrap_or_default();
+        self.start_inline(Target::Pane(k, sid), &name);
     }
 }
