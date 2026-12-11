@@ -21,6 +21,10 @@ impl App {
         if let Some(s) = self.sel_copy.as_ref().filter(|s| s.copied.is_none() && s.rect.contains(x, y)) {
             return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));
         }
+        // The split button's row; a pane's Tools (splitpop.rs, tools/).
+        if let Some(tip) = self.split_pop_tip().or_else(|| self.tools_tip()) {
+            return Some(tip);
+        }
         // A machine's cog in the machines panel (hosts.rs).
         if let Some(tip) = self.hosts_tip() {
             return Some(tip);
@@ -73,8 +77,10 @@ impl App {
                 watch::Tag::PaneCog => "This pane".to_string(),
                 watch::Tag::Focus if zoomed => "Show all panes  ·  Alt Shift F".to_string(),
                 watch::Tag::Focus => "This pane alone  ·  Alt Shift F".to_string(),
-                watch::Tag::SplitRight => "Split right  ·  Alt V".to_string(),
-                watch::Tag::SplitDown => "Split down  ·  Alt S".to_string(),
+                watch::Tag::Split if self.split_pop.is_some() => return None,
+                watch::Tag::Split if self.split_way(*id) == Dir::Down => "Split down  ·  rest on it for more".to_string(),
+                watch::Tag::Split => "Split right  ·  rest on it for more".to_string(),
+                watch::Tag::Tools => "Tools  ·  Ctrl Shift J".to_string(),
                 watch::Tag::Minimize => "Minimize to a row  ·  it runs on".to_string(),
                 watch::Tag::Keep => "Shown for a look, gone after a restart  ·  click or type to keep it".to_string(),
                 watch::Tag::Multi => "Typed into with the others  ·  click to leave it out".to_string(),

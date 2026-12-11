@@ -64,7 +64,7 @@ struct Row {
 }
 
 /// When a command started, as a clock: today "13:31", before "Mon 13:31".
-fn started(ago: Duration) -> String {
+pub(in crate::app) fn started(ago: Duration) -> String {
     let at = std::time::SystemTime::now().checked_sub(ago).unwrap_or(std::time::UNIX_EPOCH);
     let secs = at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

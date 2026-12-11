@@ -20,6 +20,9 @@ pub struct Block {
     /// When it ended, for "3m" in the header's history and its moment of
     /// "done" there.
     pub at: Instant,
+    /// The row its output began on (the shell's mark C): where Find and
+    /// the Outline look, past the prompt and the line typed.
+    pub out: u64,
 }
 
 /// The program a command line runs: its first word that is not a
@@ -109,6 +112,8 @@ pub struct Shell {
     pub prompt_end: Option<(u16, u64)>,
     pub prompt_shown: String,
     pub running: Option<(Instant, u64, String)>,
+    /// The row the running command's output began on (its mark C).
+    pub out_row: u64,
     pub blocks: Vec<Block>,
 }
 
@@ -173,6 +178,7 @@ impl App {
                     let entered = p.shell.entered.take().filter(|e| !e.trim().is_empty());
                     let line = if !cmd.is_empty() { cmd } else { entered.unwrap_or_else(|| Self::typed(p, row)) };
                     p.shell.running = Some((now, start, line));
+                    p.shell.out_row = row;
                     // Its caption shows the restart button while it runs.
                     p.full = true;
                 }
@@ -231,7 +237,8 @@ impl App {
                     // cursor, or that row itself when the output did not end its
                     // line.
                     let end = if at_x > 0 { row } else { row.saturating_sub(1) }.max(start);
-                    p.shell.blocks.push(Block { row: start, end, exit, took, command: line.trim().to_string(), at: now });
+                    let out = p.shell.out_row.max(start).min(end.max(start));
+                    p.shell.blocks.push(Block { row: start, end, exit, took, command: line.trim().to_string(), at: now, out });
                     p.shell.ended += 1;
                     p.shell.progress = None;
                     // Every command the pane ran is in its history, however it

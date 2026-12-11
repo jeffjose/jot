@@ -1,0 +1,826 @@
+//! Tools: a pane's own panel, DevTools' way (18 on the "jot: not built
+//! yet" canvas, PC00–PC11). Docked at the pane's right (or bottom, left,
+//! top, from its ⋮), its tabs: Find, Outline, Background, Timers, Notes,
+//! Clipboard. Each pane has its own, open or shut, on its own side; the
+//! last tab used is the one it opens at. The pane gives up part of its
+//! room for it (lay_out): the panel is a card of its own beside it, its
+//! tab strip level with the pane's header.
+//!
+//! Ctrl Shift J opens or shuts it; Ctrl F opens it at Find, Ctrl Shift O
+//! at Outline; the header's Tools button and the pane's menu too. Esc in
+//! it goes back to the pane.
+
+mod background;
+mod clip;
+mod find;
+mod notes;
+mod outline;
+
+use super::*;
+use crate::canvas::{icons, mix};
+use crate::field::{Outcome, TextField};
+use winit::event::KeyEvent;
+use winit::keyboard::{KeyCode, PhysicalKey};
+
+pub(super) use background::{Run, Timer};
+pub(super) use notes::NoteStore;
+
+/// Where the panel sits in the pane's room.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Dock {
+    #[default]
+    Right,
+    Bottom,
+    Left,
+    Top,
+}
+
+impl Dock {
+    pub const ALL: [Dock; 4] = [Dock::Right, Dock::Bottom, Dock::Left, Dock::Top];
+    pub fn name(self) -> &'static str {
+        match self {
+            Dock::Right => "Right",
+            Dock::Bottom => "Bottom",
+            Dock::Left => "Left",
+            Dock::Top => "Top",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum Tab {
+    #[default]
+    Find,
+    Outline,
+    Background,
+    Timers,
+    Notes,
+    Clipboard,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 6] = [Tab::Find, Tab::Outline, Tab::Background, Tab::Timers, Tab::Notes, Tab::Clipboard];
+    pub fn name(self) -> &'static str {
+        match self {
+            Tab::Find => "Find",
+            Tab::Outline => "Outline",
+            Tab::Background => "Background",
+            Tab::Timers => "Timers",
+            Tab::Notes => "Notes",
+            Tab::Clipboard => "Clipboard",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Tab::Find => "Ctrl F",
+            Tab::Outline => "Ctrl Shift O",
+            _ => "",
+        }
+    }
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+}
+
+/// Whose things a list shows: this pane's, its workspace's, all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Scope {
+    #[default]
+    Pane,
+    Workspace,
+    All,
+}
+
+/// What can be pressed in a panel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    Tab(Tab),
+    Dock,
+    Close,
+    /// A tab's text field.
+    Field,
+    /// A choice in a tab's row of choices (scope, kind), by its place.
+    Choice(u8),
+    /// A row of a tab's list, by its place in it.
+    Row(usize),
+    /// A button on a row (by the row's place and the button's).
+    Act(usize, u8),
+    /// A button of the tab's own (by its place).
+    Button(u8),
+    /// Anywhere else in it.
+    Body,
+}
+
+/// A pane's panel: shown or not, where, how big, which tab, and each tab's
+/// own state.
+#[derive(Default)]
+pub struct ToolsView {
+    pub open: bool,
+    pub dock: Dock,
+    pub tab: Tab,
+    /// Its width (docked at a side) or height (at the top or bottom) as
+    /// dragged; 0: as it comes.
+    pub size: i32,
+    /// How far each tab's list is scrolled, in rows.
+    pub scroll: [usize; 6],
+    pub lit: Option<Hit>,
+    pub find: find::FindTab,
+    pub bg: background::BgTab,
+    pub timers: background::TimerTab,
+    pub notes: notes::NotesTab,
+    pub clip: clip::ClipTab,
+}
+
+impl ToolsView {
+    /// The field keys go to in the tab shown, if it has one.
+    fn field_mut(&mut self) -> Option<&mut TextField> {
+        match self.tab {
+            Tab::Find => Some(&mut self.find.field),
+            Tab::Background => Some(&mut self.bg.field),
+            Tab::Timers => Some(&mut self.timers.field),
+            Tab::Notes => Some(&mut self.notes.field),
+            Tab::Outline | Tab::Clipboard => None,
+        }
+    }
+}
+
+/// What a panel draws with: its colors, worked out once a frame.
+#[derive(Clone, Copy)]
+pub(super) struct Ink {
+    pub ground: u32,
+    pub body: u32,
+    pub strip: u32,
+    pub edge: u32,
+    pub text: u32,
+    pub dim: u32,
+    pub faint: u32,
+    pub lit_row: u32,
+    pub field: u32,
+    pub accent: u32,
+    pub bgrun: u32,
+    pub ok: u32,
+    pub bad: u32,
+    pub warn: u32,
+}
+
+/// The panel's rows: one size for every tab's list.
+pub(super) fn row_h(app: &App) -> i32 {
+    app.fonts.ui.height + app.px(12.0)
+}
+
+impl App {
+    pub(super) fn tools_ink(&self) -> Ink {
+        let t = self.cur_theme;
+        let c = t.chrome();
+        let lift = if t.dark { 0xFFFFFF } else { 0x000000 };
+        Ink {
+            ground: self.card_ground(),
+            body: mix(t.bg, lift, if t.dark { 5 } else { 3 }),
+            strip: mix(t.bg, lift, if t.dark { 10 } else { 6 }),
+            edge: mix(t.bg, lift, 16),
+            text: c.text,
+            dim: c.dim,
+            faint: c.faint,
+            lit_row: mix(t.bg, lift, if t.dark { 24 } else { 14 }),
+            field: mix(t.bg, 0x000000, if t.dark { 40 } else { 8 }),
+            accent: self.cur_accent,
+            bgrun: 0x8B7CF6,
+            ok: 0x3DBB7E,
+            bad: 0xE5484D,
+            warn: 0xF0B43C,
+        }
+    }
+
+    /// Whether pane `id` has its Tools open.
+    pub(super) fn tools_open(&self, id: PaneId) -> bool {
+        self.tools.get(&id).is_some_and(|v| v.open)
+    }
+
+    /// The pane's room split between it and its Tools: the pane's part and
+    /// the panel's, when it is open. A side too narrow for both puts the
+    /// panel below; a room too small for any keeps it shut.
+    pub(super) fn tools_split(&self, id: PaneId, r: Rect) -> Option<(Rect, Rect)> {
+        let v = self.tools.get(&id).filter(|v| v.open)?;
+        let gap = self.card_gap();
+        let narrow = r.w < self.px(760.0);
+        let dock = match v.dock {
+            Dock::Right | Dock::Left if narrow => Dock::Bottom,
+            d => d,
+        };
+        match dock {
+            Dock::Right | Dock::Left => {
+                let want = if v.size > 0 { v.size } else { (r.w * 34 / 100).clamp(self.px(320.0), self.px(520.0)) };
+                let w = want.clamp(self.px(240.0), (r.w - gap - self.px(320.0)).max(self.px(240.0)));
+                let pane_w = r.w - w - gap;
+                if pane_w < self.px(200.0) {
+                    return None;
+                }
+                Some(if dock == Dock::Right {
+                    (Rect { w: pane_w, ..r }, Rect { x: r.x + pane_w + gap, w, ..r })
+                } else {
+                    (Rect { x: r.x + w + gap, w: pane_w, ..r }, Rect { w, ..r })
+                })
+            }
+            Dock::Bottom | Dock::Top => {
+                let want = if v.size > 0 { v.size } else { (r.h * 40 / 100).clamp(self.px(200.0), self.px(420.0)) };
+                let h = want.clamp(self.px(140.0), (r.h - gap - self.px(160.0)).max(self.px(140.0)));
+                let pane_h = r.h - h - gap;
+                if pane_h < self.px(120.0) {
+                    return None;
+                }
+                Some(if dock == Dock::Bottom {
+                    (Rect { h: pane_h, ..r }, Rect { y: r.y + pane_h + gap, h, ..r })
+                } else {
+                    (Rect { y: r.y + h + gap, h: pane_h, ..r }, Rect { h, ..r })
+                })
+            }
+        }
+    }
+
+    /// Opens pane `id`'s Tools at `tab` (the last one used when none), or
+    /// shuts it when it is open at that tab already (or `tab` is None).
+    /// `typing`: keys go to the tab's field.
+    pub(super) fn tools_toggle(&mut self, id: PaneId, tab: Option<Tab>, typing: bool) {
+        let last = self.tools_last;
+        let v = self.tools.entry(id).or_default();
+        let want = tab.unwrap_or(if v.open { v.tab } else { last });
+        let shut = v.open && (tab.is_none() || (v.tab == want && !typing));
+        if shut {
+            v.open = false;
+            if self.tools_focus == Some(id) {
+                self.tools_focus = None;
+            }
+        } else {
+            v.open = true;
+            v.tab = want;
+            self.tools_last = want;
+            self.tools_news.remove(&id);
+            self.tools_focus = (typing && v.field_mut().is_some()).then_some(id);
+            if want == Tab::Find {
+                self.find_refresh(id);
+            }
+        }
+        self.tools_changed(id);
+    }
+
+    /// Opens pane `id`'s Tools at `tab`, whatever it showed; keys to its
+    /// field when it has one.
+    pub(super) fn tools_show(&mut self, id: PaneId, tab: Tab) {
+        let v = self.tools.entry(id).or_default();
+        v.open = true;
+        v.tab = tab;
+        self.tools_last = tab;
+        self.tools_news.remove(&id);
+        let has_field = v.field_mut().is_some();
+        if has_field {
+            if let Some(f) = v.field_mut() {
+                f.select_all();
+            }
+        }
+        self.tools_focus = has_field.then_some(id);
+        if tab == Tab::Find {
+            self.find_refresh(id);
+        }
+        self.tools_changed(id);
+    }
+
+    /// The pane's room changed with its panel: laid out again, all drawn.
+    fn tools_changed(&mut self, id: PaneId) {
+        self.save_tools();
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.full = true;
+        }
+        self.tools_dirty = true;
+        self.full = true;
+        self.relayout();
+    }
+
+    /// Something in pane `id`'s panel changed: drawn again (it alone).
+    pub(super) fn tools_touch(&mut self, id: PaneId) {
+        if self.tools_rects.contains_key(&id) {
+            self.tools_dirty = true;
+            self.redraw();
+        }
+    }
+
+    /// The panel the point is on, if any.
+    pub(super) fn tools_at(&self, x: i32, y: i32) -> Option<PaneId> {
+        self.tools_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(id, _)| *id)
+    }
+
+    /// Drawn on a whole frame, or when one changed: every panel shown.
+    pub(super) fn draw_tools(&mut self, full: bool) {
+        if !(full || self.tools_dirty) || self.tools_rects.is_empty() {
+            self.tools_dirty = false;
+            return;
+        }
+        self.tools_dirty = false;
+        self.tools_hits.clear();
+        let shown: Vec<(PaneId, Rect)> = self.tools_rects.iter().map(|(id, r)| (*id, *r)).collect();
+        let ink = self.tools_ink();
+        for (id, r) in shown {
+            self.draw_tools_panel(id, r, ink);
+        }
+    }
+
+    fn draw_tools_panel(&mut self, id: PaneId, r: Rect, ink: Ink) {
+        let Some(v) = self.tools.get(&id) else { return };
+        let (tab, lit) = (v.tab, v.lit);
+        let px = |app: &App, v: f32| app.px(v);
+        // The card: its ground at the corners, its body, its edge.
+        self.canvas.fill(r, ink.ground);
+        let radius = self.card_radius();
+        self.canvas.round_fill(r, radius, ink.body, 255);
+        // The tab strip, as tall as a pane's header, level with it.
+        let strip_h = self.caption_h().max(self.px(32.0));
+        let strip = Rect { h: strip_h, ..r };
+        self.canvas.round_fill(Rect { h: strip_h + radius, ..r }, radius, ink.strip, 255);
+        self.canvas.fill(Rect { y: r.y + strip_h, h: radius, ..r }, ink.body);
+        self.canvas.fill(Rect { x: r.x, y: r.y + strip_h, w: r.w, h: 1 }, ink.edge);
+        let mut hits: Vec<(Rect, Hit)> = Vec::new();
+        // At its right: ⋮ (where it docks) and ×.
+        let b = strip_h - px(self, 8.0);
+        let mut right = r.x + r.w - px(self, 4.0);
+        for (hit, glyph) in [(Hit::Close, icons::CLOSE), (Hit::Dock, '\u{0}')] {
+            let br = Rect { x: right - b, y: r.y + (strip_h - b) / 2, w: b, h: b };
+            let on = lit == Some(hit);
+            if on {
+                self.canvas.round_fill(br, px(self, 5.0), ink.lit_row, 255);
+            }
+            let color = if on { ink.text } else { ink.dim };
+            if glyph == '\u{0}' {
+                // ⋮, three dots down.
+                let d = px(self, 2.5).max(2);
+                for i in -1..=1 {
+                    let cy = br.y + br.h / 2 + i * px(self, 5.0) - d / 2;
+                    self.canvas.round_fill(Rect { x: br.x + (br.w - d) / 2, y: cy, w: d, h: d }, d / 2, color, 255);
+                }
+            } else {
+                let s = px(self, 14.0);
+                self.canvas.icon_in(glyph, br, s, color);
+            }
+            hits.push((br, hit));
+            right = br.x - px(self, 2.0);
+        }
+        // The tabs, names after their icons; only icons where they do not
+        // fit.
+        let counts = self.tools_counts(id);
+        let small = self.fonts.small.height;
+        let tab_room = right - (r.x + px(self, 4.0));
+        let icon = px(self, 14.0);
+        let pad = px(self, 8.0);
+        let named: i32 = Tab::ALL.iter().map(|t| icon + px(self, 6.0) + self.fonts.small.width(t.name()) + counts[t.index()].as_ref().map_or(0, |n| px(self, 4.0) + self.fonts.small.width(n)) + 2 * pad).sum();
+        let with_names = named <= tab_room;
+        let mut x = r.x + px(self, 4.0);
+        for t in Tab::ALL {
+            let count = counts[t.index()].clone();
+            let w = if with_names { icon + px(self, 6.0) + self.fonts.small.width(t.name()) + count.as_ref().map_or(0, |n| px(self, 4.0) + self.fonts.small.width(n)) + 2 * pad } else { icon + 2 * pad };
+            let tr = Rect { x, y: r.y, w, h: strip_h };
+            let on = t == tab;
+            let hover = lit == Some(Hit::Tab(t));
+            let color = if on || hover { ink.text } else { ink.dim };
+            self.draw_tab_icon(t, Rect { x: x + pad, y: r.y + (strip_h - icon) / 2, w: icon, h: icon }, color);
+            if with_names {
+                let tx = x + pad + icon + px(self, 6.0);
+                let end = self.canvas.text(&mut self.fonts.small, t.name(), tx as f32, r.y + (strip_h - small) / 2, color, strip);
+                if let Some(n) = &count {
+                    let nx = end + px(self, 4.0);
+                    self.canvas.text(&mut self.fonts.small, n, nx as f32, r.y + (strip_h - small) / 2, ink.faint, strip);
+                }
+            }
+            if on {
+                let u = px(self, 2.0).max(2);
+                self.canvas.fill(Rect { x: x + pad / 2, y: r.y + strip_h - u, w: w - pad, h: u }, ink.accent);
+            }
+            hits.push((tr, Hit::Tab(t)));
+            x += w;
+        }
+        // Too narrow for every name: icons alone, in places that do not move
+        // as the tab changes, the one shown named after them.
+        if !with_names && x + px(self, 10.0) < right {
+            let name = tab.name();
+            let nx = x + px(self, 6.0);
+            let room = right - nx - px(self, 4.0);
+            self.canvas.text_fit(&mut self.fonts.small, name, nx, r.y + (strip_h - small) / 2, room, ink.dim, strip);
+        }
+        // The tab's body.
+        let body = Rect { x: r.x, y: r.y + strip_h + 1, w: r.w, h: r.h - strip_h - 1 };
+        let mut body_hits = Vec::new();
+        match tab {
+            Tab::Find => self.draw_find_tab(id, body, ink, &mut body_hits),
+            Tab::Outline => self.draw_outline_tab(id, body, ink, &mut body_hits),
+            Tab::Background => self.draw_bg_tab(id, body, ink, &mut body_hits),
+            Tab::Timers => self.draw_timers_tab(id, body, ink, &mut body_hits),
+            Tab::Notes => self.draw_notes_tab(id, body, ink, &mut body_hits),
+            Tab::Clipboard => self.draw_clip_tab(id, body, ink, &mut body_hits),
+        }
+        // The edge over all, its corners round.
+        let focused = self.focused() == Some(id);
+        let t = self.cur_theme;
+        let edge = mix(t.bg, if t.dark { 0xFFFFFF } else { 0x000000 }, if focused { 36 } else { 16 });
+        self.canvas.card(r, radius, ink.ground, edge);
+        self.damage.push(r);
+        // Later pushes win (the body's buttons over its rows).
+        self.tools_hits.push((body, id, Hit::Body));
+        for (hr, h) in hits.into_iter().chain(body_hits) {
+            self.tools_hits.push((hr, id, h));
+        }
+    }
+
+    /// The counts after the tabs' names: what runs in the background, the
+    /// timers set, the notes.
+    fn tools_counts(&self, id: PaneId) -> [Option<String>; 6] {
+        let running = self.bg_runs.get(&id).map_or(0, |r| r.iter().filter(|r| r.running()).count());
+        let timers = self.timers.iter().filter(|t| t.pane == id).count();
+        let notes = self.note_count(id);
+        let n = |v: usize| (v > 0).then(|| v.to_string());
+        [None, None, n(running), n(timers), n(notes), None]
+    }
+
+    /// A tab's mark, drawn: the icon font's where it has one, lines where
+    /// it has not (a clock, a list).
+    pub(super) fn draw_tab_icon(&mut self, t: Tab, r: Rect, color: u32) {
+        match t {
+            Tab::Find => self.canvas.icon_in(icons::SEARCH, r, r.w, color),
+            Tab::Background => self.canvas.icon_in(icons::LAYERS, r, r.w, color),
+            Tab::Notes => self.canvas.icon_in(icons::PENCIL, r, r.w, color),
+            Tab::Clipboard => self.canvas.icon_in(icons::COPY, r, r.w, color),
+            Tab::Timers => self.draw_clock(r, color),
+            Tab::Outline => {
+                // Three rows, a dot before each.
+                let line = self.px(1.4).max(1);
+                for i in 0..3 {
+                    let y = r.y + r.h / 4 + i * r.h / 4;
+                    let d = line + 1;
+                    self.canvas.fill(Rect { x: r.x + r.w / 8, y: y - d / 2, w: d, h: d }, color);
+                    self.canvas.fill(Rect { x: r.x + r.w * 3 / 8, y: y - line / 2, w: r.w * 5 / 8, h: line }, color);
+                }
+            }
+        }
+    }
+
+    /// A clock: a ring, its hands.
+    pub(super) fn draw_clock(&mut self, r: Rect, color: u32) {
+        let line = self.px(1.4).max(1);
+        let s = r.w.min(r.h) - self.px(2.0);
+        let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
+        self.canvas.ring(q, s / 2, line, color);
+        let c = (q.x + s / 2, q.y + s / 2);
+        self.canvas.fill(Rect { x: c.0 - line / 2, y: q.y + s / 4, w: line, h: s / 4 + line / 2 }, color);
+        self.canvas.fill(Rect { x: c.0, y: c.1 - line / 2, w: s / 5, h: line }, color);
+    }
+
+    /// The Tools mark (the header's button, the pane's menu): a pane with a
+    /// side docked at its right, three short tab lines in it.
+    pub(in crate::app) fn draw_tools_mark(&mut self, r: Rect, color: u32) {
+        let line = self.px(1.25).max(1);
+        let s = r.w.min(r.h);
+        let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
+        self.canvas.ring(q, self.px(2.5), line, color);
+        let x = q.x + s * 6 / 10;
+        self.canvas.fill(Rect { x, y: q.y, w: line, h: s }, color);
+        for i in 1..=3 {
+            let y = q.y + s * i / 4 - line / 2;
+            self.canvas.fill(Rect { x: x + line + self.px(1.5), y, w: q.x + s - x - line - self.px(3.5), h: line }, color);
+        }
+    }
+
+    /// The pointer over a panel: what it is on lit. True when it is on one.
+    pub(super) fn tools_hover(&mut self, x: i32, y: i32) -> bool {
+        let on = self.tools_hits.iter().rev().find(|(r, _, _)| r.contains(x, y)).map(|(_, id, h)| (*id, *h));
+        let mut changed = false;
+        for (id, v) in self.tools.iter_mut() {
+            let want = on.filter(|(i, _)| i == id).map(|(_, h)| h).filter(|h| *h != Hit::Body);
+            if v.lit != want {
+                v.lit = want;
+                changed = true;
+            }
+        }
+        if changed {
+            self.tools_dirty = true;
+            self.redraw();
+        }
+        if on.is_some() {
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::Default);
+            }
+        }
+        on.is_some()
+    }
+
+    /// A press on a panel: what it is on done. True when it was on one.
+    pub(super) fn tools_click(&mut self, x: i32, y: i32, right: bool) -> bool {
+        let Some(id) = self.tools_at(x, y) else { return false };
+        // The pane is the one you are in from here on.
+        if self.focused() != Some(id) {
+            self.set_focus(id);
+        }
+        let hit = self.tools_hits.iter().rev().find(|(r, i, _)| *i == id && r.contains(x, y)).map(|(r, _, h)| (*r, *h));
+        let Some((hr, hit)) = hit else { return true };
+        if right {
+            return true;
+        }
+        match hit {
+            Hit::Tab(t) => {
+                if let Some(v) = self.tools.get_mut(&id) {
+                    v.tab = t;
+                }
+                self.tools_last = t;
+                self.save_tools();
+                let typing = self.tools.get_mut(&id).is_some_and(|v| v.field_mut().is_some());
+                self.tools_focus = typing.then_some(id);
+                if t == Tab::Find {
+                    self.find_refresh(id);
+                }
+            }
+            Hit::Close => {
+                self.tools_toggle(id, None, false);
+                return true;
+            }
+            Hit::Dock => self.tools_dock_menu(id, hr),
+            Hit::Field => self.tools_focus = Some(id),
+            Hit::Body => self.tools_focus = None,
+            h => {
+                let tab = self.tools.get(&id).map(|v| v.tab).unwrap_or_default();
+                match tab {
+                    Tab::Find => self.find_tab_click(id, h),
+                    Tab::Outline => self.outline_tab_click(id, h),
+                    Tab::Background => self.bg_tab_click(id, h),
+                    Tab::Timers => self.timers_tab_click(id, h),
+                    Tab::Notes => self.notes_tab_click(id, h),
+                    Tab::Clipboard => self.clip_tab_click(id, h),
+                }
+            }
+        }
+        self.tools_dirty = true;
+        self.redraw();
+        true
+    }
+
+    /// The wheel over a panel: its list scrolled. True when it was on one.
+    pub(super) fn tools_wheel(&mut self, x: i32, y: i32, lines: isize) -> bool {
+        let Some(id) = self.tools_at(x, y) else { return false };
+        if let Some(v) = self.tools.get_mut(&id) {
+            let i = v.tab.index();
+            v.scroll[i] = (v.scroll[i] as isize + lines.signum() * 2).max(0) as usize;
+        }
+        self.tools_dirty = true;
+        self.redraw();
+        true
+    }
+
+    /// ⋮: where the panel goes.
+    fn tools_dock_menu(&mut self, id: PaneId, at: Rect) {
+        let pane = id as u64;
+        let now = self.tools.get(&id).map(|v| v.dock).unwrap_or_default();
+        let items: Vec<Option<crate::palette::Item>> = Dock::ALL
+            .iter()
+            .map(|d| Some(crate::palette::Item { label: format!("Dock {}", d.name().to_lowercase()), hint: String::new(), action: crate::palette::Action::ToolsDock(pane, *d as u8) }))
+            .collect();
+        self.open_items_menu(items);
+        // The side it is on: a check, an icon (never a letter).
+        let dim = self.cur_theme.chrome().dim;
+        if let Some(m) = &mut self.menu {
+            m.icons = Dock::ALL.iter().map(|d| (*d == now).then_some((icons::CHECK, dim))).collect();
+        }
+        let w = self.menu_boxes().map_or(0, |(b, _)| b.rect.w);
+        let at = ((at.x + at.w - w).max(0), at.y + at.h + self.px(2.0));
+        self.menu_at = at;
+        if let Some(m) = &mut self.menu {
+            m.at = at;
+        }
+        self.redraw();
+    }
+
+    /// The panel moved to another side of its pane.
+    pub(super) fn tools_dock(&mut self, id: PaneId, dock: u8) {
+        if let Some(v) = self.tools.get_mut(&id) {
+            v.dock = Dock::ALL.get(dock as usize).copied().unwrap_or_default();
+            v.size = 0;
+        }
+        self.tools_changed(id);
+    }
+
+    /// A key while a panel's field has the keys: typed into it, or the
+    /// tab's own keys (↑ ↓ Enter), Esc back to the pane. True when taken.
+    pub(super) fn tools_key(&mut self, event: &KeyEvent) -> bool {
+        let Some(id) = self.tools_focus else { return false };
+        if !self.tools_open(id) {
+            self.tools_focus = None;
+            return false;
+        }
+        let PhysicalKey::Code(code) = event.physical_key else { return false };
+        let ctrl = self.mods.control_key();
+        // The window's own keys (Ctrl Shift J, Ctrl K…) are not the field's.
+        if ctrl && self.mods.shift_key() && !matches!(code, KeyCode::KeyV | KeyCode::KeyC) {
+            return false;
+        }
+        if ctrl && matches!(code, KeyCode::KeyK | KeyCode::KeyP | KeyCode::KeyT | KeyCode::KeyW | KeyCode::KeyN | KeyCode::Comma | KeyCode::Tab | KeyCode::Equal | KeyCode::Minus | KeyCode::Digit0) {
+            return false;
+        }
+        // Ctrl F again, in Find: its words chosen, to type over.
+        if ctrl && code == KeyCode::KeyF {
+            if let Some(v) = self.tools.get_mut(&id) {
+                v.tab = Tab::Find;
+                v.find.field.select_all();
+            }
+            self.tools_touch(id);
+            return true;
+        }
+        if code == KeyCode::Escape {
+            self.tools_focus = None;
+            self.tools_touch(id);
+            return true;
+        }
+        let tab = self.tools.get(&id).map(|v| v.tab).unwrap_or_default();
+        let taken = match tab {
+            Tab::Find => self.find_tab_key(id, code),
+            Tab::Background => self.bg_tab_key(id, code),
+            Tab::Timers => self.timers_tab_key(id, code),
+            Tab::Notes => self.notes_tab_key(id, code),
+            _ => false,
+        };
+        if taken {
+            self.tools_touch(id);
+            return true;
+        }
+        let pasted = if ctrl && code == KeyCode::KeyV { self.clip_get(false) } else { None };
+        let mods = self.mods;
+        let Some(v) = self.tools.get_mut(&id) else { return false };
+        let Some(field) = v.field_mut() else { return false };
+        let out = field.key(code, mods, event.text.as_deref(), &mut || pasted.clone(), &mut |_| {});
+        if out == Outcome::Changed && tab == Tab::Find {
+            self.find_refresh(id);
+        }
+        self.tools_touch(id);
+        out != Outcome::Ignored || event.text.is_some()
+    }
+
+    /// Text of row `row` of pane `id`'s terminal (counted from the top of
+    /// its scrollback), its blanks trimmed off the end.
+    pub(super) fn row_text(&self, id: PaneId, row: u64) -> String {
+        let Some(p) = self.panes.get(&id) else { return String::new() };
+        let mut cells = Vec::new();
+        p.term.screen_row(row, p.cols, &mut cells);
+        let s: String = cells.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect();
+        s.trim_end().to_string()
+    }
+
+    /// Pane `id` scrolled to show row `row`, the row selected (lit) until
+    /// the next click.
+    pub(super) fn go_to_row(&mut self, id: PaneId, row: u64) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        p.term.scroll_to(row.saturating_sub(3));
+        let cols = p.cols.saturating_sub(1);
+        p.term.select_rows((0, row), (cols, row));
+        p.full = true;
+        self.redraw();
+    }
+
+    /// A list's rows drawn in `area` from its scroll: which rows show, and
+    /// the row height; the scroll kept within the list.
+    pub(super) fn tools_window(&mut self, id: PaneId, area: Rect, n: usize) -> (usize, usize, i32) {
+        let rh = row_h(self);
+        let fit = (area.h / rh).max(1) as usize;
+        let Some(v) = self.tools.get_mut(&id) else { return (0, 0, rh) };
+        let i = v.tab.index();
+        v.scroll[i] = v.scroll[i].min(n.saturating_sub(fit));
+        let top = v.scroll[i];
+        (top, (top + fit).min(n), rh)
+    }
+
+    /// A row of choices (a scope, a kind), as a segmented control; the
+    /// one chosen lit. Its right edge.
+    pub(super) fn tools_choices(&mut self, x: i32, y: i32, labels: &[&str], chosen: usize, ink: Ink, hits: &mut Vec<(Rect, Hit)>) -> i32 {
+        let h = self.fonts.small.height + self.px(10.0);
+        let pad = self.px(9.0);
+        let widths: Vec<i32> = labels.iter().map(|l| self.fonts.small.width(l) + 2 * pad).collect();
+        let total: i32 = widths.iter().sum::<i32>() + self.px(4.0);
+        let frame = Rect { x, y, w: total, h };
+        self.canvas.round_fill(frame, self.px(6.0), ink.field, 255);
+        let mut cx = x + self.px(2.0);
+        for (i, l) in labels.iter().enumerate() {
+            let r = Rect { x: cx, y: y + self.px(2.0), w: widths[i], h: h - self.px(4.0) };
+            if i == chosen {
+                self.canvas.round_fill(r, self.px(4.0), ink.lit_row, 255);
+            }
+            let small = self.fonts.small.height;
+            self.canvas.text(&mut self.fonts.small, l, (r.x + pad) as f32, r.y + (r.h - small) / 2, if i == chosen { ink.text } else { ink.dim }, r);
+            hits.push((r, Hit::Choice(i as u8)));
+            cx += widths[i];
+        }
+        x + total
+    }
+
+    /// A tab's text field: its box, its words or what it is for, lit while
+    /// keys go to it.
+    pub(super) fn tools_field(&mut self, id: PaneId, r: Rect, hint: &str, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
+        let typing = self.tools_focus == Some(id);
+        self.canvas.round_fill(r, self.px(6.0), ink.field, 255);
+        self.canvas.ring(r, self.px(6.0), 1, if typing { ink.accent } else { ink.edge });
+        let uh = self.fonts.ui.height;
+        let tx = r.x + self.px(10.0);
+        let ty = r.y + (r.h - uh) / 2;
+        let clip = Rect { x: tx, y: r.y, w: r.w - self.px(20.0), h: r.h };
+        let Some(v) = self.tools.get_mut(&id) else { return };
+        let Some(field) = v.field_mut() else { return };
+        let empty = field.string().is_empty();
+        let field = field.clone();
+        if empty {
+            self.canvas.text(&mut self.fonts.ui, hint, tx as f32, ty, ink.faint, clip);
+        }
+        if !empty || typing {
+            field.draw(&mut self.canvas, &mut self.fonts.ui, tx, ty, ink.text, mix(ink.accent, ink.body, 140), typing, clip);
+        }
+        hits.push((r, Hit::Field));
+    }
+
+    /// A row lit under the pointer, or picked.
+    pub(super) fn tools_row_ground(&mut self, r: Rect, on: bool, ink: Ink) {
+        if on {
+            self.canvas.round_fill(r, self.px(6.0), ink.lit_row, 255);
+        }
+    }
+
+    /// Whether the pointer is on hit `h` of pane `id`'s panel.
+    pub(super) fn tools_lit(&self, id: PaneId, h: Hit) -> bool {
+        self.tools.get(&id).is_some_and(|v| v.lit == Some(h))
+    }
+
+    /// What the pointer is on in a panel, for its tooltip.
+    pub(super) fn tools_tip(&self) -> Option<(Rect, String)> {
+        let (x, y) = self.pointer;
+        let (r, id, h) = self.tools_hits.iter().rev().find(|(r, _, _)| r.contains(x, y))?;
+        let tab = self.tools.get(id)?.tab;
+        let words = match h {
+            Hit::Dock => "Dock".to_string(),
+            Hit::Close => "Close Tools  ·  Ctrl Shift J".to_string(),
+            Hit::Tab(t) if !t.key().is_empty() => format!("{}  ·  {}", t.name(), t.key()),
+            Hit::Tab(t) => t.name().to_string(),
+            Hit::Act(_, a) => match (tab, a) {
+                (Tab::Background, 0) => "Open as a pane".into(),
+                (Tab::Background, 1) => "Stop".into(),
+                (Tab::Background, _) => "Run again".into(),
+                (Tab::Notes, 0) => "Run in the background".into(),
+                (Tab::Notes, 1) => "Where it was".into(),
+                (Tab::Notes, _) => "Remove".into(),
+                (Tab::Clipboard, 0) => "Put at the prompt".into(),
+                (Tab::Clipboard, _) => "Keep".into(),
+                (Tab::Timers, _) => "Remove".into(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((*r, words))
+    }
+}
+
+impl App {
+    /// Logical pixels to the screen's, without holding the app (for use in
+    /// the middle of drawing calls).
+    pub(super) fn pxer(&self) -> impl Fn(f32) -> i32 {
+        let s = self.scale;
+        move |v: f32| (v * s).round() as i32
+    }
+}
+
+impl App {
+    /// Each pane's Tools kept between windows (state/tools): a line a pane,
+    /// "terminal\topen\tdock\ttab\tsize"; and the tab used last.
+    pub(in crate::app) fn save_tools(&self) {
+        let mut text = format!("last\t{}\n", self.tools_last.index());
+        for (id, v) in &self.tools {
+            text.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", crate::mux::base_id(*id), v.open as u8, v.dock as u8, v.tab.index(), v.size));
+        }
+        let _ = std::fs::create_dir_all(crate::persist::state_dir());
+        let _ = std::fs::write(crate::persist::state_dir().join("tools"), text);
+    }
+
+    /// The panes' Tools as this window (or the last) left them.
+    pub(in crate::app) fn load_tools(&mut self) {
+        let Ok(text) = std::fs::read_to_string(crate::persist::state_dir().join("tools")) else { return };
+        let mut any = false;
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.first() == Some(&"last") {
+                if let Some(t) = f.get(1).and_then(|s| s.parse::<usize>().ok()).and_then(|i| Tab::ALL.get(i)) {
+                    self.tools_last = *t;
+                }
+                continue;
+            }
+            let [pane, open, dock, tab, size] = f[..] else { continue };
+            let Ok(base) = pane.parse::<u64>() else { continue };
+            let Some(id) = self.panes.keys().copied().find(|p| crate::mux::base_id(*p) == base) else { continue };
+            let v = self.tools.entry(id).or_default();
+            v.open = open == "1";
+            v.dock = dock.parse::<usize>().ok().and_then(|i| Dock::ALL.get(i)).copied().unwrap_or_default();
+            v.tab = tab.parse::<usize>().ok().and_then(|i| Tab::ALL.get(i)).copied().unwrap_or_default();
+            v.size = size.parse().unwrap_or(0);
+            any |= v.open;
+        }
+        if any {
+            self.full = true;
+            self.relayout();
+        }
+    }
+}

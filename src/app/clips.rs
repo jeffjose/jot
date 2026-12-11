@@ -43,6 +43,13 @@ pub struct Clip {
     pub from: String,
     #[serde(default)]
     pub pinned: bool,
+    /// The pane it was copied in (its terminal), and that pane's
+    /// workspace: the Tools' Clipboard shows a pane's own, or its
+    /// workspace's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pane: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ws: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -114,7 +121,7 @@ impl Store {
         std::fs::read_to_string(store_path()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
     }
 
-    fn save(&self) {
+    pub(in crate::app) fn save(&self) {
         let _ = std::fs::create_dir_all(persist::state_dir());
         if let Ok(text) = toml::to_string(self) {
             let tmp = store_path().with_extension("toml.new");
@@ -126,13 +133,13 @@ impl Store {
 
     /// `text` copied now from `from`: at the top (the same text copied
     /// before moved up, pinned still if it was), the old ones pruned.
-    fn record(&mut self, text: String, from: String, now: u64) {
+    fn record(&mut self, text: String, from: String, now: u64, pane: u64, ws: u64) {
         if text.trim().is_empty() {
             return;
         }
         let pinned = self.clips.iter().any(|c| c.text == text && c.pinned);
         self.clips.retain(|c| c.text != text);
-        self.clips.insert(0, Clip { text, at: now, from, pinned });
+        self.clips.insert(0, Clip { text, at: now, from, pinned, pane, ws });
         let mut kept = 0;
         self.clips.retain(|c| {
             let keep = c.pinned || (kept < KEEP_MAX && now.saturating_sub(c.at) < KEEP_SECS);
@@ -376,8 +383,10 @@ impl App {
     /// Something put on the clipboard: kept in the history.
     pub(super) fn clip_record(&mut self, text: &str) {
         let from = self.focused().and_then(|f| self.panes.get(&f)).map(|p| p.caption.clone()).unwrap_or_default();
+        let pane = self.focused().map(crate::mux::base_id).unwrap_or(0);
+        let ws = self.workspaces.get(self.current).map_or(0, |w| w.id);
         let store = self.clips.get_or_insert_with(Store::load);
-        store.record(text.to_string(), from, now_secs());
+        store.record(text.to_string(), from, now_secs(), pane, ws);
         store.save();
     }
 
@@ -1532,7 +1541,7 @@ mod tests {
 
     #[test]
     fn delete_takes_every_one_picked_and_undo_puts_them_back() {
-        let clip = |t: &str| Clip { text: t.into(), at: 0, from: String::new(), pinned: false };
+        let clip = |t: &str| Clip { text: t.into(), at: 0, from: String::new(), pinned: false, pane: 0, ws: 0 };
         let mut s = Store { sets: vec![ClipSet { name: "x".into(), items: vec![], join: Join::Lines }, ClipSet { name: "y".into(), items: vec![], join: Join::Lines }], clips: ["a", "b", "c", "d"].map(clip).to_vec(), split: None };
         let taken = s.remove(&["b".into(), "d".into()], &[0]);
         assert_eq!(s.clips.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["a", "c"], "both picked gone, not only one");
@@ -1555,15 +1564,19 @@ mod tests {
     #[test]
     fn the_history_keeps_the_newest_once_and_the_pinned_always() {
         let mut s = Store::default();
-        s.record("one".into(), "jot".into(), 1000);
-        s.record("two".into(), "jot".into(), 2000);
-        s.record("one".into(), "jot".into(), 3000);
+        s.record("one".into(), "jot".into(), 1000, 0, 0);
+        s.record("two".into(), "jot".into(), 2000, 0, 0);
+        s.record("one".into(), "jot".into(), 3000, 0, 0);
         assert_eq!(s.clips.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["one", "two"], "copied again: at the top, once");
         s.clips[1].pinned = true;
-        s.record("three".into(), "jot".into(), 3000 + 31 * 24 * 3600);
+        s.record("three".into(), "jot".into(), 3000 + 31 * 24 * 3600, 0, 0);
         let left: Vec<&str> = s.clips.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(left, ["three", "two"], "a month on: the old one gone, the pinned one kept");
-        s.record("  ".into(), "jot".into(), 0);
+        s.record("  ".into(), "jot".into(), 0, 0, 0);
         assert_eq!(s.clips.len(), 2, "nothing but spaces is not kept");
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }

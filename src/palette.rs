@@ -196,6 +196,11 @@ pub enum Action {
     RestartPane(u64),
     CopyLastOutput(u64),
     NotifyPane(u64),
+    /// A pane's Tools (app/tools/): docked on a side (Dock as a number),
+    /// opened at its last tab; the selection pinned to its notes.
+    ToolsDock(u64, u8),
+    ToolsOpen(u64),
+    PinNote,
     /// A pane header's command chip (chip.rs): its job stopped (Ctrl C),
     /// paused (Ctrl Z), killed, written to a file, a command queued after
     /// it, its row shown again, what it printed so far copied.

@@ -105,6 +105,8 @@ mod ease;
 mod histpop;
 mod appear;
 mod jobcard;
+mod splitpop;
+mod tools;
 
 /// How long a pane's header says its last command ended (✓ 2:07) before
 /// it folds to the ⌄.
@@ -353,6 +355,28 @@ pub struct App {
     /// (jobcard.rs).
     job_card: Option<jobcard::JobCard>,
     job_card_due: Option<(PaneId, Rect, Instant)>,
+    /// The split button's row of the rest, and when it is due (splitpop.rs).
+    split_pop: Option<splitpop::SplitPop>,
+    split_pop_due: Option<(PaneId, Rect, Instant)>,
+    /// The pane whose header the pointer is on (a narrow one shows its
+    /// buttons then).
+    hdr_over: Option<PaneId>,
+    /// Each pane's Tools (tools/): shown or not, where, its tabs' state;
+    /// where the shown ones are, what in them can be pressed; the pane whose
+    /// field has the keys; the tab last used; the panes with news there.
+    tools: HashMap<PaneId, tools::ToolsView>,
+    tools_rects: HashMap<PaneId, Rect>,
+    tools_hits: Vec<(Rect, PaneId, tools::Hit)>,
+    tools_dirty: bool,
+    tools_focus: Option<PaneId>,
+    tools_last: tools::Tab,
+    tools_news: std::collections::HashSet<PaneId>,
+    /// Commands run in the background for each pane, the timers set, the
+    /// notes (tools/).
+    bg_runs: HashMap<PaneId, Vec<tools::Run>>,
+    timers: Vec<tools::Timer>,
+    timers_loaded: bool,
+    pane_notes: tools::NoteStore,
     /// Floating things coming into view: since when each has shown, and
     /// those drawn this frame (appear.rs).
     appear_at: HashMap<String, Instant>,
@@ -906,6 +930,20 @@ impl App {
             histpop: None,
             job_card: None,
             job_card_due: None,
+            split_pop: None,
+            split_pop_due: None,
+            hdr_over: None,
+            tools: HashMap::new(),
+            tools_rects: HashMap::new(),
+            tools_hits: Vec::new(),
+            tools_dirty: false,
+            tools_focus: None,
+            tools_last: tools::Tab::Find,
+            tools_news: Default::default(),
+            bg_runs: HashMap::new(),
+            timers: Vec::new(),
+            timers_loaded: false,
+            pane_notes: tools::NoteStore::load(),
             appear_at: HashMap::new(),
             appear_seen: Vec::new(),
             job_load: HashMap::new(),
@@ -1627,6 +1665,19 @@ impl App {
             let m = self.px(24.0);
             shown.push((r, Rect { x: area.x + m, y: area.y + m, w: area.w - 2 * m, h: area.h - 2 * m }));
         }
+        // A pane's Tools take part of its room (tools/): the pane the rest,
+        // the panel beside it (only the workspace shown here).
+        self.tools_rects.clear();
+        for (i, (id, rect)) in shown.iter_mut().enumerate() {
+            if i >= here || self.ws().minimized.contains(id) {
+                continue;
+            }
+            if let Some((pane, panel)) = self.tools_split(*id, *rect) {
+                *rect = pane;
+                self.tools_rects.insert(*id, panel);
+            }
+        }
+        self.tools_dirty = true;
         // Room around the text, as VS Code's terminal leaves: at the sides,
         // above, and below, the same (the last row never on the pane's
         // rounded edge; what whole rows leave is split above and below).
@@ -2287,6 +2338,19 @@ impl App {
                 KeyCode::ArrowUp => self.jump_prompt(-1),
                 KeyCode::ArrowDown => self.jump_prompt(1),
                 KeyCode::KeyE => self.open_editor(),
+                // The pane's Tools (tools/): open at the tab last used, or shut;
+                // its Outline.
+                KeyCode::KeyJ => {
+                    if let Some(id) = self.focused() {
+                        self.tools_toggle(id, None, true);
+                    }
+                }
+                KeyCode::KeyO => {
+                    if let Some(id) = self.focused() {
+                        self.tools_show(id, tools::Tab::Outline);
+                        self.outline_to_end(id);
+                    }
+                }
                 // The workspace saved as it is (draft.rs); not Ctrl S, which
                 // a terminal's programs have.
                 KeyCode::KeyS => self.save_workspace(self.current),
@@ -2309,7 +2373,11 @@ impl App {
             return true;
         }
         if ctrl && !shift && !alt && code == KeyCode::KeyF {
-            self.open_find();
+            // Find, in the pane's Tools (tools/).
+            match self.focused() {
+                Some(id) => self.tools_show(id, tools::Tab::Find),
+                None => self.open_find(),
+            }
             return true;
         }
         // As a browser's tabs, the workspaces up top: Ctrl W closes the one
@@ -2442,6 +2510,7 @@ impl App {
         // A key: a running command's card goes (jobcard.rs).
         if event.state == ElementState::Pressed {
             self.close_job_card();
+            self.close_split_pop();
         }
         // The history under a header's ⌄ up: the keys are its.
         if self.histpop.is_some() {
@@ -2460,6 +2529,15 @@ impl App {
         if self.menu.is_some() && event.state == ElementState::Pressed {
             self.close_overlay();
             if code == KeyCode::Escape {
+                return;
+            }
+        }
+        // A pane's Tools with the keys (its field): typed there, Esc back.
+        if self.tools_focus.is_some() {
+            if event.state == ElementState::Pressed && self.tools_key(&event) {
+                return;
+            }
+            if event.state == ElementState::Released {
                 return;
             }
         }
@@ -2581,6 +2659,11 @@ impl App {
     }
 
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        // A press off a pane's Tools gives the keys back to the pane.
+        if self.tools_focus.is_some() && self.tools_at(self.pointer.0, self.pointer.1).is_none() {
+            self.tools_focus = None;
+            self.tools_dirty = true;
+        }
         self.tip_quiet = Some(self.pointer);
         // A chip's flyout up: a press on it is its; anywhere else lets it
         // go, and @'s list.
@@ -2606,6 +2689,13 @@ impl App {
         // Restart to update's card: its Restart (update.rs).
         if button == MouseButton::Left && self.update_card_click() {
             return;
+        }
+        // The split button's row up: a press on it is its; elsewhere it goes.
+        if self.split_pop.is_some() {
+            if button == MouseButton::Left && self.split_pop_click(event_loop) {
+                return;
+            }
+            self.close_split_pop();
         }
         // A running command's card up: a press on it is its; elsewhere it
         // goes, and the press goes on (jobcard.rs).
@@ -2688,6 +2778,10 @@ impl App {
         // A menu open takes the click first: on a row it runs it, elsewhere
         // it goes, whatever was under it.
         if (self.menu.is_some() && self.overlay_click(button, event_loop)) || (button == MouseButton::Left && (self.quake_bar_click() || self.offer_click(event_loop) || self.toast_click(event_loop) || self.mini_click() || self.pin_click() || self.editor_run_click() || self.editor_press() || self.bar_field_press() || self.bar_click())) || self.settings_click(event_loop) || self.overlay_click(button, event_loop) || (button == MouseButton::Left && self.find_click()) {
+            return;
+        }
+        // A pane's Tools: a press in it is its (tools/).
+        if matches!(button, MouseButton::Left | MouseButton::Right) && self.tools_click(self.pointer.0, self.pointer.1, button == MouseButton::Right) {
             return;
         }
         // A tab middle clicked: closed, as a browser's is.
@@ -2796,9 +2890,15 @@ impl App {
                         ws.zoom = if ws.zoom.is_some() { None } else { Some(id) };
                         self.changed();
                     }
-                    watch::Tag::SplitRight | watch::Tag::SplitDown => {
+                    watch::Tag::Split => {
                         self.set_focus(id);
-                        self.split(if kind == watch::Tag::SplitRight { Dir::Across } else { Dir::Down });
+                        self.close_split_pop();
+                        let dir = self.split_way(id);
+                        self.split(dir);
+                    }
+                    watch::Tag::Tools => {
+                        self.set_focus(id);
+                        self.tools_toggle(id, None, true);
                     }
                     watch::Tag::Filter => self.stop_filter(id),
                     watch::Tag::Notify => self.set_notify(id, false),
@@ -2983,6 +3083,28 @@ impl App {
         }
         // Restart to update's card, up while the pointer is on it or the pill.
         self.update_card_track(x, y);
+        // A narrow pane's header under the pointer shows its buttons: drawn
+        // again as the pointer comes and goes.
+        let narrow = self.px(500.0);
+        let cap = self.caption_h();
+        let over = self.panes.iter().find(|(_, p)| p.rect.w < narrow && Rect { h: cap, ..p.rect }.contains(x, y)).map(|(id, _)| *id);
+        if over != self.hdr_over {
+            for id in [self.hdr_over, over].into_iter().flatten() {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.full = true;
+                }
+            }
+            self.hdr_over = over;
+            self.redraw();
+        }
+        // The split button's row, up or due (splitpop.rs).
+        if self.split_pop_track(x, y) {
+            return;
+        }
+        // A pane's Tools: what the pointer is on lit; the move its there.
+        if self.tools_hover(x, y) {
+            return;
+        }
         // A running command's card, up or due (jobcard.rs).
         if self.job_card_track(x, y) {
             return;
@@ -3755,6 +3877,8 @@ impl App {
                 self.draw_pane(r, 0, full, true);
             }
         }
+        // Each pane's Tools, beside it (tools/).
+        self.draw_tools(full);
         if full || self.side_dirty || self.peek_moving() {
             self.draw_sidebar();
         }
@@ -3822,6 +3946,7 @@ impl App {
         self.draw_hosts();
         self.draw_histpop();
         self.draw_job_card();
+        self.draw_split_pop();
         self.draw_update_card();
         self.draw_tooltip();
         self.appear_frame_end();
@@ -4548,16 +4673,26 @@ impl App {
         // alone, split down, split right (P5a's cards). Restart and
         // minimize are in its menu.
         let mut buttons: Vec<(watch::Tag, char)> = Vec::new();
+        // From the right (PC11): close, one split (the longer way; rested on,
+        // the rest: splitpop.rs), Tools. A narrow pane shows its × alone until
+        // the pointer is on its header; a pane with this one alone shows the
+        // way back in the split's place.
+        let tools_open = self.tools_open(id);
         if in_layout && focused {
             buttons.push((watch::Tag::Close, crate::canvas::icons::CLOSE));
-            if many || zoomed {
-                buttons.push((watch::Tag::Focus, if zoomed { crate::canvas::icons::UNFOCUS } else { crate::canvas::icons::FOCUS }));
+            let narrow = bar.w < self.px(500.0) && !bar.contains(self.pointer.0, self.pointer.1);
+            if !narrow {
+                if zoomed {
+                    buttons.push((watch::Tag::Focus, crate::canvas::icons::UNFOCUS));
+                } else {
+                    buttons.push((watch::Tag::Split, '\0'));
+                }
+                buttons.push((watch::Tag::Tools, '\0'));
             }
-            if !zoomed {
-                buttons.push((watch::Tag::SplitDown, '\0'));
-                buttons.push((watch::Tag::SplitRight, '\0'));
-            }
+        } else if in_layout && tools_open {
+            buttons.push((watch::Tag::Tools, '\0'));
         }
+        let _ = many;
         for (kind, glyph) in buttons {
             let r = Rect { x: right - b, y: bar.y + (h - b) / 2, w: b, h: b };
             let lit = self.multi_lit == Some((id, kind));
@@ -4566,16 +4701,31 @@ impl App {
             }
             let ink = if lit { fg } else { dim };
             match kind {
-                // A pane with its line: down the middle, or across it.
-                watch::Tag::SplitRight | watch::Tag::SplitDown => {
+                // A pane with its line: down the middle, or across it (the
+                // one split button: the way it would split).
+                watch::Tag::Split => {
+                    let across = self.split_way(id) == Dir::Across;
                     let s = icon;
                     let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
                     let line = self.px(1.25).max(1);
                     self.canvas.ring(q, self.px(2.5), line, ink);
-                    if kind == watch::Tag::SplitRight {
+                    if across {
                         self.canvas.fill(Rect { x: q.x + (s - line) / 2, y: q.y, w: line, h: s }, ink);
                     } else {
                         self.canvas.fill(Rect { x: q.x, y: q.y + (s - line) / 2, w: s, h: line }, ink);
+                    }
+                }
+                // Tools: lit while open; a dot when something there is new.
+                watch::Tag::Tools => {
+                    if tools_open && !lit {
+                        self.canvas.round_fill(r, self.px(5.0), lift, 18);
+                    }
+                    let s = icon;
+                    let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
+                    self.draw_tools_mark(q, if tools_open { fg } else { ink });
+                    if self.tools_news.contains(&id) {
+                        let d = self.px(6.0);
+                        self.canvas.round_fill(Rect { x: r.x + r.w - d - self.px(1.0), y: r.y + self.px(1.0), w: d, h: d }, d / 2, 0x8B7CF6, 255);
                     }
                 }
                 _ => self.canvas.icon_in(glyph, r, icon, ink),
@@ -5514,7 +5664,7 @@ impl ApplicationHandler<()> for App {
                     }
                     MouseScrollDelta::PixelDelta(p) => -(p.y / self.fonts.cell_h as f64) as isize,
                 };
-                if lines != 0 && !self.finder_wheel(lines) && !self.settings_scroll(lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
+                if lines != 0 && !self.finder_wheel(lines) && !self.settings_scroll(lines) && !self.tools_wheel(self.pointer.0, self.pointer.1, lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
                     self.scroll(lines);
                 }
             }
@@ -5619,6 +5769,11 @@ impl ApplicationHandler<()> for App {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,
         };
+        // The split button's row, due after a rest on it (splitpop.rs).
+        let soon = match self.split_pop_tick() {
+            Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
+            None => soon,
+        };
         // A running command's card, due after a rest on its chip (jobcard.rs).
         let soon = match self.job_card_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
@@ -5629,6 +5784,16 @@ impl ApplicationHandler<()> for App {
         self.job_rows_tick();
         // A newer jot installed: offered in the title bar (update.rs).
         self.update_tick();
+        // Background runs and timers (tools/): ended ones told, due ones run.
+        if !self.timers_loaded && !self.panes.is_empty() {
+            self.timers_loaded = true;
+            self.load_timers();
+            self.load_tools();
+        }
+        let soon = match self.bg_tick() {
+            Some(d) => soon.min(d),
+            None => soon,
+        };
         // Restarting to update: its icon turns, a frame each 16 ms.
         let soon = if self.update.restart_at.is_some() {
             self.full = true;

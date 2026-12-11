@@ -472,6 +472,9 @@ impl App {
             }
             Action::MiniRestart(id) => self.restart(id),
             Action::MiniStop(id) => self.stop_job(id),
+            Action::ToolsDock(id, d) => self.tools_dock(id, d),
+            Action::ToolsOpen(id) => self.tools_toggle(id, None, true),
+            Action::PinNote => self.pin_selection(),
             Action::JobStop(id) => self.stop_job(id),
             Action::JobPause(id) => self.pause_job(id),
             Action::JobKill(id) => self.kill_job(id),
@@ -664,6 +667,7 @@ impl App {
         items.extend([
             c("Paste", "Ctrl Shift V", Action::Paste),
             c("Clear terminal", "", Action::Clear),
+            if has_selection { c("Pin to Notes", "", Action::PinNote) } else { None },
             if has_command { c("Copy output", "", Action::CopyOutput) } else { None },
             if has_command { c("Copy command", "", Action::CopyCommand) } else { None },
             None,
@@ -674,6 +678,8 @@ impl App {
             c("Split right", "Alt V", Action::Split(Dir::Across)),
             c("Split down", "Alt S", Action::Split(Dir::Down)),
             c("Close pane", "Alt X", Action::Close),
+            None,
+            self.focused().and_then(|f| c("Tools", "Ctrl Shift J", Action::ToolsOpen(f as u64))),
             None,
             c("Pane", "›", Action::Submenu(0)),
             c("Workspace", "›", Action::Submenu(1)),
@@ -1156,8 +1162,9 @@ impl App {
             Tag::Focus => vec![c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom)],
             Tag::Minimize => vec![c("Minimize", "", Action::Minimize)],
             Tag::Port(port) => return self.open_port_menu(id, port),
-            Tag::SplitRight | Tag::SplitDown => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
+            Tag::Split => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
             Tag::Close => vec![c("Close pane (it runs on)", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
+            Tag::Tools => vec![c("Tools", "Ctrl Shift J", Action::ToolsOpen(id as u64))],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
             Tag::Project | Tag::Rename | Tag::PaneCog | Tag::Job | Tag::Bell => Vec::new(),
         };
