@@ -1,6 +1,6 @@
 //! A running command's card (14b on the "jot: not built yet" canvas),
-//! rested on its header chip a moment: how it is first, in a sentence only
-//! when it is not well (amber: heavy; red: this machine short of memory),
+//! rested on its header chip a moment: how it is first, in color only
+//! (amber: heavy; red: this machine short of memory, its free memory said),
 //! then its memory against the machine's, its CPU over the last minute (bars
 //! against its own peak, words in cores),
 //! the GPU's memory when it has any, its own processes biggest
@@ -158,25 +158,18 @@ impl App {
         true
     }
 
-    /// What the card says about how it is, and in what color.
-    fn job_health(&self, id: PaneId) -> (Health, Option<String>) {
-        let Some(l) = self.job_load.get(&id) else { return (Health::Fine, None) };
-        let gb = |kb: f64| info::memory(&format!("{kb} kB"));
+    /// How it is, the card's color: no words, the bars and numbers say it.
+    fn job_health(&self, id: PaneId) -> Health {
+        let Some(l) = self.job_load.get(&id) else { return Health::Fine };
         if let Some((total, avail)) = jobrow::machine_memory() {
             if avail < (total * 0.08).max(1024.0 * 1024.0) && l.kb > total * 0.25 {
-                return (Health::Short, Some(format!("This machine has {} free. This job holds {}; the system may start killing processes.", gb(avail), gb(l.kb))));
-            }
-            if l.kb >= jobrow::HEAVY_KB {
-                let share = (l.kb / total * 100.0).round();
-                let climbing = if self.climbing(id) { ", and climbing" } else { "" };
-                return (Health::Heavy, Some(format!("Using {}, {share:.0}% of this machine's memory{climbing}.", gb(l.kb))));
+                return Health::Short;
             }
         }
-        if let Some(since) = self.busy_since(id) {
-            let cores = (l.pct / 100.0).round() as u32;
-            return (Health::Heavy, Some(format!("Keeping {cores} of {} cores busy for {}.", jobrow::cores(), commands::short_time(since.elapsed()))));
+        if l.kb >= jobrow::HEAVY_KB || self.busy_since(id).is_some() {
+            return Health::Heavy;
         }
-        (Health::Fine, None)
+        Health::Fine
     }
 
     /// When it might end, from the last time the same command ran here and
@@ -206,7 +199,7 @@ impl App {
         let pad = px(14.0);
         let w = px(380.0).min(self.canvas.width - px(16.0));
         let inner = w - pad * 2;
-        let (health, said) = self.job_health(id);
+        let health = self.job_health(id);
         let tone = match health {
             Health::Fine => GREEN,
             Health::Heavy => AMBER,
@@ -222,12 +215,9 @@ impl App {
         let gpu = load.as_ref().and_then(|_| jobrow::gpu());
         let gpu_of = |pid: i32| gpu.as_ref().and_then(|g| g.per_pid.get(&pid).copied()).unwrap_or(0);
         let gpu_mib: u64 = load.as_ref().map_or(0, |l| l.3.iter().map(|p| gpu_of(p.0)).sum());
-        // The sentence, wrapped to the card.
-        let said_lines: Vec<String> = said.as_deref().map(|s| self.wrap_words(s, inner - px(20.0))).unwrap_or_default();
         // Heights.
         let head_h = px(42.0);
         let eta_h = if eta.is_some() { sh + px(8.0) } else { 0 };
-        let say_h = if said_lines.is_empty() { 0 } else { said_lines.len() as i32 * (sh + px(4.0)) + px(16.0) + px(10.0) };
         let row_h = px(26.0);
         let metric_rows = match &load {
             Some(_) => 2 + (gpu_mib > 0) as i32,
@@ -244,7 +234,7 @@ impl App {
         let more = procs.len() - shown;
         let procs_h = if procs.is_empty() { 0 } else { (1 + shown as i32 + (more > 0) as i32) * (sh + px(7.0)) + px(16.0) };
         let acts_h = px(48.0);
-        let h = head_h + eta_h + say_h + metrics_h + procs_h + acts_h;
+        let h = head_h + eta_h + metrics_h + procs_h + acts_h;
         let x = (anchor.x + anchor.w - w).clamp(px(8.0), (self.canvas.width - w - px(8.0)).max(px(8.0)));
         let below = anchor.y + anchor.h + px(4.0);
         let y = if below + h + px(8.0) > self.canvas.height { (anchor.y - h - px(4.0)).max(px(4.0)) } else { below };
@@ -269,17 +259,6 @@ impl App {
         if let Some(eta) = &eta {
             self.canvas.text(&mut self.fonts.small, eta, cx as f32, ty - px(6.0), c.dim, r);
             ty += eta_h;
-        }
-        // In words, when it is not well.
-        if !said_lines.is_empty() {
-            let b = Rect { x: r.x + px(10.0), y: ty, w: r.w - px(20.0), h: say_h - px(10.0) };
-            self.canvas.round_fill(b, px(7.0), mix(c.panel, tone, 26), 255);
-            let mut ly = b.y + px(8.0);
-            for l in &said_lines {
-                self.canvas.text(&mut self.fonts.small, l, (b.x + px(10.0)) as f32, ly, mix(c.text, tone, 120), b);
-                ly += sh + px(4.0);
-            }
-            ty += say_h;
         }
         // Memory, CPU, GPU.
         let label_w = px(62.0);
@@ -312,11 +291,14 @@ impl App {
                 }
                 self.canvas.round_fill(Rect { x: bar_x, y: by, w: job_w, h: bh }, bh / 2, fill_color, 255);
             }
-            let mem = info::memory(&format!("{kb} kB"));
+            // Growing: an arrow after it.
+            let up = if self.climbing(id) { " ↑" } else { "" };
+            let mem = format!("{}{up}", info::memory(&format!("{kb} kB")));
             value(self, &mem, ty, if health == Health::Fine { c.text } else { ink(tone) });
             ty += row_h;
             if health == Health::Short {
-                self.canvas.text(&mut self.fonts.small, "this job · everything else · free", bar_x as f32, ty - px(4.0), c.faint, r);
+                let free = machine.map_or(String::new(), |(_, avail)| format!("{} free", info::memory(&format!("{avail} kB"))));
+                self.canvas.text(&mut self.fonts.small, &free, bar_x as f32, ty - px(4.0), ink(tone), r);
                 ty += legend_h;
             }
             // CPU: the last minute, in bars, against every core.
@@ -441,23 +423,5 @@ impl App {
         let (r, _) = card.hits.iter().find(|(r, d)| *d == CardDo::Notify && r.contains(x, y))?;
         let on = self.panes.get(&card.pane).is_some_and(|p| p.shell.notify);
         Some((*r, if on { "Told when it ends  ·  click to stop" } else { "Notify when it ends" }.to_string()))
-    }
-
-    /// Words in lines no wider than `room`, in the small font.
-    fn wrap_words(&mut self, text: &str, room: i32) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut cur = String::new();
-        for word in text.split_whitespace() {
-            let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            if !cur.is_empty() && self.fonts.small.width(&next) > room {
-                lines.push(std::mem::replace(&mut cur, word.to_string()));
-            } else {
-                cur = next;
-            }
-        }
-        if !cur.is_empty() {
-            lines.push(cur);
-        }
-        lines
     }
 }
