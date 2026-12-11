@@ -463,9 +463,14 @@ impl App {
     }
 
     fn show_chip_menu(&mut self, f: Facts) {
-        let (items, children) = build(&f);
+        let (mut items, children) = build(&f);
         if items.is_empty() {
             return;
+        }
+        // Text selected in its pane (a path, a link, dragged over): copied
+        // from here too, as from the pane's own menu.
+        if self.panes.get(&f.pane).is_some_and(|p| p.term.selection_text().is_some()) {
+            items.splice(0..0, [Some(Item { label: "Copy selection".into(), hint: "Ctrl Shift C".into(), action: Action::Copy }), None]);
         }
         self.close_card();
         self.palette = None;

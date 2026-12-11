@@ -649,6 +649,7 @@ impl App {
         }
         items.extend([
             c("Paste", "Ctrl Shift V", Action::Paste),
+            c("Clear terminal", "", Action::Clear),
             if has_command { c("Copy output", "", Action::CopyOutput) } else { None },
             if has_command { c("Copy command", "", Action::CopyCommand) } else { None },
             None,
@@ -680,8 +681,6 @@ impl App {
                 c("Pop out", "Alt Shift O", Action::PopOut),
                 c("Command line", "Alt ;", Action::CommandLine),
                 c(self.state_label(&Action::Broadcast).unwrap_or_default(), "Alt Shift M", Action::Broadcast),
-                None,
-                c("Clear terminal", "", Action::Clear),
             ],
             vec![
                 c("New workspace", "Ctrl T", Action::NewWorkspace),
