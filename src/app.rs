@@ -4526,6 +4526,10 @@ impl App {
             }
             d
         });
+        // A shell at its prompt: a terminal's mark where a program's goes.
+        if doing.is_none() && self.at_shell(id) {
+            lead.0 = Some(crate::canvas::icons::TERMINAL);
+        }
         if let Some(doing) = doing.filter(|d| !d.words.is_empty() || d.mark.is_some() || !d.took.is_empty()) {
             let (gap, iw) = (self.px(6.0), self.px(11.0));
             let took_w = if doing.took.is_empty() { 0 } else { gap + self.fonts.ui.width(&doing.took) };
@@ -4763,10 +4767,15 @@ impl App {
             let fg = p.pty.foreground().filter(|_| p.pty.busy())?;
             return Some(Doing { mark: crate::canvas::icons::program_mark(&fg), words: fg, ok: None, took: String::new() });
         }
-        let last = s.blocks.last()?;
-        let words = commands::without_cd(&last.command);
-        let took = if last.took.as_millis() < 100 { String::new() } else { commands::short_time(last.took) };
-        (!words.is_empty()).then(|| Doing { mark: None, words: words.to_string(), ok: Some(last.exit.unwrap_or(0) == 0), took })
+        // Back at the prompt: nothing. The last command, ✓ and its time
+        // read as if it still ran (the T6 header had them).
+        None
+    }
+
+    /// Whether the pane is a shell with nothing of its own running: at its
+    /// prompt, or no prompt marks and nothing in front of the shell.
+    fn at_shell(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_some_and(|p| if p.shell.marked { p.shell.at_prompt } else { !p.pty.busy() })
     }
 
     fn draw_status(&mut self) {

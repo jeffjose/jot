@@ -3154,6 +3154,8 @@ pub mod icons {
     pub const PIN: char = '\u{e34b}';
     pub const BOOKMARK: char = '\u{e34c}';
     pub const TRASH: char = '\u{e34d}';
+    /// A shell at its prompt, in a pane's header.
+    pub const TERMINAL: char = '\u{e34e}';
     /// The marks of programs a terminal runs, from Simple Icons (CC0):
     /// claude, cargo, git, nvim, vim, pytest, python, node, docker, go,
     /// codex, gemini, agy. See `program_mark`.
