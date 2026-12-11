@@ -144,7 +144,7 @@ impl App {
         // The buttons, from the right: close, maximize, minimize.
         // Small, as Linear's and Vercel's are: 28 by 24, the icons 12.
         let (bw, bh) = (px(28.0), px(24.0).min(h - px(6.0)));
-        let icon = px(12.0);
+        let icon = px(14.0);
         let mut right = bar.w - px(8.0);
         self.title.hits.clear();
         for (hit, glyph) in [(TitleHit::Close, icons::CLOSE), (TitleHit::Maximize, if maximized { icons::WIN_RESTORE } else { icons::WIN_MAX }), (TitleHit::Minimize, icons::MINUS)] {
@@ -173,7 +173,7 @@ impl App {
         if side_lit {
             self.canvas.round_fill(side, px(5.0), mix(c.side, c.text, 14), 255);
         }
-        self.canvas.icon_in(icons::SIDEBAR, side, px(14.0), if side_lit { c.text } else { c.dim });
+        self.canvas.icon_in(icons::SIDEBAR, side, px(16.0), if side_lit { c.text } else { c.dim });
         self.title.hits.push((side, TitleHit::Sidebar));
         let uh = self.fonts.ui.height;
         let ty = (h - uh) / 2;
@@ -211,7 +211,7 @@ impl App {
         let name_w = self.fonts.ui.width(&name).min((room.w - x0 - ts - px(10.0)).max(0));
         let fx = x0 + px(4.0) + ts + px(10.0) + name_w + px(10.0);
         let folder_w = if folder.is_empty() { 0 } else { self.fonts.ui.width(&folder).min((room.w - fx).max(0)) };
-        let cih = px(10.0);
+        let cih = px(12.0);
         let cx = if folder.is_empty() { fx - px(10.0) } else { fx + folder_w } + px(8.0);
         let area = Rect { x: x0, y: (h - bh) / 2, w: (cx + cih + px(8.0) - x0).max(0), h: bh };
         let lit = self.title.lit == Some(TitleHit::Workspace);
@@ -443,7 +443,7 @@ impl App {
         let k = self.foot_machine();
         let machine = self.machine_name(k);
         let micon = if k == 0 { icons::MONITOR } else { icons::SERVER };
-        let (ih, cih) = (px(12.0), px(10.0));
+        let (ih, cih) = (px(16.0), px(12.0));
         let ch = px(24.0).min(h - px(6.0));
         let cw = px(9.0) + ih + px(7.0) + self.fonts.ui.width(&machine) + px(6.0) + cih + px(8.0);
         let chip = Rect { x: x0, y: (h - ch) / 2, w: cw.min((x1 - x0).max(0)), h: ch };
@@ -648,7 +648,7 @@ impl App {
                     if on_x {
                         self.canvas.round_fill(xr, px(4.0), mix(c.side, c.text, 24), 255);
                     }
-                    self.canvas.icon_in(icons::CLOSE, xr, px(10.0), if on_x || here { c.text } else { c.dim });
+                    self.canvas.icon_in(icons::CLOSE, xr, px(12.0), if on_x || here { c.text } else { c.dim });
                 }
                 self.title.hits.push((xr, TitleHit::TabClose(*d)));
             }
@@ -659,7 +659,7 @@ impl App {
         if lit == Some(TitleHit::NewWorkspace) {
             self.canvas.round_fill(plus, px(6.0), hover, 255);
         }
-        self.canvas.icon_in(icons::PLUS, plus, px(13.0), if lit == Some(TitleHit::NewWorkspace) { c.text } else { c.dim });
+        self.canvas.icon_in(icons::PLUS, plus, px(16.0), if lit == Some(TitleHit::NewWorkspace) { c.text } else { c.dim });
         self.title.hits.push((plus, TitleHit::NewWorkspace));
     }
 
@@ -709,7 +709,7 @@ impl App {
         let lit = self.title.lit;
         let (uh, sh) = (self.fonts.ui.height, self.fonts.side_small.height);
         let bh = px(24.0).min(h - px(6.0));
-        let ih = px(13.0);
+        let ih = px(16.0);
         // Go to anything.
         let words = "Go to anything";
         let key = "Ctrl K";
@@ -775,7 +775,7 @@ impl App {
         let lit = self.title.lit;
         let uh = self.fonts.ui.height;
         let bh = px(24.0).min(h - px(6.0));
-        let ih = px(13.0);
+        let ih = px(16.0);
         let act = Rect { x: left, ..Rect::default() };
         // Files going or come (transfers.rs): ↑ or ↓, how far, how many;
         // a click lists them.

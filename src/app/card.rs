@@ -794,7 +794,7 @@ impl App {
         // strip, from its left edge. Above the link's first row; under its
         // last when there is no room above for them. Only the window's
         // edges move them sideways.
-        let (bw, bh, inset) = (px(32.0), px(28.0), px(3.0));
+        let (bw, bh, inset) = (px(28.0), px(28.0), px(3.0));
         let n = card.buttons.len() as i32;
         // No buttons (a colour: its card alone): no strip, the card right
         // over the link.
@@ -1027,7 +1027,7 @@ impl App {
                 Do::Peek => (icons::EYE, if on || card.peek { c.text } else { c.dim }),
                 Do::Insert => (icons::ARROW_DOWN, if on { c.text } else { mix(c.dim, c.text, 120) }),
             };
-            self.canvas.icon_in(icon, br, px(17.0), ink);
+            self.canvas.icon_in(icon, br, px(16.0), ink);
             hits.push((br, act.clone()));
             bx += bw + px(1.0);
         }

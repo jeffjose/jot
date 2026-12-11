@@ -387,7 +387,7 @@ pub fn default_line_height() -> f32 {
 }
 
 pub fn default_ui_font_size() -> f32 {
-    13.0
+    14.0
 }
 
 /// Tilix's Quake defaults.

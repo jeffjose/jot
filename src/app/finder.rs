@@ -1603,7 +1603,7 @@ impl App {
         let list = Rect { x: body.x, y: body.y, w: lw, h: body.h };
 
         // The rows, each section under its name.
-        let (row_h, grp_h) = (px(32.0), px(30.0));
+        let (row_h, grp_h) = (px(34.0), px(30.0));
         let mut lines: Vec<(i32, i32, Option<usize>, usize)> = Vec::new();
         let mut y = px(6.0);
         for (n, l) in looks.iter().enumerate() {
@@ -1660,11 +1660,11 @@ impl App {
                     hits.push((row, PalHit::Row(i)));
                     let ink = if l.off { c.faint } else if picked { c.text } else { mix(c.dim, c.text, 150) };
                     let mut x = row.x + px(10.0);
-                    let ib = px(14.0);
+                    let ib = px(16.0);
                     let mr = Rect { x, y: top + (lh - ib) / 2, w: ib, h: ib };
                     match &l.mark {
                         Mark::None => {}
-                        Mark::Icon(m) => self.canvas.icon_in(*m, mr, px(13.0), if l.off { c.faint } else { c.dim }),
+                        Mark::Icon(m) => self.canvas.icon_in(*m, mr, px(16.0), if l.off { c.faint } else { c.dim }),
                         Mark::Text(t) => {
                             self.canvas.round_fill(mr, px(3.0), mix(c.panel, c.text, 22), 255);
                             let tw = self.fonts.small.width(t);

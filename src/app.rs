@@ -4436,7 +4436,7 @@ impl App {
         let ty = bar.y + (h - self.fonts.ui.height) / 2;
         let pad = self.px(10.0);
         let b = h - self.px(6.0);
-        let icon = self.px(12.0);
+        let icon = self.px(16.0);
         self.multi_tags.retain(|(_, p, _)| *p != id);
         // The buttons, from the right: focus, minimize, restart.
         let mut right = bar.x + bar.w - self.px(4.0);
@@ -4614,7 +4614,7 @@ impl App {
         // has no ⌄, a click on it its menu.)
         let listed = self.has_history(id) || self.running_job(id).is_some();
         let chip_end = (listed || doing.is_some()).then(|| {
-            let cv = self.px(10.0);
+            let cv = self.px(12.0);
             let end = right;
             if listed {
                 self.canvas.icon_in(crate::canvas::icons::CHEVRON_DOWN, Rect { x: right - self.px(6.0) - cv, y: bar.y + (h - cv) / 2, w: cv, h: cv }, cv, dim);
@@ -4623,14 +4623,14 @@ impl App {
                 right -= self.px(4.0);
             }
             if doing.is_none() && self.last_failed(id) {
-                let iw = self.px(10.0);
+                let iw = self.px(12.0);
                 self.canvas.icon_in(crate::canvas::icons::CLOSE, Rect { x: right - iw, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, mix(dim, fg, 140));
                 right -= iw + self.px(4.0);
             }
             end
         });
         if let Some(doing) = doing.filter(|d| !d.words.is_empty() || d.mark.is_some() || !d.took.is_empty() || d.ok.is_some()) {
-            let (gap, iw) = (self.px(6.0), self.px(11.0));
+            let (gap, iw) = (self.px(6.0), self.px(12.0));
             let took_w = if doing.took.is_empty() { 0 } else { gap + self.fonts.ui.width(&doing.took) };
             let worded = !doing.words.is_empty();
             let fixed = doing.mark.map_or(0, |_| iw + if worded { gap } else { 0 }) + doing.ok.map_or(0, |_| gap + iw) + took_w;
@@ -4787,7 +4787,7 @@ impl App {
             }
         }
         if let Some(m) = lead.0 {
-            let iw = self.px(13.0);
+            let iw = self.px(16.0);
             self.canvas.icon_in(m, Rect { x, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, if focused { mix(dim, fg, 140) } else { dim });
             x += iw + self.px(7.0);
         }

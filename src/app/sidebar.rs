@@ -283,7 +283,7 @@ impl App {
         let clip = Rect { x: 0, y: y0, w: w - 1, h: h - y0 };
         let pad = px(8.0);
         let inner_w = w - 2 * pad;
-        let ih = px(14.0);
+        let ih = px(16.0);
         let b = px(28.0);
         let button = |app: &mut App, r: Rect, hit: SideHit, icon: char, shown: bool| {
             let on = lit == Some(hit);
@@ -1384,11 +1384,11 @@ impl App {
         // Running a program jot knows: its mark, gray, where the dot would
         // be. Else in a project: its mark, in its color.
         if let Some(m) = t.prog {
-            let ih = px(13.0);
+            let ih = px(16.0);
             self.canvas.icon_in(m, Rect { x: x - px(3.0), y: y + (h - ih) / 2, w: ih, h: ih }, ih, if focused { c.text } else { c.dim });
             x += ih - px(3.0) + px(8.0);
         } else if let Some(pr) = &t.project {
-            let ih = px(13.0);
+            let ih = px(16.0);
             let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
             self.canvas.icon_in(pr.icon, Rect { x: x - px(3.0), y: y + (h - ih) / 2, w: ih, h: ih }, ih, tone);
             x += ih - px(3.0) + px(8.0);
