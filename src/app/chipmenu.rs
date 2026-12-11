@@ -218,7 +218,7 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
                 forms.extend([None, row("Edit…", "", ChipDo::Edit(f.pane, full.clone()))]);
             }
             sub("Copy as", forms, &mut items);
-            items.push(row("Insert path", "", ChipDo::Insert(f.pane, super::transfers::shell_word(&rel))));
+            items.push(row("Insert path", "", ChipDo::Insert(f.pane, rel.clone())));
             items.push(None);
             // A folder here is shown as itself; on another machine it is
             // a pane there (Open in a pane).
@@ -244,7 +244,7 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
                 forms.extend([None, row("Edit…", "", ChipDo::Edit(f.pane, url.clone()))]);
             }
             sub("Copy as", forms, &mut items);
-            items.push(row("Insert link", "", ChipDo::Insert(f.pane, super::transfers::shell_word(&url))));
+            items.push(row("Insert link", "", ChipDo::Insert(f.pane, url.clone())));
         }
         Kind::Server => {
             let url = f.text.clone();
@@ -615,12 +615,8 @@ impl App {
                 let png = to_png(&p, true);
                 self.clip_picture(png);
             }
-            ChipDo::Insert(id, text) => {
-                if let Some(p) = self.panes.get(&id) {
-                    p.pty.write(&p.term.encode_paste(&text));
-                }
-                self.set_focus(id);
-            }
+            // Quoted as the pane's shell needs, as a drag or the card's ↓ is.
+            ChipDo::Insert(id, text) => self.insert_word(id, &text),
             ChipDo::ShowInFolder(0, dir) => {
                 let _ = std::process::Command::new("xdg-open").arg(&dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
             }

@@ -286,7 +286,14 @@ impl App {
             links::Target::Url(u) => u.clone(),
             links::Target::Text(t, _) => t.clone(),
         };
-        let word = self.drop_word(on, &raw);
+        self.insert_word(on, &raw);
+    }
+
+    /// `raw` typed at pane `on`'s prompt as a word: quoted as its shell
+    /// needs (drop_word), a space before it when the line has a word
+    /// right there; the pane focused.
+    pub(super) fn insert_word(&mut self, on: PaneId, raw: &str) {
+        let word = self.drop_word(on, raw);
         let Some(p) = self.panes.get(&on) else { return };
         let joined = p.shell.line.as_deref().is_some_and(|l| !l.is_empty() && !l.ends_with(char::is_whitespace));
         let text = if joined { format!(" {word}") } else { word };
