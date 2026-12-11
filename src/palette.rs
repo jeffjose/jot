@@ -544,7 +544,7 @@ pub fn commands() -> Vec<Item> {
         c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)),
         c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down)),
         c("New pane", "Ctrl N", Action::NewPane),
-        c("Close pane", "Ctrl Shift W", Action::Close),
+        c("Close pane", "Alt X", Action::Close),
         c("Kill terminal (ends its shell)", "", Action::EndPane),
         c("Show another terminal here", "Alt '", Action::PickTerminal),
         c("New window", "Ctrl Shift N", Action::NewWindow),

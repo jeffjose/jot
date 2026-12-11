@@ -207,7 +207,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Alt Shift S", "Split up"),
     ("Alt H J K L", "Move to the pane left, down, up or right"),
     ("Ctrl N", "New pane to the right"),
-    ("Ctrl Shift W  Alt X", "Close pane"),
+    ("Alt X", "Close pane"),
     ("Ctrl W", "Close workspace; its terminals run on"),
     ("Ctrl Shift T", "Reopen closed workspace"),
     ("Alt Shift F", "Maximize pane / restore"),

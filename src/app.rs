@@ -2198,10 +2198,8 @@ impl App {
             match code {
                 KeyCode::KeyC => self.copy(false),
                 KeyCode::KeyV => self.paste(false),
-                // As a browser's tabs: the workspace closed last back, and
-                // the pane you are in closed.
+                // As a browser's tabs: the workspace closed last back.
                 KeyCode::KeyT => self.reopen_workspace(),
-                KeyCode::KeyW => self.close_pane(event_loop),
                 // The clipboard history (clips.rs).
                 KeyCode::KeyH => self.toggle_clips(),
                 // As a browser's new window: another view of the session's

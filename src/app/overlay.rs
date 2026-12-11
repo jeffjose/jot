@@ -658,7 +658,7 @@ impl App {
             None,
             c("Split right", "Alt V", Action::Split(Dir::Across)),
             c("Split down", "Alt S", Action::Split(Dir::Down)),
-            c("Close pane", "Ctrl Shift W", Action::Close),
+            c("Close pane", "Alt X", Action::Close),
             None,
             c("Pane", "›", Action::Submenu(0)),
             c("Workspace", "›", Action::Submenu(1)),
