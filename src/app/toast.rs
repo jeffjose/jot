@@ -173,7 +173,7 @@ impl App {
                 Mark::Note => crate::canvas::icons::INFO,
                 Mark::Problem => crate::canvas::icons::DANGER,
             };
-            self.canvas.icon_in(glyph, well, px(15.0), c.text);
+            self.canvas.icon_in(glyph, well, px(20.0), c.text);
             // At the right, the × and before it the button.
             let b = px(26.0);
             let close = Rect { x: r.x + r.w - px(10.0) - b, y: r.y + (h - b) / 2, w: b, h: b };

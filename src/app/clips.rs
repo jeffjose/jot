@@ -1105,7 +1105,7 @@ impl App {
         }
         let sf = Rect { x: r.x + pad, y: gy - px(3.0), w: seg_box.x - px(10.0) - (r.x + pad), h: seg_h + px(6.0) };
         self.canvas.round_fill(sf, px(8.0), mix(c.panel, 0x000000, 60), 255);
-        let ib = px(14.0);
+        let ib = px(16.0);
         self.canvas.icon_in(icons::SEARCH, Rect { x: sf.x + px(10.0), y: sf.y + (sf.h - ib) / 2, w: ib, h: ib }, ib, c.faint);
         let tx = sf.x + px(10.0) + ib + px(10.0);
         if field.text.is_empty() {
@@ -1150,7 +1150,7 @@ impl App {
                 self.canvas.round_fill(br, px(6.0), warm, 255);
             }
             let tint = if !able { mix(c.panel, c.faint, 140) } else if on || over { c.text } else { c.dim };
-            self.canvas.icon_in(icon, br, px(15.0), tint);
+            self.canvas.icon_in(icon, br, px(16.0), tint);
             if able {
                 hits.push((br, hit));
             }
@@ -1207,7 +1207,7 @@ impl App {
                     } else if hover == Some(n) {
                         self.canvas.round_fill(row, px(6.0), lit, 255);
                     }
-                    self.canvas.icon_in(icons::BOOKMARK, mark, px(13.0), c.faint);
+                    self.canvas.icon_in(icons::BOOKMARK, mark, px(16.0), c.faint);
                     let meta = format!("{} · {}", set.items.len(), set.join.name().to_lowercase());
                     let mw = self.fonts.small.width(&meta);
                     self.canvas.text(&mut self.fonts.small, &meta, (row.x + row.w - px(8.0) - mw) as f32, y + (ih - sh) / 2, c.faint, list);
@@ -1240,10 +1240,10 @@ impl App {
                                 self.canvas.icon_in(icons::PLAY, mark, px(10.0), 0xFFFFFF);
                             }
                         }
-                        (Some(_), _, _) => self.canvas.icon_in(icons::FILE, mark, px(13.0), c.faint),
+                        (Some(_), _, _) => self.canvas.icon_in(icons::FILE, mark, px(16.0), c.faint),
                         (_, Some(col), _) => self.canvas.round_fill(Rect { x: mark.x + px(2.0), y: mark.y + px(2.0), w: px(12.0), h: px(12.0) }, px(3.0), col, 255),
-                        (_, _, "Links") => self.canvas.icon_in(icons::OPEN, mark, px(13.0), c.faint),
-                        (_, _, "Paths") => self.canvas.icon_in(icons::FILE, mark, px(13.0), c.faint),
+                        (_, _, "Links") => self.canvas.icon_in(icons::OPEN, mark, px(16.0), c.faint),
+                        (_, _, "Paths") => self.canvas.icon_in(icons::FILE, mark, px(16.0), c.faint),
                         (_, _, "Hashes") => {
                             self.canvas.text(&mut self.fonts.small, "#", (mark.x + px(4.0)) as f32, y + (ih - sh) / 2, c.faint, list);
                         }

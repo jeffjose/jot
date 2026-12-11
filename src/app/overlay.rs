@@ -726,7 +726,9 @@ impl App {
     fn menu_box(&mut self, items: &[Option<Item>], at: (i32, i32), beside: Option<Rect>, extra: i32, head: Option<&MenuHead>) -> MenuBox {
         let ui = &mut self.fonts.ui;
         let pad = (self.scale * 8.0).round() as i32;
-        let row_h = ui.height + pad;
+        // Rows on the scale: room for 16 icons and 14 text (the "jot: type
+        // and icon sizes" canvas).
+        let row_h = ui.height + pad + (self.scale * 6.0).round() as i32;
         let sep_h = pad;
         let glyph_w = (self.scale * 13.0).round() as i32;
         let room = (self.scale * HINT_ROOM).round() as i32;
@@ -782,7 +784,7 @@ impl App {
     fn menu_extra(&self) -> i32 {
         let Some(m) = self.menu.as_ref() else { return 0 };
         let row_h = self.fonts.ui.height + self.px(8.0);
-        let marks = if m.icons.iter().any(Option::is_some) { self.px(14.0) + self.px(8.0) } else { 0 };
+        let marks = if m.icons.iter().any(Option::is_some) { self.px(16.0) + self.px(8.0) } else { 0 };
         let cogs = if m.cogs.iter().any(Option::is_some) { row_h + self.px(4.0) } else { 0 };
         marks + cogs
     }
@@ -821,7 +823,7 @@ impl App {
         if let Some(head) = self.menu.as_ref().filter(|_| own).and_then(|m| m.head.clone()) {
             self.draw_menu_head(&b, &head);
         }
-        let (mark, gap, cog_icon) = (self.px(14.0), self.px(8.0), self.px(13.0));
+        let (mark, gap, cog_icon) = (self.px(16.0), self.px(8.0), self.px(16.0));
         let room = self.px(HINT_ROOM);
         // The row lit: a soft grey over the menu, its text as it was.
         let lit_row = mix(c.panel, c.text, if self.cur_theme.dark { 36 } else { 22 });

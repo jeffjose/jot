@@ -555,9 +555,9 @@ impl App {
             let f = Rect { x: left.x + px(8.0), y: y + px(8.0), w: left.w - px(16.0), h: row_h - px(4.0) };
             self.canvas.round_fill(f, px(6.0), mix(c.panel, 0x000000, 60), 255);
             self.canvas.ring(f, px(6.0), 1, c.edge);
-            let ib = px(12.0);
+            let ib = px(16.0);
             self.canvas.icon_in(icons::SEARCH, Rect { x: f.x + px(8.0), y: f.y + (f.h - ib) / 2, w: ib, h: ib }, ib, c.faint);
-            let tx = f.x + px(26.0);
+            let tx = f.x + px(30.0);
             if find.text.is_empty() {
                 self.canvas.text(&mut self.fonts.small, "Find a machine", tx as f32, f.y + (f.h - sh) / 2, c.faint, f);
             } else {
@@ -574,9 +574,9 @@ impl App {
                 self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, if col.is_none() { 26 } else { 16 }), 255);
             }
             let hl = self.health(k);
-            let tx = row.x + px(24.0);
+            let tx = row.x + px(26.0);
             if k == 0 {
-                let ib = px(13.0);
+                let ib = px(16.0);
                 self.canvas.icon_in(icons::MONITOR, Rect { x: row.x + px(5.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, c.dim);
             } else {
                 dot(self, row.x + px(8.0), y, hl.color());
