@@ -1627,15 +1627,21 @@ impl App {
             let m = self.px(24.0);
             shown.push((r, Rect { x: area.x + m, y: area.y + m, w: area.w - 2 * m, h: area.h - 2 * m }));
         }
-        // Room around the text, as VS Code's terminal leaves.
-        let (cw, ch, cap, pad, top) = (self.fonts.cell_w, self.fonts.cell_h, self.caption_h(), self.px(12.0), self.px(8.0));
+        // Room around the text, as VS Code's terminal leaves: at the sides,
+        // above, and below, the same (the last row never on the pane's
+        // rounded edge; what whole rows leave is split above and below).
+        let (cw, ch, cap, pad, top, bottom) = (self.fonts.cell_w, self.fonts.cell_h, self.caption_h(), self.px(12.0), self.px(8.0), self.px(8.0));
         let fit: Vec<(PaneId, Rect, Rect, u16, u16)> = shown
             .iter()
             .map(|&(id, rect)| {
                 let (bar, pins) = (self.bar_height(id), self.pins_height(id));
-                let content = Rect { x: rect.x + pad, y: rect.y + cap + top + pins, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top - bar - pins).max(0) };
+                let content = Rect { x: rect.x + pad, y: rect.y + cap + top + pins, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top - bottom - bar - pins).max(0) };
                 let cols = (content.w / cw).clamp(1, u16::MAX as i32) as u16;
                 let rows = (content.h / ch).clamp(1, u16::MAX as i32) as u16;
+                // What is left after whole rows, half above them and half
+                // below: as much room at the top as at the bottom.
+                let spare = (content.h - rows as i32 * ch).max(0);
+                let content = Rect { y: content.y + spare / 2, h: content.h - spare / 2, ..content };
                 (id, rect, content, cols, rows)
             })
             .collect();

@@ -75,13 +75,15 @@ impl App {
 
     /// The panes in windows of their own, laid out to fill them.
     pub(super) fn lay_out_popouts(&mut self) {
-        let (cw, ch, cap, pad, top) = (self.fonts.cell_w, self.fonts.cell_h, self.caption_h(), self.px(12.0), self.px(8.0));
+        let (cw, ch, cap, pad, top, bottom) = (self.fonts.cell_w, self.fonts.cell_h, self.caption_h(), self.px(12.0), self.px(8.0), self.px(8.0));
         for po in &mut self.popouts {
             let rect = Rect { x: 0, y: 0, w: po.canvas.width, h: po.canvas.height };
             let Some(p) = self.panes.get_mut(&po.pane) else { continue };
-            let content = Rect { x: pad, y: cap + top, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top).max(0) };
+            let content = Rect { x: pad, y: cap + top, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top - bottom).max(0) };
             let cols = (content.w / cw).clamp(1, u16::MAX as i32) as u16;
             let rows = (content.h / ch).clamp(1, u16::MAX as i32) as u16;
+            let spare = (content.h - rows as i32 * ch).max(0);
+            let content = Rect { y: content.y + spare / 2, h: content.h - spare / 2, ..content };
             if (cols, rows) != (p.cols, p.rows) {
                 p.term.resize(cols, rows, cw as u32, ch as u32);
                 p.pty.resize(cols, rows, ((cols as i32 * cw) as u32, (rows as i32 * ch) as u32));
