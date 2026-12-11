@@ -235,3 +235,62 @@ mod smart_quote_tests {
         assert_eq!(smart_quote("a&b", "bash", "echo 'x' "), "'a&b'");
     }
 }
+
+#[cfg(test)]
+mod every_shell_tests {
+    use super::smart_quote;
+
+    /// One awkward link, as each shell is to be handed it.
+    #[test]
+    fn each_shell_gets_it_in_its_own_way() {
+        let link = "https://x.com/a?b=1&c=it's!";
+        // tcsh and csh: ! is history even in single quotes, so outside them;
+        // a login shell's -tcsh is tcsh.
+        let csh = "'https://x.com/a?b=1&c=it'\\''s'\\!''";
+        for shell in ["tcsh", "/usr/bin/tcsh", "-tcsh", "csh"] {
+            assert_eq!(smart_quote(link, shell, ""), csh, "{shell}");
+        }
+        // bash, zsh, sh, dash, ksh: single quotes keep ! and $ as they are.
+        let posix = "'https://x.com/a?b=1&c=it'\\''s!'";
+        for shell in ["bash", "-bash", "zsh", "sh", "dash", "ksh", "/bin/bash"] {
+            assert_eq!(smart_quote(link, shell, ""), posix, "{shell}");
+        }
+        // fish: \' inside its single quotes.
+        assert_eq!(smart_quote(link, "fish", ""), "'https://x.com/a?b=1&c=it\\'s!'");
+    }
+
+    #[test]
+    fn plain_words_go_bare_in_every_shell() {
+        for shell in ["tcsh", "bash", "zsh", "fish", "sh"] {
+            assert_eq!(smart_quote("https://github.com/jeffjose/jot", shell, ""), "https://github.com/jeffjose/jot");
+            assert_eq!(smart_quote("src/app/chip.rs:120", shell, ""), "src/app/chip.rs:120");
+            assert_eq!(smart_quote("~/scripts/jot", shell, ""), "~/scripts/jot");
+        }
+        // A space in a path after ~/ keeps ~ outside the quotes, so it is home.
+        assert_eq!(smart_quote("~/My Docs", "tcsh", ""), "~/'My Docs'");
+    }
+}
+
+impl App {
+    /// A link's card's ↓: the path (relative to the pane's folder when under
+    /// it), the link or the text typed at its pane's prompt, quoted as its
+    /// shell needs, a space before it when the line has a word right there.
+    pub(super) fn insert_link(&mut self, link: &links::Link) {
+        let on = link.pane;
+        let cwd = self.panes.get(&on).and_then(|p| p.pty.cwd());
+        let raw = match &link.target {
+            links::Target::File(path, _) | links::Target::Folder(path) => match &cwd {
+                Some(c) => transfers::relative_to(path, c),
+                None => path.display().to_string(),
+            },
+            links::Target::Url(u) => u.clone(),
+            links::Target::Text(t, _) => t.clone(),
+        };
+        let word = self.drop_word(on, &raw);
+        let Some(p) = self.panes.get(&on) else { return };
+        let joined = p.shell.line.as_deref().is_some_and(|l| !l.is_empty() && !l.ends_with(char::is_whitespace));
+        let text = if joined { format!(" {word}") } else { word };
+        p.pty.write(&p.term.encode_paste(&text));
+        self.set_focus(on);
+    }
+}

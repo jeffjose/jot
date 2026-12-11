@@ -100,6 +100,9 @@ pub(super) enum Do {
     Open,
     /// The URL, or the path (a file's line after it).
     Copy(String),
+    /// Typed at its pane's prompt, quoted as its shell needs (chipdrag.rs
+    /// drop_word): no copying and pasting.
+    Insert,
     /// What is in it shown: the picture, the lines, the names.
     Peek,
 }
@@ -400,12 +403,12 @@ impl App {
         // "jot: link card rework" canvas; a click copies, so no Copy). A hash,
         // a size...: none; a colour: its card alone.
         let (first, last) = (*rows.first()?, *rows.last()?);
-        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
+        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Insert, Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
             // A size, a hash...: Copy alone. A colour: its card shown at
             // once, the colour as hex, rgb and hsl to copy.
             Target::Text(text, kind) => {
-                card.buttons = Vec::new();
+                card.buttons = vec![Do::Insert];
                 if *kind == super::links::Token::Color {
                     if let Some((rgb, alpha)) = super::links::color_of(text) {
                         card.body = Body::Color { rgb, alpha, forms: super::links::color_forms(rgb, alpha) };
@@ -642,6 +645,11 @@ impl App {
                 self.clip_set(text, false);
                 self.card_copied(act);
             }
+            Do::Insert => {
+                let link = card.link.clone();
+                self.close_card();
+                self.insert_link(&link);
+            }
             Do::Peek => {
                 if let Some(c) = self.card.as_mut() {
                     c.peek = true;
@@ -786,7 +794,7 @@ impl App {
         // strip, from its left edge. Above the link's first row; under its
         // last when there is no room above for them. Only the window's
         // edges move them sideways.
-        let (bw, bh, inset) = (px(28.0), px(24.0), px(3.0));
+        let (bw, bh, inset) = (px(32.0), px(28.0), px(3.0));
         let n = card.buttons.len() as i32;
         // No buttons (a colour: its card alone): no strip, the card right
         // over the link.
@@ -1017,8 +1025,9 @@ impl App {
                 Do::Copy(_) => (icons::COPY, c.text),
                 Do::Open => (icons::OPEN, if on { c.text } else { c.dim }),
                 Do::Peek => (icons::EYE, if on || card.peek { c.text } else { c.dim }),
+                Do::Insert => (icons::ARROW_DOWN, if on { c.text } else { mix(c.dim, c.text, 120) }),
             };
-            self.canvas.icon_in(icon, br, px(14.0), ink);
+            self.canvas.icon_in(icon, br, px(17.0), ink);
             hits.push((br, act.clone()));
             bx += bw + px(1.0);
         }

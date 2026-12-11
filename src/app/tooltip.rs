@@ -40,6 +40,7 @@ impl App {
                     (Do::Open, Target::File(..)) if card.media.is_some() => if super::card::jog() { "Open in jog" } else { "Open" }.to_string(),
                     (Do::Open, Target::File(_, Some(n))) => format!("Open at line {n}"),
                     (Do::Open, Target::File(..)) => "Open in editor".to_string(),
+                    (Do::Insert, _) => "Insert at prompt".to_string(),
                     (Do::Peek, Target::Folder(_)) => "Show what is in it".to_string(),
                     (Do::Peek, Target::File(..)) if card.media.is_some() => "Preview".to_string(),
                     (Do::Peek, _) => "Show its lines".to_string(),
