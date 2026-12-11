@@ -104,6 +104,7 @@ mod update;
 mod ease;
 mod histpop;
 mod appear;
+mod jobcard;
 
 /// How long a pane's header says its last command ended (✓ 2:07) before
 /// it folds to the ⌄.
@@ -348,6 +349,10 @@ pub struct App {
     clips_panel: Option<clips::Panel>,
     /// The history under a pane header's ⌄ (histpop.rs).
     histpop: Option<histpop::HistPop>,
+    /// A running command's card, and when one is due: the pane, its chip
+    /// (jobcard.rs).
+    job_card: Option<jobcard::JobCard>,
+    job_card_due: Option<(PaneId, Rect, Instant)>,
     /// Floating things coming into view: since when each has shown, and
     /// those drawn this frame (appear.rs).
     appear_at: HashMap<String, Instant>,
@@ -897,6 +902,8 @@ impl App {
             clips: None,
             clips_panel: None,
             histpop: None,
+            job_card: None,
+            job_card_due: None,
             appear_at: HashMap::new(),
             appear_seen: Vec::new(),
             job_load: HashMap::new(),
@@ -2421,6 +2428,10 @@ impl App {
             }
             return;
         }
+        // A key: a running command's card goes (jobcard.rs).
+        if event.state == ElementState::Pressed {
+            self.close_job_card();
+        }
         // The history under a header's ⌄ up: the keys are its.
         if self.histpop.is_some() {
             if event.state == ElementState::Pressed {
@@ -2580,6 +2591,14 @@ impl App {
                 self.close_hosts();
             }
             return;
+        }
+        // A running command's card up: a press on it is its; elsewhere it
+        // goes, and the press goes on (jobcard.rs).
+        if self.job_card.is_some() {
+            if button == MouseButton::Left && self.job_card_click() {
+                return;
+            }
+            self.close_job_card();
         }
         // The history under a header's ⌄ up: a press is its (outside, it shuts).
         if self.histpop.is_some() {
@@ -2946,6 +2965,10 @@ impl App {
         self.peek_track(x, y);
         if self.histpop.is_some() {
             return self.histpop_hover(x, y);
+        }
+        // A running command's card, up or due (jobcard.rs).
+        if self.job_card_track(x, y) {
+            return;
         }
         // The workspace switcher up: the pointer is its.
         if self.clips_panel.is_some() {
@@ -3781,6 +3804,7 @@ impl App {
         self.draw_clips();
         self.draw_hosts();
         self.draw_histpop();
+        self.draw_job_card();
         self.draw_tooltip();
         self.appear_frame_end();
         let drawn = t0.elapsed();
@@ -5574,6 +5598,11 @@ impl ApplicationHandler<()> for App {
         // A card due once the pointer has rested on a link, or a "Copied" to
         // let go: the window woken then (card.rs).
         let soon = match self.card_tick() {
+            Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
+            None => soon,
+        };
+        // A running command's card, due after a rest on its chip (jobcard.rs).
+        let soon = match self.job_card_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,
         };

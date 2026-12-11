@@ -21,6 +21,10 @@ impl App {
         if let Some(s) = self.sel_copy.as_ref().filter(|s| s.copied.is_none() && s.rect.contains(x, y)) {
             return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));
         }
+        // A running command's card's bell (jobcard.rs).
+        if let Some(tip) = self.job_card_tip() {
+            return Some(tip);
+        }
         // The history popover's icons (histpop.rs).
         if let Some(tip) = self.histpop_tip() {
             return Some(tip);
@@ -74,6 +78,8 @@ impl App {
                 watch::Tag::TeeStop => "Stop writing to the file".to_string(),
                 watch::Tag::Filter => "Only the lines that match  ·  click to stop".to_string(),
                 watch::Tag::Notify => "Told when it ends  ·  click to stop".to_string(),
+                // Running: its card instead (jobcard.rs).
+                watch::Tag::Job if self.pane_doing(*id).is_some_and(|d| d.ok.is_none()) => return None,
                 watch::Tag::Job => self.job_tip(*id),
                 watch::Tag::Bell if self.panes.get(id).is_some_and(|p| p.shell.notify) => "Told when it ends  ·  click to stop".to_string(),
                 watch::Tag::Bell => "Tell me when it ends".to_string(),

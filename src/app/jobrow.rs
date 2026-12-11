@@ -452,6 +452,26 @@ mod tests {
         assert!(!catchable(""));
     }
 
+    /// nvidia-smi's lists: each process's memory on the GPU (a process on
+    /// two cards, summed), the cards' memory summed, the busiest card.
+    #[test]
+    fn the_gpu_is_read_as_nvidia_smi_says_it() {
+        let g = super::parse_gpu("1838, 21904\n2985, 202\n1838, 100\n", "24564, 87\n12288, 3\n");
+        assert_eq!(g.per_pid.get(&1838), Some(&22004));
+        assert_eq!(g.per_pid.get(&2985), Some(&202));
+        assert_eq!((g.total_mib, g.busy), (36852, 87));
+    }
+
+    /// A process is known by its program and its first word that is not a
+    /// flag; code given with -c is not a name.
+    #[test]
+    fn a_process_is_known_by_what_it_runs() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::proc_name_of(&a(&["/usr/bin/rustc", "--crate-name", "jot", "--edition=2021"])).as_deref(), Some("rustc jot"));
+        assert_eq!(super::proc_name_of(&a(&["python3", "-c", "a = 1; print(a)"])).as_deref(), Some("python3"));
+        assert_eq!(super::proc_name_of(&a(&["python", "/home/j/train.py", "--lr", "3"])).as_deref(), Some("python train.py"));
+    }
+
     #[test]
     fn clocks() {
         assert_eq!(clock(Duration::from_secs(42)), "42s");
@@ -482,19 +502,39 @@ pub(super) fn wall(ago: Duration) -> String {
 
 
 /// A running command's load, sampled once a second (11 on the "jot: not
-/// built yet" canvas, B): its tree's CPU ticks then, the CPU it took since
-/// (100 a core), its memory, and since when it has kept to over HEAVY_CPU.
+/// built yet" canvas, B; its card, 14b): its tree's CPU ticks then, the CPU
+/// it took since (100 a core), its memory, and since when it has kept to
+/// over HEAVY_CPU; each of its processes the same; its CPU over the last
+/// minute; its memory half a minute ago, to tell it climbing.
 pub(super) struct Load {
     at: Instant,
     ticks: u64,
-    pct: f32,
-    kb: f64,
+    pub pct: f32,
+    pub kb: f64,
     high: Option<Instant>,
+    pub procs: Vec<Proc>,
+    /// Its CPU every HIST_EVERY, oldest first, HIST_LEN of them.
+    pub hist: std::collections::VecDeque<f32>,
+    hist_at: Instant,
+    kb_was: std::collections::VecDeque<(Instant, f64)>,
 }
+
+/// One of a command's processes: its pid, a name to know it by (`rustc
+/// jot`), its CPU (100 a core) and memory.
+pub(super) struct Proc {
+    pub pid: i32,
+    pub name: String,
+    ticks: u64,
+    pub pct: f32,
+    pub kb: f64,
+}
+
+const HIST_EVERY: Duration = Duration::from_secs(5);
+pub(super) const HIST_LEN: usize = 12;
 
 /// A command shows its load only past these: memory, or CPU kept up for
 /// HEAVY_FOR.
-const HEAVY_KB: f64 = 2.0 * 1024.0 * 1024.0;
+pub(super) const HEAVY_KB: f64 = 2.0 * 1024.0 * 1024.0;
 const HEAVY_CPU: f32 = 400.0;
 const HEAVY_FOR: Duration = Duration::from_secs(30);
 
@@ -507,6 +547,100 @@ fn cpu_ticks(pid: i32) -> u64 {
     n(11) + n(12)
 }
 
+/// A process's name to know it by: its program, and the first word after
+/// it that is not a flag, short ("rustc jot", "python train.py").
+fn proc_name(pid: i32) -> String {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    proc_name_of(&args).unwrap_or_else(|| info::status(pid, "Name").unwrap_or_default())
+}
+
+fn proc_name_of(args: &[String]) -> Option<String> {
+    let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let prog = base(args.first()?);
+    let word = args.iter().skip(1).find(|a| !a.starts_with('-') && !a.contains(char::is_whitespace) && !a.contains(';') && a.len() < 60).map(|a| base(a));
+    let name = match word {
+        Some(w) if !w.is_empty() => format!("{prog} {w}"),
+        _ => prog,
+    };
+    Some(name.chars().take(28).collect())
+}
+
+/// This machine's memory, in kB: all of it, and what is free to use.
+pub(super) fn machine_memory() -> Option<(f64, f64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches(" kB").trim().parse::<f64>().ok());
+    Some((kb("MemTotal:")?, kb("MemAvailable:")?))
+}
+
+/// This machine's cores.
+pub(super) fn cores() -> u32 {
+    (unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }).max(1) as u32
+}
+
+/// The GPU, as nvidia-smi says it, read apart from the window (it takes a
+/// moment) and at most every few seconds, while asked for: each process's
+/// memory on it (MiB), all its memory, and how busy it is (%). Nothing on a
+/// machine without one.
+#[derive(Clone, Default)]
+pub(super) struct Gpu {
+    pub per_pid: HashMap<i32, u64>,
+    pub total_mib: u64,
+    pub busy: u32,
+}
+
+struct GpuRead {
+    at: Option<Instant>,
+    reading: bool,
+    none: bool,
+    last: Gpu,
+}
+
+static GPU: std::sync::OnceLock<std::sync::Mutex<GpuRead>> = std::sync::OnceLock::new();
+
+pub(super) fn gpu() -> Option<Gpu> {
+    let cell = GPU.get_or_init(|| std::sync::Mutex::new(GpuRead { at: None, reading: false, none: false, last: Gpu::default() }));
+    let mut g = cell.lock().ok()?;
+    if g.none {
+        return None;
+    }
+    if !g.reading && g.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+        g.reading = true;
+        std::thread::spawn(|| {
+            let run = |args: &[&str]| std::process::Command::new("nvidia-smi").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            let apps = run(&["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]);
+            let card = run(&["--query-gpu=memory.total,utilization.gpu", "--format=csv,noheader,nounits"]);
+            let Some(cell) = GPU.get() else { return };
+            let Ok(mut g) = cell.lock() else { return };
+            g.reading = false;
+            g.at = Some(Instant::now());
+            let (Some(apps), Some(card)) = (apps, card) else {
+                g.none = true;
+                return;
+            };
+            g.last = parse_gpu(&apps, &card);
+        });
+    }
+    Some(g.last.clone())
+}
+
+fn parse_gpu(apps: &str, card: &str) -> Gpu {
+    let mut gpu = Gpu::default();
+    for l in apps.lines() {
+        let mut f = l.split(',').map(str::trim);
+        if let (Some(Ok(pid)), Some(Ok(mib))) = (f.next().map(str::parse::<i32>), f.next().map(str::parse::<u64>)) {
+            *gpu.per_pid.entry(pid).or_default() += mib;
+        }
+    }
+    // Every card: their memory summed, the busiest.
+    for l in card.lines() {
+        let mut f = l.split(',').map(str::trim);
+        gpu.total_mib += f.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        gpu.busy = gpu.busy.max(f.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0));
+    }
+    gpu
+}
+
 impl App {
     /// The load of pane `id`'s command, read again: its process group's
     /// tree on this machine (another's is not read).
@@ -515,20 +649,53 @@ impl App {
             self.job_load.remove(&id);
             return;
         };
-        let procs = info::tree(group);
-        let ticks: u64 = procs.iter().map(|(_, pid)| cpu_ticks(*pid)).sum();
-        let kb: f64 = procs.iter().filter_map(|(_, pid)| info::status(*pid, "VmRSS")).map(|v| v.trim_end_matches(" kB").trim().parse::<f64>().unwrap_or(0.0)).sum();
         let hz = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as f32;
         let now = Instant::now();
-        let l = self.job_load.entry(id).or_insert(Load { at: now, ticks, pct: 0.0, kb, high: None });
-        let dt = now.duration_since(l.at).as_secs_f32();
+        let was: Vec<(i32, u64)> = self.job_load.get(&id).map(|l| l.procs.iter().map(|p| (p.pid, p.ticks)).collect()).unwrap_or_default();
+        let dt = self.job_load.get(&id).map_or(0.0, |l| now.duration_since(l.at).as_secs_f32());
+        let procs: Vec<Proc> = info::tree(group)
+            .into_iter()
+            .map(|(_, pid)| {
+                let ticks = cpu_ticks(pid);
+                let kb = info::status(pid, "VmRSS").map(|v| v.trim_end_matches(" kB").trim().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+                let pct = was.iter().find(|(p, _)| *p == pid).filter(|_| dt > 0.2).map_or(0.0, |(_, t)| ticks.saturating_sub(*t) as f32 / hz / dt * 100.0);
+                let name = self.job_load.get(&id).and_then(|l| l.procs.iter().find(|p| p.pid == pid).map(|p| p.name.clone())).unwrap_or_else(|| proc_name(pid));
+                Proc { pid, name, ticks, pct, kb }
+            })
+            .collect();
+        let ticks: u64 = procs.iter().map(|p| p.ticks).sum();
+        let kb: f64 = procs.iter().map(|p| p.kb).sum();
+        let l = self.job_load.entry(id).or_insert(Load { at: now, ticks, pct: 0.0, kb, high: None, procs: Vec::new(), hist: Default::default(), hist_at: now, kb_was: Default::default() });
         if dt > 0.2 {
             l.pct = ticks.saturating_sub(l.ticks) as f32 / hz / dt * 100.0;
             l.at = now;
             l.ticks = ticks;
+            l.procs = procs;
         }
         l.kb = kb;
         l.high = if l.pct >= HEAVY_CPU { l.high.or(Some(now)) } else { None };
+        if l.hist.is_empty() || now.duration_since(l.hist_at) >= HIST_EVERY {
+            l.hist_at = now;
+            l.hist.push_back(l.pct);
+            while l.hist.len() > HIST_LEN {
+                l.hist.pop_front();
+            }
+            l.kb_was.push_back((now, kb));
+            while l.kb_was.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(35)) {
+                l.kb_was.pop_front();
+            }
+        }
+    }
+
+    /// Whether its memory has grown by a tenth or more in the last half
+    /// minute.
+    pub(super) fn climbing(&self, id: PaneId) -> bool {
+        self.job_load.get(&id).is_some_and(|l| l.kb_was.front().is_some_and(|(t, kb)| t.elapsed() >= Duration::from_secs(25) && l.kb > kb * 1.1 + 64.0 * 1024.0))
+    }
+
+    /// Whether its CPU has kept over HEAVY_CPU for HEAVY_FOR, and since when.
+    pub(super) fn busy_since(&self, id: PaneId) -> Option<Instant> {
+        self.job_load.get(&id)?.high.filter(|t| t.elapsed() >= HEAVY_FOR)
     }
 
     /// What a heavy command says beside its clock: its memory past 2 GB,
