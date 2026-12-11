@@ -2220,6 +2220,7 @@ impl App {
                 KeyCode::KeyV => self.paste(false),
                 // As a browser's tabs: the workspace closed last back.
                 KeyCode::KeyT => self.reopen_workspace(),
+                KeyCode::Tab => self.go_step(-1),
                 // The clipboard history (clips.rs).
                 KeyCode::KeyH => self.toggle_clips(),
                 // As a browser's new window: another view of the session's
@@ -2264,6 +2265,12 @@ impl App {
             } else {
                 self.delete_workspace(self.current, event_loop);
             }
+            return true;
+        }
+        // Ctrl Tab and Ctrl Shift Tab: the workspace tab after and before,
+        // round the end, as a browser's tabs.
+        if ctrl && !alt && code == KeyCode::Tab {
+            self.go_step(if shift { -1 } else { 1 });
             return true;
         }
         if ctrl && !shift && !alt && code == KeyCode::KeyT {

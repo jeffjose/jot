@@ -624,7 +624,7 @@ impl App {
         let PhysicalKey::Code(code) = event.physical_key else { return true };
         let (ctrl, shift, alt) = (self.mods.control_key(), self.mods.shift_key(), self.mods.alt_key());
         let about = alt && !ctrl && matches!(code, KeyCode::KeyH | KeyCode::KeyJ | KeyCode::KeyK | KeyCode::KeyL | KeyCode::KeyV | KeyCode::KeyS | KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 | KeyCode::Digit5 | KeyCode::Digit6 | KeyCode::Digit7 | KeyCode::Digit8 | KeyCode::Digit9 | KeyCode::Comma | KeyCode::Period | KeyCode::Quote)
-            || ctrl && !alt && matches!(code, KeyCode::KeyP | KeyCode::KeyK | KeyCode::Comma | KeyCode::KeyT | KeyCode::KeyN);
+            || ctrl && !alt && matches!(code, KeyCode::KeyP | KeyCode::KeyK | KeyCode::Comma | KeyCode::KeyT | KeyCode::KeyN | KeyCode::Tab);
         if about {
             return false;
         }
