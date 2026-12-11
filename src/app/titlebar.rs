@@ -733,9 +733,26 @@ impl App {
             let ur = Rect { x: left - px(8.0) - uw, y: (h - bh) / 2, w: uw, h: bh };
             let on = lit == Some(TitleHit::Update);
             let green = 0x46C27A;
-            let (fill, ink) = if self.update.restarting { (mix(c.side, c.text, 16), c.dim) } else { (mix(c.side, green, if on { 70 } else { 46 }), mix(green, c.text, 120)) };
+            // Clicked: still green, darker, its icon a turning arc until the
+            // window closes for the new jot.
+            let (fill, ink) = if self.update.restarting { (mix(c.side, green, 28), mix(green, c.text, 90)) } else { (mix(c.side, green, if on { 70 } else { 46 }), mix(green, c.text, 120)) };
             self.canvas.round_fill(ur, px(6.0), fill, 255);
-            self.canvas.icon_in(icons::RESTART, Rect { x: ur.x + px(10.0), y: ur.y + (bh - ih) / 2, w: ih, h: ih }, ih, ink);
+            let icon = Rect { x: ur.x + px(10.0), y: ur.y + (bh - ih) / 2, w: ih, h: ih };
+            match self.update.restart_at {
+                Some(at) => {
+                    let turn = at.elapsed().as_secs_f32() / 0.9 * std::f32::consts::TAU;
+                    let (cx, cy) = (icon.x as f32 + icon.w as f32 / 2.0, icon.y as f32 + icon.h as f32 / 2.0);
+                    let rad = icon.w as f32 * 0.36;
+                    let d = px(2.0).max(2);
+                    // Three quarters of a circle, dot by dot, turning.
+                    for i in 0..28 {
+                        let a = turn + i as f32 / 28.0 * std::f32::consts::TAU * 0.75;
+                        let (x, y) = (cx + rad * a.cos() - d as f32 / 2.0, cy + rad * a.sin() - d as f32 / 2.0);
+                        self.canvas.round_fill(Rect { x: x.round() as i32, y: y.round() as i32, w: d, h: d }, d / 2, ink, 255);
+                    }
+                }
+                None => self.canvas.icon_in(icons::RESTART, icon, ih, ink),
+            }
             self.canvas.text(&mut self.fonts.ui, words, (ur.x + px(10.0) + ih + px(7.0)) as f32, (h - uh) / 2, ink, bar);
             self.title.hits.push((ur, TitleHit::Update));
             left = ur.x;

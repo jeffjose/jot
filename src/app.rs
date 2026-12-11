@@ -5618,6 +5618,14 @@ impl ApplicationHandler<()> for App {
         self.job_rows_tick();
         // A newer jot installed: offered in the title bar (update.rs).
         self.update_tick();
+        // Restarting to update: its icon turns, a frame each 16 ms.
+        let soon = if self.update.restart_at.is_some() {
+            self.full = true;
+            self.redraw();
+            soon.min(Duration::from_millis(16))
+        } else {
+            soon
+        };
         let soon = match self.scroll_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,

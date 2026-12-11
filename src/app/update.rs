@@ -34,6 +34,8 @@ pub struct Update {
     pub ready: Option<i64>,
     /// Clicked: the restart under way.
     pub restarting: bool,
+    /// Since when: its icon spins meanwhile.
+    pub restart_at: Option<Instant>,
     /// When this jot and the new one were made (seconds since the epoch),
     /// read as it is offered.
     pub made: Option<(i64, i64)>,
@@ -88,6 +90,7 @@ impl App {
     /// installed now.
     pub(super) fn update_restart(&mut self) {
         self.update.restarting = true;
+        self.update.restart_at = Some(Instant::now());
         self.full = true;
         self.redraw();
         self.restart_all();
