@@ -64,16 +64,88 @@ pub fn random_name() -> String {
 }
 
 impl App {
-    /// How much of the window's left it takes: none, tucked away.
+    /// How wide it is where it is shown: open, or over the panes for a
+    /// moment (peek); none, tucked away.
     pub(super) fn sidebar_w(&self) -> i32 {
-        if self.sidebar_open {
-            self.px(self.sidebar_width)
+        if self.sidebar_open || self.side_peek.is_some() {
+            self.px(self.sidebar_width.max(NARROWEST))
         } else {
             0
         }
     }
 
+    /// How much of the window's left it takes from the panes: open only
+    /// (shown over them, it takes none).
+    pub(super) fn side_layout_w(&self) -> i32 {
+        if self.sidebar_open {
+            self.sidebar_w()
+        } else {
+            0
+        }
+    }
+
+    /// Whether it is there to point at and click: open, or shown over the
+    /// panes.
+    pub(super) fn side_shown(&self) -> bool {
+        self.sidebar_open || self.side_peek.is_some()
+    }
+
+    /// How far shown it is over the panes, 0 to 1 through ease::QUICK,
+    /// on its way in or out.
+    fn peek_through(&self) -> f32 {
+        match self.side_peek {
+            Some((show, from, at)) => {
+                let step = super::ease::through(at.elapsed());
+                if show { (from + step).min(1.0) } else { (from - step).max(0.0) }
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Shown over the panes, or put away: from where it is now, on the
+    /// way in or out, as Claude Code's sidebar is (ease.rs).
+    fn peek(&mut self, show: bool) {
+        if self.side_peek.is_some_and(|(s, ..)| s == show) || (!show && self.side_peek.is_none()) {
+            return;
+        }
+        let from = self.peek_through();
+        self.side_peek = Some((show, from, Instant::now()));
+        self.full = true;
+        self.redraw();
+    }
+
+    /// The pointer moved, the sidebar tucked away: at the window's left
+    /// edge, or on its button in the title bar, it is shown over the panes;
+    /// gone from over it, put away again.
+    pub(super) fn peek_track(&mut self, x: i32, y: i32) {
+        if self.sidebar_open || crate::quake_mode() || self.drag.is_some() || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() {
+            return;
+        }
+        let top = self.title_h();
+        let on_button = y < top && self.title.hits.iter().any(|(r, h)| *h == super::titlebar::TitleHit::Sidebar && r.contains(x, y));
+        let at_edge = x <= self.px(3.0) && y >= top;
+        if at_edge || on_button {
+            return self.peek(true);
+        }
+        let over = x < self.sidebar_w() + self.px(16.0) && (y >= top || x < self.px(48.0));
+        if self.side_peek.is_some_and(|(s, ..)| s) && !over {
+            self.peek(false);
+        }
+    }
+
+    /// The pointer gone from the window: put away.
+    pub(super) fn peek_leave(&mut self) {
+        self.peek(false);
+    }
+
+    /// Whether it is on its way in or out, to be drawn every frame.
+    pub(super) fn peek_moving(&self) -> bool {
+        self.side_peek.is_some()
+    }
+
     pub(super) fn toggle_sidebar(&mut self) {
+        // Shown over the panes and its button clicked: kept, in its place.
+        self.side_peek = None;
         self.sidebar_open = !self.sidebar_open;
         if self.sidebar_open && self.sidebar_width < NARROWEST {
             self.sidebar_width = WIDTH;
@@ -125,7 +197,50 @@ impl App {
         r.x + r.w + self.px(6.0)
     }
 
+    /// The sidebar drawn: in its place, or over the panes (peek), sliding
+    /// in from a fifth of its width to the left on ease::SNAP and fading in
+    /// on ease::FADE, a shadow at its edge; out the same way, backwards.
     pub(super) fn draw_sidebar(&mut self) {
+        if self.sidebar_open || self.side_peek.is_none() {
+            return self.draw_sidebar_body();
+        }
+        let p = self.peek_through();
+        let shown = self.side_peek.is_some_and(|(s, ..)| s);
+        if p <= 0.0 && !shown {
+            // Put away: what was under it is back (floats_off), once more.
+            self.side_peek = None;
+            self.side_hits.clear();
+            self.full = true;
+            return self.redraw();
+        }
+        let w = self.sidebar_w();
+        let y0 = self.title_h();
+        let h = self.canvas.height - self.bottom_h() - if self.quake_bar_on_top() { 0 } else { self.quake_bar_h() } - y0;
+        let shadow = self.px(14.0);
+        let area = Rect { x: 0, y: y0, w: (w + shadow).min(self.canvas.width), h };
+        self.float_save(area);
+        self.draw_sidebar_body();
+        for i in 0..shadow {
+            let a = (60 * (shadow - i) * (shadow - i) / (shadow * shadow)) as u32;
+            self.canvas.round_fill(Rect { x: w + i, y: y0, w: 1, h }, 0, 0x000000, a);
+        }
+        if p < 1.0 {
+            // Between: the panel as drawn, put back over what was under it,
+            // that far along.
+            let (pixels, pw, ph) = self.canvas.snapshot(area, area.w);
+            if let Some(under) = self.floats_under.last().cloned() {
+                self.canvas.restore(&under);
+            }
+            let moved = super::ease::SNAP.at(p);
+            let dx = (-(1.0 - moved) * 0.2 * w as f32).round().min(0.0) as i32;
+            let alpha = (super::ease::FADE.at(p) * 255.0).round().clamp(0.0, 255.0) as u32;
+            self.canvas.blit(&pixels, pw, ph, dx, area.y, alpha);
+            self.redraw();
+        }
+        self.damage.push(area);
+    }
+
+    fn draw_sidebar_body(&mut self) {
         self.side_hits.clear();
         self.side_bars.clear();
         // When you went into the terminal you are in, for Recent.
@@ -135,7 +250,7 @@ impl App {
                 self.recent_used(t.0, t.1);
             }
         }
-        if !self.sidebar_open {
+        if !self.side_shown() {
             // No caption held the button (captions off, or empty space or a
             // minimized row at the top left): it floats over that corner.
             // Not in the quake window, whose headers are the standalone
@@ -505,7 +620,7 @@ impl App {
     /// The wheel over the sidebar's terminals: scrolled, `lines` rows at a
     /// time. True when the pointer is on the sidebar.
     pub(super) fn sidebar_wheel(&mut self, lines: isize) -> bool {
-        if !self.sidebar_open || self.pointer.0 >= self.sidebar_w() || self.pointer.1 < self.title_h() {
+        if !self.side_shown() || self.pointer.0 >= self.sidebar_w() || self.pointer.1 < self.title_h() {
             return false;
         }
         // Above the line, the workspaces, a row at a notch; below it, the
@@ -591,7 +706,7 @@ impl App {
         }
         // A scrollbar's strip: the bar wider under the pointer, the row it
         // runs over not lit.
-        let on_bar = self.sidebar_open && self.side_bars.iter().any(|b| b.track.contains(x, y));
+        let on_bar = self.side_shown() && self.side_bars.iter().any(|b| b.track.contains(x, y));
         if on_bar != self.side_bar_lit {
             self.side_bar_lit = on_bar;
             self.side_dirty = true;
@@ -655,7 +770,7 @@ impl App {
             self.side_heading = heading;
             // Only the sidebar drawn again; when it is tucked away its
             // button floats over a pane, and the window is.
-            if self.sidebar_open {
+            if self.side_shown() {
                 self.side_dirty = true;
             } else {
                 self.full = true;
@@ -935,7 +1050,7 @@ impl App {
     /// Whether (`x`, `y`) is on the line between the sidebar's workspaces
     /// and its terminals, where it is dragged from.
     pub(super) fn side_split_at(&self, x: i32, y: i32) -> bool {
-        self.sidebar_open && x < self.sidebar_w() && self.side_split.is_some_and(|(r, _, _)| r.contains(x, y))
+        self.side_shown() && x < self.sidebar_w() && self.side_split.is_some_and(|(r, _, _)| r.contains(x, y))
     }
 
     /// The line dragged to `y`: the workspaces given the room above it,
@@ -1027,7 +1142,7 @@ impl App {
     /// own font and colors), one slim line above them (its project and
     /// name, what it runs and for how long). Nothing else round it.
     pub(super) fn draw_side_preview(&mut self) {
-        if !self.sidebar_open || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.drag.is_some() {
+        if !self.side_shown() || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.drag.is_some() {
             return;
         }
         let Some(SideHit::Pane(id)) = self.side_lit else { return };
@@ -1128,7 +1243,7 @@ impl App {
     /// Order-independent commutative hash over `self.panes` — zero heap
     /// allocations and zero sorting on every `about_to_wait` wakeup.
     pub(super) fn sidebar_moved(&mut self) -> bool {
-        if !self.sidebar_open {
+        if !self.side_shown() {
             return false;
         }
         use std::hash::{Hash, Hasher};
@@ -1481,7 +1596,7 @@ impl App {
         let own = if let SideHit::Pane(id) = c.hit { Some(id) } else { None };
         c.over = self.pane_at(x, y).map(|(id, _)| id).or_else(|| self.space_at(x, y)).filter(|id| Some(*id) != own).and_then(|id| self.panes.get(&id).map(|p| (id, dnd::zone(p.rect, x, y))));
         // Over the list: a place among the rows, to move it to; not a pane.
-        c.slot = if self.sidebar_open && x < self.sidebar_w() { self.side_slot(c.hit, y) } else { None };
+        c.slot = if self.side_shown() && x < self.sidebar_w() { self.side_slot(c.hit, y) } else { None };
         if c.slot.is_some() {
             c.over = None;
         }

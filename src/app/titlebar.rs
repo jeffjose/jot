@@ -79,8 +79,8 @@ pub(super) enum TabKey {
     There(usize, usize),
 }
 
-/// How long tabs take to slide to their new places.
-const TAB_SLIDE: Duration = Duration::from_millis(150);
+/// How long tabs take to slide to their new places: jot's motion (ease.rs).
+const TAB_SLIDE: Duration = super::ease::QUICK;
 
 impl App {
     /// The bar's height: none with the desktop's bar, in the quake window,
@@ -545,7 +545,7 @@ impl App {
         }
         let slide = self.title.anim.as_ref().filter(|(at, _)| at.elapsed() < TAB_SLIDE).map(|(at, from)| {
             let t = (at.elapsed().as_secs_f32() / TAB_SLIDE.as_secs_f32()).min(1.0);
-            (1.0 - (1.0 - t).powi(3), from.clone())
+            (super::ease::SNAP.at(t), from.clone())
         });
         if let Some((e, from)) = &slide {
             for (n, (_, r)) in slots.iter_mut().enumerate() {

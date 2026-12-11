@@ -101,6 +101,7 @@ mod hosts;
 mod looks;
 mod chip;
 mod update;
+mod ease;
 
 /// How long a pane's header says its last command ended (✓ 2:07) before
 /// it folds to the ⌄.
@@ -558,6 +559,10 @@ pub struct App {
     closed_ws: Vec<(usize, WorkspaceSpec)>,
     /// A newer jot installed, offered in the title bar (update.rs).
     update: update::Update,
+    /// The sidebar tucked away and shown over the panes for a moment (the
+    /// pointer at the window's left edge, or on its button): whether it is
+    /// to show, how far shown it was when that was decided, and when.
+    side_peek: Option<(bool, f32, Instant)>,
     /// What jot last put on the clipboard and the selection.
     copied: (Option<String>, Option<String>),
     saved_at: Instant,
@@ -985,6 +990,7 @@ impl App {
             closed: Vec::new(),
             closed_ws: Vec::new(),
             update: Default::default(),
+            side_peek: None,
             copied: (None, None),
             saved_at: Instant::now(),
             unsaved: false,
@@ -1484,7 +1490,7 @@ impl App {
 
     /// Where the panes go: the window but for the sidebar and status line.
     fn area(&self) -> Rect {
-        let side = self.sidebar_w().min(self.canvas.width / 2);
+        let side = self.side_layout_w().min(self.canvas.width / 2);
         // The quake window's bar along its open edge.
         let bar = self.quake_bar_h();
         let top = (if self.quake_bar_on_top() { bar } else { 0 }) + self.title_h();
@@ -2886,6 +2892,8 @@ impl App {
     fn mouse_move(&mut self, x: i32, y: i32) {
         self.pointer = (x, y);
         self.float_track(x, y);
+        // The sidebar tucked away: shown over the panes from the left edge.
+        self.peek_track(x, y);
         // The workspace switcher up: the pointer is its.
         if self.clips_panel.is_some() {
             return self.clips_hover(x, y);
@@ -3646,7 +3654,7 @@ impl App {
                 self.draw_pane(r, 0, full, true);
             }
         }
-        if full || self.side_dirty {
+        if full || self.side_dirty || self.peek_moving() {
             self.draw_sidebar();
         }
         self.side_dirty = false;
@@ -4966,6 +4974,7 @@ impl App {
             || self.offered.is_some()
             || self.carried.is_some()
             || !self.floats_under.is_empty()
+            || self.side_peek.is_some()
             || !self.carry_under.is_empty()
     }
 
@@ -5340,6 +5349,7 @@ impl ApplicationHandler<()> for App {
             WindowEvent::CursorMoved { position, .. } => self.mouse_move(position.x as i32, position.y as i32),
             WindowEvent::CursorLeft { .. } => {
                 self.title_leave();
+                self.peek_leave();
                 self.light_divider(None);
                 self.float_leave();
             }
