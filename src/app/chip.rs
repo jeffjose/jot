@@ -11,8 +11,7 @@ use super::*;
 use crate::palette::{Action, Item};
 
 impl App {
-    /// The chip right clicked: what can be done to the command running,
-    /// or, at the prompt, to the last.
+    /// The chip right clicked: what can be done to the command running.
     pub(super) fn chip_menu(&mut self, id: PaneId, under: Rect) {
         let Some(p) = self.panes.get(&id) else { return };
         let item = |label: &str, hint: &str, action| Some(Item { label: label.into(), hint: hint.into(), action });
@@ -44,21 +43,8 @@ impl App {
                 ];
                 (items, MenuHead { title: cmd, sub, swatch: None })
             }
-            None => {
-                let Some((i, b)) = p.shell.blocks.iter().enumerate().last() else { return };
-                let cmd = commands::without_cd(&b.command).trim().to_string();
-                let how = match b.exit {
-                    Some(e) if e != 0 => format!("✗ exit {e}"),
-                    _ => "✓".to_string(),
-                };
-                let items = vec![
-                    item("Rerun", "", Action::RerunIn(pane, cmd.clone())),
-                    item("Copy", "", Action::CopyText(cmd.clone())),
-                    (b.end > b.row).then(|| item("Output", "", Action::BlockOutput(pane, i))).flatten(),
-                    item("Go to", "", Action::BlockGo(pane, i)),
-                ];
-                (items, MenuHead { title: cmd, sub: format!("{how} · {} · {}", commands::short_time(b.took), ago(b.at.elapsed())), swatch: None })
-            }
+            // At the prompt: nothing (the ⌄ lists what ran).
+            None => return,
         };
         self.show_chip_menu_at(items, Vec::new(), Some(head), under);
     }

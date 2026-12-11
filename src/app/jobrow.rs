@@ -96,7 +96,7 @@ impl App {
         let Some(p) = self.panes.get(&id) else { return String::new() };
         // Nothing running: the chip is its ⌄ (and ✓ for a moment).
         if self.pane_doing(id).is_none_or(|d| d.ok.is_some()) {
-            return "History  ·  right click: the last command".into();
+            return "History".into();
         }
         let job = self.running_job(id);
         let (cmd, since) = match &job {

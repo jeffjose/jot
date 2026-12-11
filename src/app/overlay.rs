@@ -485,9 +485,6 @@ impl App {
             }
             Action::JobShowRow(id) => self.hide_job_row(id, false),
             Action::JobOutput(id) => self.copy_job_output(id),
-            Action::BlockOutput(id, i) => self.copy_block_output(id, i),
-            Action::BlockGo(id, i) => self.go_to_block(id, i),
-            Action::RerunIn(id, cmd) => self.run_or_queue(id, cmd),
             Action::MiniCopyLine(id) => {
                 if let Some(line) = self.panes.get(&id).map(|p| p.last_line.clone()) {
                     self.clip_set(line, false);
