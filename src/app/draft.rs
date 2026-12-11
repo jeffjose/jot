@@ -377,6 +377,15 @@ impl App {
         if wi >= self.workspaces.len() {
             return;
         }
+        // Kept for Ctrl Shift T, as it is now: its terminals run on. A new
+        // name in the session when it comes back, as a copy is given.
+        let k = self.ws_machine(wi);
+        let mut spec = self.ws_spec(wi, k);
+        (spec.id, spec.rev) = (None, None);
+        self.closed_ws.push((k, spec));
+        if self.closed_ws.len() > 20 {
+            self.closed_ws.remove(0);
+        }
         if wi != self.current {
             self.go_to(wi);
         }
@@ -387,6 +396,34 @@ impl App {
         for id in ids {
             self.close(id, event_loop);
         }
+    }
+
+    /// The workspace closed last back, as Ctrl Shift T brings back a tab:
+    /// its terminals, still running, taken back into its layout (as a
+    /// machine's listed workspace is opened, foot.rs).
+    pub(super) fn reopen_workspace(&mut self) {
+        if crate::quake_mode() {
+            return;
+        }
+        let Some((k, spec)) = self.closed_ws.pop() else {
+            return self.toast("No closed workspace to reopen", "", None, None);
+        };
+        if !self.machines.get(k).is_some_and(|m| m.client.connected()) {
+            let name = self.machine_name(k);
+            return self.toast(&format!("{name} can't be reached"), "Its terminals are there still", None, None);
+        }
+        // This machine's (another's, shown here, are taken from there no
+        // more than a copy takes them); one ended since is not given.
+        let mine: Vec<u64> = spec.layout.as_ref().map(persist::panes_in_order).unwrap_or_default().into_iter().filter(|(h, _)| h.is_none()).map(|(_, s)| s).collect();
+        if mine.is_empty() {
+            return self.toast(&format!("{}'s terminals have ended", spec.name), "", None, None);
+        }
+        crate::debuglog::log(format!("workspace {}: reopened", spec.name));
+        // As it was when closed, not as last saved; saved so, as a copy is.
+        let mut spec = WorkspaceSpec { saved: None, ..spec };
+        spec.host = (k > 0).then(|| self.machines[k].host.clone()).flatten();
+        self.taking.push((k, spec, terminals::Place::Workspace));
+        self.machines[k].client.take(mine);
     }
 }
 

@@ -75,7 +75,7 @@ fn scope_of_group(group: &str) -> Option<Scope> {
 fn command_group(a: &Action) -> &'static str {
     match a {
         Action::Split(_) | Action::SplitBefore(_) | Action::NewPane | Action::Close | Action::EndPane | Action::PickTerminal | Action::NewTerminalHere | Action::NextTerminal | Action::PrevTerminal | Action::PopOut | Action::Reopen | Action::Zoom | Action::Minimize | Action::Equalize | Action::Only | Action::Clear | Action::CommandLine | Action::Broadcast => "Panes",
-        Action::NewWorkspace | Action::Rename | Action::WorkspaceSave(_) | Action::WorkspaceRevert(_) | Action::WorkspaceUndo(_) | Action::CloseWorkspace | Action::Roam => "Workspace",
+        Action::NewWorkspace | Action::Rename | Action::WorkspaceSave(_) | Action::WorkspaceRevert(_) | Action::WorkspaceUndo(_) | Action::CloseWorkspace | Action::ReopenWorkspace | Action::Roam => "Workspace",
         Action::NewWindow | Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::StatusLine | Action::Sidebar | Action::Settings | Action::Copy | Action::Paste | Action::ClipboardHistory | Action::Palette => "Window",
         _ => "Session",
     }
@@ -977,7 +977,7 @@ impl App {
                 }
                 rows.fold("Folders", from, FEW, open("Folders"), "folders");
                 if q.is_empty() {
-                    rows.push("New", "Empty workspace", "Ctrl N", Action::NewWorkspace, Look { mark: Mark::Icon(icons::PLUS), ..Default::default() });
+                    rows.push("New", "Empty workspace", "Ctrl T", Action::NewWorkspace, Look { mark: Mark::Icon(icons::PLUS), ..Default::default() });
                 }
             }
             (None, Some(Scope::Output)) => {
@@ -1349,15 +1349,9 @@ impl App {
                 self.retint();
                 self.close_overlay();
             }
-            Action::CloseWorkspace | Action::QuitAll if self.at_stake(&item.action) => {
-                let what = match item.action {
-                    Action::QuitAll => "End every pane and quit".to_string(),
-                    _ => {
-                        let mut ids = Vec::new();
-                        self.ws().root.panes(&mut ids);
-                        format!("Close {} pane{}", ids.len(), if ids.len() == 1 { "" } else { "s" })
-                    }
-                };
+            Action::QuitAll if self.at_stake(&item.action) => {
+                // (Closing a workspace is not asked: its terminals run on.)
+                let what = "End every pane and quit".to_string();
                 if let Some(p) = &mut self.palette {
                     p.step = Some(Step::Confirm(Box::new(item.action.clone()), what));
                     p.field = crate::field::TextField::default();

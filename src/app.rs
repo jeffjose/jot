@@ -530,8 +530,11 @@ pub struct App {
     /// Where Ctrl K was drawn, for the pointer; what of it is lit.
     pal_hits: Vec<(Rect, finder::PalHit)>,
     pal_lit: Option<finder::PalHit>,
-    /// Panes closed, the last last, for Ctrl Shift T.
+    /// Panes closed, the last last, for Reopen closed pane.
     closed: Vec<Closed>,
+    /// Workspaces closed, the last last, each with its machine, for Ctrl
+    /// Shift T: their terminals ran on, to be taken back as they were.
+    closed_ws: Vec<(usize, WorkspaceSpec)>,
     /// What jot last put on the clipboard and the selection.
     copied: (Option<String>, Option<String>),
     saved_at: Instant,
@@ -957,6 +960,7 @@ impl App {
             pal_hits: Vec::new(),
             pal_lit: None,
             closed: Vec::new(),
+            closed_ws: Vec::new(),
             copied: (None, None),
             saved_at: Instant::now(),
             unsaved: false,
@@ -1169,6 +1173,14 @@ impl App {
         let mut proc = proc;
         if proc.cwd.is_empty() && start.pane.is_none() {
             proc.cwd = start.cwd.display().to_string();
+        }
+        // A terminal taken back that no pane here shows (a closed
+        // workspace's, Ctrl Shift T): what the session's listing last said
+        // of it, until the session says it changed, which it does only then.
+        if proc.cwd.is_empty() && start.pane.is_some() {
+            if let Some((fg, busy, cwd)) = self.machines[m].procs.get(&pane) {
+                (proc.fg, proc.busy, proc.cwd) = (fg.clone(), *busy, cwd.clone());
+            }
         }
         views.borrow_mut().push(id);
         let pty = Pty { pane, machine: m, pid, mux: client.clone(), raw, proc, end: false, views: views.clone(), view: id, speaks: speaks.clone() };
@@ -1810,7 +1822,7 @@ impl App {
                 return;
             }
             if wi == self.current {
-                // The workspace you were in before it (Ctrl N, then that
+                // The workspace you were in before it (Ctrl T, then that
                 // closed: back where you were), else the one above it.
                 self.ws_visited.retain(|v| *v != gone);
                 let back = std::iter::from_fn(|| self.ws_visited.pop()).find_map(|v| self.workspaces.iter().position(|w| w.id == v));
@@ -2186,7 +2198,10 @@ impl App {
             match code {
                 KeyCode::KeyC => self.copy(false),
                 KeyCode::KeyV => self.paste(false),
-                KeyCode::KeyT => self.reopen(),
+                // As a browser's tabs: the workspace closed last back, and
+                // the pane you are in closed.
+                KeyCode::KeyT => self.reopen_workspace(),
+                KeyCode::KeyW => self.close_pane(event_loop),
                 // The clipboard history (clips.rs).
                 KeyCode::KeyH => self.toggle_clips(),
                 // As a browser's new window: another view of the session's
@@ -2220,17 +2235,24 @@ impl App {
             self.open_find();
             return true;
         }
+        // As a browser's tabs, the workspaces up top: Ctrl W closes the one
+        // you are in (its terminals run on, Ctrl Shift T brings it back),
+        // Ctrl T makes one, in this pane's folder. Ctrl N, a new pane.
         if ctrl && !shift && !alt && code == KeyCode::KeyW {
-            self.close_pane(event_loop);
-            return true;
-        }
-        // Ctrl N: a new workspace, in this pane's folder, as a browser's new
-        // window.
-        if ctrl && !shift && !alt && code == KeyCode::KeyN {
-            self.new_workspace();
+            // The quake window's one workspace, and the roaming pane over
+            // the workspace, are not closed so: the pane is.
+            if crate::quake_mode() || self.roam_shown {
+                self.close_pane(event_loop);
+            } else {
+                self.delete_workspace(self.current, event_loop);
+            }
             return true;
         }
         if ctrl && !shift && !alt && code == KeyCode::KeyT {
+            self.new_workspace();
+            return true;
+        }
+        if ctrl && !shift && !alt && code == KeyCode::KeyN {
             self.new_pane();
             return true;
         }
@@ -2551,6 +2573,10 @@ impl App {
         // A menu open takes the click first: on a row it runs it, elsewhere
         // it goes, whatever was under it.
         if (self.menu.is_some() && self.overlay_click(button, event_loop)) || (button == MouseButton::Left && (self.quake_bar_click() || self.offer_click(event_loop) || self.toast_click(event_loop) || self.mini_click() || self.pin_click() || self.editor_run_click() || self.editor_press() || self.bar_field_press() || self.bar_click())) || self.settings_click(event_loop) || self.overlay_click(button, event_loop) || (button == MouseButton::Left && self.find_click()) {
+            return;
+        }
+        // A tab middle clicked: closed, as a browser's is.
+        if button == MouseButton::Middle && self.title_middle(event_loop) {
             return;
         }
         if button == MouseButton::Left {

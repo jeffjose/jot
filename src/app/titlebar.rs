@@ -592,6 +592,23 @@ impl App {
             _ => false,
         }
     }
+
+    /// A middle click on the bar: a tab closed, as a browser's is (its
+    /// terminals run on, Ctrl Shift T brings it back). True when it was on
+    /// one.
+    pub(super) fn title_middle(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let (x, y) = self.pointer;
+        if y >= self.title_h() || crate::quake_mode() {
+            return false;
+        }
+        match self.title.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h) {
+            Some(TitleHit::Tab(super::foot::FootDot::Here(wi)) | TitleHit::TabClose(super::foot::FootDot::Here(wi))) => {
+                self.delete_workspace(wi, event_loop);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl App {

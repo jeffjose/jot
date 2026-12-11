@@ -190,7 +190,7 @@ impl App {
         let ih = px(13.0);
         self.canvas.icon_in(icons::PLUS, Rect { x: cell.x + px(16.0), y: cell.y + (new_h - ih) / 2, w: ih, h: ih }, ih, c.dim);
         self.canvas.text(&mut self.fonts.ui, "New workspace", (cell.x + px(16.0) + ih + px(12.0)) as f32, cell.y + (new_h - uh) / 2, c.text, cell);
-        let kw = self.fonts.small.width("Ctrl N");
+        let kw = self.fonts.small.width("Ctrl T");
         self.canvas.text(&mut self.fonts.small, "Ctrl N", (cell.x + cell.w - px(12.0) - kw) as f32, cell.y + (new_h - sh) / 2, c.faint, cell);
         hits.push((cell, Hit::New));
         if let Some(sw) = self.switcher.as_mut() {

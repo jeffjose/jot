@@ -399,13 +399,9 @@ impl App {
                 self.retint();
                 self.full = true;
             }
-            Action::CloseWorkspace => {
-                let mut ids = Vec::new();
-                self.ws().root.panes(&mut ids);
-                for id in ids {
-                    self.close(id, event_loop);
-                }
-            }
+            // As Ctrl W: its terminals run on, Ctrl Shift T brings it back.
+            Action::CloseWorkspace => self.delete_workspace(self.current, event_loop),
+            Action::ReopenWorkspace => self.reopen_workspace(),
             // (usize::MAX from the palette: the one you are in.)
             Action::WorkspaceSave(wi) => self.save_workspace(if wi == usize::MAX { self.current } else { wi }),
             Action::WorkspaceRevert(wi) => self.revert_workspace(if wi == usize::MAX { self.current } else { wi }),
@@ -662,7 +658,7 @@ impl App {
             None,
             c("Split right", "Alt V", Action::Split(Dir::Across)),
             c("Split down", "Alt S", Action::Split(Dir::Down)),
-            c("Close pane", "Ctrl W", Action::Close),
+            c("Close pane", "Ctrl Shift W", Action::Close),
             None,
             c("Pane", "›", Action::Submenu(0)),
             c("Workspace", "›", Action::Submenu(1)),
@@ -679,8 +675,8 @@ impl App {
                 c("Kill terminal", "", Action::EndPane),
                 c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)),
                 c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down)),
-                c("New pane", "Ctrl T", Action::NewPane),
-                c("Reopen closed pane", "Ctrl Shift T", Action::Reopen),
+                c("New pane", "Ctrl N", Action::NewPane),
+                c("Reopen closed pane", "", Action::Reopen),
                 c("Pop out", "Alt Shift O", Action::PopOut),
                 c("Command line", "Alt ;", Action::CommandLine),
                 c(self.state_label(&Action::Broadcast).unwrap_or_default(), "Alt Shift M", Action::Broadcast),
@@ -688,7 +684,7 @@ impl App {
                 c("Clear terminal", "", Action::Clear),
             ],
             vec![
-                c("New workspace", "Ctrl N", Action::NewWorkspace),
+                c("New workspace", "Ctrl T", Action::NewWorkspace),
                 c("Rename workspace…", "", Action::Rename),
                 None,
                 c("Toggle roaming terminal", "Alt `", Action::Roam),

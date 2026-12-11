@@ -454,7 +454,7 @@ impl App {
             self.machine_menu();
             return true;
         }
-        // The + after the dots: a new workspace, as Ctrl N.
+        // The + after the dots: a new workspace, as Ctrl T.
         if self.foot_plus.is_some_and(|r| r.contains(x, y)) {
             self.new_workspace();
             return true;
@@ -524,7 +524,7 @@ impl App {
             c("Rename workspace…", "", Action::Rename),
             c("Color", "›", Action::Submenu(0)),
             None,
-            c("New workspace", "Ctrl N", Action::NewWorkspace),
+            c("New workspace", "Ctrl T", Action::NewWorkspace),
             None,
             c("Settings", "Ctrl ,", Action::Settings),
         ];

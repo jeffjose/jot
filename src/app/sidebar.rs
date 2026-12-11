@@ -1016,7 +1016,7 @@ impl App {
         if at + 1 < same.len() {
             items.push(c(if self.ws_on_top() { "Move right" } else { "Move down" }, "", Action::WorkspaceMove(wi, 1)));
         }
-        items.extend([None, c("Delete workspace", "", Action::WorkspaceDelete(wi))]);
+        items.extend([None, c("Close workspace", if wi == self.current { "Ctrl W" } else { "" }, Action::WorkspaceDelete(wi))]);
         self.open_items_menu(items);
     }
 }
