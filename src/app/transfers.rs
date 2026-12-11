@@ -388,8 +388,9 @@ impl App {
     }
 
     /// The title bar's word on the transfers: ↑ or ↓, how far along, and
-    /// how many, while any goes; ✓ or ✗ for a while after the last ends.
-    pub(super) fn transfers_said(&self) -> Option<String> {
+    /// how many, while any goes; for a while after the last ends, its arrow
+    /// and an icon, done or failed (an icon, never a letter).
+    pub(super) fn transfers_said(&self) -> Option<(String, Option<char>)> {
         let l = self.transfers.list.lock().ok()?;
         let going: Vec<&Transfer> = l.iter().filter(|t| t.state == XState::Going).collect();
         if !going.is_empty() {
@@ -397,12 +398,12 @@ impl App {
             let (b, tot): (u64, u64) = going.iter().fold((0, 0), |(b, tot), t| (b + t.bytes, tot + t.total));
             let pct = if tot > 0 { format!(" {}%", (b * 100 / tot).min(100)) } else { String::new() };
             let n = if going.len() > 1 { format!(" · {}", going.len()) } else { String::new() };
-            return Some(format!("{arrow}{pct}{n}"));
+            return Some((format!("{arrow}{pct}{n}"), None));
         }
         let last = l.iter().filter(|t| t.ended.is_some_and(|e| e.elapsed() < Duration::from_secs(180))).max_by_key(|t| t.ended)?;
         Some(match last.state {
-            XState::Done => format!("{} ✓", if last.down { "↓" } else { "↑" }),
-            _ => format!("{} ✗", if last.down { "↓" } else { "↑" }),
+            XState::Done => ((if last.down { "↓" } else { "↑" }).to_string(), Some(crate::canvas::icons::CHECK)),
+            _ => ((if last.down { "↓" } else { "↑" }).to_string(), Some(crate::canvas::icons::DANGER)),
         })
     }
 

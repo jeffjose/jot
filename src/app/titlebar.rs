@@ -791,12 +791,8 @@ impl App {
         let act = Rect { x: left, ..Rect::default() };
         // Files going or come (transfers.rs): ↑ or ↓, how far, how many;
         // a click lists them.
-        let Some(say) = self.transfers_said() else { return act.x };
         // Done or failed: its icon after the arrow, not a letter.
-        let (say, mark) = match say.strip_suffix(" ✓").map(|s| (s, icons::CHECK)).or_else(|| say.strip_suffix(" ✗").map(|s| (s, icons::DANGER))) {
-            Some((s, m)) => (s.to_string(), Some(m)),
-            None => (say, None),
-        };
+        let Some((say, mark)) = self.transfers_said() else { return act.x };
         let mw = if mark.is_some() { px(5.0) + ih } else { 0 };
         let tw = px(9.0) + self.fonts.ui.width(&say) + mw + px(9.0);
         let tr = Rect { x: act.x - px(6.0) - tw, y: (h - bh) / 2, w: tw, h: bh };
