@@ -736,7 +736,7 @@ impl App {
         let ui = &mut self.fonts.ui;
         let widest = items.iter().flatten().map(|i| ui.width(&i.label) + if i.hint.is_empty() { 0 } else { (if hint_glyph(&i.hint).is_some() { glyph_w } else { ui.width(&i.hint).min(room) }) + 3 * pad }).max().unwrap_or(0);
         let (head_w, head_h) = match head {
-            Some(h) => (ui.width(&h.title).min((self.scale * HEAD_ROOM).round() as i32) + if h.sub.is_empty() { 0 } else { pad + ui.width(&h.sub).min(room) } + if h.swatch.is_some() { ui.height + pad } else { 0 }, row_h + sep_h),
+            Some(h) => (ui.width(&h.title).min((self.scale * HEAD_ROOM).round() as i32) + if h.sub.is_empty() { 0 } else { pad + ui.width(&h.sub).min(room) } + if h.swatch.is_some() { ui.height + pad } else { 0 }, if items.is_empty() { row_h } else { row_h + sep_h }),
             None => (0, 0),
         };
         let w = widest.max(head_w) + 4 * pad + extra;
@@ -898,7 +898,10 @@ impl App {
             let shown = fit_hint(ui, &head.sub, room);
             self.canvas.text(ui, &shown, (end + pad) as f32, ty, c.faint, r);
         }
-        self.canvas.fill(Rect { x: r.x + pad, y: top + row_h + sep_h / 2, w: r.w - 2 * pad, h: 1 }, c.edge);
+        // (A menu that is its head alone, an empty state, has no line.)
+        if r.h > row_h + pad {
+            self.canvas.fill(Rect { x: r.x + pad, y: top + row_h + sep_h / 2, w: r.w - 2 * pad, h: 1 }, c.edge);
+        }
     }
 
     /// The menu, and its open submenu: drawn `whole` in a full frame, or

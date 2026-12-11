@@ -73,8 +73,16 @@ impl App {
     /// it said, and how long ago. A row goes to its pane.
     pub(super) fn activity_menu(&mut self, anchor: Rect) {
         let mut all = self.activity();
+        // Nothing: the same popover under the bell, its empty state, not a
+        // toast at the far corner.
         if all.is_empty() {
-            return self.toast("Nothing needs you", "A program that rings, sends a notice or says it is waiting shows here", None, None);
+            let at = ((anchor.x + anchor.w - self.px(300.0)).max(0), anchor.y + anchor.h + self.px(4.0));
+            self.palette = None;
+            self.menu_at = at;
+            let head = super::overlay::MenuHead { title: "Nothing needs you".into(), sub: String::new(), swatch: None };
+            self.menu = Some(super::overlay::Menu { items: Vec::new(), at, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), head: Some(head) });
+            self.full = true;
+            return self.redraw();
         }
         let rank = |s: u8| match s {
             3 => 0,
