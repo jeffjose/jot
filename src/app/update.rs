@@ -80,10 +80,4 @@ impl App {
         self.redraw();
         self.restart_all();
     }
-
-    /// Its tooltip: when the new one was made, and what a restart does.
-    pub(super) fn update_tip(&self) -> String {
-        let built = self.update.ready.map(|t| super::jobrow::hm(t as u64)).unwrap_or_default();
-        format!("A newer jot is installed  ·  built {built}\nWindows close and open again as they are;\nterminals keep running")
-    }
 }

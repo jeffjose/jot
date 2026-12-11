@@ -733,7 +733,8 @@ impl App {
         // it while something waits on you).
         let mut left = find.x;
         if self.update.ready.is_some() {
-            let words = if self.update.restarting { "Restarting…" } else { "Restart to update" };
+            // Nothing more said, as asked: a click restarts, the pill dimmed meanwhile.
+            let words = "Restart to update";
             let uw = px(10.0) + ih + px(7.0) + self.fonts.ui.width(words) + px(11.0);
             let ur = Rect { x: left - px(8.0) - uw, y: (h - bh) / 2, w: uw, h: bh };
             let on = lit == Some(TitleHit::Update);
