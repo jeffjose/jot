@@ -13,6 +13,10 @@ impl App {
             return None;
         }
         let (x, y) = self.pointer;
+        // The title bar's Restart to update (update.rs).
+        if let Some((r, _)) = self.title.hits.iter().find(|(r, h)| *h == super::titlebar::TitleHit::Update && r.contains(x, y)) {
+            return Some((*r, self.update_tip()));
+        }
         // A selection's copy button (card.rs).
         if let Some(s) = self.sel_copy.as_ref().filter(|s| s.copied.is_none() && s.rect.contains(x, y)) {
             return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));

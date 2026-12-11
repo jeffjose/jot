@@ -100,6 +100,7 @@ mod finder;
 mod hosts;
 mod looks;
 mod chip;
+mod update;
 
 /// How long a pane's header says its last command ended (✓ 2:07) before
 /// it folds to the ⌄.
@@ -555,6 +556,8 @@ pub struct App {
     /// Workspaces closed, the last last, each with its machine, for Ctrl
     /// Shift T: their terminals ran on, to be taken back as they were.
     closed_ws: Vec<(usize, WorkspaceSpec)>,
+    /// A newer jot installed, offered in the title bar (update.rs).
+    update: update::Update,
     /// What jot last put on the clipboard and the selection.
     copied: (Option<String>, Option<String>),
     saved_at: Instant,
@@ -981,6 +984,7 @@ impl App {
             pal_lit: None,
             closed: Vec::new(),
             closed_ws: Vec::new(),
+            update: Default::default(),
             copied: (None, None),
             saved_at: Instant::now(),
             unsaved: false,
@@ -5461,6 +5465,8 @@ impl ApplicationHandler<()> for App {
         // Scroll mode's hint, lit for a key it had no use for, gone dark.
         // Job rows come and go, and their clocks move on (jobrow.rs).
         self.job_rows_tick();
+        // A newer jot installed: offered in the title bar (update.rs).
+        self.update_tick();
         let soon = match self.scroll_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,

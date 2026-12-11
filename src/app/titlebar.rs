@@ -29,6 +29,8 @@ pub enum TitleHit {
     Transfers,
     /// The bell: Activity, what the programs said.
     Activity,
+    /// A newer jot installed: restart (update.rs).
+    Update,
     /// Go to anything: the palette.
     Find,
     /// + after the tabs: a new workspace.
@@ -128,7 +130,7 @@ impl App {
         } else {
             String::new()
         };
-        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}\0{:?}\0{:?}{}", self.title.lit, self.canvas.width, self.cur_theme.bg, self.title.drag.filter(|d| d.2).map(|_| self.pointer.0), self.transfers_said(), self.transfers.open);
+        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}\0{:?}\0{:?}{}\0{:?}{}", self.title.lit, self.canvas.width, self.cur_theme.bg, self.title.drag.filter(|d| d.2).map(|_| self.pointer.0), self.transfers_said(), self.transfers.open, self.update.ready, self.update.restarting);
         if !full && said == self.title.said {
             return;
         }
@@ -263,7 +265,7 @@ impl App {
         if over {
             if let Some(w) = &self.window {
                 // The arrow over the window's own buttons too, as every desktop has it.
-                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::TabClose(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity | TitleHit::Transfers)) { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::TabClose(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity | TitleHit::Update | TitleHit::Transfers)) { CursorIcon::Pointer } else { CursorIcon::Default });
             }
         }
         over
@@ -377,6 +379,12 @@ impl App {
             Some(TitleHit::Activity) => {
                 let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Activity).map(|(r, _)| *r).unwrap_or_default();
                 self.activity_menu(r);
+                return true;
+            }
+            Some(TitleHit::Update) => {
+                if !self.update.restarting {
+                    self.update_restart();
+                }
                 return true;
             }
             Some(TitleHit::Transfers) => {
@@ -720,9 +728,29 @@ impl App {
         // Activity: the bell; with how many wait on you, said beside it, on
         // a lighter step.
         let n = self.waiting_count();
+        // A newer jot installed (update.rs): "Restart to update" in the
+        // bell's place, a quiet green; the bell back after (and kept beside
+        // it while something waits on you).
+        let mut left = find.x;
+        if self.update.ready.is_some() {
+            let words = if self.update.restarting { "Restarting…" } else { "Restart to update" };
+            let uw = px(10.0) + ih + px(7.0) + self.fonts.ui.width(words) + px(11.0);
+            let ur = Rect { x: left - px(8.0) - uw, y: (h - bh) / 2, w: uw, h: bh };
+            let on = lit == Some(TitleHit::Update);
+            let green = 0x46C27A;
+            let (fill, ink) = if self.update.restarting { (mix(c.side, c.text, 16), c.dim) } else { (mix(c.side, green, if on { 70 } else { 46 }), mix(green, c.text, 120)) };
+            self.canvas.round_fill(ur, px(6.0), fill, 255);
+            self.canvas.icon_in(icons::RESTART, Rect { x: ur.x + px(10.0), y: ur.y + (bh - ih) / 2, w: ih, h: ih }, ih, ink);
+            self.canvas.text(&mut self.fonts.ui, words, (ur.x + px(10.0) + ih + px(7.0)) as f32, (h - uh) / 2, ink, bar);
+            self.title.hits.push((ur, TitleHit::Update));
+            left = ur.x;
+            if n == 0 {
+                return self.title_transfers(bar, left);
+            }
+        }
         let say = if n > 0 { format!("{n} needs you") } else { String::new() };
         let aw = if n > 0 { px(9.0) + ih + px(7.0) + self.fonts.ui.width(&say) + px(10.0) } else { px(30.0) };
-        let act = Rect { x: find.x - px(8.0) - aw, y: (h - bh) / 2, w: aw, h: bh };
+        let act = Rect { x: left - px(8.0) - aw, y: (h - bh) / 2, w: aw, h: bh };
         let on = lit == Some(TitleHit::Activity);
         if n > 0 || on {
             self.canvas.round_fill(act, px(6.0), mix(c.side, c.text, if on { 24 } else { 16 }), 255);
@@ -734,6 +762,21 @@ impl App {
             self.canvas.icon_in(icons::BELL, act, ih, if on { c.text } else { c.dim });
         }
         self.title.hits.push((act, TitleHit::Activity));
+        self.title_transfers(bar, act.x)
+    }
+
+    /// Files going or come (transfers.rs), before `left`: ↑ or ↓, how far,
+    /// how many; a click lists them. Where they begin, returned.
+    fn title_transfers(&mut self, bar: Rect, left: i32) -> i32 {
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = move |v: f32| (v * scale).round() as i32;
+        let h = bar.h;
+        let lit = self.title.lit;
+        let uh = self.fonts.ui.height;
+        let bh = px(24.0).min(h - px(6.0));
+        let ih = px(13.0);
+        let act = Rect { x: left, ..Rect::default() };
         // Files going or come (transfers.rs): ↑ or ↓, how far, how many;
         // a click lists them.
         let Some(say) = self.transfers_said() else { return act.x };

@@ -471,3 +471,8 @@ pub(super) fn wall(ago: Duration) -> String {
         .map(|d| hms(d.as_secs())[..5].to_string())
         .unwrap_or_default()
 }
+
+/// A moment (seconds since the epoch) as the wall clock had it: "21:57".
+pub(super) fn hm(at: u64) -> String {
+    hms(at)[..5].to_string()
+}
