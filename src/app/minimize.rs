@@ -162,7 +162,7 @@ impl App {
         let on_row = self.mini_hits.iter().any(|(r, _)| r.contains(x, y));
         if on_row {
             if let Some(w) = &self.window {
-                w.set_cursor(if at.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(CursorIcon::Default);
             }
         }
         on_row

@@ -155,7 +155,7 @@ impl App {
         }
         if hit.is_some() {
             if let Some(w) = &self.window {
-                w.set_cursor(if hit == Some(FindHit::Field) { CursorIcon::Text } else { CursorIcon::Pointer });
+                w.set_cursor(if hit == Some(FindHit::Field) { CursorIcon::Text } else { CursorIcon::Default });
             }
         }
         hit.is_some()

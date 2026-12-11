@@ -1045,7 +1045,7 @@ impl App {
             }
         }
         if let Some(w) = &self.window {
-            w.set_cursor(if matches!(hit, Some(h) if h != Hit::Track) { CursorIcon::Pointer } else { CursorIcon::Default });
+            w.set_cursor(CursorIcon::Default);
         }
         true
     }

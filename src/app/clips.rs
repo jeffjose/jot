@@ -866,7 +866,7 @@ impl App {
             w.set_cursor(match hit {
                 None | Some(Hit::Panel) => CursorIcon::Default,
                 Some(Hit::Divider) => CursorIcon::ColResize,
-                _ => CursorIcon::Pointer,
+                _ => CursorIcon::Default,
             });
         }
         self.redraw();

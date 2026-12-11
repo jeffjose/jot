@@ -198,9 +198,9 @@ impl App {
             self.pin_lit = at;
             self.redraw();
         }
-        if let Some((_, _, hit)) = at {
+        if at.is_some() {
             if let Some(w) = &self.window {
-                w.set_cursor(if hit == PinHit::Row { CursorIcon::Default } else { CursorIcon::Pointer });
+                w.set_cursor(CursorIcon::Default);
             }
         }
         at.is_some()

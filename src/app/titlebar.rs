@@ -265,7 +265,7 @@ impl App {
         if over {
             if let Some(w) = &self.window {
                 // The arrow over the window's own buttons too, as every desktop has it.
-                w.set_cursor(if matches!(lit, Some(TitleHit::Workspace | TitleHit::Machine | TitleHit::Tab(_) | TitleHit::TabClose(_) | TitleHit::NewWorkspace | TitleHit::Find | TitleHit::Activity | TitleHit::Update | TitleHit::Transfers)) { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(CursorIcon::Default);
             }
         }
         over

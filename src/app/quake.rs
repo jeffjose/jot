@@ -686,7 +686,7 @@ impl App {
             if let Some(w) = &self.window {
                 w.set_cursor(match at {
                     Some(QuakeHit::Grip) => CursorIcon::RowResize,
-                    Some(_) => CursorIcon::Pointer,
+                    Some(_) => CursorIcon::Default,
                     None => CursorIcon::Default,
                 });
             }

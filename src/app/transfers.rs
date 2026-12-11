@@ -607,7 +607,7 @@ impl App {
             self.redraw();
         }
         if let Some(w) = &self.window {
-            w.set_cursor(if lit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+            w.set_cursor(CursorIcon::Default);
         }
         hit.is_some()
     }

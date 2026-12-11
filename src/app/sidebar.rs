@@ -781,7 +781,7 @@ impl App {
             return false;
         }
         if let Some(w) = &self.window {
-            w.set_cursor(if at.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+            w.set_cursor(CursorIcon::Default);
         }
         true
     }

@@ -496,7 +496,7 @@ impl App {
         }
         if on {
             if let Some(w) = &self.window {
-                w.set_cursor(if matches!(hot, FootHot::Machine | FootHot::Dot(_) | FootHot::Plus | FootHot::Name) { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(CursorIcon::Default);
             }
         }
         on

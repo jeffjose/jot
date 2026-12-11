@@ -2112,7 +2112,7 @@ impl App {
         }
         if at.is_some() {
             if let Some(w) = &self.window {
-                w.set_cursor(CursorIcon::Pointer);
+                w.set_cursor(CursorIcon::Default);
             }
         }
         at.is_some()
@@ -2976,10 +2976,9 @@ impl App {
         }
         let on_foot = self.foot_hover();
         if self.offer_hover(x, y) || self.find_hover(x, y) || self.settings_hover(x, y) || self.overlay_hover(x, y) {
-            // A menu row's cog is a button: the hand; the rest the arrow.
-            let on_cog = self.menu.is_some() && self.menu_cog_at(x, y).is_some();
+            // The arrow over them all, as Chrome's own menus have it.
             if let Some(w) = &self.window {
-                w.set_cursor(if on_cog { CursorIcon::Pointer } else { CursorIcon::Default });
+                w.set_cursor(CursorIcon::Default);
             }
             return;
         }
@@ -3076,7 +3075,10 @@ impl App {
                     w.set_cursor(match on_divider {
                         Some(d) if d.dir == Dir::Across => CursorIcon::ColResize,
                         Some(_) => CursorIcon::RowResize,
-                        None if on_caption || self.link_clicks() => CursorIcon::Pointer,
+                        // As Chrome: the hand for a link only; its own buttons and
+                        // headers the arrow.
+                        None if self.link_clicks() => CursorIcon::Pointer,
+                        None if on_caption => CursorIcon::Default,
                         None if on_space => CursorIcon::Default,
                         None => CursorIcon::Text,
                     });

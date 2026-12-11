@@ -223,7 +223,7 @@ impl App {
             }
         }
         if let Some(w) = &self.window {
-            w.set_cursor(if hit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+            w.set_cursor(CursorIcon::Default);
         }
         // Drawn again each move: a lit pencil, cog or row follows it.
         self.redraw();
