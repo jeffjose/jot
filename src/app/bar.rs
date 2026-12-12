@@ -192,6 +192,18 @@ impl App {
                 let last = self.panes.get(&id).map_or(0, |p| p.shell.queue.len() - 1);
                 return self.queue_take(id, last);
             }
+            // ↑ again on a waiting command taken back, unchanged: it goes
+            // back where it was and ↑ goes on into the history.
+            KeyCode::ArrowUp if pick.is_none() && rows.is_empty() && b.reinsert.as_ref().is_some_and(|(_, c)| *c == text) => {
+                self.queue_put_back(false);
+                self.bar_history_step(true);
+            }
+            // ↑ ↓ in an empty line, or one ↑ already filled: back through
+            // what was run from here and forth again, in the line, as a
+            // shell does (the list rising from it is for what is typed).
+            KeyCode::ArrowUp | KeyCode::ArrowDown if pick.is_none() && rows.is_empty() && (text.is_empty() || b.back.is_some()) => {
+                self.bar_history_step(code == KeyCode::ArrowUp);
+            }
             KeyCode::Enter | KeyCode::NumpadEnter => {
                 if let Some(row) = rows.get(b.selected).cloned() {
                     return self.bar_slash(&row, event_loop);
@@ -239,21 +251,7 @@ impl App {
                 let line = format!("{text}{}", ghost.unwrap_or_default());
                 set(self, &line);
             }
-            KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                // Back through what was run from here, and forth again.
-                let history = self.panes.get(&b.pane).map(|p| p.shell.history.clone()).unwrap_or_default();
-                if let Some(b) = &mut self.bar {
-                    let back = match (code, b.back) {
-                        (KeyCode::ArrowUp, None) if !history.is_empty() => Some(history.len() - 1),
-                        (KeyCode::ArrowUp, Some(i)) => Some(i.saturating_sub(1)),
-                        (KeyCode::ArrowDown, Some(i)) if i + 1 < history.len() => Some(i + 1),
-                        (KeyCode::ArrowDown, Some(_)) => None,
-                        (_, at) => at,
-                    };
-                    b.back = back;
-                    b.field = TextField::new(back.and_then(|i| history.get(i)).map_or("", String::as_str));
-                }
-            }
+            KeyCode::ArrowUp | KeyCode::ArrowDown => self.bar_history_step(code == KeyCode::ArrowUp),
             // Ctrl C, as at a prompt: the line cleared; an empty one, the
             // bar shut. With text selected it copies, as it does elsewhere.
             KeyCode::KeyC if self.mods.control_key() && !self.mods.shift_key() && b.field.selection().is_none() => {
@@ -278,6 +276,7 @@ impl App {
                     if b.field.key(code, mods, event.text.as_deref(), &mut || pasted.clone(), &mut |t| *copied.borrow_mut() = Some(t)) == crate::field::Outcome::Changed {
                         b.selected = 0;
                         b.pick = None;
+                        b.back = None;
                     }
                 }
                 if let Some(t) = copied.into_inner() {
@@ -286,6 +285,23 @@ impl App {
             }
         }
         self.bar_changed();
+    }
+
+    /// One step back (`up`) through what was run from here, or forth again;
+    /// past the newest, the line empty.
+    fn bar_history_step(&mut self, up: bool) {
+        let Some(b) = &mut self.bar else { return };
+        let Some(history) = self.panes.get(&b.pane).map(|p| &p.shell.history) else { return };
+        let back = match (up, b.back) {
+            (true, None) if !history.is_empty() => Some(history.len() - 1),
+            (true, Some(i)) => Some(i.saturating_sub(1)),
+            (false, Some(i)) if i + 1 < history.len() => Some(i + 1),
+            (false, Some(_)) => None,
+            (_, at) => at,
+        };
+        b.back = back;
+        b.field = TextField::new(back.and_then(|i| history.get(i)).map_or("", String::as_str));
+        b.pick = None;
     }
 
     /// The bar drawn again, the pane laid out again if its height changed.
@@ -536,7 +552,7 @@ impl App {
     /// A click on a bar: true when it was on one.
     pub(super) fn bar_click(&mut self) -> bool {
         let (x, y) = self.pointer;
-        let Some((_, id, hit)) = self.bar_hits.iter().find(|(r, _, _)| r.contains(x, y)).cloned() else { return false };
+        let Some((_, id, hit)) = self.bar_hits.iter().rev().find(|(r, _, _)| r.contains(x, y)).cloned() else { return false };
         match hit {
             BarHit::Open => {
                 self.set_focus(id);
@@ -918,7 +934,7 @@ impl App {
     /// The pointer over a bar's buttons: the one under it lit, and the
     /// hand. True when it is on one.
     pub(super) fn bar_hover(&mut self, x: i32, y: i32) -> bool {
-        let at = self.bar_hits.iter().position(|(r, _, _)| r.contains(x, y));
+        let at = self.bar_hits.iter().rposition(|(r, _, _)| r.contains(x, y));
         if at != self.bar_lit {
             for i in [self.bar_lit, at].into_iter().flatten() {
                 if let Some(p) = self.bar_hits.get(i).and_then(|(_, id, _)| self.panes.get_mut(id)) {

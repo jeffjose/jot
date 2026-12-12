@@ -291,6 +291,13 @@ impl App {
                 p.shell.queue_due = true;
             }
             self.place_seen(id);
+            // Nothing running and nothing waiting: the line to type the
+            // next one in goes too (the prompt is the place to type), unless
+            // something is in it.
+            let idle = self.panes.get(&id).is_some_and(|p| p.shell.queue.is_empty() && p.shell.after.is_empty() && p.shell.ran.is_none());
+            if idle && self.bar.as_ref().is_some_and(|b| b.pane == id && b.field.text.is_empty() && b.reinsert.is_none()) {
+                self.close_bar();
+            }
         }
         // A command ended or a prompt came: a `jot wait` on it answered.
         if (prompted || ended.is_some()) && !self.waits.is_empty() {
