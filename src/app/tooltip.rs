@@ -40,6 +40,10 @@ impl App {
         if let Some(tip) = self.histpop_tip() {
             return Some(tip);
         }
+        // The next-command line's buttons (bar.rs).
+        if let Some(tip) = self.bar_tip() {
+            return Some(tip);
+        }
         // A pane's ↓, scrolled back (scrollbar.rs).
         if let Some(tip) = self.down_tip() {
             return Some(tip);

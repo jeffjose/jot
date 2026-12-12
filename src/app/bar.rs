@@ -31,6 +31,8 @@ pub struct Bar {
     /// A waiting command taken back into the line to change (its place in
     /// the queue, and what it was): Enter puts it back there, Esc as it was.
     pub reinsert: Option<(usize, String)>,
+    /// How many lines a long command wraps to in its box (as last drawn).
+    pub lines: usize,
 }
 
 /// What can be clicked on a bar.
@@ -51,6 +53,9 @@ pub enum BarHit {
     Resume,
     /// Clears what a command run now printed.
     Dismiss,
+    /// The line emptied (×); the line and what waits hidden (⌄).
+    Clear,
+    Hide,
 }
 
 const QUEUE_SHOWN: usize = 5;
@@ -95,8 +100,24 @@ impl App {
     fn bar_drawn_h(&self, id: PaneId) -> i32 {
         match self.bar_rows(id) {
             (0, 0, false) => 0,
-            (rows, out, _) => rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 14.0 } else { 10.0 }),
+            (rows, out, _) => rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 14.0 } else { 10.0 }) + self.bar_box_extra(id),
         }
+    }
+
+    /// Whether the line to type the next command in shows on pane `id`.
+    fn bar_box_shown(&self, id: PaneId) -> bool {
+        self.bar.as_ref().is_some_and(|b| b.pane == id) || (!self.bar_floats(id) && !self.job_row_hidden(id) && self.job_row_shown(id))
+    }
+
+    /// What the line's box takes past a row: a gap above it, from what
+    /// waits; its own room; the lines a long command wraps to.
+    fn bar_box_extra(&self, id: PaneId) -> i32 {
+        if !self.bar_box_shown(id) {
+            return 0;
+        }
+        let lines = self.bar.as_ref().filter(|b| b.pane == id).map_or(1, |b| b.lines.max(1));
+        let queued = self.panes.get(&id).is_some_and(|p| !p.shell.queue.is_empty() || !p.shell.after.is_empty());
+        self.px(if queued { 16.0 } else { 10.0 }) + (lines as i32 - 1) * (self.fonts.mono.height + self.px(4.0))
     }
 
     /// The height the bar takes from a pane: none when it floats.
@@ -121,7 +142,7 @@ impl App {
         } else {
             let Some(id) = self.focused() else { return };
             self.close_slash();
-            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0, pick: None, focused: true, reinsert: None });
+            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0, pick: None, focused: true, reinsert: None, lines: 1 });
         }
         self.relayout();
         self.full = true;
@@ -306,6 +327,10 @@ impl App {
 
     /// The bar drawn again, the pane laid out again if its height changed.
     fn bar_changed(&mut self) {
+        let lines = self.bar_lines_now();
+        if let Some(b) = &mut self.bar {
+            b.lines = lines;
+        }
         if let Some(id) = self.bar.as_ref().map(|b| b.pane) {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.full = true;
@@ -612,6 +637,29 @@ impl App {
                 }
                 self.bar_changed();
             }
+            BarHit::Clear => {
+                if let Some(b) = self.bar.as_mut().filter(|b| b.pane == id) {
+                    b.field = TextField::default();
+                    b.back = None;
+                    b.pick = None;
+                    b.focused = true;
+                }
+                self.bar_changed();
+            }
+            // ⌄: the line and what waits out of the way, while the job runs
+            // (the header's menu, or Tab, brings them back); with nothing
+            // running, the line shut.
+            BarHit::Hide => {
+                let typed = self.bar.as_ref().is_some_and(|b| b.pane == id && !b.field.text.is_empty());
+                if self.job_row_shown(id) && !typed {
+                    self.bar = None;
+                    self.hide_job_row(id, true);
+                } else {
+                    self.close_bar();
+                }
+                self.full = true;
+                self.relayout();
+            }
             BarHit::Dismiss => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.shell.ran = None;
@@ -777,33 +825,51 @@ impl App {
             }
             y += row_h;
         }
-        // The line typed into: a plain box, `$` and what is typed (the
-        // job's row gone: the header says what runs, with Stop).
-        let bh = row_h;
-        let boxr = Rect { x: area.x + pad - px(4.0), y: y + px(2.0), w: area.w - 2 * pad + px(8.0), h: bh - px(4.0) };
-        let focused_box = self.bar.as_ref().is_some_and(|b| b.pane == id && b.focused);
-        let shown_box = open || self.job_row_shown(id);
-        if !shown_box {
+        // The line typed into: a box a little taller than a row, set off
+        // from what waits above it; `$` and what is typed, a long command
+        // wrapped onto more lines; at its right ⌄ hides it (with what
+        // waits) and × empties it.
+        if !self.bar_box_shown(id) {
             self.damage.push(area);
             return;
         }
-        self.canvas.round_fill(boxr, px(6.0), mix(ground, 0x000000, 40), 255);
-        self.canvas.ring(boxr, px(6.0), 1, if focused_box { mix(ground, c.text, 110) } else { mix(ground, c.text, 50) });
-        let ty = boxr.y + (boxr.h - uh) / 2;
-        let gx = self.canvas.text(&mut self.fonts.mono, "$", (boxr.x + px(10.0)) as f32, boxr.y + (boxr.h - mh) / 2, faint, boxr) + px(8.0);
+        if !queue.is_empty() || !after.is_empty() {
+            y += px(6.0);
+        }
+        let (field_w, cols) = self.bar_box_cols(area.w);
+        let lines = self.bar.as_ref().filter(|b| b.pane == id).map_or(1, |b| b.lines.max(1));
+        let one_h = row_h + px(6.0);
+        let wl = mh + px(4.0);
+        let boxr = Rect { x: area.x + pad - px(4.0), y: y + px(2.0), w: area.w - 2 * pad + px(8.0), h: one_h + (lines as i32 - 1) * wl };
+        let focused_box = self.bar.as_ref().is_some_and(|b| b.pane == id && b.focused);
+        self.canvas.round_fill(boxr, px(8.0), mix(ground, 0x000000, 40), 255);
+        self.canvas.ring(boxr, px(8.0), 1, if focused_box { mix(ground, c.text, 110) } else { mix(ground, c.text, 55) });
+        let top = boxr.y + (one_h - mh) / 2;
+        let ty = boxr.y + (one_h - uh) / 2;
+        let gx = self.canvas.text(&mut self.fonts.mono, "$", (boxr.x + px(10.0)) as f32, top, faint, boxr) + px(8.0);
+        // The whole box opens the line; its buttons, drawn after, win.
+        self.bar_hits.push((boxr, id, BarHit::Open));
+        let typed_any = self.bar.as_ref().is_some_and(|b| b.pane == id && !b.field.text.is_empty());
+        let by = boxr.y + (one_h - ib) / 2;
+        let mut bx = boxr.x + boxr.w - px(6.0) - ib;
+        button(self, Rect { x: bx, y: by, w: ib, h: ib }, BarHit::Hide, crate::canvas::icons::CHEVRON_DOWN);
+        if typed_any {
+            bx -= ib + px(2.0);
+            button(self, Rect { x: bx, y: by, w: ib, h: ib }, BarHit::Clear, crate::canvas::icons::CLOSE);
+        }
+        let right = boxr.x + boxr.w - px(6.0) - 2 * (ib + px(2.0)) - px(6.0);
         if !open {
             self.canvas.text(&mut self.fonts.ui, "Next command…", gx as f32, ty, faint, boxr);
-            let hint = "Enter queues · Ctrl Enter now";
+            let hint = "Tab to type · Enter queues";
             let hw = self.fonts.small.width(hint);
-            if hw * 2 < boxr.w {
-                self.canvas.text(&mut self.fonts.small, hint, (boxr.x + boxr.w - px(10.0) - hw) as f32, boxr.y + (boxr.h - sh) / 2, faint, boxr);
+            if hw * 2 < field_w {
+                self.canvas.text(&mut self.fonts.small, hint, (right - hw) as f32, boxr.y + (one_h - sh) / 2, faint, boxr);
             }
-            self.bar_hits.push((boxr, id, BarHit::Open));
             self.damage.push(area);
             return;
         }
         let Some(b) = &self.bar else { return };
-        let (field, selected, focused) = (b.field.clone(), b.selected, b.focused);
+        let (field, focused) = (b.field.clone(), b.focused);
         self.bar_area = Some(area);
         // The rest of the newest command starting so, faint after the
         // cursor: → takes it.
@@ -821,33 +887,74 @@ impl App {
             _ => ("Enter runs".to_string(), "A command · / for commands".to_string()),
         };
         let hint = if !focused {
-            "Click or Alt ; to type here".to_string()
+            "Click or Tab to type here".to_string()
         } else if ghost.is_some() {
             format!("→ accept · {hint}")
         } else {
             hint
         };
-        // In a narrow pane the line comes first: no hint where it would
-        // take half of it.
-        let hint = if self.fonts.small.width(&hint) * 2 > boxr.w { String::new() } else { hint };
+        // The hint only where the line leaves room for it.
+        let used = self.fonts.mono.width_chars(&field.text) + ghost.as_deref().map_or(0, |g| self.fonts.mono.width(g));
         let hw = self.fonts.small.width(&hint);
-        let field_clip = Rect { x: gx, y: boxr.y, w: boxr.x + boxr.w - px(10.0) - hw - px(12.0) - gx, h: boxr.h };
+        if lines == 1 && hw * 2 < field_w && used + hw + px(24.0) < field_w {
+            self.canvas.text(&mut self.fonts.small, &hint, (right - hw) as f32, boxr.y + (one_h - sh) / 2, faint, boxr);
+        }
+        let field_clip = Rect { x: gx, y: boxr.y, w: field_w, h: boxr.h };
         if field.text.is_empty() {
-            self.canvas.text_fit(&mut self.fonts.ui, &place, gx, ty, field_clip.w, faint, field_clip);
+            self.canvas.text_fit(&mut self.fonts.ui, &place, gx, ty, field_w / 2, faint, field_clip);
         }
-        let fty = boxr.y + (boxr.h - mh) / 2;
-        let end = field.draw(&mut self.canvas, &mut self.fonts.mono, gx, fty, if focused { c.text } else { dim }, mix(accent, ground, 140), focused, field_clip);
+        // Each line its piece of the text, the selection and the caret
+        // where they fall in it.
+        let n = field.text.len();
+        let sel = field.selection();
+        let mut end = gx;
+        let starts = wrap_starts(&field.text, cols);
+        for (k, &s) in starts.iter().enumerate() {
+            let e = starts.get(k + 1).copied().unwrap_or(n);
+            let caret_here = focused && (field.cursor >= s && field.cursor < e || (field.cursor == e && k + 1 == starts.len()));
+            let mut piece = TextField { text: field.text[s..e].to_vec(), cursor: field.cursor.clamp(s, e) - s, anchor: None };
+            if let Some((a, bb)) = sel {
+                let (la, lb) = (a.clamp(s, e) - s, bb.clamp(s, e) - s);
+                if la < lb {
+                    let at_b = field.cursor == bb;
+                    piece.anchor = Some(if at_b { la } else { lb });
+                    piece.cursor = if at_b { lb } else { la };
+                }
+            }
+            let ly = top + k as i32 * wl;
+            end = piece.draw(&mut self.canvas, &mut self.fonts.mono, gx, ly, if focused { c.text } else { dim }, mix(accent, ground, 140), caret_here, field_clip);
+        }
         if let Some(g) = &ghost {
-            self.canvas.text_fit(&mut self.fonts.mono, g, end + px(1.0), fty, (field_clip.x + field_clip.w - end).max(0), faint, field_clip);
+            let ly = top + (starts.len() as i32 - 1) * wl;
+            self.canvas.text_fit(&mut self.fonts.mono, g, end + px(1.0), ly, (field_clip.x + field_clip.w - end).max(0), faint, field_clip);
         }
-        self.canvas.text(&mut self.fonts.small, &hint, (boxr.x + boxr.w - px(10.0) - hw) as f32, boxr.y + (boxr.h - sh) / 2, faint, boxr);
-        self.bar_hits.push((boxr, id, BarHit::Open));
         self.damage.push(area);
         // Where the slash commands rise from: drawn over everything, after
         // the panes, so that what the pane prints does not cover them.
         self.bar_list_at = Some((gx - px(12.0), area.y - px(4.0)));
-        self.bar_field = Some((field_clip, gx));
-        let _ = selected;
+        self.bar_field = Some((Rect { x: gx, y: boxr.y, w: field_w, h: boxr.h }, gx));
+        self.bar_wrap = (cols, top, wl);
+    }
+
+    /// The box's room for text, in pixels and characters, in a bar
+    /// `area_w` wide: the same for drawing and for laying out.
+    fn bar_box_cols(&mut self, area_w: i32) -> (i32, usize) {
+        let ib = self.bar_row_h() - self.px(8.0);
+        let boxw = area_w - 2 * self.px(12.0) + self.px(8.0);
+        let lead = self.px(10.0) + self.fonts.mono.width("$") + self.px(8.0);
+        let reserve = self.px(6.0) + 2 * (ib + self.px(2.0)) + self.px(6.0);
+        let cw = self.fonts.mono.width("M").max(1);
+        let w = (boxw - lead - reserve).max(cw);
+        (w, (w / cw).max(1) as usize)
+    }
+
+    /// How many lines the open line's text wraps to, for its pane's width.
+    fn bar_lines_now(&mut self) -> usize {
+        let Some((id, text)) = self.bar.as_ref().map(|b| (b.pane, b.field.text.clone())) else { return 1 };
+        let Some(w) = self.panes.get(&id).map(|p| p.rect.w) else { return 1 };
+        let w = if self.bar_floats(id) { w - 2 * self.px(10.0) } else { w };
+        let (_, cols) = self.bar_box_cols(w);
+        wrap_starts(&text, cols).len()
     }
 
     /// A rounded box outlined in dashes: what is not run yet.
@@ -1116,7 +1223,7 @@ impl App {
         }
         let b = self.bar.as_ref()?;
         let field = b.field.clone();
-        Some(field.index_at(&mut self.fonts.ui, x - tx))
+        Some(self.bar_index(&field, x - tx, y))
     }
 
     /// A press in the bar's field, as in a text box: the cursor there;
@@ -1156,8 +1263,7 @@ impl App {
         let Some(b) = &self.bar else { return false };
         let field = b.field.clone();
         let dx = x.clamp(r.x, r.x + r.w) - tx;
-        let at = field.index_at(&mut self.fonts.ui, dx);
-        let _ = y;
+        let at = self.bar_index(&field, dx, y.clamp(r.y, r.y + r.h - 1));
         if let Some(b) = &mut self.bar {
             if b.field.cursor != at {
                 b.field.cursor = at;
@@ -1377,5 +1483,69 @@ impl App {
         }
         self.bar_changed();
         true
+    }
+}
+
+impl App {
+    /// The place in the open line's text at `dx` from where its lines
+    /// start, on the line at `y` (a long command wraps).
+    fn bar_index(&mut self, field: &TextField, dx: i32, y: i32) -> usize {
+        let (cols, top, lh) = self.bar_wrap;
+        let n = field.text.len();
+        let starts = wrap_starts(&field.text, cols);
+        let k = ((((y - top).max(0)) / lh.max(1)) as usize).min(starts.len() - 1);
+        let s = starts[k];
+        let e = starts.get(k + 1).copied().unwrap_or(n);
+        let piece = TextField { text: field.text[s..e].to_vec(), cursor: 0, anchor: None };
+        // At the end of a broken line, its last place (not the next line's first).
+        let i = piece.index_at(&mut self.fonts.mono, dx);
+        s + if k + 1 < starts.len() { i.min(e - s - 1) } else { i }
+    }
+
+    /// The tooltip on the next-command line's buttons.
+    pub(super) fn bar_tip(&self) -> Option<(Rect, String)> {
+        let (x, y) = self.pointer;
+        let (r, _, hit) = self.bar_hits.iter().rev().find(|(r, _, _)| r.contains(x, y))?;
+        let words = match hit {
+            BarHit::Edit(_) => "Edit  ·  ↑ in the empty line for the last",
+            BarHit::RunNow(_) => "Run now  ·  stops what runs  ·  Shift: beside it",
+            BarHit::Up(_) => "Move up",
+            BarHit::Remove(_) | BarHit::RemoveAfter(_) => "Remove",
+            BarHit::Clear => "Clear",
+            BarHit::Hide => "Hide  ·  Tab brings it back",
+            BarHit::Dismiss => "Dismiss",
+            BarHit::Resume => "Go on",
+            BarHit::Open | BarHit::Item(_) => return None,
+        };
+        Some((*r, words.to_string()))
+    }
+}
+
+/// Where each line of a long command starts, `cols` characters a line at
+/// most, broken after a space where there is one (else mid-word).
+pub(super) fn wrap_starts(text: &[char], cols: usize) -> Vec<usize> {
+    let cols = cols.max(1);
+    let mut starts = vec![0];
+    let mut s = 0;
+    while text.len() - s > cols {
+        let window = &text[s..s + cols + 1];
+        let cut = window.iter().rposition(|c| *c == ' ').filter(|i| *i > 0).map_or(s + cols, |i| s + i + 1);
+        starts.push(cut);
+        s = cut;
+    }
+    starts
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_starts;
+    #[test]
+    fn wraps_at_spaces() {
+        let t: Vec<char> = "aaa bbb ccc".chars().collect();
+        assert_eq!(wrap_starts(&t, 5), vec![0, 4, 8]);
+        assert_eq!(wrap_starts(&t, 20), vec![0]);
+        let t: Vec<char> = "abcdefgh".chars().collect();
+        assert_eq!(wrap_starts(&t, 3), vec![0, 3, 6]);
+        assert_eq!(wrap_starts(&[], 3), vec![0]);
     }
 }

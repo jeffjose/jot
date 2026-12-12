@@ -194,6 +194,26 @@ impl App {
         self.job_stats.retain(|id, _| self.panes.contains_key(id));
     }
 
+    /// Tab in a pane whose command prints (a build): into the line for the
+    /// next command, shown again if it was hidden. True when taken.
+    pub(super) fn tab_to_bar(&mut self, id: PaneId, code: winit::keyboard::KeyCode) -> bool {
+        let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key() && !self.mods.shift_key();
+        if code != winit::keyboard::KeyCode::Tab || !plain || self.bar.is_some() || self.copy_mode.is_some() {
+            return false;
+        }
+        if !matches!(self.running_job(id), Some((Job::Prints, since, _)) if since.elapsed() >= ROW_AFTER) {
+            return false;
+        }
+        if self.job_row_hidden(id) {
+            self.hide_job_row(id, false);
+        }
+        self.close_slash();
+        self.bar = Some(bar::Bar { pane: id, field: crate::field::TextField::default(), back: None, selected: 0, pick: None, focused: true, reinsert: None, lines: 1 });
+        self.full = true;
+        self.relayout();
+        true
+    }
+
     /// A key typed into pane `id` while a command that only prints runs:
     /// the command line opened with it, when the command has just printed
     /// a whole line (a build at work, not `cat` or a question waiting).
@@ -215,7 +235,7 @@ impl App {
         self.close_slash();
         let mut field = crate::field::TextField::new(text);
         field.anchor = None;
-        self.bar = Some(bar::Bar { pane: id, field, back: None, selected: 0, pick: None, focused: true, reinsert: None });
+        self.bar = Some(bar::Bar { pane: id, field, back: None, selected: 0, pick: None, focused: true, reinsert: None, lines: 1 });
         self.relayout();
         true
     }

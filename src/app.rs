@@ -451,6 +451,8 @@ pub struct App {
     /// whether a drag in it is selecting; its last clicks, for double
     /// and triple ones.
     bar_field: Option<(Rect, i32)>,
+    /// How the open line wraps: characters a line, where the first is drawn, line height.
+    bar_wrap: (usize, i32, i32),
     /// Where the open command line is drawn, for a press in it or out.
     bar_area: Option<Rect>,
     bar_drag: bool,
@@ -1001,6 +1003,7 @@ impl App {
             job_stats: HashMap::new(),
             job_clock: Instant::now(),
             bar_field: None,
+            bar_wrap: (1, 0, 1),
             bar_area: None,
             bar_drag: false,
             bar_clicks: None,
@@ -2613,7 +2616,7 @@ impl App {
         }
         // Typed while a command that only prints runs: the command line,
         // with the key in it (jobrow.rs).
-        if event.state == ElementState::Pressed && self.catch_key(id, text) {
+        if event.state == ElementState::Pressed && (self.tab_to_bar(id, code) || self.catch_key(id, text)) {
             return;
         }
         // Slash commands at a prompt see the key first.
