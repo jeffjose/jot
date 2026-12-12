@@ -28,6 +28,9 @@ pub struct Bar {
     /// the line staying open (not greedy); a click in it, or Alt ;, takes
     /// them again.
     pub focused: bool,
+    /// A waiting command taken back into the line to change (its place in
+    /// the queue, and what it was): Enter puts it back there, Esc as it was.
+    pub reinsert: Option<(usize, String)>,
 }
 
 /// What can be clicked on a bar.
@@ -35,18 +38,15 @@ pub struct Bar {
 pub enum BarHit {
     /// Opens the bar, from the strip a closed one leaves.
     Open,
-    /// On the job's row (jobrow.rs): Ctrl C to it (with Shift, killed);
-    /// the command line opened; the row hidden; the command run again;
-    /// told when it ends.
-    Stop,
-    Next,
-    Hide,
-    Restart,
-    Notify,
     Remove(usize),
     /// A command waiting on another pane, taken out.
     RemoveAfter(usize),
     RunNow(usize),
+    /// On a waiting command's item: taken into the line to change; moved
+    /// up one; the item itself (held, dragged to reorder).
+    Edit(usize),
+    Up(usize),
+    Item(usize),
     /// Lets a queue held by a failed command go on.
     Resume,
     /// Clears what a command run now printed.
@@ -58,12 +58,7 @@ const OUTPUT_SHOWN: usize = 10;
 
 impl App {
     fn bar_row_h(&self) -> i32 {
-        self.fonts.ui.height + self.px(8.0)
-    }
-
-    /// The job's row (jobrow.rs), a little taller than the bar's own.
-    fn job_row_h(&self) -> i32 {
-        self.bar_row_h() + self.px(10.0)
+        self.fonts.ui.height + self.px(12.0)
     }
 
     /// The rows the bar takes at the bottom of a pane: its own rows (the
@@ -77,14 +72,17 @@ impl App {
         let floats = self.bar_floats(id);
         if self.bar.as_ref().is_some_and(|b| b.pane == id) {
             let (head, out) = s.ran.as_ref().map_or((0, 0), |(_, text, _)| (1, text.lines().count().clamp(1, OUTPUT_SHOWN)));
-            let job = matches!(self.running_job(id), Some((super::jobrow::Job::Prints, ..)));
-            (1 + s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + head, out, job)
+            // (No job row: the header says what runs, with Stop.)
+            (1 + s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + head, out, false)
         } else if floats || self.job_row_hidden(id) {
             // Hidden (⌄): its queue goes with the row; the header says how
             // many wait.
             (0, 0, false)
         } else {
-            (s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN), 0, self.job_row_shown(id))
+            // The waiting commands, and the line to type the next one in
+            // while a command that prints runs (where the job row was).
+            let line = usize::from(self.job_row_shown(id));
+            (s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + line, 0, false)
         }
     }
 
@@ -97,7 +95,7 @@ impl App {
     fn bar_drawn_h(&self, id: PaneId) -> i32 {
         match self.bar_rows(id) {
             (0, 0, false) => 0,
-            (rows, out, job) => rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 12.0 } else { 6.0 }) + if job { self.job_row_h() } else { 0 },
+            (rows, out, _) => rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 14.0 } else { 10.0 }),
         }
     }
 
@@ -123,7 +121,7 @@ impl App {
         } else {
             let Some(id) = self.focused() else { return };
             self.close_slash();
-            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0, pick: None, focused: true });
+            self.bar = Some(Bar { pane: id, field: TextField::default(), back: None, selected: 0, pick: None, focused: true, reinsert: None });
         }
         self.relayout();
         self.full = true;
@@ -184,7 +182,16 @@ impl App {
                     b.pick = None;
                 }
             }
+            // A waiting command being changed: back where it was, as it was.
+            KeyCode::Escape if b.reinsert.is_some() => return self.queue_put_back(false),
             KeyCode::Escape => return self.close_bar(),
+            // ↑ in an empty line, commands waiting: the last one taken
+            // back into the line to change (as Claude Code's queue).
+            KeyCode::ArrowUp if text.is_empty() && b.reinsert.is_none() && rows.is_empty() && self.panes.get(&b.pane).is_some_and(|p| !p.shell.queue.is_empty()) => {
+                let id = b.pane;
+                let last = self.panes.get(&id).map_or(0, |p| p.shell.queue.len() - 1);
+                return self.queue_take(id, last);
+            }
             KeyCode::Enter | KeyCode::NumpadEnter => {
                 if let Some(row) = rows.get(b.selected).cloned() {
                     return self.bar_slash(&row, event_loop);
@@ -303,6 +310,14 @@ impl App {
     pub(super) fn bar_submit(&mut self) {
         let Some(b) = &self.bar else { return };
         let (id, cmd) = (b.pane, b.field.string().trim().to_string());
+        // A waiting command changed: back in its place, while the one
+        // running still runs.
+        if b.reinsert.is_some() && !self.pane_waiting(id) {
+            return self.queue_put_back(true);
+        }
+        if let Some(b) = &mut self.bar {
+            b.reinsert = None;
+        }
         // A command ending in /edit: it, in the long-command editor, and
         // back here after.
         if let Some(before) = cmd.strip_suffix("/edit").filter(|b| b.is_empty() || b.ends_with(char::is_whitespace)) {
@@ -530,21 +545,6 @@ impl App {
                     self.toggle_bar();
                 }
             }
-            BarHit::Stop if self.mods.shift_key() => self.kill_job(id),
-            BarHit::Stop => self.stop_job(id),
-            BarHit::Next => {
-                self.set_focus(id);
-                if self.bar.as_ref().is_none_or(|b| b.pane != id) {
-                    self.bar = None;
-                    self.toggle_bar();
-                }
-            }
-            BarHit::Hide => self.hide_job_row(id, true),
-            BarHit::Restart => self.restart(id),
-            BarHit::Notify => {
-                let on = self.panes.get(&id).is_some_and(|p| p.shell.notify);
-                self.set_notify(id, !on);
-            }
             BarHit::Remove(i) => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     if i < p.shell.queue.len() {
@@ -559,6 +559,23 @@ impl App {
             }
             // ▶: sent now, in the shell, the command running stopped; with
             // Shift, run beside the shell instead, leaving it running.
+            // ✎: taken out of the queue into the line, to change; Enter puts
+            // it back in its place, Esc as it was.
+            BarHit::Edit(i) => self.queue_take(id, i),
+            // ^: one place earlier.
+            BarHit::Up(i) => {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    if i > 0 && i < p.shell.queue.len() {
+                        p.shell.queue.swap(i, i - 1);
+                    }
+                }
+                self.bar_changed();
+            }
+            // The item held: dragged to another place (queue_drag_move).
+            BarHit::Item(i) => {
+                self.queue_drag = Some((id, i));
+                self.bar_changed();
+            }
             BarHit::RunNow(i) if self.mods.shift_key() => self.run_now(id, i),
             BarHit::RunNow(i) => self.send_now(id, i),
             BarHit::RemoveAfter(i) => {
@@ -632,6 +649,7 @@ impl App {
         let Some(p) = self.panes.get(&id) else { return };
         let (queue, paused, ran, after) = (p.shell.queue.clone(), p.shell.paused, p.shell.ran.clone(), p.shell.after.clone());
         let history = p.shell.history.clone();
+        let ground = if floating { self.cur_theme.chrome().panel } else { p.theme.bg };
         // Each pane waited on, named as @ names it.
         let after: Vec<(String, String)> = after.into_iter().map(|(t, cmd)| (self.pane_number(t), cmd)).collect();
         let busy = !self.pane_waiting(id);
@@ -644,71 +662,38 @@ impl App {
         let (mh, line_h) = (self.fonts.mono.height, self.bar_line_h());
         let open = self.bar.as_ref().is_some_and(|b| b.pane == id);
         self.bar_hits.retain(|(_, p, _)| *p != id);
+        // On the terminal's own ground (QU14 on the "jot: not built yet"
+        // canvas): no strip, no line; what waits sits just above the line
+        // typed into, as part of the pane.
         if !floating {
-            self.canvas.fill(area, c.side);
-            self.canvas.fill(Rect { h: 1, ..area }, c.edge);
+            self.canvas.fill(area, ground);
         }
         let pad = px(12.0);
         let mut y = area.y + px(4.0);
         let ib = row_h - px(8.0);
-        // The job's row on top (jobrow.rs): in the dock, with its Restart
-        // and Notify; alone, with + Next.
-        let (_, _, job) = self.bar_rows(id);
-        if job {
-            let jh = self.job_row_h();
-            self.draw_job_row(id, Rect { x: area.x, y: area.y, w: area.w, h: jh }, open);
-            y = area.y + jh;
-            if open || !queue.is_empty() || !after.is_empty() {
-                self.canvas.fill(Rect { x: area.x, y: y - 1, w: area.w, h: 1 }, mix(c.edge, c.side, 120));
-            }
-        }
-        // A small square button at the right of a row, with its glyph.
-        let button = |app: &mut App, x: i32, y: i32, hit: BarHit, play: bool| {
-            let r = Rect { x, y: y + (row_h - ib) / 2, w: ib, h: ib };
+        let (pt_x, pt_y) = self.pointer;
+        let dim = mix(ground, c.text, 150);
+        let faint = mix(ground, c.text, 90);
+        // A small square button, its glyph.
+        let button = |app: &mut App, r: Rect, hit: BarHit, icon: char| {
             let lit = r.contains(app.pointer.0, app.pointer.1);
             if lit {
-                // A soft circle of the button's own color: accent to run, red to
-                // take out.
-                app.canvas.round_fill(r, ib / 2, if play { accent } else { 0xE5484D }, 48);
+                app.canvas.round_fill(r, px(4.0), mix(ground, c.text, 40), 255);
             }
-            let (icon, on) = if play { (crate::canvas::icons::PLAY, accent) } else { (crate::canvas::icons::CLOSE, 0xE5484D) };
-            app.canvas.icon_in(icon, r, ib * 6 / 10, if lit { on } else { c.dim });
+            app.canvas.icon_in(icon, r, ib * 6 / 10, if lit { c.text } else { mix(ground, c.text, 170) });
             app.bar_hits.push((r, id, hit));
         };
-        if !open {
-            // The strip: each command waiting, a row each with its ×; a
-            // click on one opens the bar.
-            let mut rows: Vec<(String, String, BarHit, bool)> = Vec::new();
-            for (i, (n, cmd)) in after.iter().enumerate() {
-                rows.push((format!("@{n}"), cmd.clone(), BarHit::RemoveAfter(i), false));
-            }
-            for (i, cmd) in queue.iter().enumerate() {
-                let label = format!("{}", i + 1);
-                rows.push((label.into(), cmd.clone(), BarHit::Remove(i), i == 0 && paused));
-            }
-            for (label, cmd, remove, red) in rows.into_iter().take(QUEUE_SHOWN * 2) {
-                let (bg, fg) = if label.starts_with('@') { (c.hover, accent) } else { self.badge_colors(label == "1", red) };
-                let end = self.queue_badge(area.x + pad, y + row_h / 2, &label, bg, fg);
-                let room = area.x + area.w - pad - ib - px(8.0) - (end + px(10.0));
-                self.canvas.text_fit(&mut self.fonts.ui, &cmd, end + px(10.0), y + (row_h - uh) / 2, room, c.text, area);
-                self.bar_hits.push((Rect { x: area.x, y, w: area.w - pad - ib - px(4.0), h: row_h }, id, BarHit::Open));
-                button(self, area.x + area.w - pad - ib, y, remove, false);
-                y += row_h;
-            }
-            self.damage.push(area);
-            return;
-        }
         // What a command run now printed, its last lines.
-        if let Some((cmd, text, status)) = &ran {
+        if let Some((cmd, text, status)) = ran.as_ref().filter(|_| open) {
             let state = match status {
                 None => "running…".to_string(),
                 Some(0) => "done".to_string(),
                 Some(n) => format!("exit {n}"),
             };
             let head = format!("ran  {cmd}");
-            let end = self.canvas.text_fit(&mut self.fonts.small, &head, area.x + pad, y + (row_h - sh) / 2, area.w / 2, c.dim, area);
-            self.canvas.text(&mut self.fonts.small, &state, (end + px(10.0)) as f32, y + (row_h - sh) / 2, if status.is_some_and(|s| s != 0) { 0xE5484D } else { c.faint }, area);
-            button(self, area.x + area.w - pad - ib, y, BarHit::Dismiss, false);
+            let end = self.canvas.text_fit(&mut self.fonts.small, &head, area.x + pad, y + (row_h - sh) / 2, area.w / 2, dim, area);
+            self.canvas.text(&mut self.fonts.small, &state, (end + px(10.0)) as f32, y + (row_h - sh) / 2, faint, area);
+            button(self, Rect { x: area.x + area.w - pad - ib, y: y + (row_h - ib) / 2, w: ib, h: ib }, BarHit::Dismiss, crate::canvas::icons::CLOSE);
             y += row_h;
             let lines: Vec<&str> = text.lines().collect();
             let shown = &lines[lines.len().saturating_sub(OUTPUT_SHOWN)..];
@@ -718,37 +703,92 @@ impl App {
             }
             y += px(6.0);
         }
-        // What waits on another pane, each with remove.
+        // Each waiting command its own item, outlined dashed (not run
+        // yet): `$` and the command; under the pointer its edge firms up
+        // and Edit, Run now, Move up and Remove show. Held, it is dragged
+        // to another place. What waits on another pane says `@N` instead.
+        let mut items: Vec<(String, String, Option<usize>, Option<usize>)> = Vec::new();
         for (i, (n, cmd)) in after.iter().enumerate().take(QUEUE_SHOWN) {
-            let (bg, fg) = (c.hover, accent);
-            let end = self.queue_badge(area.x + pad, y + row_h / 2, &format!("@{n}"), bg, fg);
-            let room = area.x + area.w - pad - ib - px(8.0) - (end + px(10.0));
-            self.canvas.text_fit(&mut self.fonts.ui, cmd, end + px(10.0), y + (row_h - uh) / 2, room, c.text, area);
-            button(self, area.x + area.w - pad - ib, y, BarHit::RemoveAfter(i), false);
-            y += row_h;
+            items.push((format!("@{n}"), cmd.clone(), None, Some(i)));
         }
-        // The queue, each with run now and remove.
-        // ▶ at the left (run it now), as a pin has it; then its place in
-        // the queue and the command; × at the right.
         for (i, cmd) in queue.iter().enumerate().take(QUEUE_SHOWN) {
-            button(self, area.x + pad - px(4.0), y, BarHit::RunNow(i), true);
-            let (bg, fg) = self.badge_colors(i == 0, i == 0 && paused);
-            let start = area.x + pad - px(4.0) + ib + px(6.0);
-            let end = self.queue_badge(start, y + row_h / 2, &format!("{}", i + 1), bg, fg);
-            let room = area.x + area.w - pad - ib - px(8.0) - (end + px(10.0));
-            self.canvas.text_fit(&mut self.fonts.mono, cmd, end + px(10.0), y + (row_h - mh) / 2, room, c.text, area);
-            button(self, area.x + area.w - pad - ib, y, BarHit::Remove(i), false);
-            if i == 0 && paused {
-                self.bar_hits.push((Rect { x: start, y, w: end - start + px(4.0), h: row_h }, id, BarHit::Resume));
+            items.push(("$".into(), cmd.clone(), Some(i), None));
+        }
+        let held = self.queue_drag.filter(|(p, _)| *p == id).map(|(_, i)| i);
+        for (prefix, cmd, q, a) in items {
+            let ih = row_h - px(4.0);
+            let iy = y + (row_h - ih) / 2;
+            let pw = self.fonts.mono.width(&prefix);
+            let cw = self.fonts.mono.width(&cmd);
+            let base_w = px(10.0) + pw + px(8.0) + cw + px(10.0);
+            let max_w = area.w - pad * 2;
+            let probe = Rect { x: area.x + pad, y: iy, w: base_w.min(max_w), h: ih };
+            let lit = held.is_some_and(|h| Some(h) == q) || (held.is_none() && Rect { w: base_w + 4 * ib + px(12.0), ..probe }.contains(pt_x, pt_y));
+            let acts: Vec<(BarHit, char)> = match (q, a) {
+                (Some(i), _) => vec![(BarHit::Edit(i), crate::canvas::icons::PENCIL), (BarHit::RunNow(i), crate::canvas::icons::PLAY), (BarHit::Up(i), crate::canvas::icons::CHEVRON_UP), (BarHit::Remove(i), crate::canvas::icons::CLOSE)],
+                (None, Some(i)) => vec![(BarHit::RemoveAfter(i), crate::canvas::icons::CLOSE)],
+                _ => Vec::new(),
+            };
+            let acts_w = if lit { acts.len() as i32 * (ib + px(2.0)) + px(6.0) } else { 0 };
+            let r = Rect { w: (base_w + acts_w).min(max_w), ..probe };
+            if lit {
+                self.canvas.round_fill(r, px(7.0), mix(ground, c.text, 14), 255);
+                self.canvas.ring(r, px(7.0), 1, mix(ground, c.text, 90));
+            } else {
+                self.dashed_ring(r, mix(ground, c.text, 70));
+            }
+            let ty = iy + (ih - mh) / 2;
+            let mut tx = r.x + px(10.0);
+            tx = self.canvas.text(&mut self.fonts.mono, &prefix, tx as f32, ty, faint, r) + px(8.0);
+            let paused_first = q == Some(0) && paused;
+            let room = r.x + r.w - acts_w - px(10.0) - tx;
+            self.canvas.text_fit(&mut self.fonts.mono, &cmd, tx, ty, room.max(0), if paused_first { mix(dim, 0xE5484D, 140) } else { dim }, r);
+            // The item itself: dragged to reorder; a click opens the line.
+            if let Some(i) = q {
+                self.bar_hits.push((r, id, BarHit::Item(i)));
+            } else {
+                self.bar_hits.push((r, id, BarHit::Open));
+            }
+            if lit {
+                let mut bx = r.x + r.w - px(4.0) - acts.len() as i32 * (ib + px(2.0));
+                for (hit, icon) in acts {
+                    button(self, Rect { x: bx, y: iy + (ih - ib) / 2, w: ib, h: ib }, hit, icon);
+                    bx += ib + px(2.0);
+                }
+            }
+            if paused_first {
+                self.bar_hits.push((Rect { x: r.x, y: r.y, w: px(10.0) + pw, h: r.h }, id, BarHit::Resume));
             }
             y += row_h;
         }
-        // The line typed into.
+        // The line typed into: a plain box, `$` and what is typed (the
+        // job's row gone: the header says what runs, with Stop).
+        let bh = row_h;
+        let boxr = Rect { x: area.x + pad - px(4.0), y: y + px(2.0), w: area.w - 2 * pad + px(8.0), h: bh - px(4.0) };
+        let focused_box = self.bar.as_ref().is_some_and(|b| b.pane == id && b.focused);
+        let shown_box = open || self.job_row_shown(id);
+        if !shown_box {
+            self.damage.push(area);
+            return;
+        }
+        self.canvas.round_fill(boxr, px(6.0), mix(ground, 0x000000, 40), 255);
+        self.canvas.ring(boxr, px(6.0), 1, if focused_box { mix(ground, c.text, 110) } else { mix(ground, c.text, 50) });
+        let ty = boxr.y + (boxr.h - uh) / 2;
+        let gx = self.canvas.text(&mut self.fonts.mono, "$", (boxr.x + px(10.0)) as f32, boxr.y + (boxr.h - mh) / 2, faint, boxr) + px(8.0);
+        if !open {
+            self.canvas.text(&mut self.fonts.ui, "Next command…", gx as f32, ty, faint, boxr);
+            let hint = "Enter queues · Ctrl Enter now";
+            let hw = self.fonts.small.width(hint);
+            if hw * 2 < boxr.w {
+                self.canvas.text(&mut self.fonts.small, hint, (boxr.x + boxr.w - px(10.0) - hw) as f32, boxr.y + (boxr.h - sh) / 2, faint, boxr);
+            }
+            self.bar_hits.push((boxr, id, BarHit::Open));
+            self.damage.push(area);
+            return;
+        }
         let Some(b) = &self.bar else { return };
         let (field, selected, focused) = (b.field.clone(), b.selected, b.focused);
         self.bar_area = Some(area);
-        let ty = y + (row_h - uh) / 2;
-        let gx = self.canvas.text(&mut self.fonts.ui, "›", (area.x + pad) as f32, ty, accent, area) + px(8.0);
         // The rest of the newest command starting so, faint after the
         // cursor: → takes it.
         let typed = field.string();
@@ -758,11 +798,11 @@ impl App {
         let (hint, place) = match self.running_job(id) {
             Some((Job::Keys { full_screen: true }, _, cmd)) => {
                 let prog = commands::program_word(&cmd).unwrap_or(cmd);
-                (format!("Runs when {prog} exits · Esc back"), format!("Queue a command for when {prog} exits · / for commands"))
+                (format!("Runs when {prog} exits · Esc back"), format!("Next command, when {prog} exits"))
             }
-            Some((Job::Keys { full_screen: false }, ..)) => ("Enter runs beside · Shift Enter queues".to_string(), "Run a command beside it · / for commands".to_string()),
-            _ if busy => ("Enter queues · Ctrl Enter now".to_string(), "Queue a command to run when this one ends · / for commands".to_string()),
-            _ => ("Enter runs".to_string(), "Run a command · / for commands".to_string()),
+            Some((Job::Keys { full_screen: false }, ..)) => ("Enter runs beside · Shift Enter queues".to_string(), "A command to run beside it".to_string()),
+            _ if busy => ("Enter queues · Ctrl Enter now".to_string(), "Next command…".to_string()),
+            _ => ("Enter runs".to_string(), "A command · / for commands".to_string()),
         };
         let hint = if !focused {
             "Click or Alt ; to type here".to_string()
@@ -773,23 +813,51 @@ impl App {
         };
         // In a narrow pane the line comes first: no hint where it would
         // take half of it.
-        let hint = if self.fonts.small.width(&hint) * 2 > area.w - pad * 2 { String::new() } else { hint };
+        let hint = if self.fonts.small.width(&hint) * 2 > boxr.w { String::new() } else { hint };
         let hw = self.fonts.small.width(&hint);
-        let field_clip = Rect { x: gx, y, w: area.x + area.w - pad - hw - px(12.0) - gx, h: row_h };
+        let field_clip = Rect { x: gx, y: boxr.y, w: boxr.x + boxr.w - px(10.0) - hw - px(12.0) - gx, h: boxr.h };
         if field.text.is_empty() {
-            self.canvas.text_fit(&mut self.fonts.ui, &place, gx, ty, field_clip.w, c.faint, field_clip);
+            self.canvas.text_fit(&mut self.fonts.ui, &place, gx, ty, field_clip.w, faint, field_clip);
         }
-        let end = field.draw(&mut self.canvas, &mut self.fonts.ui, gx, ty, if focused { c.text } else { c.dim }, mix(accent, c.side, 140), focused, field_clip);
+        let fty = boxr.y + (boxr.h - mh) / 2;
+        let end = field.draw(&mut self.canvas, &mut self.fonts.mono, gx, fty, if focused { c.text } else { dim }, mix(accent, ground, 140), focused, field_clip);
         if let Some(g) = &ghost {
-            self.canvas.text_fit(&mut self.fonts.ui, g, end + px(1.0), ty, (field_clip.x + field_clip.w - end).max(0), c.faint, field_clip);
+            self.canvas.text_fit(&mut self.fonts.mono, g, end + px(1.0), fty, (field_clip.x + field_clip.w - end).max(0), faint, field_clip);
         }
-        self.canvas.text(&mut self.fonts.small, &hint, (area.x + area.w - pad - hw) as f32, y + (row_h - sh) / 2, c.faint, area);
+        self.canvas.text(&mut self.fonts.small, &hint, (boxr.x + boxr.w - px(10.0) - hw) as f32, boxr.y + (boxr.h - sh) / 2, faint, boxr);
+        self.bar_hits.push((boxr, id, BarHit::Open));
         self.damage.push(area);
         // Where the slash commands rise from: drawn over everything, after
         // the panes, so that what the pane prints does not cover them.
         self.bar_list_at = Some((gx - px(12.0), area.y - px(4.0)));
         self.bar_field = Some((field_clip, gx));
         let _ = selected;
+    }
+
+    /// A rounded box outlined in dashes: what is not run yet.
+    fn dashed_ring(&mut self, r: Rect, color: u32) {
+        let (dash, gap) = (self.px(4.0), self.px(3.0));
+        let rad = self.px(7.0);
+        let mut x = r.x + rad;
+        while x < r.x + r.w - rad {
+            let w = dash.min(r.x + r.w - rad - x);
+            self.canvas.fill(Rect { x, y: r.y, w, h: 1 }, color);
+            self.canvas.fill(Rect { x, y: r.y + r.h - 1, w, h: 1 }, color);
+            x += dash + gap;
+        }
+        let mut y = r.y + rad;
+        while y < r.y + r.h - rad {
+            let h = dash.min(r.y + r.h - rad - y);
+            self.canvas.fill(Rect { x: r.x, y, w: 1, h }, color);
+            self.canvas.fill(Rect { x: r.x + r.w - 1, y, w: 1, h }, color);
+            y += dash + gap;
+        }
+        // The corners, whole, their curve.
+        for (cx, cy) in [(r.x, r.y), (r.x + r.w - rad, r.y), (r.x, r.y + r.h - rad), (r.x + r.w - rad, r.y + r.h - rad)] {
+            let clip_was = self.canvas.clip.replace(Rect { x: cx, y: cy, w: rad, h: rad });
+            self.canvas.ring(r, rad, 1, color);
+            self.canvas.clip = clip_was;
+        }
     }
 }
 
@@ -1178,32 +1246,6 @@ impl App {
 }
 
 impl App {
-    /// A queued command's place, as a small round badge: its number in the
-    /// queue, or @N for one waiting on pane N. Returns where it ends.
-    fn queue_badge(&mut self, x: i32, mid: i32, text: &str, bg: u32, fg: u32) -> i32 {
-        let h = self.fonts.small.height + self.px(4.0);
-        let w = (self.fonts.small.width(text) + self.px(10.0)).max(h);
-        let r = Rect { x, y: mid - h / 2, w, h };
-        self.canvas.round_fill(r, h / 2, bg, 255);
-        let tw = self.fonts.small.width(text);
-        let sh = self.fonts.small.height;
-        self.canvas.text(&mut self.fonts.small, text, (r.x + (w - tw) / 2) as f32, r.y + (h - sh) / 2, fg, r);
-        r.x + r.w
-    }
-
-    /// The colors of a queue badge: the next to run in the accent, a held
-    /// one red, the rest quiet.
-    fn badge_colors(&self, first: bool, held: bool) -> (u32, u32) {
-        let c = self.cur_theme.chrome();
-        match (first, held) {
-            (true, true) => (0xE5484D, 0xFFFFFF),
-            (true, false) => (self.cur_accent, crate::canvas::on(self.cur_accent)),
-            _ => (c.hover, c.dim),
-        }
-    }
-}
-
-impl App {
     /// /restart: the running command stopped (Ctrl C) and run again once
     /// the prompt is back; with nothing running, the last one run again.
     pub(super) fn restart(&mut self, id: PaneId) {
@@ -1252,5 +1294,72 @@ impl App {
             self.restart_with(id, hard);
         }
         ours
+    }
+}
+
+impl App {
+    /// Waiting command `i` of pane `id` taken back into its line, to change
+    /// (✎, or ↑ in an empty line for the last): out of the queue; Enter
+    /// puts it back where it was, Esc as it was.
+    pub(super) fn queue_take(&mut self, id: PaneId, i: usize) {
+        let Some(cmd) = self.panes.get_mut(&id).and_then(|p| (i < p.shell.queue.len()).then(|| p.shell.queue.remove(i))) else { return };
+        self.set_focus(id);
+        if self.bar.as_ref().is_none_or(|b| b.pane != id) {
+            self.bar = None;
+            self.toggle_bar();
+        }
+        if let Some(b) = &mut self.bar {
+            b.field = TextField::new(&cmd);
+            b.focused = true;
+            b.back = None;
+            b.pick = None;
+            b.reinsert = Some((i, cmd));
+        }
+        self.bar_changed();
+    }
+
+    /// The command taken back to change, put back where it was (`edited`:
+    /// as the line has it now; else as it was).
+    pub(super) fn queue_put_back(&mut self, edited: bool) {
+        let Some(b) = &mut self.bar else { return };
+        let Some((i, was)) = b.reinsert.take() else { return };
+        let cmd = if edited { b.field.string().trim().to_string() } else { was };
+        b.field = TextField::default();
+        let id = b.pane;
+        if !cmd.is_empty() {
+            if let Some(p) = self.panes.get_mut(&id) {
+                let at = i.min(p.shell.queue.len());
+                p.shell.queue.insert(at, cmd);
+            }
+        }
+        self.bar_changed();
+    }
+
+    /// A waiting command's item held and the pointer moved: past another
+    /// item's middle, the two change places. True while one is held.
+    pub(super) fn queue_drag_move(&mut self, y: i32) -> bool {
+        let Some((id, i)) = self.queue_drag else { return false };
+        let items: Vec<(Rect, usize)> = self.bar_hits.iter().filter(|(_, p, _)| *p == id).filter_map(|(r, _, h)| if let BarHit::Item(k) = h { Some((*r, *k)) } else { None }).collect();
+        let to = items.iter().find(|(r, k)| *k != i && y >= r.y && y < r.y + r.h).map(|(_, k)| *k);
+        if let Some(j) = to {
+            if let Some(p) = self.panes.get_mut(&id) {
+                if i < p.shell.queue.len() && j < p.shell.queue.len() {
+                    let cmd = p.shell.queue.remove(i);
+                    p.shell.queue.insert(j, cmd);
+                }
+            }
+            self.queue_drag = Some((id, j));
+            self.bar_changed();
+        }
+        true
+    }
+
+    /// The held item let go: where it is now, it stays. True when one was.
+    pub(super) fn queue_drag_end(&mut self) -> bool {
+        if self.queue_drag.take().is_none() {
+            return false;
+        }
+        self.bar_changed();
+        true
     }
 }

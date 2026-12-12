@@ -1174,7 +1174,7 @@ impl App {
             Tag::Split => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
             Tag::Close => vec![c("Close pane (it runs on)", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
-            Tag::Project | Tag::Rename | Tag::PaneCog | Tag::Job | Tag::Bell => Vec::new(),
+            Tag::Project | Tag::Rename | Tag::PaneCog | Tag::Job | Tag::Bell | Tag::Stop => Vec::new(),
         };
         while matches!(items.last(), Some(None)) {
             items.pop();

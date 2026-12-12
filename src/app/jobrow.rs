@@ -31,9 +31,10 @@ pub enum Job {
 /// How long a command runs before its row comes: a quick `ls` never
 /// shows one.
 const ROW_AFTER: Duration = Duration::from_millis(1500);
-/// How long ago it must have printed for a key to be taken as meant for
+/// How long ago it must have printed (10 s: a build prints now and then)
+/// for a key to be taken as meant for
 /// the command line (a build printing away), not for it (`cat`, `read`).
-const CATCH_WITHIN: Duration = Duration::from_secs(2);
+const CATCH_WITHIN: Duration = Duration::from_secs(10);
 /// How often its processes and memory are read again.
 const STATS_EVERY: Duration = Duration::from_secs(2);
 
@@ -214,7 +215,7 @@ impl App {
         self.close_slash();
         let mut field = crate::field::TextField::new(text);
         field.anchor = None;
-        self.bar = Some(bar::Bar { pane: id, field, back: None, selected: 0, pick: None, focused: true });
+        self.bar = Some(bar::Bar { pane: id, field, back: None, selected: 0, pick: None, focused: true, reinsert: None });
         self.relayout();
         true
     }
@@ -228,102 +229,6 @@ impl App {
         let ran: Vec<String> = p.shell.blocks.iter().map(|b| commands::without_cd(&b.command).trim().to_string()).filter(|c| !c.is_empty()).collect();
         let after = self.running_job(id).map(|(_, _, c)| c).or_else(|| ran.last().cloned());
         suggest(&ran, &p.shell.history, after.as_deref(), typed, 6)
-    }
-
-    /// The job's row in `r`: its dot, line, clock and stats; then, from the
-    /// right, ⌄, and + Next (or, in the dock, Notify and Restart), and
-    /// Stop (Kill with Shift).
-    pub(super) fn draw_job_row(&mut self, id: PaneId, r: Rect, dock: bool) {
-        let Some((_, since, cmd)) = self.running_job(id) else { return };
-        let stats = self.job_stats(id);
-        let c = self.cur_theme.chrome();
-        let scale = self.scale;
-        let px = |v: f32| (v * scale).round() as i32;
-        let (uh, mh) = (self.fonts.ui.height, self.fonts.mono.height);
-        let mid = r.y + r.h / 2;
-        let (pointer, shift) = (self.pointer, self.mods.shift_key());
-        let lift = if self.cur_theme.dark { 0xFFFFFF } else { 0x000000 };
-        let notify = self.panes.get(&id).is_some_and(|p| p.shell.notify);
-        let progress = self.panes.get(&id).and_then(|p| p.shell.progress);
-        // From the right: each button a soft pill under the pointer.
-        let bh = r.h - px(10.0);
-        let mut right = r.x + r.w - px(8.0);
-        let mut button = |app: &mut App, hit: bar::BarHit, glyph: Option<char>, word: &str, key: &str, lead: bool| {
-            let (iw, gap) = (px(12.0), px(6.0));
-            let ww = if word.is_empty() { 0 } else { app.fonts.ui.width(word) };
-            let kw = if key.is_empty() { 0 } else { gap + app.fonts.small.width(key) };
-            let w = if word.is_empty() { bh } else { px(8.0) + iw + gap + ww + kw + px(10.0) };
-            let b = Rect { x: right - w, y: mid - bh / 2, w, h: bh };
-            let lit = b.contains(pointer.0, pointer.1);
-            // Quiet chips, as the quick bar's (J2 on the "jot: not built
-            // yet" canvas): a word's button on a soft ground always, lifted
-            // under the pointer; a mark alone only then. No color: the one
-            // turned on (Notifying) in full ink.
-            if !word.is_empty() {
-                app.canvas.round_fill(b, px(6.0), lift, if lit { 26 } else { 12 });
-            } else if lit {
-                app.canvas.round_fill(b, px(6.0), lift, 24);
-            }
-            let ink = if lit || lead { c.text } else { c.dim };
-            let ix = if word.is_empty() { b.x + (b.w - iw) / 2 } else { b.x + px(8.0) };
-            let ir = Rect { x: ix, y: mid - iw / 2, w: iw, h: iw };
-            match (hit, glyph) {
-                // Stop: a square, drawn, in the button's ink.
-                (bar::BarHit::Stop, _) => {
-                    let s = Rect { x: ir.x + px(1.5), y: ir.y + px(1.5), w: iw - px(3.0), h: iw - px(3.0) };
-                    app.canvas.ring(s, px(2.0), px(1.75).max(1), ink);
-                }
-                (_, Some(g)) => app.canvas.icon_in(g, ir, iw, ink),
-                _ => {}
-            }
-            if !word.is_empty() {
-                let end = app.canvas.text(&mut app.fonts.ui, word, (ix + iw + gap) as f32, mid - uh / 2, ink, b);
-                if !key.is_empty() {
-                    let sh = app.fonts.small.height;
-                    app.canvas.text(&mut app.fonts.small, key, (end + gap) as f32, mid - sh / 2, c.faint, b);
-                }
-            }
-            app.bar_hits.push((b, id, hit));
-            right = b.x - px(4.0);
-        };
-        // In a narrow pane the buttons are their marks alone; in a very
-        // narrow one only Stop, + Next and ⌄ are left. The line always
-        // keeps some room.
-        let (compact, tiny) = (r.w < px(560.0), r.w < px(300.0));
-        let word = |w: &'static str| if compact { "" } else { w };
-        button(self, bar::BarHit::Hide, Some(crate::canvas::icons::CHEVRON_DOWN), "", "", false);
-        if dock {
-            if !tiny {
-                button(self, bar::BarHit::Notify, Some(crate::canvas::icons::BELL), word(if notify { "Notifying" } else { "Notify" }), "", notify);
-                button(self, bar::BarHit::Restart, Some(crate::canvas::icons::RESTART), word("Restart"), "", false);
-            }
-        } else {
-            button(self, bar::BarHit::Next, Some(crate::canvas::icons::PLUS), word("Next"), if compact { "" } else { "Alt ;" }, false);
-        }
-        button(self, bar::BarHit::Stop, None, word(if shift { "Kill" } else { "Stop" }), "", false);
-        // The dot: amber while it runs; a ring filled as far as its
-        // program says it has got, when it says.
-        let d = px(8.0);
-        let dot = Rect { x: r.x + px(12.0), y: mid - d / 2, w: d, h: d };
-        match progress {
-            Some(pc) => {
-                self.canvas.round_fill(dot, d / 2, 0xFFC53D, 70);
-                let f = (d * pc.min(100) as i32 / 100).max(1);
-                self.canvas.round_fill(Rect { w: f, ..dot }, d / 2, 0xFFC53D, 255);
-            }
-            None => self.canvas.round_fill(dot, d / 2, 0xFFC53D, 255),
-        }
-        let x = dot.x + d + px(10.0);
-        let room = (right - px(12.0) - x).max(0);
-        let clock = clock(since.elapsed());
-        let tail = if stats.is_empty() { clock } else { format!("{clock} · {stats}") };
-        let tail_w = self.fonts.small.width(&tail);
-        let cmd_w = self.fonts.mono.width(&cmd).min((room - tail_w - px(10.0)).max(room / 2));
-        let end = self.canvas.text_fit(&mut self.fonts.mono, &cmd, x, mid - mh / 2, cmd_w, c.text, r);
-        if end + px(10.0) + tail_w <= x + room {
-            let sh = self.fonts.small.height;
-            self.canvas.text(&mut self.fonts.small, &tail, (end + px(10.0)) as f32, mid - sh / 2, c.dim, r);
-        }
     }
 
     /// A hidden job's thread: 2 px at the pane's bottom, amber, as far as

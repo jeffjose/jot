@@ -437,6 +437,8 @@ pub struct App {
     bar_hits: Vec<(Rect, PaneId, bar::BarHit)>,
     /// Which of them the pointer is on, to light it.
     bar_lit: Option<usize>,
+    /// A waiting command's item held, being dragged to another place (bar.rs).
+    queue_drag: Option<(PaneId, usize)>,
     /// Where an open bar's slash commands rise from.
     bar_list_at: Option<(i32, i32)>,
     /// Commands whose job row was hidden (⌄), by their line (jobrow.rs).
@@ -993,6 +995,7 @@ impl App {
             bar: None,
             bar_hits: Vec::new(),
             bar_lit: None,
+            queue_drag: None,
             bar_list_at: None,
             job_hidden: Default::default(),
             job_stats: HashMap::new(),
@@ -2892,6 +2895,8 @@ impl App {
                         let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::Job).map(|(r, ..)| *r).unwrap_or_default();
                         self.open_histpop(id, r);
                     }
+                    watch::Tag::Stop if self.mods.shift_key() => self.kill_job(id),
+                    watch::Tag::Stop => self.stop_job(id),
                     watch::Tag::Bell => {
                         let on = self.panes.get(&id).is_some_and(|p| p.shell.notify);
                         self.set_notify(id, !on);
@@ -3147,6 +3152,10 @@ impl App {
         if self.qbar_hover(x, y) {
             return;
         }
+        // A waiting command's item held: dragged to another place (bar.rs).
+        if self.queue_drag_move(y) {
+            return;
+        }
         // The line between a pane and its Tools: dragged, or the pointer for it.
         if self.tools_drag_move(x, y) {
             return;
@@ -3301,6 +3310,9 @@ impl App {
     }
 
     fn mouse_release(&mut self) {
+        if self.queue_drag_end() {
+            return;
+        }
         if self.tools_drag_end() {
             return;
         }
@@ -4938,6 +4950,18 @@ impl App {
                 let iw = self.px(14.0);
                 self.canvas.icon_in(crate::canvas::icons::BELL, r, iw, if armed || on { fg } else { dim });
                 self.multi_tags.push((r, id, watch::Tag::Bell));
+                right = r.x - self.px(4.0);
+            }
+            // Running: Stop beside its clock (the job row's, now here: the
+            // foot is the line to type the next one).
+            if running {
+                let bb = b - self.px(4.0);
+                let r = Rect { x: right - bb, y: bar.y + (h - bb) / 2, w: bb, h: bb };
+                let on = self.multi_lit == Some((id, watch::Tag::Stop));
+                self.canvas.round_fill(r, self.px(5.0), lift, if on { 36 } else { 16 });
+                let s = self.px(8.0);
+                self.canvas.round_fill(Rect { x: r.x + (bb - s) / 2, y: r.y + (bb - s) / 2, w: s, h: s }, self.px(1.5), if on { fg } else { dim }, 255);
+                self.multi_tags.push((r, id, watch::Tag::Stop));
                 right = r.x - self.px(4.0);
             }
             end

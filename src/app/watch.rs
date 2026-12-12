@@ -848,6 +848,9 @@ pub enum Tag {
     /// The bell beside a running command's clock, on the pointer or while
     /// armed: told when it ends (one click), or no longer.
     Bell,
+    /// Beside the running command's clock: Ctrl C to it (Shift: killed), the
+    /// job row's Stop now in the header.
+    Stop,
 }
 
 impl App {

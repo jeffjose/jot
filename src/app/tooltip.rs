@@ -95,6 +95,7 @@ impl App {
                 watch::Tag::Job => self.job_tip(*id),
                 watch::Tag::Bell if self.panes.get(id).is_some_and(|p| p.shell.notify) => "Told when it ends  ·  click to stop".to_string(),
                 watch::Tag::Bell => "Tell me when it ends".to_string(),
+                watch::Tag::Stop => "Stop  ·  Ctrl C  ·  Shift: kill".to_string(),
             };
             return Some((*r, words));
         }
