@@ -196,11 +196,13 @@ pub enum Action {
     RestartPane(u64),
     CopyLastOutput(u64),
     NotifyPane(u64),
-    /// A pane's Tools (app/tools/): docked on a side (Dock as a number),
-    /// opened at its last tab; the selection pinned to its notes.
-    ToolsDock(u64, u8),
+    /// A pane's Tools (app/tools/): opened at its last tab;
+    /// the selection pinned to its notes.
     ToolsOpen(u64),
     PinNote,
+    /// A Find result in a pane's Tools: shown where it is; kept in its notes.
+    FindGo(u64, usize),
+    NoteLine(u64, String),
     /// The quick bar (app/quickbar.rs): shown or hidden in a pane; a
     /// command run there (in the background or not), kept on it or not.
     QuickBar(u64),

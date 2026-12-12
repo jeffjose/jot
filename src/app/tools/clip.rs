@@ -64,17 +64,17 @@ impl App {
             Scope::Workspace => 1,
             Scope::All => 2,
         };
-        let small = self.fonts.small.height;
+        let small = self.fonts.ui.height;
         self.tools_choices(r.x + pad, r.y + pad, &["This pane", "Workspace", "All"], chosen, ink, hits);
         let clips = self.clips_shown(id);
         let list = Rect { x: r.x, y: r.y + pad + small + px(20.0), w: r.w, h: r.h - (pad + small + px(20.0)) };
         if clips.is_empty() {
             let words = match scope {
-                Scope::Pane => "Nothing copied in this pane yet.",
-                Scope::Workspace => "Nothing copied in this workspace yet.",
-                Scope::All => "Nothing copied yet.",
+                Scope::Pane => "Nothing copied",
+                Scope::Workspace => "Nothing copied",
+                Scope::All => "Nothing copied",
             };
-            self.canvas.text(&mut self.fonts.small, words, (r.x + pad + px(2.0)) as f32, list.y + px(4.0), ink.faint, r);
+            self.canvas.text(&mut self.fonts.ui, words, (r.x + pad + px(2.0)) as f32, list.y + px(4.0), ink.faint, r);
             return;
         }
         let (top, end, rh) = self.tools_window(id, list, clips.len());
@@ -105,8 +105,8 @@ impl App {
                 }
             }
             let when = ago(*at);
-            let ww = self.fonts.small.width(&when);
-            self.canvas.text(&mut self.fonts.small, &when, (right - px(6.0) - ww) as f32, y + (rh - small) / 2, ink.faint, rr);
+            let ww = self.fonts.ui.width(&when);
+            self.canvas.text(&mut self.fonts.ui, &when, (right - px(6.0) - ww) as f32, y + (rh - small) / 2, ink.faint, rr);
             let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
             let tx = rr.x + px(8.0) + iw + px(10.0);
             self.canvas.text_fit(&mut self.fonts.mono, first, tx, y + (rh - mono) / 2, right - px(14.0) - ww - tx, ink.text, rr);

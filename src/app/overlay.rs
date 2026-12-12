@@ -472,9 +472,10 @@ impl App {
             }
             Action::MiniRestart(id) => self.restart(id),
             Action::MiniStop(id) => self.stop_job(id),
-            Action::ToolsDock(id, d) => self.tools_dock(id, d),
             Action::ToolsOpen(id) => self.tools_toggle(id, None, true),
             Action::PinNote => self.pin_selection(),
+            Action::FindGo(id, k) => self.find_pick(id, k),
+            Action::NoteLine(id, text) => self.add_note(id, &text, true),
             Action::QuickBar(id) => self.toggle_qbar(id),
             Action::QuickRun(id, cmd, bg) => self.quick_run(id, &cmd, bg),
             Action::QuickKeep(id, cmd, keep) => self.qbar_keep(id, &cmd, keep),

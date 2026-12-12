@@ -16,12 +16,12 @@ pub(in crate::app) fn is_error(line: &str) -> bool {
 #[derive(Default)]
 pub struct FindTab {
     pub field: TextField,
-    /// 0: the last command, 1: all, 2: the background runs.
-    pub scope: u8,
+    /// The last command only (else the whole pane), the background runs
+    /// as well.
+    pub last: bool,
+    pub bg: bool,
     pub errors: bool,
     pub results: Vec<FindRow>,
-    /// How many errors in the scope, for its chip.
-    pub error_count: usize,
     pub sel: usize,
 }
 
@@ -52,57 +52,53 @@ impl App {
     /// changed).
     pub(in crate::app) fn find_refresh(&mut self, id: PaneId) {
         let Some(v) = self.tools.get(&id) else { return };
-        let (q, scope, errors) = (v.find.field.string(), v.find.scope, v.find.errors);
+        let (q, last, bg, errors) = (v.find.field.string(), v.find.last, v.find.bg, v.find.errors);
         let q = q.trim().to_string();
         let mut rows: Vec<FindRow> = Vec::new();
-        let mut error_count = 0;
-        let mut keep = |rows: &mut Vec<FindRow>, head: &str, lines: Vec<(String, Option<u64>, Option<(usize, usize)>)>| {
+        let keep = |rows: &mut Vec<FindRow>, head: &str, lines: Vec<(String, Option<u64>, Option<(usize, usize)>)>| {
             let mut any = false;
             for (line, row, run) in lines {
                 let err = is_error(&line);
-                if err {
-                    error_count += 1;
-                }
                 let hit = find_in(&line, &q);
                 let wanted = if errors { err && (q.is_empty() || hit.is_some()) } else { hit.is_some() };
                 if !wanted || rows.len() > 600 {
                     continue;
                 }
-                if !any {
+                if !any && !head.is_empty() {
                     rows.push(FindRow { head: true, text: head.to_string(), row: None, run: None, hit: None });
-                    any = true;
                 }
+                any = true;
                 rows.push(FindRow { head: false, text: line, row, run, hit });
             }
         };
-        if scope == 2 {
-            let runs: Vec<(String, Vec<String>)> = self.bg_runs.get(&id).map(|rs| rs.iter().map(|r| (r.cmd.clone(), r.lines())).collect()).unwrap_or_default();
-            for (k, (cmd, lines)) in runs.iter().enumerate() {
-                keep(&mut rows, &format!("{cmd} · in the background"), lines.iter().enumerate().map(|(i, l)| (l.clone(), None, Some((k, i)))).collect());
-            }
-        } else if let Some(p) = self.panes.get(&id) {
+        if let Some(p) = self.panes.get(&id) {
             // By command: its rows from where it was typed to where the next
-            // one was. The last only, or every one.
+            // one was. Every one, or the last only.
             let mut spans: Vec<(String, u64, u64)> = p.shell.blocks.iter().map(|b| (format!("{} · {}", commands::without_cd(&b.command).trim(), crate::app::histpop::started(b.at.elapsed() + b.took)), b.out, b.end)).collect();
             if let Some((since, start, cmd)) = p.shell.running.as_ref().filter(|_| !p.shell.at_prompt) {
                 let (_, cur) = p.term.cursor_now();
                 spans.push((format!("{} · {}", commands::without_cd(cmd).trim(), crate::app::histpop::started(since.elapsed())), p.shell.out_row.max(*start), cur));
             }
             if spans.is_empty() {
-                // A shell without marks: the whole of it, as one.
+                // A shell without marks: the whole of it, as one, no heading.
                 let (total, _, _) = p.term.scrollbar();
-                spans.push(("Output".into(), 0, total.saturating_sub(1)));
+                spans.push((String::new(), 0, total.saturating_sub(1)));
             }
-            let spans: Vec<(String, u64, u64)> = if scope == 0 { spans.into_iter().last().into_iter().collect() } else { spans };
+            let spans: Vec<(String, u64, u64)> = if last { spans.into_iter().last().into_iter().collect() } else { spans };
             for (head, from, to) in spans {
                 let to = to.min(from + 20_000);
                 let lines: Vec<(String, Option<u64>, Option<(usize, usize)>)> = (from..=to).map(|r| (self.row_text(id, r), Some(r), None)).filter(|(l, _, _)| !l.trim().is_empty()).collect();
                 keep(&mut rows, &head, lines);
             }
         }
+        if bg {
+            let runs: Vec<(String, Vec<String>)> = self.bg_runs.get(&id).map(|rs| rs.iter().map(|r| (r.cmd.clone(), r.lines())).collect()).unwrap_or_default();
+            for (k, (cmd, lines)) in runs.iter().enumerate() {
+                keep(&mut rows, &format!("{cmd} · background"), lines.iter().enumerate().map(|(i, l)| (l.clone(), None, Some((k, i)))).collect());
+            }
+        }
         if let Some(v) = self.tools.get_mut(&id) {
             v.find.results = rows;
-            v.find.error_count = error_count;
             v.find.sel = v.find.results.iter().position(|r| !r.head).unwrap_or(0);
             v.scroll[Tab::Find.index()] = 0;
         }
@@ -113,40 +109,27 @@ impl App {
         let pad = px(10.0);
         let fh = self.fonts.ui.height + px(14.0);
         let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
-        self.tools_field(id, field, "Find in the output", ink, hits);
+        self.tools_field(id, field, "Find", ink, hits);
         let Some(v) = self.tools.get(&id) else { return };
-        let (scope, errors, n, ec, sel) = (v.find.scope, v.find.errors, v.find.results.iter().filter(|r| !r.head).count(), v.find.error_count, v.find.sel);
+        let (last, bg, errors, n, sel) = (v.find.last, v.find.bg, v.find.errors, v.find.results.iter().filter(|r| !r.head).count(), v.find.sel);
         let typed = !v.find.field.string().trim().is_empty();
         let rows = v.find.results.clone();
         if typed || errors {
             let count = n.to_string();
-            let cw = self.fonts.small.width(&count);
-            let small = self.fonts.small.height;
-            self.canvas.text(&mut self.fonts.small, &count, (field.x + field.w - px(10.0) - cw) as f32, field.y + (field.h - small) / 2, ink.faint, field);
+            let cw = self.fonts.ui.width(&count);
+            let small = self.fonts.ui.height;
+            self.canvas.text(&mut self.fonts.ui, &count, (field.x + field.w - px(10.0) - cw) as f32, field.y + (field.h - small) / 2, ink.faint, field);
         }
+        // Filters, adding up: the whole pane by default.
         let cy = field.y + fh + px(8.0);
-        let end = self.tools_choices(field.x, cy, &["Last run", "All", "Background"], scope as usize, ink, hits);
-        // Only the errors: a chip, how many there are.
-        let label = format!("errors {ec}");
-        let small = self.fonts.small.height;
-        let ch = small + px(10.0);
-        let iw = px(12.0);
-        let cw = iw + px(6.0) + self.fonts.small.width(&label) + px(18.0);
-        let chip = Rect { x: end + px(8.0), y: cy, w: cw, h: ch };
-        if chip.x + chip.w <= r.x + r.w - pad {
-            self.canvas.round_fill(chip, px(6.0), if errors { mix(ink.body, ink.bad, 60) } else { ink.field }, 255);
-            let color = if errors { ink.text } else { ink.dim };
-            self.canvas.icon_in(icons::DANGER, Rect { x: chip.x + px(9.0), y: chip.y + (ch - iw) / 2, w: iw, h: iw }, iw, if ec > 0 { mix(color, ink.bad, 140) } else { color });
-            self.canvas.text(&mut self.fonts.small, &label, (chip.x + px(9.0) + iw + px(6.0)) as f32, chip.y + (ch - small) / 2, color, chip);
-            hits.push((chip, Hit::Button(0)));
-        }
+        self.tools_checks(field.x, cy, &[("All", !last), ("Last command", last), ("Background", bg), ("Errors", errors)], ink, hits);
+        let ch = self.fonts.ui.height + px(10.0);
         let list = Rect { x: r.x, y: cy + ch + px(8.0), w: r.w, h: r.y + r.h - (cy + ch + px(8.0)) };
         if !typed && !errors {
-            self.canvas.text(&mut self.fonts.small, "Words to find, or the errors.", (field.x + px(2.0)) as f32, list.y + px(6.0), ink.faint, list);
             return;
         }
         if rows.is_empty() {
-            self.canvas.text(&mut self.fonts.small, "Nothing found.", (field.x + px(2.0)) as f32, list.y + px(6.0), ink.faint, list);
+            self.canvas.text(&mut self.fonts.ui, "No matches", (field.x + px(2.0)) as f32, list.y + px(6.0), ink.faint, list);
             return;
         }
         let (top, end_i, rh) = self.tools_window(id, list, rows.len());
@@ -155,7 +138,8 @@ impl App {
         for (k, row) in rows.iter().enumerate().take(end_i).skip(top) {
             let rr = Rect { x: r.x + px(6.0), y, w: r.w - px(12.0), h: rh };
             if row.head {
-                self.canvas.text_fit(&mut self.fonts.small, &row.text, rr.x + px(6.0), y + rh - small - px(3.0), rr.w - px(12.0), ink.faint, rr);
+                let uh = self.fonts.ui.height;
+                self.canvas.text_fit(&mut self.fonts.ui, &row.text, rr.x + px(6.0), y + rh - uh - px(3.0), rr.w - px(12.0), ink.faint, rr);
             } else {
                 let on = k == sel || self.tools_lit(id, Hit::Row(k));
                 self.tools_row_ground(rr, on, ink);
@@ -175,7 +159,7 @@ impl App {
                         self.canvas.round_fill(Rect { x: x0 - 1, y: ty - 1, w: (w + 2).min(tx + room - x0), h: mono + 2 }, px(3.0), mix(ink.body, ink.warn, 90), 255);
                     }
                 }
-                let color = if is_error(&text) { mix(ink.text, ink.bad, 110) } else { ink.text };
+                let color = ink.text;
                 self.canvas.text_fit(&mut self.fonts.mono, &text, tx, ty, room, color, rr);
                 hits.push((rr, Hit::Row(k)));
             }
@@ -187,13 +171,12 @@ impl App {
         match h {
             Hit::Choice(i) => {
                 if let Some(v) = self.tools.get_mut(&id) {
-                    v.find.scope = i;
-                }
-                self.find_refresh(id);
-            }
-            Hit::Button(0) => {
-                if let Some(v) = self.tools.get_mut(&id) {
-                    v.find.errors = !v.find.errors;
+                    match i {
+                        0 => v.find.last = false,
+                        1 => v.find.last = !v.find.last,
+                        2 => v.find.bg = !v.find.bg,
+                        _ => v.find.errors = !v.find.errors,
+                    }
                 }
                 self.find_refresh(id);
             }
@@ -204,6 +187,36 @@ impl App {
                 self.find_go(id);
             }
             _ => {}
+        }
+    }
+
+    /// Result `k` picked (from its menu) and shown where it is.
+    pub(in crate::app) fn find_pick(&mut self, id: PaneId, k: usize) {
+        if let Some(v) = self.tools.get_mut(&id) {
+            v.find.sel = k;
+        }
+        self.find_go(id);
+        self.tools_touch(id);
+    }
+
+    /// A result right clicked: its menu.
+    pub(super) fn find_row_menu(&mut self, id: PaneId, k: usize) {
+        use crate::palette::{Action, Item};
+        let Some(v) = self.tools.get(&id) else { return };
+        let Some(row) = v.find.results.get(k).filter(|r| !r.head) else { return };
+        let line = row.text.trim().to_string();
+        let all = v.find.results.iter().filter(|r| !r.head).map(|r| r.text.trim_end()).collect::<Vec<_>>().join("\n");
+        let item = |label: &str, action: Action| Some(Item { label: label.into(), hint: String::new(), action });
+        self.open_items_menu(vec![
+            item("Copy", Action::CopyText(line.clone())),
+            item("Copy all results", Action::CopyText(all)),
+            None,
+            item("Go to", Action::FindGo(id, k)),
+            item("Pin to Notes", Action::NoteLine(id, line)),
+        ]);
+        if let Some(m) = &mut self.menu {
+            let dim = self.cur_theme.chrome().dim;
+            m.icons = vec![Some((icons::COPY, dim)), Some((icons::COPY, dim)), None, Some((icons::EYE, dim)), Some((icons::PENCIL, dim))];
         }
     }
 

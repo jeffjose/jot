@@ -86,14 +86,14 @@ impl App {
         let rows = self.outline_rows(id);
         let list = Rect { x: r.x, y: r.y + px(6.0), w: r.w, h: r.h - px(6.0) };
         if rows.is_empty() {
-            let small = self.fonts.small.height;
-            self.canvas.text(&mut self.fonts.small, "No commands yet.", (r.x + px(14.0)) as f32, list.y + px(8.0), ink.faint, list);
+            let small = self.fonts.ui.height;
+            self.canvas.text(&mut self.fonts.ui, "No commands", (r.x + px(14.0)) as f32, list.y + px(8.0), ink.faint, list);
             let _ = small;
             return;
         }
         let (top, end, rh) = self.tools_window(id, list, rows.len());
         let mut y = list.y;
-        let (mono, small) = (self.fonts.mono.height, self.fonts.small.height);
+        let (mono, small) = (self.fonts.mono.height, self.fonts.ui.height);
         // The one the pane shows: the last command whose start is above
         // the bottom of its view.
         for (k, row) in rows.iter().enumerate().take(end).skip(top) {
@@ -103,26 +103,23 @@ impl App {
             if row.head {
                 let mark = Rect { x: rr.x + px(8.0), y: y + (rh - iw) / 2, w: iw, h: iw };
                 match row.kind {
-                    0 => self.canvas.icon_in(icons::CHECK, mark, iw, mix(ink.dim, ink.ok, 210)),
-                    1 => self.canvas.icon_in(icons::CLOSE, mark, iw, mix(ink.dim, ink.bad, 220)),
-                    _ => self.canvas.icon_in(icons::PLAY, mark, iw, ink.text),
+                    0 => self.canvas.icon_in(icons::CHECK, mark, iw, ink.faint),
+                    1 => self.canvas.icon_in(icons::CLOSE, mark, iw, ink.dim),
+                    _ => self.canvas.icon_in(icons::PLAY, mark, iw, ink.dim),
                 }
-                let rw = self.fonts.small.width(&row.right);
-                self.canvas.text(&mut self.fonts.small, &row.right, (rr.x + rr.w - px(8.0) - rw) as f32, y + (rh - small) / 2, ink.faint, rr);
+                let rw = self.fonts.ui.width(&row.right);
+                self.canvas.text(&mut self.fonts.ui, &row.right, (rr.x + rr.w - px(8.0) - rw) as f32, y + (rh - small) / 2, ink.faint, rr);
                 let tx = mark.x + iw + px(10.0);
                 self.canvas.text_fit(&mut self.fonts.mono, &row.text, tx, y + (rh - mono) / 2, rr.x + rr.w - px(16.0) - rw - tx, ink.text, rr);
             } else {
                 let tx = rr.x + px(30.0);
-                let color = match row.kind {
-                    0 => mix(ink.dim, ink.bad, 200),
-                    1 => mix(ink.dim, ink.warn, 200),
-                    _ => ink.dim,
-                };
+                // Neutral, as the rest of jot: the icon says error or warning.
+                let color = ink.dim;
                 if row.kind < 2 {
                     self.canvas.icon_in(icons::DANGER, Rect { x: tx, y: y + (rh - iw) / 2, w: iw, h: iw }, iw, color);
                 }
                 let lx = tx + if row.kind < 2 { iw + px(8.0) } else { 0 };
-                self.canvas.text_fit(&mut self.fonts.small, &row.text, lx, y + (rh - small) / 2, rr.x + rr.w - px(8.0) - lx, color, rr);
+                self.canvas.text_fit(&mut self.fonts.ui, &row.text, lx, y + (rh - small) / 2, rr.x + rr.w - px(8.0) - lx, color, rr);
             }
             hits.push((rr, Hit::Row(k)));
             y += rh;

@@ -112,7 +112,7 @@ fn spawn(cmd: &str, cwd: &std::path::Path, host: Option<&str>) -> Run {
         }
         Err(e) => {
             if let Ok(mut s) = state.lock() {
-                s.lines.push(format!("Could not start it: {e}"));
+                s.lines.push(format!("Failed: {e}"));
                 s.exit = Some(Some(127));
                 s.ended = Some(Instant::now());
             }
@@ -187,7 +187,7 @@ fn length(s: &str) -> Option<Duration> {
 /// test", "15:00 ./deploy.sh", "every 5m curl :8080/health".
 pub(super) fn parse_timer(text: &str) -> Result<(When, String), String> {
     let text = text.trim();
-    let (first, rest) = text.split_once(char::is_whitespace).ok_or("A time, then a command: 10m make test")?;
+    let (first, rest) = text.split_once(char::is_whitespace).ok_or("10m make test")?;
     let (when, cmd) = if first.eq_ignore_ascii_case("every") {
         let (n, cmd) = rest.trim().split_once(char::is_whitespace).ok_or("every 5m, then a command")?;
         (When::Every(length(n).ok_or("every 5m, then a command")?), cmd)
@@ -291,7 +291,7 @@ impl App {
             let shown = self.tools.get(&id).is_some_and(|v| v.open && v.tab == Tab::Background) && self.tools_rects.contains_key(&id);
             if !shown {
                 self.tools_news.insert(id);
-                self.toast(if ok { "Done in the background" } else { "Failed in the background" }, &cmd, None, None);
+                self.toast(if ok { "Done" } else { "Failed" }, &cmd, None, None);
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.full = true;
                 }
@@ -345,8 +345,7 @@ impl App {
         let pad = px(10.0);
         let fh = self.fonts.ui.height + px(14.0);
         let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
-        let remote = crate::mux::split_id(id).0 != 0;
-        self.tools_field(id, field, if remote { "A command, run on its machine" } else { "A command, run in this folder" }, ink, hits);
+        self.tools_field(id, field, "Command", ink, hits);
         let runs: Vec<(String, Option<bool>, String, bool)> = self
             .bg_runs
             .get(&id)
@@ -361,9 +360,9 @@ impl App {
             .unwrap_or_default();
         let sel = self.tools.get(&id).and_then(|v| v.bg.sel).filter(|s| *s < runs.len());
         let mut y = field.y + fh + px(8.0);
-        let small = self.fonts.small.height;
+        let small = self.fonts.ui.height;
         if runs.is_empty() {
-            self.canvas.text(&mut self.fonts.small, "Runs in the pane's folder; the pane is not touched.", (field.x + px(2.0)) as f32, y + px(4.0), ink.faint, r);
+            self.canvas.text(&mut self.fonts.ui, "Nothing running", (field.x + px(2.0)) as f32, y + px(4.0), ink.faint, r);
             return;
         }
         // The runs, newest last; at most half the tab, the picked one's
@@ -382,8 +381,8 @@ impl App {
                 (_, Some(true)) => self.canvas.icon_in(icons::CHECK, mark, iw, mix(ink.dim, ink.ok, 210)),
                 _ => self.canvas.icon_in(icons::CLOSE, mark, iw, mix(ink.dim, ink.bad, 220)),
             }
-            let rw = self.fonts.small.width(right);
-            self.canvas.text(&mut self.fonts.small, right, (rr.x + rr.w - px(8.0) - rw) as f32, y + (rh - small) / 2, ink.faint, rr);
+            let rw = self.fonts.ui.width(right);
+            self.canvas.text(&mut self.fonts.ui, right, (rr.x + rr.w - px(8.0) - rw) as f32, y + (rh - small) / 2, ink.faint, rr);
             let tx = mark.x + iw + px(10.0);
             self.canvas.text_fit(&mut self.fonts.mono, cmd, tx, y + (rh - mono) / 2, rr.x + rr.w - px(16.0) - rw - tx, ink.text, rr);
             hits.push((rr, Hit::Row(k)));
@@ -407,19 +406,19 @@ impl App {
                 ly += lh;
             }
             if lines.is_empty() {
-                self.canvas.text(&mut self.fonts.small, if running { "Nothing yet." } else { "It printed nothing." }, (out.x + px(8.0)) as f32, out.y + px(8.0), ink.faint, out);
+                self.canvas.text(&mut self.fonts.ui, if running { "No output yet" } else { "No output" }, (out.x + px(8.0)) as f32, out.y + px(8.0), ink.faint, out);
             }
         }
         // Open as a pane · Stop (running) or Again.
         let mut bx = r.x + pad;
         let by = r.y + r.h - pad - bh;
-        for (a, label) in [(0u8, "Open as a pane"), (if running { 1 } else { 2 }, if running { "Stop" } else { "Run again" })] {
-            let bw = self.fonts.small.width(label) + px(20.0);
+        for (a, label) in [(0u8, "Open in pane"), (if running { 1 } else { 2 }, if running { "Stop" } else { "Rerun" })] {
+            let bw = self.fonts.ui.width(label) + px(20.0);
             let b = Rect { x: bx, y: by, w: bw, h: bh };
             let on = self.tools_lit(id, Hit::Act(k, a));
             let fill = if a == 1 { mix(ink.body, ink.bad, if on { 70 } else { 40 }) } else if on { ink.lit_row } else { ink.field };
             self.canvas.round_fill(b, px(6.0), fill, 255);
-            self.canvas.text(&mut self.fonts.small, label, (b.x + px(10.0)) as f32, b.y + (bh - small) / 2, ink.text, b);
+            self.canvas.text(&mut self.fonts.ui, label, (b.x + px(10.0)) as f32, b.y + (bh - small) / 2, ink.text, b);
             hits.push((b, Hit::Act(k, a)));
             bx += bw + px(6.0);
         }
@@ -476,10 +475,10 @@ impl App {
         let fh = self.fonts.ui.height + px(14.0);
         let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
         self.tools_field(id, field, "10m make test · 15:00 ./deploy · every 5m curl …", ink, hits);
-        let small = self.fonts.small.height;
+        let small = self.fonts.ui.height;
         let mut y = field.y + fh + px(6.0);
         if let Some(e) = self.tools.get(&id).and_then(|v| v.timers.error.clone()) {
-            self.canvas.text_fit(&mut self.fonts.small, &e, field.x + px(2.0), y, field.w, mix(ink.dim, ink.bad, 180), r);
+            self.canvas.text_fit(&mut self.fonts.ui, &e, field.x + px(2.0), y, field.w, mix(ink.dim, ink.bad, 180), r);
             y += small + px(6.0);
         } else {
             y += px(2.0);
@@ -487,7 +486,7 @@ impl App {
         let now = now_secs();
         let mine: Vec<(usize, String, When, u64, Option<(bool, u64)>)> = self.timers.iter().enumerate().filter(|(_, t)| t.pane == id).map(|(i, t)| (i, t.cmd.clone(), t.when, t.next, t.last)).collect();
         if mine.is_empty() {
-            self.canvas.text(&mut self.fonts.small, "Each time it comes, it runs in the background.", (field.x + px(2.0)) as f32, y + px(4.0), ink.faint, r);
+            self.canvas.text(&mut self.fonts.ui, "No timers", (field.x + px(2.0)) as f32, y + px(4.0), ink.faint, r);
             return;
         }
         let rh = row_h(self);
@@ -506,7 +505,7 @@ impl App {
                 self.draw_clock(mark, ink.dim);
             }
             let words = when_words(*when);
-            let rw = self.fonts.small.width(&words);
+            let rw = self.fonts.ui.width(&words);
             // Its × at the right, under the pointer.
             let xr = Rect { x: rr.x + rr.w - px(28.0), y: y + (rh - px(24.0)) / 2, w: px(24.0), h: px(24.0) };
             let room_right = if self.tools_lit(id, Hit::Row(k)) || self.tools_lit(id, Hit::Act(k, 0)) {
@@ -515,11 +514,11 @@ impl App {
             } else {
                 0
             };
-            self.canvas.text(&mut self.fonts.small, &words, (rr.x + rr.w - px(8.0) - room_right - rw) as f32, y + (rh - small) / 2, ink.faint, rr);
+            self.canvas.text(&mut self.fonts.ui, &words, (rr.x + rr.w - px(8.0) - room_right - rw) as f32, y + (rh - small) / 2, ink.faint, rr);
             let tx = mark.x + iw + px(10.0);
             self.canvas.text_fit(&mut self.fonts.mono, cmd, tx, y + (rh - mono) / 2, rr.x + rr.w - px(16.0) - rw - room_right - tx, ink.text, rr);
             let sub = format!("next in {}", in_words(next.saturating_sub(now)));
-            self.canvas.text(&mut self.fonts.small, &sub, tx as f32, y + rh - px(4.0), ink.faint, rr);
+            self.canvas.text(&mut self.fonts.ui, &sub, tx as f32, y + rh - px(4.0), ink.faint, rr);
             hits.push((rr, Hit::Row(k)));
             hits.push((xr, Hit::Act(k, 0)));
             y += rr.h + px(2.0);

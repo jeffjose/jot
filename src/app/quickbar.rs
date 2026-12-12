@@ -381,7 +381,7 @@ impl App {
                 if tab == tools::Tab::Find {
                     if let Some(v) = self.tools.get_mut(&id) {
                         v.find.errors = true;
-                        v.find.scope = 0;
+                        v.find.last = true;
                     }
                     self.find_refresh(id);
                 }

@@ -144,16 +144,16 @@ impl App {
         };
         let cy = r.y + pad;
         self.tools_choices(r.x + pad, cy, &["This pane", "Workspace", "All"], chosen, ink, hits);
-        let small = self.fonts.small.height;
+        let small = self.fonts.ui.height;
         let fh = self.fonts.ui.height + px(14.0);
         // The field at the foot: a note, or "$ a command".
         let field = Rect { x: r.x + pad, y: r.y + r.h - pad - fh, w: r.w - 2 * pad, h: fh };
-        self.tools_field(id, field, "A note, or $ a command", ink, hits);
+        self.tools_field(id, field, "Note, or $ command", ink, hits);
         let notes = self.notes_shown(id);
         let mut y = cy + small + px(10.0) + px(10.0);
         let bottom = field.y - px(8.0);
         if notes.is_empty() {
-            self.canvas.text(&mut self.fonts.small, "Notes for this pane: words, pinned output, $ commands that run.", (r.x + pad + px(2.0)) as f32, y + px(4.0), ink.faint, r);
+            self.canvas.text(&mut self.fonts.ui, "No notes", (r.x + pad + px(2.0)) as f32, y + px(4.0), ink.faint, r);
             return;
         }
         let (uh, mono) = (self.fonts.ui.height, self.fonts.mono.height);
@@ -173,7 +173,7 @@ impl App {
                 let bh = lines.len() as i32 * lh + px(12.0);
                 let bx = Rect { x: x0, y: y + small + px(4.0), w: r.w - 2 * pad, h: bh };
                 let when = format!("Pinned · {}", crate::app::histpop::started(std::time::Duration::from_secs(now().saturating_sub(n.at))));
-                self.canvas.text(&mut self.fonts.small, &when, x0 as f32, y, ink.faint, r);
+                self.canvas.text(&mut self.fonts.ui, &when, x0 as f32, y, ink.faint, r);
                 self.canvas.round_fill(bx, px(6.0), ink.field, 255);
                 let mut ly = bx.y + px(6.0);
                 for l in &lines {
@@ -184,12 +184,12 @@ impl App {
                 let bh2 = small + px(10.0);
                 let by = bx.y + bx.h + px(6.0);
                 let mut bxx = x0;
-                for (a, label) in [(1u8, "Where it was"), (2u8, "Remove")] {
-                    let bw = self.fonts.small.width(label) + px(18.0);
+                for (a, label) in [(1u8, "Go to"), (2u8, "Remove")] {
+                    let bw = self.fonts.ui.width(label) + px(18.0);
                     let b = Rect { x: bxx, y: by, w: bw, h: bh2 };
                     let on = self.tools_lit(id, Hit::Act(k, a));
                     self.canvas.round_fill(b, px(6.0), if on { ink.lit_row } else { ink.field }, 255);
-                    self.canvas.text(&mut self.fonts.small, label, (b.x + px(9.0)) as f32, b.y + (bh2 - small) / 2, ink.dim, b);
+                    self.canvas.text(&mut self.fonts.ui, label, (b.x + px(9.0)) as f32, b.y + (bh2 - small) / 2, ink.dim, b);
                     hits.push((b, Hit::Act(k, a)));
                     bxx += bw + px(6.0);
                 }
@@ -209,9 +209,9 @@ impl App {
                 let mut right_w = 0;
                 if let Some((ok, running, ago)) = last {
                     let words = if running { "running".to_string() } else { crate::app::histpop::started(ago) };
-                    let ww = self.fonts.small.width(&words);
+                    let ww = self.fonts.ui.width(&words);
                     let rx = rr.x + rr.w - px(8.0) - ww;
-                    self.canvas.text(&mut self.fonts.small, &words, rx as f32, y + (rh - small) / 2, ink.faint, rr);
+                    self.canvas.text(&mut self.fonts.ui, &words, rx as f32, y + (rh - small) / 2, ink.faint, rr);
                     let iw = px(11.0);
                     match ok {
                         Some(true) => self.canvas.icon_in(icons::CHECK, Rect { x: rx - iw - px(4.0), y: y + (rh - iw) / 2, w: iw, h: iw }, iw, mix(ink.dim, ink.ok, 210)),
@@ -270,7 +270,7 @@ impl App {
                 let found = (0..total).rev().take(50_000).find(|r| self.row_text(id, *r).contains(&first));
                 match found {
                     Some(row) => self.go_to_row(id, row),
-                    None => self.toast("Not in this pane's output any more", "", None, None),
+                    None => self.toast("Gone from output", "", None, None),
                 }
             }
             Hit::Act(k, 2) => {
