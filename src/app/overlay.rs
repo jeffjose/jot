@@ -359,6 +359,10 @@ impl App {
             }
             Action::Only => self.only(),
             Action::GoTo(i) => self.go_to(i),
+            Action::RanAt(wi, id, block) => {
+                self.run(Action::Pane(wi, id), event_loop);
+                self.go_to_block(id, block);
+            }
             Action::Pane(wi, id) => {
                 self.go_to(wi);
                 self.roam_shown = false;

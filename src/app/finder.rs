@@ -24,7 +24,6 @@ const OUTPUT_FEW: usize = 3;
 pub enum PalHit {
     Row(usize),
     Scope(Scope),
-    Do(Action),
     Panel,
 }
 
@@ -66,7 +65,9 @@ fn scope_of_group(group: &str) -> Option<Scope> {
         "Commands" | "This pane" | "Switches" | "Look" | "Panes" | "Workspace" | "Window" | "Session" => Scope::Commands,
         "Output" => Scope::Output,
         "Run" | "History" => Scope::Run,
-        "Recent" | "Waiting" | "Workspaces" | "Folders" | "Open" => Scope::Places,
+        "Ran" => Scope::Ran,
+        "Folders" => Scope::Folders,
+        "Recent" | "Waiting" | "Workspaces" | "Open" => Scope::Places,
         _ => Scope::Places,
     })
 }
@@ -718,19 +719,19 @@ impl App {
         let cmd = running.clone().or(last.clone());
         if let Some(cmd) = &cmd {
             let short = commands::without_cd(cmd).to_string();
-            rows.push("This pane", format!("Restart {short}"), "", Action::RestartPane(id), Look::default());
+            rows.push("This pane", format!("Restart {short}"), "", Action::RestartPane(id), Look { mark: Mark::Icon(icons::RESTART), ..Default::default() });
         }
         if last.is_some() {
-            rows.push("This pane", "Copy its last output", "", Action::CopyLastOutput(id), Look::default());
+            rows.push("This pane", "Copy its last output", "", Action::CopyLastOutput(id), Look { mark: Mark::Icon(icons::COPY), ..Default::default() });
             if let Some(c) = &last {
-                rows.push("This pane", "Copy the command", "", Action::CopyText(c.clone()), Look::default());
+                rows.push("This pane", "Copy the command", "", Action::CopyText(c.clone()), Look { mark: Mark::Icon(icons::COPY), ..Default::default() });
             }
         }
         if running.is_some() && !p.shell.notify {
-            rows.push("This pane", "Tell me when it ends", "", Action::NotifyPane(id), Look::default());
+            rows.push("This pane", "Tell me when it ends", "", Action::NotifyPane(id), Look { mark: Mark::Icon(icons::BELL), ..Default::default() });
         }
         let zoomed = self.ws().zoom.is_some();
-        rows.push("This pane", if zoomed { "All the panes again" } else { "This pane alone" }, "Alt Shift F", Action::Zoom, Look::default());
+        rows.push("This pane", if zoomed { "All the panes again" } else { "This pane alone" }, "Alt Shift F", Action::Zoom, Look { mark: Mark::Icon(icons::FOCUS), ..Default::default() });
     }
 
     fn switches(&self, rows: &mut Rows) {
@@ -904,7 +905,8 @@ impl App {
                         continue;
                     }
                     let g = command_group(&i.action);
-                    all.push(g, i.label, i.hint, i.action, Look::default());
+                    let mark = palette::command_mark(&i.action);
+                    all.push(g, i.label, i.hint, i.action, Look { mark, ..Default::default() });
                 }
                 if q.is_empty() {
                     // The groups past the pane's own, each its first few.
@@ -960,8 +962,13 @@ impl App {
                 }
                 let from = rows.items.len();
                 for (wi, id) in self.all_panes() {
-                    if let Some((l, a, look)) = self.pane_row(wi, id) {
+                    if let Some((l, a, mut look)) = self.pane_row(wi, id) {
                         if fits(&l, &format!("{} {}", look.detail, look.run)) {
+                            rows.push("Panes", l, "", a, look);
+                        } else if let Some((cmd, ago)) = self.ran_in(id, &q).filter(|_| !q.is_empty()) {
+                            look.detail = format!("ran {cmd} · {}", commands::short_time(ago));
+                            look.run.clear();
+                            look.since.clear();
                             rows.push("Panes", l, "", a, look);
                         }
                     }
@@ -978,6 +985,49 @@ impl App {
                 rows.fold("Folders", from, FEW, open("Folders"), "folders");
                 if q.is_empty() {
                     rows.push("New", "Empty workspace", "Ctrl T", Action::NewWorkspace, Look { mark: Mark::Icon(icons::PLUS), ..Default::default() });
+                }
+            }
+            (None, Some(Scope::Ran)) => {
+                // Every command run in any pane, the newest first, each once:
+                // where it ran, how long ago; Enter goes there, Ctrl Enter
+                // runs it again in the pane you are in (CK11).
+                let mut all: Vec<(Duration, String, bool, usize, PaneId, usize)> = Vec::new();
+                for (wi, id) in self.all_panes() {
+                    let Some(p) = self.panes.get(&id) else { continue };
+                    for (i, b) in p.shell.blocks.iter().enumerate() {
+                        let cmd = commands::without_cd(b.command.trim()).to_string();
+                        if cmd.is_empty() || (!q.is_empty() && palette::score(&cmd, &q, false).is_none()) {
+                            continue;
+                        }
+                        all.push((b.at.elapsed(), cmd, b.exit.is_some_and(|e| e != 0), wi, id, i));
+                    }
+                }
+                all.sort_by_key(|a| a.0);
+                let mut seen: Vec<String> = Vec::new();
+                for (ago, cmd, failed, wi, id, i) in all {
+                    if seen.contains(&cmd) || seen.len() >= 200 {
+                        continue;
+                    }
+                    seen.push(cmd.clone());
+                    let name = self.terminal_label(id);
+                    let look = Look { mono: true, mark: if failed { Mark::Icon(icons::CLOSE) } else { Mark::None }, detail: format!("{name} · {}", commands::short_time(ago)), ctrl: Some(Action::RunHere(cmd.clone())), copy: Some(cmd.clone()), ..Default::default() };
+                    rows.push("Ran", cmd, "", Action::RanAt(wi, id, i), look);
+                }
+            }
+            (None, Some(Scope::Folders)) => {
+                // A path typed (the ~ taken as its start): opened as Ctrl K
+                // opens one; then the folders panes have been in.
+                if q.starts_with('/') {
+                    self.typed_rows(&mut rows, &format!("~{q}"));
+                } else {
+                    let from = rows.items.len();
+                    for dir in self.folders() {
+                        let (l, a, look) = Self::folder_row(&dir);
+                        if q.is_empty() || palette::score(&l, &q, true).or_else(|| palette::score(&look.detail, &q, false)).is_some() {
+                            rows.push("Folders", l, "", a, look);
+                        }
+                    }
+                    rows.fold("Folders", from, 30, open("Folders"), "folders");
                 }
             }
             (None, Some(Scope::Output)) => {
@@ -1121,8 +1171,18 @@ impl App {
         // Places: panes, workspaces, folders, terminals no pane shows.
         let mut places: Vec<(i32, String, String, Action, Look)> = Vec::new();
         for (wi, id) in self.all_panes() {
-            if let Some((l, a, look)) = self.pane_row(wi, id) {
-                let s = palette::score(&l, q, false).or_else(|| palette::score(&format!("{} {}", look.detail, look.run), q, false).map(|s| s - 300));
+            if let Some((l, a, mut look)) = self.pane_row(wi, id) {
+                // By its name or folder; else by a command run in it (CK2:
+                // "ran term · 2h"), under the names, the newest run first.
+                let mut s = palette::score(&l, q, false).or_else(|| palette::score(&format!("{} {}", look.detail, look.run), q, false).map(|s| s - 300));
+                if s.is_none() {
+                    if let Some((cmd, ago)) = self.ran_in(id, q) {
+                        s = Some(palette::score(&cmd, q, false).unwrap_or(0) - 150 - (ago.as_secs() / 3600).min(100) as i32);
+                        look.detail = format!("ran {cmd} · {}", commands::short_time(ago));
+                        look.run.clear();
+                        look.since.clear();
+                    }
+                }
                 if let Some(s) = s {
                     places.push((s, "Panes".into(), l, a, look));
                 }
@@ -1174,7 +1234,8 @@ impl App {
         let mut cmds: Vec<(i32, Item)> = self.command_items().into_iter().filter_map(|i| Some((palette::score(&i.label, q, false)?, i))).collect();
         cmds.sort_by_key(|c| -c.0);
         for (_, i) in cmds.into_iter().take(3) {
-            rows.push("Commands", i.label, i.hint, i.action, Look::default());
+            let mark = palette::command_mark(&i.action);
+            rows.push("Commands", i.label, i.hint, i.action, Look { mark, ..Default::default() });
         }
         if rows.items.is_empty() {
             rows.push("Nothing found", format!("Run {q}"), "Enter", Action::RunBeside(q.to_string()), Look { mark: Mark::Icon(icons::PLAY), detail: "in a new pane".into(), ..Default::default() });
@@ -1497,9 +1558,15 @@ impl App {
 
     /// The panel's place.
     pub(super) fn finder_rect(&self) -> Rect {
-        let w = self.px(1000.0).min(self.canvas.width - self.px(32.0));
-        let h = self.px(600.0).min(self.canvas.height - self.px(48.0));
-        let top = (self.canvas.height / 8).min((self.canvas.height - h) / 2).max(self.px(8.0));
+        let w = self.px(720.0).min(self.canvas.width - self.px(32.0));
+        // As tall as its rows need (a peek's room kept), up to 600; its top
+        // stays where it is as it shrinks.
+        let rows = self.palette.as_ref().map_or(0, |p| p.looks.len()) as i32;
+        let groups = self.palette.as_ref().map_or(0, |p| p.looks.iter().enumerate().filter(|(i, l)| *i == 0 || p.looks[i - 1].group != l.group).count()) as i32;
+        let need = self.px(48.0) + self.px(34.0) + self.px(12.0) + rows * self.px(32.0) + groups * self.px(28.0) + self.px(80.0);
+        let full = self.px(600.0).min(self.canvas.height - self.px(48.0));
+        let h = need.clamp(self.px(240.0), self.px(600.0)).min(full);
+        let top = (self.canvas.height / 8).min((self.canvas.height - full) / 2).max(self.px(8.0));
         Rect { x: (self.canvas.width - w) / 2, y: top, w, h }
     }
 
@@ -1540,7 +1607,7 @@ impl App {
             app.canvas.text(&mut app.fonts.small, text, tx as f32, rr.y + px(4.0), ink, rr);
             x + w
         };
-        let accent_chip = mix(c.panel, self.cur_accent, 90);
+        let accent_chip = mix(c.panel, c.text, 30);
         match (&step, scope) {
             (Some(Step::Theme { .. }), _) => x = chip(self, x, "Theme", None, accent_chip, c.text) + px(10.0),
             (Some(Step::Confirm(..)), _) => x = chip(self, x, "Close", None, mix(c.panel, 0xE5484D, 90), c.text) + px(10.0),
@@ -1559,6 +1626,8 @@ impl App {
                 (None, Some(Scope::Places)) => "A workspace, a pane, a folder",
                 (None, Some(Scope::Output)) => "Words a pane printed",
                 (None, Some(Scope::Run)) => "A command to run",
+                (None, Some(Scope::Ran)) => "A command run in any pane",
+                (None, Some(Scope::Folders)) => "A folder",
                 (None, None) => "Go to anything",
             };
             self.canvas.text(&mut self.fonts.ui, hint, (x + px(2.0)) as f32, mid - uh / 2, c.faint, r);
@@ -1567,46 +1636,65 @@ impl App {
         field.draw(&mut self.canvas, &mut self.fonts.ui, x, mid - uh / 2, c.text, mix(self.cur_accent, c.panel, 140), true, field_clip);
         self.canvas.fill(Rect { x: r.x + 1, y: r.y + head_h, w: r.w - 2, h: 1 }, c.edge);
 
-        // The foot: the chips, the keys.
-        let foot_h = px(38.0);
+        // The foot: what Enter does, in words, at the left; the scopes by
+        // their characters at the right (> @ ! # ~ $), the one on lit.
+        let foot_h = px(34.0);
         let fy = r.y + r.h - foot_h;
         self.canvas.fill(Rect { x: r.x + 1, y: fy, w: r.w - 2, h: 1 }, c.edge);
-        let mut fx = r.x + pad;
-        for sc in Scope::ALL {
-            let w = self.fonts.small.width(sc.name()) + self.fonts.small.width(&sc.key().to_string()) + px(22.0);
-            let ch = sh + px(8.0);
-            let rr = Rect { x: fx, y: fy + (foot_h - ch) / 2, w, h: ch };
-            let on_it = scope == Some(sc);
-            let lit = rr.contains(self.pointer.0, self.pointer.1);
-            self.canvas.round_fill(rr, px(6.0), if on_it { accent_chip } else if lit { mix(c.panel, c.text, 34) } else { mix(c.panel, c.text, 18) }, 255);
-            let kx = self.canvas.text(&mut self.fonts.small, &sc.key().to_string(), (rr.x + px(8.0)) as f32, rr.y + px(4.0), c.faint, rr);
-            self.canvas.text(&mut self.fonts.small, sc.name(), (kx + px(6.0)) as f32, rr.y + px(4.0), if on_it { c.text } else { c.dim }, rr);
-            hits.push((rr, PalHit::Scope(sc)));
-            fx += w + px(8.0);
-        }
         let look = looks.get(selected).cloned().unwrap_or_default();
-        let keys = match (&step, scope) {
+        let act = items.get(selected).map(|i| i.action.clone());
+        let keys: String = match (&step, &act) {
             (Some(_), _) => String::new(),
-            _ if look.ctrl.is_some() && matches!(items.get(selected).map(|i| &i.action), Some(Action::Fill(_))) => "Enter edit · Ctrl Enter run here".to_string(),
-            (None, None) => "Tab to narrow".to_string(),
+            (None, Some(Action::Fill(_))) => "Enter edit · Ctrl Enter run here".into(),
+            (None, Some(Action::RanAt(..))) => "Enter go to it · Ctrl Enter run here".into(),
+            (None, Some(Action::Pane(..))) => {
+                let mut k = String::from("Enter go");
+                if look.ctrl.is_some() {
+                    k += " · Ctrl Enter beside";
+                }
+                if look.alt.is_some() {
+                    k += " · Alt Enter here";
+                }
+                k
+            }
+            (None, Some(Action::OutputAt(..))) => "Enter show it · Ctrl C copy".into(),
+            (None, Some(Action::RunBeside(_))) => "Enter beside · Ctrl Enter here".into(),
+            (None, Some(Action::PaneAt(_))) => "Enter new pane there · Ctrl Enter workspace".into(),
+            (None, Some(Action::Open(_))) => "Enter open as a workspace".into(),
+            (None, Some(_)) => "Enter".into(),
             _ => String::new(),
         };
-        let kw = self.fonts.small.width(&keys);
-        self.canvas.text(&mut self.fonts.small, &keys, (r.x + r.w - pad - kw) as f32, fy + (foot_h - sh) / 2, c.dim, r);
+        let mut fx = r.x + r.w - pad;
+        let kb = px(22.0);
+        for sc in Scope::ALL.iter().rev() {
+            let b = Rect { x: fx - kb, y: fy + (foot_h - kb) / 2, w: kb, h: kb };
+            let on_it = scope == Some(*sc);
+            let lit = b.contains(self.pointer.0, self.pointer.1);
+            if on_it || lit {
+                self.canvas.round_fill(b, px(5.0), mix(c.panel, c.text, if on_it { 34 } else { 20 }), 255);
+            }
+            let k = sc.key().to_string();
+            let kw2 = self.fonts.mono.width(&k);
+            self.canvas.text(&mut self.fonts.mono, &k, (b.x + (kb - kw2) / 2) as f32, b.y + (kb - mh) / 2, if on_it { c.text } else { c.dim }, b);
+            hits.push((b, PalHit::Scope(*sc)));
+            fx = b.x - px(2.0);
+        }
+        self.canvas.text_fit(&mut self.fonts.small, &keys, r.x + pad, fy + (foot_h - sh) / 2, (fx - px(10.0) - r.x - pad).max(0), c.dim, r);
 
-        // The picked one shown at the right, when there is something to show.
+        // One column (no panel at the right): the one picked shown under
+        // its own row, small (K2 on the "jot: not built yet" canvas).
         let picked = items.get(selected).cloned();
-        let side = match picked.as_ref().map(|i| &i.action) {
-            Some(Action::Pane(..)) | Some(Action::OutputAt(..)) | Some(Action::GoTo(_)) => true,
-            Some(Action::CopyText(t)) => t.contains('\n'),
-            _ => false,
+        let peek: Vec<(String, bool)> = match &picked {
+            Some(it) if step.is_none() => self.finder_peek(it, &look),
+            _ => Vec::new(),
         };
         let body = Rect { x: r.x, y: r.y + head_h + 1, w: r.w, h: fy - (r.y + head_h + 1) };
-        let lw = if side { r.w * 56 / 100 } else { r.w };
-        let list = Rect { x: body.x, y: body.y, w: lw, h: body.h };
+        let list = body;
 
         // The rows, each section under its name.
-        let (row_h, grp_h) = (px(34.0), px(30.0));
+        let (row_h, grp_h) = (px(32.0), px(28.0));
+        let peek_h = if peek.is_empty() { 0 } else { peek.len() as i32 * (mh + px(3.0)) + px(14.0) };
+        let mut peek_y: Option<i32> = None;
         let mut lines: Vec<(i32, i32, Option<usize>, usize)> = Vec::new();
         let mut y = px(6.0);
         for (n, l) in looks.iter().enumerate() {
@@ -1616,6 +1704,10 @@ impl App {
             }
             lines.push((y, row_h, Some(n), n));
             y += row_h;
+            if n == selected && peek_h > 0 {
+                peek_y = Some(y);
+                y += peek_h;
+            }
         }
         let content = y + px(6.0);
         if follow {
@@ -1624,8 +1716,8 @@ impl App {
                 let top = lines.iter().find(|(_, _, i, n)| i.is_none() && *n == selected).map_or(sy, |g| g.0);
                 if top < scroll {
                     scroll = top - px(6.0);
-                } else if sy + sh2 > scroll + list.h {
-                    scroll = sy + sh2 - list.h + px(6.0);
+                } else if sy + sh2 + peek_h > scroll + list.h {
+                    scroll = sy + sh2 + peek_h - list.h + px(6.0);
                 }
             }
         }
@@ -1674,6 +1766,19 @@ impl App {
                             self.canvas.text(&mut self.fonts.small, t, (mr.x + (ib - tw) / 2) as f32, mr.y + (ib - sh) / 2, c.dim, row);
                         }
                         Mark::Tile(color, m) => self.glass_tile(mr, *color, *m),
+                        Mark::Split(across) => {
+                            // A pane with its line, as the pane header draws it.
+                            let s = px(14.0);
+                            let q = Rect { x: mr.x + (ib - s) / 2, y: mr.y + (ib - s) / 2, w: s, h: s };
+                            let line = px(1.25).max(1);
+                            let ink = if l.off { c.faint } else { c.dim };
+                            self.canvas.ring(q, px(2.5), line, ink);
+                            if *across {
+                                self.canvas.fill(Rect { x: q.x + (s - line) / 2, y: q.y, w: line, h: s }, ink);
+                            } else {
+                                self.canvas.fill(Rect { x: q.x, y: q.y + (s - line) / 2, w: s, h: line }, ink);
+                            }
+                        }
                         Mark::Theme(cols) => {
                             let sw = px(8.0);
                             for (k, col) in cols.iter().enumerate() {
@@ -1762,10 +1867,24 @@ impl App {
             };
             self.canvas.text(&mut self.fonts.ui, msg, (list.x + pad) as f32, list.y + px(18.0), c.faint, list);
         }
-        if let (true, Some(picked)) = (side, picked) {
-            self.canvas.fill(Rect { x: r.x + lw, y: body.y, w: 1, h: body.h }, c.edge);
-            let pv = Rect { x: r.x + lw + 1, y: body.y, w: r.w - lw - 2, h: body.h };
-            self.draw_finder_side(pv, picked, &look, &mut hits);
+        // The one picked, peeked under its row: a pane's last lines, the
+        // lines around a match, what a command printed.
+        if let Some(py) = peek_y {
+            let top = list.y + py - scroll;
+            if top >= list.y && top + peek_h <= list.y + list.h {
+                let pb = Rect { x: list.x + px(40.0), y: top + px(2.0), w: list.w - px(56.0), h: peek_h - px(6.0) };
+                let ground = mix(c.panel, 0x000000, 70);
+                self.canvas.round_fill(pb, px(6.0), ground, 255);
+                let mut ly = pb.y + px(5.0);
+                let clip = Rect { x: pb.x + px(10.0), y: pb.y, w: pb.w - px(20.0), h: pb.h };
+                for (line, lit) in &peek {
+                    if *lit {
+                        self.canvas.round_fill(Rect { x: pb.x + px(4.0), y: ly - px(1.0), w: pb.w - px(8.0), h: mh + px(2.0) }, px(3.0), mix(ground, 0xFFC53D, 40), 255);
+                    }
+                    self.canvas.text_fit(&mut self.fonts.mono, line, clip.x, ly, clip.w, if *lit { c.text } else { c.dim }, clip);
+                    ly += mh + px(3.0);
+                }
+            }
         }
         self.pal_hits = hits;
         self.damage.push(area);
@@ -1773,103 +1892,54 @@ impl App {
         self.appear_float("palette", area, 0, -8);
     }
 
-    /// What is picked, shown at the right: a pane's last lines; a line
-    /// printed among those around it.
-    fn draw_finder_side(&mut self, pv: Rect, item: Item, look: &Look, hits: &mut Vec<(Rect, PalHit)>) {
-        let c = self.cur_theme.chrome();
-        let scale = self.scale;
-        let px = move |v: f32| (v * scale).round() as i32;
-        let (sh, mh) = (self.fonts.small.height, self.fonts.mono.height);
-        let pad = px(14.0);
-        let mut y = pv.y + px(12.0);
-        let (title, sub, lines, lit, buttons): (String, String, Vec<String>, Option<usize>, Vec<(&str, &str, Action)>) = match &item.action {
+    /// What is picked in Ctrl K, as its peek shows it under its row: a
+    /// pane's last lines; a printed line among its neighbours (lit); a
+    /// workspace's panes; the first and last lines a command printed; a
+    /// clip of many lines. Nothing for the rest.
+    fn finder_peek(&mut self, item: &Item, look: &Look) -> Vec<(String, bool)> {
+        let plain = |v: Vec<String>| v.into_iter().map(|l| (l, false)).collect::<Vec<_>>();
+        match &item.action {
+            // Found by a command run in it: the lines where it ran, the
+            // command lit (CK9).
+            Action::Pane(_, id) if look.detail.starts_with("ran ") => {
+                let q = self.palette.as_ref().map(|p| p.typed().trim().to_string()).unwrap_or_default();
+                let Some(b) = self.panes.get(id).and_then(|p| p.shell.blocks.iter().rev().find(|b| find_in(commands::without_cd(b.command.trim()), &q).is_some())) else { return Vec::new() };
+                let (row, end) = (b.row, b.end);
+                let mut out = vec![(self.row_text(*id, row), true)];
+                out.extend((row + 1..=end.min(row + 40)).map(|r| self.row_text(*id, r)).filter(|l| !l.trim().is_empty()).take(2).map(|l| (l, false)));
+                out
+            }
             Action::Pane(_, id) => {
-                let id = *id;
-                let tail = self.pane_tail(id, 40);
-                let mut b = vec![("Go", "Enter", item.action.clone())];
-                if let Some(a) = &look.ctrl {
-                    b.push(("Beside", "Ctrl Enter", a.clone()));
-                }
-                if let Some(a) = &look.alt {
-                    b.push(("Here", "Alt Enter", a.clone()));
-                }
-                let sub = if look.run.is_empty() { look.detail.clone() } else { format!("{} · {}", look.run, look.since) };
-                (format!("{} · {}", item.label, look.right), sub, tail, None, b)
+                let tail: Vec<String> = self.pane_tail(*id, 12).into_iter().filter(|l| !l.trim().is_empty()).collect();
+                plain(tail[tail.len().saturating_sub(3)..].to_vec())
             }
             Action::GoTo(wi) => {
-                let wi = *wi;
                 let mut ids = Vec::new();
-                if let Some(ws) = self.workspaces.get(wi) {
+                if let Some(ws) = self.workspaces.get(*wi) {
                     ws.root.panes(&mut ids);
                 }
-                let names: Vec<String> = ids.iter().map(|id| self.terminal_label(*id)).collect();
-                (item.label.clone(), look.detail.clone(), names, None, vec![("Go", "Enter", item.action.clone())])
+                plain(ids.iter().take(4).map(|id| self.terminal_label(*id)).collect())
             }
-            Action::OutputAt(id, q, _) => {
-                // The line among those around it.
+            Action::OutputAt(id, _, _) => {
                 let texts = self.palette.as_ref().and_then(|p| p.texts.clone()).unwrap_or_default();
                 let lines = texts.iter().find(|(i, _)| i == id).map(|(_, l)| l.clone()).unwrap_or_default();
-                let at = lines.iter().rposition(|l| l.trim_start() == item.label).unwrap_or(0);
-                let from = at.saturating_sub(8);
-                let to = (at + 12).min(lines.len());
-                let around: Vec<String> = lines[from..to].to_vec();
-                let name = self.terminal_label(*id);
-                let _ = q;
-                (name, format!("line {} of {}", at + 1, lines.len()), around, Some(at - from), vec![("Show", "Enter", item.action.clone()), ("Copy", "Ctrl C", Action::CopyText(item.label.clone()))])
+                let Some(at) = lines.iter().rposition(|l| l.trim_start() == item.label) else { return Vec::new() };
+                let from = at.saturating_sub(1);
+                let to = (at + 2).min(lines.len());
+                (from..to).map(|i| (lines[i].clone(), i == at)).collect()
             }
-            Action::CopyText(t) => ("Clipboard".into(), String::new(), t.lines().take(30).map(str::to_string).collect(), None, vec![("Copy", "Enter", item.action.clone())]),
-            _ => return,
-        };
-        let w = pv.w - 2 * pad;
-        self.canvas.text_fit(&mut self.fonts.ui, &title, pv.x + pad, y, w, c.text, pv);
-        y += self.fonts.ui.height + px(4.0);
-        if !sub.is_empty() {
-            self.canvas.text_fit(&mut self.fonts.small, &sub, pv.x + pad, y, w, c.dim, pv);
-            y += sh + px(8.0);
-        }
-        let bh = px(28.0);
-        let box_r = Rect { x: pv.x + pad, y, w, h: (pv.y + pv.h - px(12.0) - bh - px(10.0)) - y };
-        let ground = mix(c.panel, 0x000000, 70);
-        self.canvas.round_fill(box_r, px(8.0), ground, 255);
-        let fits = ((box_r.h - px(16.0)) / mh).max(0) as usize;
-        // A pane's last lines; a line printed in the middle of its own.
-        let shown: Vec<(usize, String)> = match lit {
-            Some(at) => {
-                let start = at.saturating_sub(fits / 2).min(lines.len().saturating_sub(fits));
-                lines.iter().cloned().enumerate().skip(start).take(fits).collect()
+            Action::RanAt(_, id, block) => {
+                let Some(b) = self.panes.get(id).and_then(|p| p.shell.blocks.get(*block)) else { return Vec::new() };
+                let (out, end, row) = (b.out, b.end, b.row);
+                let lines: Vec<String> = (out.max(row + 1)..=end.min(out + 20_000)).map(|r| self.row_text(*id, r)).filter(|l| !l.trim().is_empty()).collect();
+                match lines.len() {
+                    0 => plain(vec!["(nothing printed)".into()]),
+                    1 | 2 => plain(lines),
+                    n => plain(vec![lines[0].clone(), lines[n - 1].clone()]),
+                }
             }
-            None if matches!(item.action, Action::Pane(..)) => {
-                let skip = lines.len().saturating_sub(fits);
-                lines.iter().cloned().enumerate().skip(skip).collect()
-            }
-            None => lines.iter().cloned().enumerate().take(fits).collect(),
-        };
-        let mut ly = box_r.y + px(8.0);
-        let clip = Rect { x: box_r.x + px(10.0), y: box_r.y, w: box_r.w - px(20.0), h: box_r.h };
-        for (n, line) in shown {
-            let tone = if lit == Some(n) { c.text } else if lit.is_some() { c.faint } else { c.dim };
-            if lit == Some(n) {
-                self.canvas.round_fill(Rect { x: box_r.x + px(4.0), y: ly - px(1.0), w: box_r.w - px(8.0), h: mh + px(2.0) }, px(3.0), mix(ground, 0xFFC53D, 40), 255);
-            }
-            self.canvas.text_fit(&mut self.fonts.mono, &line, clip.x, ly, clip.w, tone, clip);
-            ly += mh;
-        }
-        // Its buttons.
-        let mut bx = pv.x + pad;
-        let by = pv.y + pv.h - px(12.0) - bh;
-        for (k, (label, key, action)) in buttons.into_iter().enumerate() {
-            let w = self.fonts.small.width(label) + self.fonts.small.width(key) + px(26.0);
-            let br = Rect { x: bx, y: by, w, h: bh };
-            if k == 0 {
-                self.canvas.round_fill(br, px(6.0), self.cur_accent, 255);
-            } else {
-                self.canvas.round_fill(br, px(6.0), if br.contains(self.pointer.0, self.pointer.1) { mix(c.panel, c.text, 30) } else { mix(c.panel, c.text, 14) }, 255);
-            }
-            let ink = if k == 0 { on(self.cur_accent) } else { c.text };
-            let tx = self.canvas.text(&mut self.fonts.small, label, (br.x + px(10.0)) as f32, br.y + (bh - sh) / 2, ink, br);
-            self.canvas.text(&mut self.fonts.small, key, (tx + px(6.0)) as f32, br.y + (bh - sh) / 2, mix(if k == 0 { self.cur_accent } else { c.panel }, ink, 170), br);
-            hits.push((br, PalHit::Do(action)));
-            bx += w + px(8.0);
+            Action::CopyText(t) if t.contains('\n') => plain(t.lines().take(3).map(str::to_string).collect()),
+            _ => Vec::new(),
         }
     }
 
@@ -1888,13 +1958,6 @@ impl App {
                 let now = self.palette.as_ref().and_then(|p| p.scope);
                 self.set_scope(if now == Some(s) { None } else { Some(s) });
             }
-            Some(PalHit::Do(a)) => {
-                if let Some(i) = self.palette.as_ref().and_then(|p| p.matches.get(p.selected)).map(|i| i.label.clone()) {
-                    self.remember(&i);
-                }
-                self.close_overlay();
-                self.run(a, event_loop);
-            }
             Some(PalHit::Panel) => {}
             None => self.close_overlay(),
         }
@@ -1904,7 +1967,7 @@ impl App {
     pub(super) fn finder_hover(&mut self, x: i32, y: i32) {
         let hit = self.pal_hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone());
         let lit_was = self.pal_lit.clone();
-        self.pal_lit = hit.clone().filter(|h| matches!(h, PalHit::Scope(_) | PalHit::Do(_)));
+        self.pal_lit = hit.clone().filter(|h| matches!(h, PalHit::Scope(_)));
         if let Some(PalHit::Row(i)) = hit {
             if let Some(p) = &mut self.palette {
                 if p.selected != i {
@@ -1988,5 +2051,17 @@ mod tests {
         }
         rows.fold("Recent", 0, 5, false, "panes");
         assert_eq!(rows.items.len(), 6);
+    }
+}
+
+impl App {
+    /// The newest command run in pane `id` that holds `q` (any case), and
+    /// how long ago it ran.
+    pub(super) fn ran_in(&self, id: PaneId, q: &str) -> Option<(String, Duration)> {
+        let p = self.panes.get(&id)?;
+        p.shell.blocks.iter().rev().find_map(|b| {
+            let cmd = commands::without_cd(b.command.trim());
+            find_in(cmd, q).map(|_| (cmd.to_string(), b.at.elapsed()))
+        })
     }
 }

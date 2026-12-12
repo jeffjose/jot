@@ -73,6 +73,9 @@ pub enum Action {
     GoTo(usize),
     /// A pane, by its workspace and id.
     Pane(usize, u64),
+    /// A command run in a pane (Ctrl K's ! Ran): that pane gone to, at the
+    /// command (workspace, pane, its place among the pane's commands).
+    RanAt(usize, u64, usize),
     NewWorkspace,
     Open(PathBuf),
     Rename,
@@ -307,18 +310,22 @@ pub enum Mode {
 pub enum Scope {
     Commands,
     Places,
+    Ran,
     Output,
+    Folders,
     Run,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Scope::Commands, Scope::Places, Scope::Output, Scope::Run];
+    pub const ALL: [Scope; 6] = [Scope::Commands, Scope::Places, Scope::Ran, Scope::Output, Scope::Folders, Scope::Run];
 
     pub fn key(self) -> char {
         match self {
             Scope::Commands => '>',
             Scope::Places => '@',
+            Scope::Ran => '!',
             Scope::Output => '#',
+            Scope::Folders => '~',
             Scope::Run => '$',
         }
     }
@@ -326,8 +333,10 @@ impl Scope {
     pub fn name(self) -> &'static str {
         match self {
             Scope::Commands => "Commands",
-            Scope::Places => "Workspaces",
+            Scope::Places => "Places",
+            Scope::Ran => "Ran",
             Scope::Output => "Output",
+            Scope::Folders => "Folders",
             Scope::Run => "Run",
         }
     }
@@ -350,6 +359,9 @@ pub enum Mark {
     Tile(u32, Option<char>),
     /// A theme's ground and three of its colors.
     Theme([u32; 4]),
+    /// A pane split as the pane header draws it: across (a line down its
+    /// middle) or not (a line across it).
+    Split(bool),
 }
 
 /// How a row of Ctrl K is shown, besides its label and hint: the
@@ -651,5 +663,32 @@ mod tests {
         assert_eq!(Scope::of('>'), Some(Scope::Commands));
         assert_eq!(Scope::of('$'), Some(Scope::Run));
         assert_eq!(Scope::of('a'), None);
+    }
+}
+
+/// A command's mark in Ctrl K and the menus, where jot has one.
+pub fn command_mark(a: &Action) -> Mark {
+    use crate::canvas::icons;
+    match a {
+        Action::Split(d) | Action::SplitBefore(d) => Mark::Split(*d == Dir::Across),
+        Action::Close | Action::EndPane | Action::CloseWorkspace => Mark::Icon(icons::CLOSE),
+        Action::NewPane | Action::NewWorkspace | Action::NewWindow | Action::NewTerminalHere => Mark::Icon(icons::PLUS),
+        Action::PickTerminal | Action::NextTerminal | Action::PrevTerminal | Action::Roam | Action::CommandLine => Mark::Icon(icons::TERMINAL),
+        Action::PopOut => Mark::Icon(icons::OPEN),
+        Action::Reopen | Action::ReopenWorkspace | Action::RestartAll | Action::RestoreLast | Action::WorkspaceRevert(_) | Action::WorkspaceUndo(_) => Mark::Icon(icons::RESTART),
+        Action::Zoom | Action::Only => Mark::Icon(icons::FOCUS),
+        Action::Minimize => Mark::Icon(icons::MINUS),
+        Action::Rename => Mark::Icon(icons::PENCIL),
+        Action::WorkspaceSave(_) => Mark::Icon(icons::CHECK),
+        Action::Clear => Mark::Icon(icons::TRASH),
+        Action::Copy | Action::ClipboardHistory => Mark::Icon(icons::COPY),
+        Action::Paste => Mark::Icon(icons::ARROW_DOWN),
+        Action::FontLarger => Mark::Icon(icons::PLUS),
+        Action::FontSmaller => Mark::Icon(icons::MINUS),
+        Action::Settings => Mark::Icon(icons::SETTINGS),
+        Action::ConnectPrompt => Mark::Icon(icons::SERVER),
+        Action::Sidebar => Mark::Icon(icons::SIDEBAR),
+        Action::Palette => Mark::Icon(icons::SEARCH),
+        _ => Mark::None,
     }
 }
