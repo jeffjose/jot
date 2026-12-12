@@ -580,19 +580,29 @@ impl App {
         let end = left_of - px(12.0) - plus_w;
         let focus = self.focused().map(crate::mux::base_id);
         let mut x = tile.x + tile.w + px(4.0);
+        // In their numbers' order, always: a click never moves a tab (one on
+        // screen or not is said by its ring and ink, not by where it sits),
+        // so what is under the pointer stays what was clicked.
         let mut terms: Vec<_> = self.side_terminals().into_iter().filter(|t| t.k == k).collect();
-        terms.sort_by_key(|t| !t.here);
-        let mut was_here = terms.first().is_some_and(|t| t.here);
+        terms.sort_by_key(|t| (self.term_numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.sid));
         let (ih, sh) = (px(13.0), self.fonts.small.height);
-        for t in terms {
-            if was_here && !t.here {
-                // Between those on screen and the rest.
-                was_here = false;
-                if x + px(9.0) < end {
-                    self.canvas.fill(Rect { x: x + px(4.0), y: bar.y + (h - px(14.0)) / 2, w: 1, h: px(14.0) }, c.edge);
-                    x += px(9.0);
-                }
+        // More than fit: the first ones left out until the one you are in
+        // fits, the rest after it as fit.
+        let tab_w = |app: &mut App, t: &sidebar::SideTerm| {
+            let num = app.term_numbers.get(&(t.k, t.sid)).map(|n| n.to_string());
+            let chip_w = num.as_ref().map_or(0, |n| (app.fonts.small.width(n) + px(10.0)).max(px(22.0)));
+            let fixed = px(8.0) + ih + px(8.0) + if chip_w > 0 { px(8.0) + chip_w } else { 0 } + px(6.0);
+            (fixed + app.fonts.ui.width(&t.label)).min(px(200.0)) + px(2.0)
+        };
+        let widths: Vec<i32> = terms.iter().map(|t| tab_w(self, t)).collect();
+        if let Some(cur) = terms.iter().position(|t| t.here && t.pane.map(crate::mux::base_id) == focus) {
+            let mut skip = 0;
+            while skip < cur && x + widths[skip..=cur].iter().sum::<i32>() > end {
+                skip += 1;
             }
+            terms.drain(..skip);
+        }
+        for t in terms {
             let num = self.term_numbers.get(&(t.k, t.sid)).map(|n| n.to_string());
             let label = t.label.clone();
             let chip_w = num.as_ref().map_or(0, |n| (self.fonts.small.width(n) + px(10.0)).max(px(22.0)));
