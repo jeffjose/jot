@@ -207,6 +207,7 @@ pub enum Action {
     /// The Clipboard tab's menus: how several are joined; how it groups.
     ClipJoin(u8),
     ClipGroup(u8),
+    ClipScope(u64, u8),
     NoteLine(u64, String),
     /// The quick bar (app/quickbar.rs): shown or hidden in a pane; a
     /// command run there (in the background or not), kept on it or not.

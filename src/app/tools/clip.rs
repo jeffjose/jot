@@ -71,38 +71,23 @@ impl App {
             Scope::Workspace => 1,
             Scope::All => 2,
         };
-        // One line: the search (no wider than it needs), This pane ·
-        // Workspace · All beside it, how they are grouped at the right;
-        // the choices under the search when the panel is narrow.
+        // The search the panel's width; inside it at the right, which clips
+        // (This pane, Workspace, All) and how they are grouped, each a menu.
         let Some(panel) = self.clips_panel.as_ref() else { return };
         let (group, join, field, naming, picked_n, cur) = (panel.group, panel.join, panel.field.clone(), panel.naming.clone(), panel.picked.len(), panel.cur);
-        let labels = ["This pane", "Workspace", "All"];
-        let ch = uh + px(10.0);
         let fh = uh + px(8.0);
-        let gl = group.name().to_string();
-        let gw = self.fonts.ui.width(&gl) + px(30.0);
-        let cw = self.tools_choices_w(&labels);
-        let sw = (r.w - 2 * pad).min(px(260.0));
-        let beside = r.x + pad + sw + px(10.0) + cw + px(10.0) + gw <= r.x + r.w - pad;
-        let sf = Rect { x: r.x + pad, y: r.y + pad + (ch - fh) / 2, w: sw, h: fh };
-        let (cx, cy) = if beside { (sf.x + sw + px(10.0), r.y + pad) } else { (r.x + pad, r.y + pad + ch + px(4.0)) };
-        self.tools_choices(cx, cy, &labels, chosen, ink, hits);
-        let gr = Rect { x: r.x + r.w - pad - gw, y: cy, w: gw, h: ch };
-        if gr.x > cx + cw + px(6.0) {
-            if self.tools_lit(id, Hit::Group) {
-                self.canvas.round_fill(gr, px(6.0), ink.lit_row, 255);
-            }
-            self.canvas.text(&mut self.fonts.ui, &gl, (gr.x + px(9.0)) as f32, gr.y + (ch - uh) / 2, ink.dim, gr);
-            self.canvas.icon_in(icons::CHEVRON_DOWN, Rect { x: gr.x + gr.w - px(20.0), y: gr.y, w: px(14.0), h: ch }, px(11.0), ink.dim);
-            hits.push((gr, Hit::Group));
-        }
-        // The search.
+        let sf = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
+        let scope_l = ["This pane", "Workspace", "All"][chosen];
+        let chips = [(Hit::Choice(0), scope_l.to_string()), (Hit::Group, group.name().to_string())];
+        let tb = fh - px(6.0);
+        let widths: Vec<i32> = chips.iter().map(|(_, l)| self.fonts.ui.width(l) + px(26.0)).collect();
+        let reserve = widths.iter().sum::<i32>() + px(2.0) * chips.len() as i32 + px(4.0);
         let typing = self.tools_focus == Some(id);
         self.canvas.round_fill(sf, px(6.0), ink.field, 255);
         self.canvas.ring(sf, px(6.0), 1, if typing { ink.faint } else { ink.edge });
         let tx = sf.x + px(10.0);
         let xs = px(20.0);
-        let clear = Rect { x: sf.x + sf.w - px(5.0) - xs, y: sf.y + (sf.h - xs) / 2, w: xs, h: xs };
+        let clear = Rect { x: sf.x + sf.w - reserve - px(5.0) - xs, y: sf.y + (sf.h - xs) / 2, w: xs, h: xs };
         let fclip = Rect { x: tx, y: sf.y, w: clear.x - tx - px(4.0), h: sf.h };
         if field.string().is_empty() {
             self.canvas.text(&mut self.fonts.ui, "Search", tx as f32, sf.y + (sf.h - uh) / 2, ink.faint, fclip);
@@ -118,10 +103,22 @@ impl App {
             self.canvas.icon_in(icons::CLOSE, clear, px(12.0), ink.dim);
             hits.push((clear, Hit::Clear));
         }
+        let mut cx = sf.x + sf.w - reserve + px(2.0);
+        for ((hit, label), w) in chips.iter().zip(&widths) {
+            let b = Rect { x: cx, y: sf.y + (fh - tb) / 2, w: *w, h: tb };
+            let lit = self.tools_lit(id, *hit);
+            if lit {
+                self.canvas.round_fill(b, px(4.0), mix(ink.field, ink.text, 18), 255);
+            }
+            self.canvas.text(&mut self.fonts.ui, label, (b.x + px(8.0)) as f32, b.y + (tb - uh) / 2, if lit { ink.text } else { ink.dim }, b);
+            self.canvas.icon_in(icons::CHEVRON_DOWN, Rect { x: b.x + b.w - px(18.0), y: b.y, w: px(12.0), h: tb }, px(10.0), ink.dim);
+            hits.push((b, *hit));
+            cx += w + px(2.0);
+        }
         let items = self.clip_items();
         let shown = self.clip_shown(&items);
         let picked_texts = self.clip_picked();
-        let top_y = cy.max(sf.y) + ch + px(6.0);
+        let top_y = sf.y + fh + px(6.0);
         // The bar at the foot, and the one picked shown over it.
         let bh = px(26.0);
         let bar = Rect { x: r.x + pad, y: r.y + r.h - pad - bh, w: r.w - 2 * pad, h: bh };
@@ -411,12 +408,16 @@ impl App {
     pub(super) fn clip_tab_click(&mut self, id: PaneId, h: Hit) {
         let (ctrl, shift) = (self.mods.control_key(), self.mods.shift_key());
         match h {
-            Hit::Choice(i) => {
-                if let Some(v) = self.tools.get_mut(&id) {
-                    v.clip.scope = [Scope::Pane, Scope::Workspace, Scope::All][(i as usize).min(2)];
-                    v.scroll[Tab::Clipboard.index()] = 0;
+            Hit::Choice(_) => {
+                // Which clips: a menu, the one shown ticked.
+                let now = self.tools.get(&id).map(|v| v.clip.scope).unwrap_or_default();
+                let all = [Scope::Pane, Scope::Workspace, Scope::All];
+                let items = ["This pane", "Workspace", "All"].iter().enumerate().map(|(i, l)| Some(crate::palette::Item { label: l.to_string(), hint: String::new(), action: crate::palette::Action::ClipScope(id, i as u8) })).collect();
+                self.open_items_menu(items);
+                let dim = self.cur_theme.chrome().dim;
+                if let Some(m) = &mut self.menu {
+                    m.icons = all.iter().map(|s| (*s == now).then_some((icons::CHECK, dim))).collect();
                 }
-                self.clip_scope_set(id);
             }
             Hit::Field => self.tools_focus = Some(id),
             Hit::Clear => {
@@ -489,6 +490,19 @@ impl App {
         for v in self.tools.values_mut() {
             v.scroll[Tab::Clipboard.index()] = 0;
         }
+        self.tools_dirty = true;
+        self.redraw();
+    }
+}
+
+impl App {
+    /// From the scope's menu: which clips pane `id`'s tab shows.
+    pub(in crate::app) fn clip_scope_choose(&mut self, id: PaneId, i: u8) {
+        if let Some(v) = self.tools.get_mut(&id) {
+            v.clip.scope = [Scope::Pane, Scope::Workspace, Scope::All][(i as usize).min(2)];
+            v.scroll[Tab::Clipboard.index()] = 0;
+        }
+        self.clip_scope_set(id);
         self.tools_dirty = true;
         self.redraw();
     }

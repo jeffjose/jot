@@ -108,31 +108,42 @@ impl App {
         let px = self.pxer();
         let pad = px(6.0);
         let fh = self.fonts.ui.height + px(8.0);
-        // The field no wider than words to find need; the filters beside it
-        // on the same line (under it when the panel is narrow).
+        // The field the panel's width; its filters inside it at the right,
+        // as VS Code's find box has its own: the last command only, the
+        // background runs too, the errors only (each lit when on, named on
+        // hover). The whole pane when none is.
         let (last, bg, errors) = self.tools.get(&id).map_or((false, false, false), |v| (v.find.last, v.find.bg, v.find.errors));
-        let checks = [("All", !last), ("Last command", last), ("Background", bg), ("Errors", errors)];
-        let checks_w = self.tools_checks_w(&checks);
-        let fw = (r.w - 2 * pad).min(px(280.0));
-        let beside = r.x + pad + fw + px(12.0) + checks_w <= r.x + r.w - pad;
-        let field = Rect { x: r.x + pad, y: r.y + pad, w: fw, h: fh };
-        self.tools_field(id, field, "Find", ink, hits);
-        let Some(v) = self.tools.get(&id) else { return };
-        let (n, sel) = (v.find.results.iter().filter(|r| !r.head).count(), v.find.sel);
-        let typed = !v.find.field.string().trim().is_empty();
-        let rows = v.find.results.clone();
-        if typed || errors {
-            let count = n.to_string();
-            let cw = self.fonts.ui.width(&count);
+        let tb = fh - px(6.0);
+        let toggles = [(1u8, icons::TERMINAL, last), (2u8, icons::LAYERS, bg), (3u8, icons::DANGER, errors)];
+        let reserve = toggles.len() as i32 * (tb + px(2.0)) + px(4.0);
+        let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
+        let typed = self.tools.get(&id).is_some_and(|v| !v.find.field.string().trim().is_empty());
+        // The count, before the × (room kept for it in the field).
+        let count = self.tools.get(&id).map(|v| v.find.results.iter().filter(|r| !r.head).count()).unwrap_or(0).to_string();
+        let cw = if typed || errors { self.fonts.ui.width(&count) + px(8.0) } else { 0 };
+        self.tools_field_in(id, field, "Find", reserve + cw, ink, hits);
+        if cw > 0 {
             let small = self.fonts.ui.height;
-            self.canvas.text(&mut self.fonts.ui, &count, (field.x + field.w - if typed { px(32.0) } else { px(10.0) } - cw) as f32, field.y + (field.h - small) / 2, ink.faint, field);
+            let cx = field.x + field.w - reserve - cw;
+            self.canvas.text(&mut self.fonts.ui, &count, cx as f32, field.y + (field.h - small) / 2, ink.faint, field);
         }
-        // Filters, adding up: the whole pane by default.
-        let ch = self.fonts.ui.height + px(10.0);
-        let (cx, cy) = if beside { (field.x + fw + px(12.0), field.y + (fh - ch) / 2) } else { (field.x, field.y + fh + px(4.0)) };
-        self.tools_checks(cx, cy, &checks, ink, hits);
-        let below = if beside { field.y + fh } else { cy + ch };
-        let list = Rect { x: r.x, y: below + px(6.0), w: r.w, h: r.y + r.h - (below + px(6.0)) };
+        let mut tx = field.x + field.w - reserve + px(2.0);
+        for (k, icon, on) in toggles {
+            let b = Rect { x: tx, y: field.y + (fh - tb) / 2, w: tb, h: tb };
+            let lit = self.tools_lit(id, Hit::Choice(k));
+            if on {
+                self.canvas.round_fill(b, px(4.0), mix(ink.field, ink.text, 40), 255);
+            } else if lit {
+                self.canvas.round_fill(b, px(4.0), mix(ink.field, ink.text, 18), 255);
+            }
+            self.canvas.icon_in(icon, b, px(13.0), if on || lit { ink.text } else { ink.dim });
+            hits.push((b, Hit::Choice(k)));
+            tx += tb + px(2.0);
+        }
+        let Some(v) = self.tools.get(&id) else { return };
+        let sel = v.find.sel;
+        let rows = v.find.results.clone();
+        let list = Rect { x: r.x, y: field.y + fh + px(6.0), w: r.w, h: r.y + r.h - (field.y + fh + px(6.0)) };
         if !typed && !errors {
             return;
         }

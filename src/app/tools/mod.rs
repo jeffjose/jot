@@ -856,47 +856,15 @@ impl App {
         x + total
     }
 
-    /// How wide a row of checkboxes is, drawn by `tools_checks`.
-    pub(super) fn tools_checks_w(&mut self, items: &[(&str, bool)]) -> i32 {
-        let b = self.px(14.0);
-        let gaps = self.px(7.0) + self.px(6.0) + self.px(10.0);
-        items.iter().map(|(l, _)| b + gaps + self.fonts.ui.width(l)).sum::<i32>() - self.px(10.0)
-    }
-
-    /// How wide a row of choices is, drawn by `tools_choices`.
-    pub(super) fn tools_choices_w(&mut self, labels: &[&str]) -> i32 {
-        let pad = self.px(9.0);
-        labels.iter().map(|l| self.fonts.ui.width(l) + 2 * pad).sum::<i32>() + self.px(4.0)
-    }
-
-    /// A row of checkboxes (filters that add up): a box, ticked with the
-    /// check icon, its name after. Where they end, returned.
-    pub(super) fn tools_checks(&mut self, x: i32, y: i32, items: &[(&str, bool)], ink: Ink, hits: &mut Vec<(Rect, Hit)>) -> i32 {
-        let uh = self.fonts.ui.height;
-        let h = uh + self.px(10.0);
-        let b = self.px(14.0);
-        let mut cx = x;
-        for (i, (label, on)) in items.iter().enumerate() {
-            let w = b + self.px(7.0) + self.fonts.ui.width(label) + self.px(6.0);
-            let r = Rect { x: cx - self.px(4.0), y, w: w + self.px(8.0), h };
-            let bx = Rect { x: cx, y: y + (h - b) / 2, w: b, h: b };
-            if *on {
-                self.canvas.round_fill(bx, self.px(3.5), ink.text, 255);
-                self.canvas.icon_in(icons::CHECK, bx, self.px(11.0), ink.body);
-            } else {
-                self.canvas.ring(bx, self.px(3.5), 1, ink.faint);
-            }
-            let tx = cx + b + self.px(7.0);
-            self.canvas.text(&mut self.fonts.ui, label, tx as f32, y + (h - uh) / 2, if *on { ink.text } else { ink.dim }, r);
-            hits.push((r, Hit::Choice(i as u8)));
-            cx += w + self.px(10.0);
-        }
-        cx
-    }
-
     /// A tab's text field: its box, its words or what it is for, lit while
     /// keys go to it; with words in it, × at its right to clear them.
     pub(super) fn tools_field(&mut self, id: PaneId, r: Rect, hint: &str, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
+        self.tools_field_in(id, r, hint, 0, ink, hits);
+    }
+
+    /// A field with `reserve` pixels kept at its right for controls of its
+    /// own (its filters, as VS Code's find box has them), its × before them.
+    pub(super) fn tools_field_in(&mut self, id: PaneId, r: Rect, hint: &str, reserve: i32, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let typing = self.tools_focus == Some(id);
         self.canvas.round_fill(r, self.px(6.0), ink.field, 255);
         self.canvas.ring(r, self.px(6.0), 1, if typing { ink.faint } else { ink.edge });
@@ -904,7 +872,7 @@ impl App {
         let tx = r.x + self.px(10.0);
         let ty = r.y + (r.h - uh) / 2;
         let xs = self.px(20.0);
-        let clear = Rect { x: r.x + r.w - self.px(5.0) - xs, y: r.y + (r.h - xs) / 2, w: xs, h: xs };
+        let clear = Rect { x: r.x + r.w - reserve - self.px(5.0) - xs, y: r.y + (r.h - xs) / 2, w: xs, h: xs };
         let clip = Rect { x: tx, y: r.y, w: clear.x - tx - self.px(4.0), h: r.h };
         let lit = self.tools.get(&id).and_then(|v| v.lit);
         let Some(v) = self.tools.get_mut(&id) else { return };
@@ -981,6 +949,9 @@ impl App {
         let tab = self.tools.get(id)?.tab;
         let words = match h {
             Hit::DockTo(k) => format!("Dock {}", Dock::ALL.get(*k as usize).copied().unwrap_or_default().name().to_lowercase()),
+            Hit::Choice(1) if tab == Tab::Find => "Last command only".to_string(),
+            Hit::Choice(2) if tab == Tab::Find => "Background runs too".to_string(),
+            Hit::Choice(3) if tab == Tab::Find => "Errors only".to_string(),
             Hit::Bar(2) => "Pin".to_string(),
             Hit::Bar(3) => "Save as set  ·  Ctrl S".to_string(),
             Hit::Bar(4) => "Delete  ·  Del".to_string(),
