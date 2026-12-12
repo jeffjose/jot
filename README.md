@@ -7,7 +7,7 @@ and Wayland). Built on [libghostty-vt](https://mitchellh.com/writing/libghostty-
 
 ```sh
 git clone --recurse-submodules git@github.com:jeffjose/jot.git
-cd jot && cargo build --release   # needs Zig 0.17
+cd jot && cargo build --release   # needs Rust and Zig 0.17
 target/release/jot setup          # add it, with its icon, to your programs
 ```
 
