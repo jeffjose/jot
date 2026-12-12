@@ -2549,13 +2549,6 @@ impl App {
             }
             return;
         }
-        // The clipboard history up: the keys are its.
-        if self.clips_panel.is_some() {
-            if event.state == ElementState::Pressed {
-                self.clips_key(&event);
-            }
-            return;
-        }
         if self.menu.is_some() && event.state == ElementState::Pressed {
             self.close_overlay();
             if code == KeyCode::Escape {
@@ -2741,15 +2734,6 @@ impl App {
                 self.histpop_click();
             } else {
                 self.close_histpop();
-            }
-            return;
-        }
-        // The clipboard history up: a press is its (outside it, it shuts).
-        if self.clips_panel.is_some() {
-            if button == MouseButton::Left {
-                self.clips_click();
-            } else {
-                self.close_clips();
             }
             return;
         }
@@ -3052,7 +3036,7 @@ impl App {
         match &self.drag {
             Some(Drag::Divider(d)) => self.dividers.iter().find(|e| e.path == d.path && e.gap == d.gap).map(|e| e.rect),
             Some(_) => None,
-            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.clips_panel.is_some() || self.histpop.is_some() || self.hosts.is_some() => None,
+            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.histpop.is_some() || self.hosts.is_some() => None,
             None => self.divider_at(x, y).map(|d| d.rect),
         }
     }
@@ -3152,9 +3136,6 @@ impl App {
             return;
         }
         // The workspace switcher up: the pointer is its.
-        if self.clips_panel.is_some() {
-            return self.clips_hover(x, y);
-        }
         if self.hosts.is_some() {
             return self.hosts_hover(x, y);
         }
@@ -3299,9 +3280,6 @@ impl App {
         if self.tools_drag_end() {
             return;
         }
-        if self.clips_release() {
-            return;
-        }
         if self.title_drag_end() {
             return;
         }
@@ -3397,10 +3375,6 @@ impl App {
     fn scroll(&mut self, lines: isize) {
         if self.histpop.is_some() {
             return self.histpop_wheel(lines);
-        }
-        // The clipboard history up: its list scrolls.
-        if self.clips_panel.is_some() {
-            return self.clips_wheel(lines);
         }
         let (x, y) = self.pointer;
         let Some((id, _)) = self.pane_at(x, y) else { return };
@@ -4008,7 +3982,6 @@ impl App {
         self.draw_copied();
         self.draw_sel_copy();
         self.draw_switcher();
-        self.draw_clips();
         self.draw_hosts();
         self.draw_histpop();
         self.draw_job_card();
@@ -5307,7 +5280,6 @@ impl App {
             || self.find.is_some()
             || self.copy_mode.is_some()
             || self.switcher.is_some()
-            || self.clips_panel.is_some()
             || self.histpop.is_some()
             || self.hosts.is_some()
             || self.slash.is_some()

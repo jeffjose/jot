@@ -67,6 +67,7 @@ pub(super) struct Pic {
     pub px: Vec<u32>,
 }
 
+#[derive(Clone)]
 pub(super) enum Thumb {
     Waiting,
     Ready(std::rc::Rc<Pic>),
@@ -577,8 +578,13 @@ impl App {
             Some(due) => next = Some(next.map_or(due, |n| n.min(due))),
             None => {}
         }
-        if changed && (self.card.is_some() || self.chip_panel.is_some() || self.clips_panel.is_some()) {
+        if changed && (self.card.is_some() || self.chip_panel.is_some()) {
             self.full = true;
+            self.redraw();
+        }
+        // The Clipboard tab's pictures, come in (tools/clip.rs).
+        if changed && self.clips_panel.is_some() {
+            self.tools_dirty = true;
             self.redraw();
         }
         next

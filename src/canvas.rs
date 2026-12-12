@@ -3153,7 +3153,6 @@ pub mod icons {
     /// A pane scrolled back: back to the bottom.
     pub const ARROW_DOWN: char = '\u{e34a}';
     pub const PIN: char = '\u{e34b}';
-    pub const BOOKMARK: char = '\u{e34c}';
     pub const TRASH: char = '\u{e34d}';
     /// A shell at its prompt, in a pane's header.
     pub const TERMINAL: char = '\u{e34e}';

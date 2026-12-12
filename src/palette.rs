@@ -204,6 +204,9 @@ pub enum Action {
     FindGo(u64, usize),
     /// A tab of a pane's Tools shown (by its place in Tab::ALL).
     ToolsTab(u64, u8),
+    /// The Clipboard tab's menus: how several are joined; how it groups.
+    ClipJoin(u8),
+    ClipGroup(u8),
     NoteLine(u64, String),
     /// The quick bar (app/quickbar.rs): shown or hidden in a pane; a
     /// command run there (in the background or not), kept on it or not.

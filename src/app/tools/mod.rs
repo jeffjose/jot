@@ -97,6 +97,10 @@ pub enum Hit {
     MenuClose,
     /// × in a text field: cleared.
     Clear,
+    /// The Clipboard tab's bar (by place: Copy, Paste, Pin, Save as set,
+    /// Delete, Join) and how its list is grouped.
+    Bar(u8),
+    Group,
     /// », the tabs that do not fit.
     More,
     Close,
@@ -681,6 +685,7 @@ impl App {
                 let items = hidden.iter().map(|t| Some(crate::palette::Item { label: t.name().to_string(), hint: String::new(), action: crate::palette::Action::ToolsTab(id, t.index() as u8) })).collect();
                 self.open_items_menu(items);
             }
+            Hit::Field | Hit::Clear if self.tools.get(&id).is_some_and(|v| v.tab == Tab::Clipboard) => self.clip_tab_click(id, hit),
             Hit::Field => self.tools_field_press(id, hr, x),
             Hit::Clear => self.tools_field_clear(id),
             Hit::Body => self.tools_focus = None,
@@ -745,6 +750,13 @@ impl App {
                 v.tab = Tab::Find;
                 v.find.field.select_all();
             }
+            self.tools_touch(id);
+            return true;
+        }
+        // Clipboard: the history's own keys (its search, ↑ ↓, Enter copies,
+        // Shift Enter pastes, Del, Ctrl Z, Ctrl A, Ctrl S, Tab groups); Esc
+        // it has no more use for comes here.
+        if self.tools.get(&id).is_some_and(|v| v.tab == Tab::Clipboard) && self.clips_key(event) {
             self.tools_touch(id);
             return true;
         }
@@ -945,6 +957,9 @@ impl App {
         let tab = self.tools.get(id)?.tab;
         let words = match h {
             Hit::DockTo(k) => format!("Dock {}", Dock::ALL.get(*k as usize).copied().unwrap_or_default().name().to_lowercase()),
+            Hit::Bar(2) => "Pin".to_string(),
+            Hit::Bar(3) => "Save as set  ·  Ctrl S".to_string(),
+            Hit::Bar(4) => "Delete  ·  Del".to_string(),
             Hit::Close => "Close Tools  ·  Ctrl Shift I".to_string(),
             Hit::Act(_, a) => match (tab, a) {
                 (Tab::Background, 0) => "Open in pane".into(),

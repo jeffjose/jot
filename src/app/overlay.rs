@@ -476,6 +476,8 @@ impl App {
             Action::PinNote => self.pin_selection(),
             Action::FindGo(id, k) => self.find_pick(id, k),
             Action::ToolsTab(id, k) => self.tools_show(id, super::tools::Tab::ALL[(k as usize).min(5)]),
+            Action::ClipJoin(i) => self.clip_join_set(i),
+            Action::ClipGroup(i) => self.clip_group_set(i),
             Action::NoteLine(id, text) => self.add_note(id, &text, true),
             Action::QuickBar(id) => self.toggle_qbar(id),
             Action::QuickRun(id, cmd, bg) => self.quick_run(id, &cmd, bg),
