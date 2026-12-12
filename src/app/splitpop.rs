@@ -131,17 +131,9 @@ impl App {
                 self.canvas.round_fill(br, self.px(6.0), mix(c.panel, c.text, 22), 255);
             }
             let ink = if lit == Some(d) || now { c.text } else { c.dim };
-            let q = Rect { x: br.x + (b - icon) / 2, y: br.y + (b - icon) / 2, w: icon, h: icon };
             match d {
-                Do::Right | Do::Down => {
-                    let line = self.px(1.25).max(1);
-                    self.canvas.ring(q, self.px(2.5), line, ink);
-                    if d == Do::Right {
-                        self.canvas.fill(Rect { x: q.x + (icon - line) / 2, y: q.y, w: line, h: icon }, ink);
-                    } else {
-                        self.canvas.fill(Rect { x: q.x, y: q.y + (icon - line) / 2, w: icon, h: line }, ink);
-                    }
-                }
+                Do::Right => self.canvas.icon_in(icons::SPLIT_RIGHT, br, icon, ink),
+                Do::Down => self.canvas.icon_in(icons::SPLIT_DOWN, br, icon, ink),
                 Do::Alone => self.canvas.icon_in(if zoomed { icons::UNFOCUS } else { icons::FOCUS }, br, icon, ink),
                 Do::Minimize => self.canvas.icon_in(icons::MINUS, br, icon, ink),
                 Do::PopOut => self.canvas.icon_in(icons::OPEN, br, icon, ink),

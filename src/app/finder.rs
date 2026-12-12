@@ -1767,17 +1767,9 @@ impl App {
                         }
                         Mark::Tile(color, m) => self.glass_tile(mr, *color, *m),
                         Mark::Split(across) => {
-                            // A pane with its line, as the pane header draws it.
-                            let s = px(14.0);
-                            let q = Rect { x: mr.x + (ib - s) / 2, y: mr.y + (ib - s) / 2, w: s, h: s };
-                            let line = px(1.25).max(1);
-                            let ink = if l.off { c.faint } else { c.dim };
-                            self.canvas.ring(q, px(2.5), line, ink);
-                            if *across {
-                                self.canvas.fill(Rect { x: q.x + (s - line) / 2, y: q.y, w: line, h: s }, ink);
-                            } else {
-                                self.canvas.fill(Rect { x: q.x, y: q.y + (s - line) / 2, w: s, h: line }, ink);
-                            }
+                            // As the pane header shows it (Solar's columns-2, rows-2).
+                            let glyph = if *across { icons::SPLIT_RIGHT } else { icons::SPLIT_DOWN };
+                            self.canvas.icon_in(glyph, mr, px(16.0), if l.off { c.faint } else { c.dim });
                         }
                         Mark::Theme(cols) => {
                             let sw = px(8.0);

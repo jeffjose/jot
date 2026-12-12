@@ -4792,19 +4792,11 @@ impl App {
             }
             let ink = if lit { fg } else { dim };
             match kind {
-                // A pane with its line: down the middle, or across it (the
-                // one split button: the way it would split).
+                // The one split button, the way it would split (Solar's
+                // columns-2 and rows-2).
                 watch::Tag::Split => {
-                    let across = self.split_way(id) == Dir::Across;
-                    let s = icon;
-                    let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
-                    let line = self.px(1.25).max(1);
-                    self.canvas.ring(q, self.px(2.5), line, ink);
-                    if across {
-                        self.canvas.fill(Rect { x: q.x + (s - line) / 2, y: q.y, w: line, h: s }, ink);
-                    } else {
-                        self.canvas.fill(Rect { x: q.x, y: q.y + (s - line) / 2, w: s, h: line }, ink);
-                    }
+                    let glyph = if self.split_way(id) == Dir::Across { crate::canvas::icons::SPLIT_RIGHT } else { crate::canvas::icons::SPLIT_DOWN };
+                    self.canvas.icon_in(glyph, r, icon, ink);
                 }
                 _ => self.canvas.icon_in(glyph, r, icon, ink),
             }
@@ -4982,10 +4974,13 @@ impl App {
             if running {
                 let bb = b - self.px(4.0);
                 let r = Rect { x: right - bb, y: bar.y + (h - bb) / 2, w: bb, h: bb };
+                // Solar's stop-circle, as the header's other buttons: no
+                // ground until the pointer is on it.
                 let on = self.multi_lit == Some((id, watch::Tag::Stop));
-                self.canvas.round_fill(r, self.px(5.0), lift, if on { 36 } else { 16 });
-                let s = self.px(8.0);
-                self.canvas.round_fill(Rect { x: r.x + (bb - s) / 2, y: r.y + (bb - s) / 2, w: s, h: s }, self.px(1.5), if on { fg } else { dim }, 255);
+                if on {
+                    self.canvas.round_fill(r, self.px(5.0), lift, 36);
+                }
+                self.canvas.icon_in(crate::canvas::icons::STOP, r, self.px(14.0), if on { fg } else { dim });
                 self.multi_tags.push((r, id, watch::Tag::Stop));
                 right = r.x - self.px(4.0);
             }

@@ -46,6 +46,9 @@ PICKS = {
     "COPY": "copy", "OPEN": "arrow-right-up", "EYE": "eye",
     # A pane's menu, by its × (G1 on the "jot: not built yet" canvas).
     "MORE": "menu-dots-vertical",
+    # Split right, split down (the header's split button, its popover,
+    # Ctrl K), and Stop beside a running command's clock.
+    "SPLIT_RIGHT": "columns-2", "SPLIT_DOWN": "rows-2", "STOP": "stop-circle",
     # A pane scrolled back: to the bottom (app::scrollbar).
     "ARROW_DOWN": "arrow-down",
     # The clipboard history (app::clips): pin, save as a set, delete.

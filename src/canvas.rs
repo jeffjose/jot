@@ -3141,6 +3141,9 @@ pub mod icons {
     /// Rename: on a pane's caption, beside its name.
     pub const PENCIL: char = '\u{e30e}';
     pub const MORE: char = '\u{e35d}';
+    pub const SPLIT_RIGHT: char = '\u{e35e}';
+    pub const SPLIT_DOWN: char = '\u{e35f}';
+    pub const STOP: char = '\u{e360}';
     /// A path's card (app::card): what the path is, by its name.
     pub const FILE: char = '\u{e340}';
     pub const FOLDER: char = '\u{e341}';
