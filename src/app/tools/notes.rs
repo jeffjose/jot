@@ -84,12 +84,6 @@ impl App {
             .collect()
     }
 
-    /// How many notes pane `id` has of its own.
-    pub(super) fn note_count(&self, id: PaneId) -> usize {
-        let pane = crate::mux::base_id(id);
-        self.pane_notes.notes.iter().filter(|n| n.pane == pane).count()
-    }
-
     /// Words, or pinned output, kept for pane `id`.
     pub(in crate::app) fn add_note(&mut self, id: PaneId, text: &str, pin: bool) {
         let text = text.trim_end().to_string();

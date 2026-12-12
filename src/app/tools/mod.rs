@@ -392,7 +392,7 @@ impl App {
         let pad = px(self, 10.0);
         let (c5, mut widths) = (px(self, 5.0), [0i32; 6]);
         for t in Tab::ALL {
-            let count_w = counts[t.index()].as_ref().map_or(0, |n| c5 + self.fonts.ui.width(n));
+            let count_w = counts[t.index()].as_ref().map_or(0, |n| c5 + self.fonts.small.width(n) + px(self, 12.0));
             widths[t.index()] = self.fonts.ui.width(t.name()) + count_w + 2 * pad;
         }
         let width = |t: Tab| widths[t.index()];
@@ -435,8 +435,15 @@ impl App {
             let color = if on || hover { ink.text } else { ink.dim };
             let clip = Rect { w: (right - x).min(w), ..tr };
             let end = self.canvas.text(&mut self.fonts.ui, t.name(), (x + pad) as f32, r.y + (strip_h - uh) / 2, color, clip);
+            // Its count, a small badge after the name (what runs, the timers set).
             if let Some(n) = &count {
-                self.canvas.text(&mut self.fonts.ui, n, (end + c5) as f32, r.y + (strip_h - uh) / 2, ink.faint, clip);
+                let sh = self.fonts.small.height;
+                let bw = self.fonts.small.width(n) + px(self, 12.0);
+                let badge = Rect { x: end + c5, y: r.y + (strip_h - sh - px(self, 4.0)) / 2, w: bw.max(sh + px(self, 4.0)), h: sh + px(self, 4.0) };
+                self.canvas.round_fill(badge, badge.h / 2, mix(ink.strip, ink.text, 30), 255);
+                let tw = self.fonts.small.width(n);
+                let by = badge.y + px(self, 2.0);
+                self.canvas.text(&mut self.fonts.small, n, (badge.x + (badge.w - tw) / 2) as f32, by, ink.text, clip);
             }
             if on {
                 let u = px(self, 2.0).max(2);
@@ -536,14 +543,13 @@ impl App {
         }
     }
 
-    /// The counts after the tabs' names: what runs in the background, the
-    /// timers set, the notes.
+    /// The counts after the tabs' names, only where they matter: what runs
+    /// in the background now, the timers set.
     fn tools_counts(&self, id: PaneId) -> [Option<String>; 6] {
         let running = self.bg_runs.get(&id).map_or(0, |r| r.iter().filter(|r| r.running()).count());
         let timers = self.timers.iter().filter(|t| t.pane == id).count();
-        let notes = self.note_count(id);
         let n = |v: usize| (v > 0).then(|| v.to_string());
-        [None, None, n(running), n(timers), n(notes), None]
+        [None, None, n(running), n(timers), None, None]
     }
 
     /// A side to dock at, as DevTools draws it: a small pane, a line where
