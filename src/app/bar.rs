@@ -718,7 +718,6 @@ impl App {
         let after: Vec<(String, String)> = after.into_iter().map(|(t, cmd)| (self.pane_number(t), cmd)).collect();
         let busy = !self.pane_waiting(id);
         let c = self.cur_theme.chrome();
-        let accent = self.cur_accent;
         let scale = self.scale;
         let px = |v: f32| (v * scale).round() as i32;
         let (uh, sh) = (self.fonts.ui.height, self.fonts.small.height);
@@ -922,7 +921,7 @@ impl App {
                 }
             }
             let ly = top + k as i32 * wl;
-            end = piece.draw(&mut self.canvas, &mut self.fonts.mono, gx, ly, if focused { c.text } else { dim }, mix(accent, ground, 140), caret_here, field_clip);
+            end = piece.draw(&mut self.canvas, &mut self.fonts.mono, gx, ly, if focused { c.text } else { dim }, mix(ground, c.text, 60), caret_here, field_clip);
         }
         if let Some(g) = &ghost {
             let ly = top + (starts.len() as i32 - 1) * wl;

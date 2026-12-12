@@ -186,8 +186,8 @@ impl App {
         let pad = self.px(4.0);
         let r = Rect { x: x - pad, y: y - self.px(2.0), w: w + 2 * pad, h: font_h + self.px(4.0) };
         self.canvas.round_fill(r, self.px(4.0), c.field, 255);
-        self.canvas.ring(r, self.px(4.0), 1, self.cur_accent);
-        let selection = mix(c.field, self.cur_accent, 110);
+        self.canvas.ring(r, self.px(4.0), 1, mix(c.field, c.text, 110));
+        let selection = mix(c.field, c.text, 60);
         let font = if side_font { &mut self.fonts.side } else { &mut self.fonts.ui };
         let i = self.inline.as_mut()?;
         i.at = Some(r);

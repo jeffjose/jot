@@ -4937,13 +4937,12 @@ impl App {
                 self.canvas.icon_in(crate::canvas::icons::CLOSE, Rect { x: right - iw, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, mix(dim, fg, 140));
                 right -= iw + self.px(4.0);
             }
-            // A command running, the chip pointed at (or told of already):
-            // the bell, a click to be told when it ends (Bell on the "jot:
-            // not built yet" canvas, A).
+            // A command running, told of when it ends: the bell, once Notify is on
+            // (the chip's ⌄ menu); never on hover alone, so the chip keeps its
+            // width (HD2, N3). A click turns it off.
             let running = doing.as_ref().is_some_and(|d| d.ok.is_none());
             let armed = self.panes.get(&id).is_some_and(|p| p.shell.notify);
-            let pointed = matches!(self.multi_lit, Some((p, watch::Tag::Job | watch::Tag::Bell)) if p == id);
-            if running && (pointed || armed) {
+            if running && armed {
                 let bb = b - self.px(4.0);
                 let r = Rect { x: right - bb, y: bar.y + (h - bb) / 2, w: bb, h: bb };
                 let on = self.multi_lit == Some((id, watch::Tag::Bell));
