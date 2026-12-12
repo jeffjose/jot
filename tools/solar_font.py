@@ -44,6 +44,8 @@ PICKS = {
     "BELL": "bell", "SEARCH": "magnifier",
     # A link's buttons, at its end (app::card): copy it, open it, peek.
     "COPY": "copy", "OPEN": "arrow-right-up", "EYE": "eye",
+    # A pane's menu, by its × (G1 on the "jot: not built yet" canvas).
+    "MORE": "menu-dots-vertical",
     # A pane scrolled back: to the bottom (app::scrollbar).
     "ARROW_DOWN": "arrow-down",
     # The clipboard history (app::clips): pin, save as a set, delete.

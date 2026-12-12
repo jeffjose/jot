@@ -731,7 +731,7 @@ impl App {
             rows.push("This pane", "Tell me when it ends", "", Action::NotifyPane(id), Look { mark: Mark::Icon(icons::BELL), ..Default::default() });
         }
         let zoomed = self.ws().zoom.is_some();
-        rows.push("This pane", if zoomed { "All the panes again" } else { "This pane alone" }, "Alt Shift F", Action::Zoom, Look { mark: Mark::Icon(icons::FOCUS), ..Default::default() });
+        rows.push("This pane", if zoomed { "Restore" } else { "Maximize" }, "Alt Shift F", Action::Zoom, Look { mark: Mark::Icon(icons::FOCUS), ..Default::default() });
     }
 
     fn switches(&self, rows: &mut Rows) {

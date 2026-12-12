@@ -194,7 +194,7 @@ impl App {
             Do::Right => "Split right  ·  Alt V",
             Do::Down => "Split down  ·  Alt S",
             Do::Alone if zoomed => "Show all panes  ·  Alt Shift F",
-            Do::Alone => "This pane alone  ·  Alt Shift F",
+            Do::Alone => "Maximize  ·  Alt Shift F",
             Do::Minimize => "Minimize to a row",
             Do::PopOut => "Pop out  ·  Alt Shift O",
         };

@@ -588,7 +588,7 @@ pub fn commands() -> Vec<Item> {
         c("New pane", "Ctrl N", Action::NewPane),
         c("Close pane", "Alt X", Action::Close),
         c("Kill terminal (ends its shell)", "", Action::EndPane),
-        c("Show another terminal here", "Alt '", Action::PickTerminal),
+        c("Swap terminal…", "Alt '", Action::PickTerminal),
         c("New window", "Ctrl Shift N", Action::NewWindow),
         c("New terminal in this pane", "Alt N", Action::NewTerminalHere),
         c("Next terminal in this pane", "Alt .", Action::NextTerminal),

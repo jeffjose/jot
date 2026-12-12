@@ -425,3 +425,22 @@ impl App {
         Some((*r, if on { "Told when it ends  ·  click to stop" } else { "Notify when it ends" }.to_string()))
     }
 }
+
+impl App {
+    /// The card opened now, for a click on the command group: true when
+    /// pane `id` runs a command to show.
+    pub(super) fn open_job_card_now(&mut self, id: PaneId, anchor: Rect) -> bool {
+        if self.job_now(id).is_none() {
+            return false;
+        }
+        if self.job_card.as_ref().is_some_and(|c| c.pane == id) {
+            return true;
+        }
+        self.job_card_due = None;
+        self.sample_load(id);
+        self.job_card = Some(JobCard { pane: id, anchor, rect: Rect::default(), hits: Vec::new(), lit: None });
+        self.full = true;
+        self.redraw();
+        true
+    }
+}

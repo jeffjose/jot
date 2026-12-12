@@ -444,6 +444,8 @@ pub struct App {
     /// The runs whose next-command line was hidden (⌄): this run only, by
     /// its pane and when it started; the next command shows it again.
     job_hidden: std::collections::HashSet<(PaneId, Instant)>,
+    /// The last press on a pane's header, for a double click (rename).
+    caption_click: Option<(PaneId, Instant)>,
     /// Each job's processes and memory, and when they were read.
     job_stats: HashMap<PaneId, (Instant, String)>,
     /// When the job rows' clocks last moved on.
@@ -1001,6 +1003,7 @@ impl App {
             queue_drag: None,
             bar_list_at: None,
             job_hidden: Default::default(),
+            caption_click: None,
             job_stats: HashMap::new(),
             job_clock: Instant::now(),
             bar_field: None,
@@ -2892,11 +2895,19 @@ impl App {
             if let Some((id, kind)) = tag.or(bare) {
                 match kind {
                     watch::Tag::Port(port) => self.open_port(port),
-                    // The command chip: the pane's commands listed under it
-                    // (chip.rs); its command line is Alt ; and in its menu.
+                    // The command group: its card at once while it runs (as
+                    // resting on it opens it); else the pane's commands.
                     watch::Tag::Job => {
                         self.set_focus(id);
                         let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::Job).map(|(r, ..)| *r).unwrap_or_default();
+                        if !self.open_job_card_now(id, r) {
+                            self.open_histpop(id, r);
+                        }
+                    }
+                    // ⌄, beside the group: the pane's commands (histpop.rs).
+                    watch::Tag::History => {
+                        self.set_focus(id);
+                        let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::History).map(|(r, ..)| *r).unwrap_or_default();
                         self.open_histpop(id, r);
                     }
                     watch::Tag::Stop if self.mods.shift_key() => self.kill_job(id),
@@ -2910,11 +2921,6 @@ impl App {
                     watch::Tag::TeeStop => self.stop_tee(id),
                     watch::Tag::Minimize => self.minimize(id),
                     watch::Tag::Keep => self.keep_pane(id),
-                    watch::Tag::Rename => {
-                        self.set_focus(id);
-                        // Typed in place, where its name goes (inline.rs).
-                        self.rename_pane(id);
-                    }
                     watch::Tag::PaneCog => {
                         self.set_focus(id);
                         let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::PaneCog).map(|(r, ..)| *r).unwrap_or_default();
@@ -3000,6 +3006,14 @@ impl App {
         }
         if button == MouseButton::Left {
             if let Some(pane) = self.caption_at(x, y) {
+                // Twice on the header: the pane renamed in place (G1: no
+                // pencil; Rename is the ⋮ menu's first item too).
+                if self.caption_click.take().is_some_and(|(p, t)| p == pane && t.elapsed() < Duration::from_millis(400)) {
+                    self.set_focus(pane);
+                    self.rename_pane(pane);
+                    return;
+                }
+                self.caption_click = Some((pane, Instant::now()));
                 self.drag = Some(Drag::Pane(dnd::Carry { pane, from: (x, y), moving: false, over: None }));
                 return;
             }
@@ -4752,13 +4766,14 @@ impl App {
         // alone, split down, split right (P5a's cards). Restart and
         // minimize are in its menu.
         let mut buttons: Vec<(watch::Tag, char)> = Vec::new();
-        // From the right (PC11): close, one split (the longer way; rested on,
+        // From the right (PC11, G1): close, ⋮ (the pane's menu), one split (the longer way; rested on,
         // the rest: splitpop.rs). Tools has no button (Ctrl Shift I, Ctrl F,
         // the pane's menu). A narrow pane shows its × alone until the pointer
         // is on its header; a pane with this one alone shows the way back in
         // the split's place.
         if in_layout && focused {
             buttons.push((watch::Tag::Close, crate::canvas::icons::CLOSE));
+            buttons.push((watch::Tag::PaneCog, crate::canvas::icons::MORE));
             let narrow = bar.w < self.px(500.0) && !bar.contains(self.pointer.0, self.pointer.1);
             if !narrow {
                 if zoomed {
@@ -4926,13 +4941,20 @@ impl App {
         let listed = self.has_history(id) || self.running_job(id).is_some();
         let chip_end = (listed || doing.is_some()).then(|| {
             let cv = self.px(12.0);
-            let end = right;
+            // ⌄ a button of its own, apart from the command's group: the
+            // pane's commands (the group's own popover is its card).
             if listed {
-                self.canvas.icon_in(crate::canvas::icons::CHEVRON_DOWN, Rect { x: right - self.px(6.0) - cv, y: bar.y + (h - cv) / 2, w: cv, h: cv }, cv, dim);
-                right -= self.px(6.0) + cv + self.px(2.0);
-            } else {
-                right -= self.px(4.0);
+                let r = Rect { x: right - b, y: bar.y + (h - b) / 2, w: b, h: b };
+                let on = self.multi_lit == Some((id, watch::Tag::History));
+                if on {
+                    self.canvas.round_fill(r, self.px(5.0), lift, 24);
+                }
+                self.canvas.icon_in(crate::canvas::icons::CHEVRON_DOWN, r, cv, if on { fg } else { dim });
+                self.multi_tags.push((r, id, watch::Tag::History));
+                right = r.x - self.px(8.0);
             }
+            let end = right;
+            right -= self.px(4.0);
             if doing.is_none() && self.last_failed(id) {
                 let iw = self.px(12.0);
                 self.canvas.icon_in(crate::canvas::icons::CLOSE, Rect { x: right - iw, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, mix(dim, fg, 140));
@@ -5007,12 +5029,13 @@ impl App {
                 right = start - self.px(4.0);
             }
         }
-        // The chip, command, clock and ⌄ together: a click lists the pane's
-        // commands, a right click what can be done to the one running (or
-        // the last); lit under the pointer.
+        // The command's group (command, clock, Stop): its card on the
+        // pointer, or a click; a right click what can be done to it. Lit
+        // while the pointer is anywhere on it, Stop and the bell included,
+        // so it does not blink going across them.
         if let Some(end) = chip_end.filter(|e| *e > right) {
             let r = Rect { x: right, y: bar.y + (h - b) / 2, w: end - right, h: b };
-            if self.multi_lit == Some((id, watch::Tag::Job)) {
+            if matches!(self.multi_lit, Some((p, watch::Tag::Job | watch::Tag::Stop | watch::Tag::Bell)) if p == id) {
                 self.canvas.round_fill(r, self.px(5.0), lift, 24);
             }
             self.multi_tags.push((Rect { y: bar.y, h, ..r }, id, watch::Tag::Job));
@@ -5154,38 +5177,9 @@ impl App {
             caption = String::new();
         }
         let end = self.canvas.text_fit(&mut self.fonts.ui, &caption, x, ty, room.max(0), fg, bar);
-        let mut after = if caption.is_empty() { x } else { end + self.px(10.0) };
-        if hovered {
-            let mut bx = (if caption.is_empty() { x - self.px(4.0) } else { end + self.px(4.0) }).max(bar.x);
-            // No name: no pencil on nothing, but where the name would go,
-            // "Name this pane…", faint; a click there names it.
-            let mut tools: &[(watch::Tag, char)] = &[(watch::Tag::Rename, crate::canvas::icons::PENCIL), (watch::Tag::PaneCog, crate::canvas::icons::SETTINGS)];
-            if caption.is_empty() {
-                let hint = "Name this pane…";
-                let w = self.fonts.ui.width(hint) + self.px(18.0);
-                let r = Rect { x: bx, y: bar.y + (h - b) / 2, w: w.min((right - bx - b).max(0)), h: b };
-                let lit = self.multi_lit == Some((id, watch::Tag::Rename));
-                if lit {
-                    self.canvas.round_fill(r, self.px(5.0), lift, 24);
-                }
-                let (hx, hw) = (r.x + self.px(5.0), r.w - self.px(6.0));
-                self.canvas.text_fit(&mut self.fonts.ui, hint, hx, ty, hw, if lit { mix(dim, fg, 140) } else { mix(bg, dim, 150) }, bar);
-                self.multi_tags.push((r, id, watch::Tag::Rename));
-                bx += r.w + self.px(2.0);
-                tools = &tools[1..];
-            }
-            for &(kind, glyph) in tools {
-                let r = Rect { x: bx, y: bar.y + (h - b) / 2, w: b, h: b };
-                let lit = self.multi_lit == Some((id, kind));
-                if lit {
-                    self.canvas.round_fill(r, self.px(5.0), lift, 24);
-                }
-                self.canvas.icon_in(glyph, r, icon, if lit { fg } else { dim });
-                self.multi_tags.push((r, id, kind));
-                bx += b + self.px(2.0);
-            }
-            after = bx + self.px(6.0);
-        }
+        let after = if caption.is_empty() { x } else { end + self.px(10.0) };
+        // (No pencil or cog under the pointer, G1: Rename and the rest are
+        // the ⋮ menu by its ×; a double click on the header renames it.)
         // Its folder, dim, after its name: unless the name says it already.
         if let Some(dir) = self.panes.get(&id).and_then(|p| p.pty.cwd()).map(|c| persist::shorten(&c)) {
             let room = right - self.px(8.0) - after;

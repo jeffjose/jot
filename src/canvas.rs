@@ -3140,6 +3140,7 @@ pub mod icons {
     pub const DANGER: char = '\u{e30d}';
     /// Rename: on a pane's caption, beside its name.
     pub const PENCIL: char = '\u{e30e}';
+    pub const MORE: char = '\u{e35d}';
     /// A path's card (app::card): what the path is, by its name.
     pub const FILE: char = '\u{e340}';
     pub const FOLDER: char = '\u{e341}';

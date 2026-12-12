@@ -704,7 +704,7 @@ impl App {
                 c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
                 c("Minimize", "", Action::Minimize),
                 c("Make empty space", "", Action::MakeSpace),
-                c("Show another terminal here", "Alt '", Action::PickTerminal),
+                c("Swap terminal…", "Alt '", Action::PickTerminal),
                 c("Kill terminal", "", Action::EndPane),
                 c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)),
                 c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down)),
@@ -1172,9 +1172,9 @@ impl App {
             Tag::Minimize => vec![c("Minimize", "", Action::Minimize)],
             Tag::Port(port) => return self.open_port_menu(id, port),
             Tag::Split => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
-            Tag::Close => vec![c("Close pane (it runs on)", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
+            Tag::Close => vec![c("Close pane", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
-            Tag::Project | Tag::Rename | Tag::PaneCog | Tag::Job | Tag::Bell | Tag::Stop => Vec::new(),
+            Tag::Project | Tag::PaneCog | Tag::Job | Tag::History | Tag::Bell | Tag::Stop => Vec::new(),
         };
         while matches!(items.last(), Some(None)) {
             items.pop();

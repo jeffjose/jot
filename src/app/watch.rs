@@ -837,9 +837,11 @@ pub enum Tag {
     Close,
     /// Its project's badge: the projects, to put the pane in another.
     Project,
-    /// Beside its name, under the pointer: rename it; its own settings.
-    Rename,
+    /// By its ×: the pane's ⋮ menu, all it can do (G1).
     PaneCog,
+    /// Beside the running command (not part of it): the pane's commands
+    /// listed (histpop.rs).
+    History,
     /// A pane shown for a look (draft.rs): kept, its workspace saved so.
     Keep,
     /// The command running, in its header: its command line opened, or

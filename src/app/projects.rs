@@ -571,32 +571,57 @@ impl App {
         self.redraw();
     }
 
-    /// A pane's cog (beside its name): this pane only. Its name, its icon
-    /// and color, its theme, which project it is in, and all of it its
-    /// project's again.
+    /// The pane's ⋮ menu, by its × (G1 on the "jot: not built yet"
+    /// canvas): all a pane can do, in one place. What it is (name, look,
+    /// project), its layout, its tools, then the terminal in it, the ones
+    /// that end it last. Notify, Tee and Restart only while a command runs.
     pub(super) fn open_pane_menu(&mut self, id: PaneId, at: (i32, i32)) {
         use crate::palette::{Action, Item};
-        let c = |label: &str, hint: String, action| Some(Item { label: label.into(), hint, action });
+        let c = |label: &str, hint: &str, action| Some(Item { label: label.into(), hint: hint.into(), action });
         let (k, sid) = crate::mux::split_id(id);
         let here = k == 0;
         let own = if here { pane_look(sid) } else { Look::default() };
         let by_hand = here && with_by_hand(|b| b.panes.contains_key(&sid));
-        let project = self.project_of(id).map(|p| p.name);
+        let project = self.project_of(id).map(|p| p.name).unwrap_or_default();
         let themes = self.pane_theme_items(id);
-        let mut items = vec![c("Rename…", String::new(), Action::RenameTerminal(k, sid))];
+        let running = self.running_job(id).is_some();
+        let notify = self.panes.get(&id).is_some_and(|p| p.shell.notify);
+        let n = id as u64;
+        let mut items = vec![c("Rename", "", Action::RenameTerminal(k, sid))];
         if here {
             items.extend([
-                None,
-                c("Icon…", String::new(), Action::PaneIconMenu),
-                c("Color…", String::new(), Action::PaneColorMenu),
-                c("Theme", "›".into(), Action::Submenu(0)),
-                None,
-                c("Move to project…", project.clone().unwrap_or_default(), Action::MoveToProject),
+                c("Icon…", "", Action::PaneIconMenu),
+                c("Color…", "", Action::PaneColorMenu),
+                c("Theme", "›", Action::Submenu(0)),
+                c("Move to project…", &project, Action::MoveToProject),
+                if !own.is_empty() || by_hand { c("Reset to project", "", Action::ResetPane) } else { None },
             ]);
-            if !own.is_empty() || by_hand {
-                items.push(c("Reset to project", String::new(), Action::ResetPane));
-            }
         }
+        items.extend([
+            None,
+            c("Split right", "Alt V", Action::Split(Dir::Across)),
+            c("Split down", "Alt S", Action::Split(Dir::Down)),
+            c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
+            c("Minimize", "", Action::Minimize),
+            c("Pop out", "Alt Shift O", Action::PopOut),
+            None,
+            c("Find", "Ctrl F", Action::ToolsTab(n, 0)),
+            c("Tools", "Ctrl Shift I", Action::ToolsOpen(n)),
+            c(if self.qbar_on(id) { "Hide quick bar" } else { "Quick bar" }, "Ctrl Shift B", Action::QuickBar(n)),
+            c(self.state_label(&Action::Broadcast).unwrap_or_default(), "Alt Shift M", Action::Broadcast),
+            None,
+            if running && notify { c("Notify off", "", Action::NotifyOff(n)) } else if running { c("Notify", "", Action::NotifyPane(n)) } else { None },
+            if running { c("Tee to file…", "", Action::JobTee(n)) } else { None },
+            c("Copy output", "", Action::CopyLastOutput(n)),
+            c("Clear", "", Action::Clear),
+            None,
+            c("Swap terminal…", "Alt '", Action::PickTerminal),
+            if running { c("Restart", "Ctrl R", Action::RestartPane(n)) } else { None },
+            c("Close", "Alt X", Action::Close),
+            c("Kill", "", Action::EndPane),
+            None,
+            c("Settings…", "Ctrl ,", Action::Settings),
+        ]);
         self.palette = None;
         self.menu_at = at;
         self.menu = Some(super::overlay::Menu { items, at, hover: None, children: vec![themes], open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
