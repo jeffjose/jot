@@ -362,6 +362,8 @@ pub struct App {
     /// The pane whose header the pointer is on (a narrow one shows its
     /// buttons then).
     hdr_over: Option<PaneId>,
+    /// Whether fsprobe.rs wakes this window (its answers on network paths).
+    probe_waker: bool,
     /// Each pane's Tools (tools/): shown or not, where, its tabs' state;
     /// where the shown ones are, what in them can be pressed; the pane whose
     /// field has the keys; the tab last used; the panes with news there.
@@ -941,6 +943,7 @@ impl App {
             split_pop: None,
             split_pop_due: None,
             hdr_over: None,
+            probe_waker: false,
             tools: HashMap::new(),
             tools_rects: HashMap::new(),
             tools_hits: Vec::new(),
@@ -5620,6 +5623,7 @@ impl ApplicationHandler<()> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
+        crate::fsprobe::busy();
         // The last workspace closed: jot is on its way out (event_loop.exit);
         // what the window still says meanwhile has no workspace to go to.
         if self.workspaces.is_empty() {
@@ -5718,6 +5722,31 @@ impl ApplicationHandler<()> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Busy until it waits for events again: the watchdog (fsprobe.rs)
+        // tells a stall from a rest by this.
+        crate::fsprobe::busy();
+        crate::fsprobe::watch();
+        if !self.probe_waker {
+            self.probe_waker = true;
+            let proxy = self.proxy.clone();
+            crate::fsprobe::set_waker(Box::new(move || {
+                let _ = proxy.send_event(());
+            }));
+        }
+        // A network path's answer came: the link under the pointer, and
+        // what was drawn from such paths, looked at again.
+        if crate::fsprobe::take_changed() {
+            self.update_link();
+            self.full = true;
+            self.redraw();
+        }
+        self.about_to_wait_inner(event_loop);
+        crate::fsprobe::idle();
+    }
+}
+
+impl App {
+    fn about_to_wait_inner(&mut self, event_loop: &ActiveEventLoop) {
         // Debugging: what happened this last second, counted.
         if self.dbg_at.elapsed() >= Duration::from_secs(1) {
             self.dbg_at = Instant::now();

@@ -1100,11 +1100,14 @@ impl App {
     fn typed_rows(&mut self, rows: &mut Rows, q: &str) {
         // A folder or a file typed.
         let path = if q.starts_with('~') || q.starts_with('/') || q.starts_with("./") { Some(persist::expand(q)) } else { None };
-        if let Some(path) = path.filter(|p| p.exists()) {
-            let dir = if path.is_dir() { path.clone() } else { path.parent().map(|p| p.to_path_buf()).unwrap_or_else(pty::home) };
-            let icon = Mark::Icon(if path.is_dir() { icons::FOLDER } else { icons::FILE });
+        // (A network share's path looked at apart from the window: fsprobe.rs.)
+        let kind = path.as_ref().map(|p| crate::fsprobe::meta(p));
+        if let Some(path) = path.filter(|_| matches!(kind, Some(crate::fsprobe::Meta::Dir | crate::fsprobe::Meta::File))) {
+            let is_dir = kind == Some(crate::fsprobe::Meta::Dir);
+            let dir = if is_dir { path.clone() } else { path.parent().map(|p| p.to_path_buf()).unwrap_or_else(pty::home) };
+            let icon = Mark::Icon(if is_dir { icons::FOLDER } else { icons::FILE });
             rows.push("Open", "In a new pane", "Enter", Action::PaneAt(dir.clone()), Look { mark: icon.clone(), copy: Some(path.display().to_string()), ..Default::default() });
-            if path.is_dir() {
+            if is_dir {
                 rows.push("Open", "As a workspace", "Ctrl Enter", Action::Open(dir), Look { mark: icon.clone(), ..Default::default() });
             } else {
                 rows.push("Open", "With what opens it", "", Action::OpenUrl(path.display().to_string()), Look { mark: Mark::Icon(icons::OPEN), ..Default::default() });

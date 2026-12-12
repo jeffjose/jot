@@ -36,7 +36,7 @@ fn repo_root(dir: &Path) -> Option<PathBuf> {
         return r;
     }
     let home = pty::home();
-    let found = dir.ancestors().take_while(|d| *d != home && d.parent().is_some()).find(|d| d.join(".git").exists()).map(Path::to_path_buf);
+    let found = dir.ancestors().take_while(|d| *d != home && d.parent().is_some()).find(|d| crate::fsprobe::exists(&d.join(".git"))).map(Path::to_path_buf);
     ROOTS.with(|m| m.borrow_mut().insert(dir.to_path_buf(), found.clone()));
     found
 }

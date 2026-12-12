@@ -487,7 +487,7 @@ impl App {
         let cwd = self.panes.get(&link.pane).and_then(|p| p.pty.cwd());
         let mut f = Facts { pane: link.pane, machine, cwd: cwd.clone(), jog: super::card::jog(), ffmpeg: ffmpeg(), clip_image: image_clipper().is_some(), edit: self.config.prompt_chips, ..Default::default() };
         let away = if here { String::new() } else { format!(" on {}", self.machine_name(machine)) };
-        let size = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| super::transfers::size(m.len()));
+        let size = |p: &Path| if crate::fsprobe::is_remote(p) { None } else { crate::fsprobe::timed("stat", p, || std::fs::metadata(p)).ok().filter(|m| m.is_file()).map(|m| super::transfers::size(m.len())) };
         let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
         match &link.target {
             Target::File(path, _) => {
@@ -536,7 +536,7 @@ impl App {
             Target::Folder(path) => {
                 let mut sub = format!("Folder{away}");
                 if here {
-                    if let Ok(rd) = std::fs::read_dir(path) {
+                    if let Some(rd) = crate::fsprobe::local_dir(path) {
                         let n = rd.count();
                         sub = format!("{sub} · {n} item{}", if n == 1 { "" } else { "s" });
                     }

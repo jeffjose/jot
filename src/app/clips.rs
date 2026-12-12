@@ -1003,7 +1003,7 @@ impl App {
         let t = text.trim();
         let found = (!t.contains('\n') && (t.starts_with('/') || t.starts_with("~/")))
             .then(|| if let Some(rest) = t.strip_prefix("~/") { crate::pty::home().join(rest) } else { std::path::PathBuf::from(t) })
-            .and_then(|path| super::card::media_of(&path).filter(|_| path.is_file()).map(|m| (path, m)));
+            .and_then(|path| super::card::media_of(&path).filter(|_| crate::fsprobe::is_file(&path)).map(|m| (path, m)));
         p.media.insert(text.to_string(), found.clone());
         found
     }

@@ -167,7 +167,11 @@ const GRID: (f32, f32) = (150.0, 90.0);
 /// Single-open zero-copy buffered newline skip + single reused line buffer.
 pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, String)>> {
     use std::io::BufRead;
-    let file = std::fs::File::open(path).ok()?;
+    // Not a network share's file from the window's thread (fsprobe.rs).
+    if crate::fsprobe::is_remote(path) {
+        return None;
+    }
+    let file = crate::fsprobe::timed("open", path, || std::fs::File::open(path)).ok()?;
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let head = reader.fill_buf().ok()?;
     if head[..head.len().min(8192)].contains(&0) {
@@ -256,7 +260,7 @@ pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, Strin
 pub(crate) fn folder_items(dir: &Path, keep: usize) -> (Vec<(String, bool)>, usize, Vec<PathBuf>) {
     let mut all: Vec<(String, bool)> = Vec::with_capacity(64);
     let mut media_names: Vec<String> = Vec::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten().take(5000) {
+    for e in crate::fsprobe::local_dir(dir).into_iter().flatten().flatten().take(5000) {
         let name = match e.file_name().into_string() {
             Ok(s) => s,
             Err(os) => os.to_string_lossy().into_owned(),

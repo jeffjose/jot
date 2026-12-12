@@ -4,6 +4,7 @@
 mod app;
 mod canvas;
 mod field;
+mod fsprobe;
 mod emoji;
 mod font;
 mod gpu;

@@ -46,7 +46,7 @@ impl App {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if to == 0 {
                     Some((DropDo::Insert(as_path(path)), "Insert path".into()))
-                } else if path.is_file() {
+                } else if crate::fsprobe::is_file(path) {
                     Some((DropDo::Send(0, path.display().to_string()), format!("Send {name} to {}", self.machine_name(to))))
                 } else {
                     None

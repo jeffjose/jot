@@ -54,7 +54,7 @@ pub enum QHit {
 fn root_of(dir: &Path) -> PathBuf {
     let mut d = Some(dir);
     while let Some(p) = d {
-        if p.join(".git").exists() {
+        if crate::fsprobe::exists(&p.join(".git")) {
             return p.to_path_buf();
         }
         d = p.parent();
@@ -75,13 +75,13 @@ fn found_in(root: &Path) -> Vec<String> {
             })
             .collect()
     };
-    if let Ok(t) = std::fs::read_to_string(root.join("Makefile")) {
+    if let Some(t) = crate::fsprobe::local_read(&root.join("Makefile")) {
         out.extend(targets(&t).into_iter().filter(|n| n != "all").take(4).map(|n| format!("make {n}")));
     }
-    if let Ok(t) = std::fs::read_to_string(root.join("justfile")).or_else(|_| std::fs::read_to_string(root.join("Justfile"))) {
+    if let Some(t) = crate::fsprobe::local_read(&root.join("justfile")).or_else(|| crate::fsprobe::local_read(&root.join("Justfile"))) {
         out.extend(targets(&t).into_iter().take(4).map(|n| format!("just {n}")));
     }
-    if let Ok(t) = std::fs::read_to_string(root.join("package.json")) {
+    if let Some(t) = crate::fsprobe::local_read(&root.join("package.json")) {
         out.extend(npm_scripts(&t).into_iter().take(4).map(|n| format!("npm run {n}")));
     }
     out

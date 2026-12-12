@@ -796,7 +796,7 @@ pub fn listing_dir(command: &str, cwd: &std::path::Path) -> Option<std::path::Pa
         None if dir == "~" => crate::pty::home(),
         None => cwd.join(dir),
     };
-    path.is_dir().then_some(path)
+    crate::fsprobe::is_dir(&path).then_some(path)
 }
 
 /// The line of text a cell (`x`, `y`) is in, its rows joined: those of a
@@ -1281,7 +1281,7 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
     }
     // A bare word (ls's `src`, `Makefile`) only when it is a file or
     // folder in the pane's own folder; one with a slash or a dot anywhere.
-    if !word.contains('/') && !word.contains('.') && (word.chars().count() < 2 || !cwd.join(&word).exists()) {
+    if !word.contains('/') && !word.contains('.') && (word.chars().count() < 2 || !crate::fsprobe::exists(&cwd.join(&word))) {
         return None;
     }
     // `path:line:col`, the numbers taken off.
@@ -1291,14 +1291,19 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
         numbers.insert(0, parts.pop().unwrap().parse::<u32>().ok()?);
     }
     let name = parts.join(":");
-    let name = name.strip_prefix("a/").or_else(|| name.strip_prefix("b/")).filter(|_| !std::path::Path::new(&name).exists()).unwrap_or(&name);
+    let name = name.strip_prefix("a/").or_else(|| name.strip_prefix("b/")).filter(|_| !crate::fsprobe::exists(std::path::Path::new(&name))).unwrap_or(&name);
     let path = if let Some(rest) = name.strip_prefix("~/") {
         crate::pty::home().join(rest)
     } else {
         cwd.join(name)
     };
-    let meta = std::fs::metadata(&path).ok()?;
-    let target = if meta.is_dir() { Target::Folder(path) } else { Target::File(path, numbers.first().copied()) };
+    // (A network share's path looked at apart from the window: not a link
+    // until it has been, fsprobe.rs.)
+    let target = match crate::fsprobe::meta(&path) {
+        crate::fsprobe::Meta::Dir => Target::Folder(path),
+        crate::fsprobe::Meta::File => Target::File(path, numbers.first().copied()),
+        _ => return None,
+    };
     Some((start, end, target))
 }
 
@@ -1319,8 +1324,11 @@ fn quoted_path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(us
                         Some(rest) => crate::pty::home().join(rest),
                         None => cwd.join(&inside),
                     };
-                    let meta = std::fs::metadata(&path).ok()?;
-                    let target = if meta.is_dir() { Target::Folder(path) } else { Target::File(path, None) };
+                    let target = match crate::fsprobe::meta(&path) {
+                        crate::fsprobe::Meta::Dir => Target::Folder(path),
+                        crate::fsprobe::Meta::File => Target::File(path, None),
+                        _ => return None,
+                    };
                     return Some((s + 1, i, target));
                 }
                 open = None;

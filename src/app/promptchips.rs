@@ -143,8 +143,12 @@ pub fn expand(value: &str, cwd: &Path) -> PathBuf {
 
 /// What a word is on disk, from `cwd`: a file, a folder, or neither.
 pub fn on_disk(value: &str, cwd: &Path) -> Option<ChipKind> {
-    let meta = std::fs::metadata(expand(value, cwd)).ok()?;
-    Some(if meta.is_dir() { ChipKind::Folder } else { ChipKind::File })
+    // A network share's word, not known until looked at apart (fsprobe.rs).
+    match crate::fsprobe::meta(&expand(value, cwd)) {
+        crate::fsprobe::Meta::Dir => Some(ChipKind::Folder),
+        crate::fsprobe::Meta::File => Some(ChipKind::File),
+        _ => None,
+    }
 }
 
 /// The line typed at a pane's prompt, as its screen shows it now.
@@ -292,7 +296,8 @@ pub struct Entry {
 /// starts with a dot; narrowed to those with `stem` in their name when
 /// `filter`, those starting with it first.
 pub fn listing(dir: &Path, stem: &str, filter: bool) -> Vec<Entry> {
-    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    // Not a network share's folder (fsprobe.rs): not listed.
+    let Some(read) = crate::fsprobe::local_dir(dir) else { return Vec::new() };
     let now = std::time::SystemTime::now();
     let q = stem.to_lowercase();
     let mut out: Vec<(u8, Entry)> = read
@@ -494,7 +499,7 @@ impl Flyout {
         if is_url(&text) {
             return join_url(&self.base, &self.params, &self.frag);
         }
-        let there = self.cwd.as_ref().is_some_and(|cwd| expand(&text, cwd).exists());
+        let there = self.cwd.as_ref().is_some_and(|cwd| crate::fsprobe::exists(&expand(&text, cwd)));
         match (there, self.selected.and_then(|i| self.rows.get(i)), self.folder()) {
             (false, Some(e), Some((prefix, _))) => format!("{prefix}{}", e.name),
             _ => text,
@@ -782,7 +787,7 @@ pub fn walk_below(base: &Path) -> Vec<(String, bool)> {
     for _ in 0..DEEP_LEVELS {
         let mut next = Vec::new();
         for (dir, rel) in level {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let Some(rd) = crate::fsprobe::local_dir(&dir) else { continue };
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.starts_with('.') {
@@ -1779,12 +1784,11 @@ impl App {
             let remote = crate::mux::split_id(at.pane).0 != 0 || self.panes.get(&at.pane).is_some_and(|p| p.pty.remote());
             let there = !remote
                 && self.panes.get(&at.pane).and_then(|p| p.pty.cwd()).is_some_and(|cwd| {
-                    match into.strip_prefix("~/") {
+                    crate::fsprobe::is_dir(&match into.strip_prefix("~/") {
                         Some(rest) => crate::pty::home().join(rest),
                         None if into == "~/" => crate::pty::home(),
                         None => cwd.join(&into),
-                    }
-                    .is_dir()
+                    })
                 });
             if listed || there {
                 return self.at_into(into);
