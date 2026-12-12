@@ -690,13 +690,11 @@ impl App {
             None,
             c("Split right", "Alt V", Action::Split(Dir::Across)),
             c("Split down", "Alt S", Action::Split(Dir::Down)),
-            c("Close pane", "Alt X", Action::Close),
             None,
             self.focused().and_then(|f| c("Tools", "Ctrl Shift I", Action::ToolsOpen(f as u64))),
             self.focused().and_then(|f| c(if self.qbar_on(f) { "Hide the quick bar" } else { "Quick bar" }, "Ctrl Shift B", Action::QuickBar(f as u64))),
             None,
             c("Pane", "›", Action::Submenu(0)),
-            c("Workspace", "›", Action::Submenu(1)),
             if theme_items.is_empty() { None } else { c("Theme", "›", Action::Submenu(2)) },
             None,
             c("Settings", "Ctrl ,", Action::Settings),
@@ -716,12 +714,9 @@ impl App {
                 c("Command line", "Alt ;", Action::CommandLine),
                 c(self.state_label(&Action::Broadcast).unwrap_or_default(), "Alt Shift M", Action::Broadcast),
             ],
-            vec![
-                c("New workspace", "Ctrl T", Action::NewWorkspace),
-                c("Rename workspace…", "", Action::Rename),
-                None,
-                c("Toggle roaming terminal", "Alt `", Action::Roam),
-            ],
+            // (Workspace's items gone from here, as asked: Ctrl K and the tab's
+            // own menu have them; the slot kept so Theme stays Submenu(2).)
+            Vec::new(),
             theme_items,
         ];
         self.palette = None;
