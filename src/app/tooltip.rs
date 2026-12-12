@@ -131,6 +131,7 @@ impl App {
                 let words = match hit {
                     sidebar::SideHit::Toggle => "Hide the sidebar".to_string(),
                     sidebar::SideHit::AddMachine => "Add a machine".to_string(),
+                    sidebar::SideHit::Kill(..) => "Kill terminal".to_string(),
                     sidebar::SideHit::NewTerminal(k) => {
                         let name = self.machines.get(*k).and_then(|m| m.host.clone()).unwrap_or_else(|| "this machine".into());
                         format!("New terminal on {name}")

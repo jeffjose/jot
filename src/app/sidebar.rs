@@ -26,6 +26,9 @@ pub enum SideHit {
     Pane(PaneId),
     /// A terminal no pane here shows, by machine and its name there.
     Free(usize, u64),
+    /// The × on a terminal's row under the pointer: ended (by machine and
+    /// its name there).
+    Kill(usize, u64),
     /// How the terminals are shown: 0 the list, 1 recent first, 2 by project.
     View(u8),
     Settings,
@@ -429,9 +432,9 @@ impl App {
         }
         // Recent (SB4 on the "jot: not built yet" canvas): every terminal on
         // every machine, in groups by when you were last in it (On screen,
-        // Last hour, Today, Earlier), by number inside each, so a row moves
-        // only when its terminal changes group, never under the pointer on
-        // a click; when, at its right. Kept across restarts (recent.rs).
+        // Last hour, Today, Earlier), the newest first inside each; held
+        // while the pointer is on the sidebar, so nothing moves under it;
+        // when, at its right. Kept across restarts (recent.rs).
         if view == 1 {
             let now = super::clips::now_secs();
             let today = super::clips::local(now).0;
@@ -446,6 +449,7 @@ impl App {
             }
             let mut fresh: HashMap<(usize, u64), usize> = HashMap::new();
             let mut grouped: [Vec<SideTerm>; 4] = Default::default();
+            let mut times: HashMap<(usize, u64), Option<u64>> = HashMap::new();
             for t in &terms {
                 let at = self.recent_at(t.k, t.sid);
                 let on_screen = t.here && t.pane.is_some();
@@ -467,6 +471,7 @@ impl App {
                         _ => format!("{}d", s / 86_400),
                     }
                 });
+                times.insert((t.k, t.sid), at);
                 grouped[g].push(t);
             }
             if inside && self.recent_held.is_none() {
@@ -476,7 +481,8 @@ impl App {
                 if list.is_empty() {
                     continue;
                 }
-                list.sort_by_key(|t| (numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid));
+                // The newest first; one never gone into by its number.
+                list.sort_by_key(|t| (std::cmp::Reverse(times.get(&(t.k, t.sid)).copied().flatten()), numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid));
                 let head = Rect { x: pad, y, w: inner_w, h: row_h - px(6.0) };
                 if shows(head.y, head.h) {
                     let name = ["On screen", "Last hour", "Today", "Earlier"][g];
@@ -709,6 +715,8 @@ impl App {
         }
         match self.side_hit_at(x, y) {
             Some(SideHit::Toggle) => self.toggle_sidebar(),
+            // (Its × is taken before: side_kill_click.)
+            Some(SideHit::Kill(..)) => {}
             Some(SideHit::AddMachine) => self.add_machine_prompt(),
             Some(SideHit::NewTerminal(k)) => self.new_terminal_on(k),
             // A terminal no pane shows: into the pane you are in, its own
@@ -1423,7 +1431,7 @@ impl App {
         };
         if focused {
             self.canvas.round_fill(row, px(6.0), focus_fill, 255);
-        } else if self.side_lit == Some(hit) {
+        } else if self.side_lit == Some(hit) || self.side_lit == Some(SideHit::Kill(t.k, t.sid)) {
             self.canvas.round_fill(row, px(6.0), hover, 255);
         }
         let d = px(6.0);
@@ -1451,6 +1459,19 @@ impl App {
         // At the right: its number, which stays with it whatever pane shows
         // it; ringed when a pane here shows it.
         let mut right = row.x + row.w - px(8.0);
+        // The pointer on the row: × at its far right, the terminal ended in
+        // a click (asked first when it runs a command).
+        let kill = SideHit::Kill(t.k, t.sid);
+        if self.side_lit == Some(hit) || self.side_lit == Some(kill) {
+            let kb = Rect { x: row.x + row.w - px(4.0) - px(22.0), y: y + (h - px(20.0)) / 2, w: px(22.0), h: px(20.0) };
+            let on = self.side_lit == Some(kill);
+            if on {
+                self.canvas.round_fill(kb, px(4.0), mix(c.side, c.text, 30), 255);
+            }
+            self.canvas.icon_in(icons::CLOSE, kb, px(12.0), if on { c.text } else { c.dim });
+            self.side_hits.push((kb, kill));
+            right = kb.x - px(4.0);
+        }
         if let Some(n) = self.term_numbers.get(&(t.k, t.sid)) {
             let badge = n.to_string();
             let sh = self.fonts.side_small.height;
@@ -1916,6 +1937,47 @@ impl App {
             let apart = cwds[i].as_ref().is_some_and(|path| (0..terms.len()).any(|j| j != i && base[j] == *n && cwds[j].as_ref().is_some_and(|o| o != path)));
             let parts: Vec<&str> = cwds[i].as_deref().unwrap_or("").trim_end_matches('/').rsplit('/').take(2).collect();
             terms[i].label = if apart && parts.len() == 2 { format!("{}/{}", parts[1], parts[0]) } else { n.clone() };
+        }
+    }
+}
+
+impl App {
+    /// A press on a row's ×: its terminal ended, every pane showing it
+    /// with it (in whichever workspace); asked first when it runs a
+    /// command. True when it was one.
+    pub(super) fn side_kill_click(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let (x, y) = self.pointer;
+        if x >= self.sidebar_w() {
+            return false;
+        }
+        let Some(SideHit::Kill(k, sid)) = self.side_hit_at(x, y) else { return false };
+        let running = self.side_terminals().into_iter().find(|t| t.k == k && t.sid == sid && t.status == 1).map(|t| t.cmd.unwrap_or(t.label));
+        match running {
+            Some(cmd) => {
+                use crate::palette::{Action, Item};
+                self.open_items_menu(vec![Some(Item { label: format!("Kill it, and {cmd}"), hint: "it is running".into(), action: Action::KillTerm(k as u64, sid) })]);
+            }
+            None => self.kill_term_now(k, sid, event_loop),
+        }
+        self.side_lit = None;
+        self.side_dirty = true;
+        self.redraw();
+        true
+    }
+
+    /// Terminal (`k`, `sid`) ended: each pane of this window showing it
+    /// closed with it; one no pane shows, ended in its session.
+    pub(in crate::app) fn kill_term_now(&mut self, k: usize, sid: u64, event_loop: &ActiveEventLoop) {
+        let base = crate::mux::app_id(k, sid);
+        let views: Vec<PaneId> = self.panes.keys().copied().filter(|id| crate::mux::base_id(*id) == base).collect();
+        if views.is_empty() {
+            return self.kill_free(k, sid);
+        }
+        for id in views {
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.pty.end = true;
+            }
+            self.close(id, event_loop);
         }
     }
 }

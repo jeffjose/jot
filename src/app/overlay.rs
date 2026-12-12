@@ -320,6 +320,7 @@ impl App {
             }
             Action::OpenInNewWindow(k, sid) => self.open_in_new_window(k, sid),
             Action::KillFree(k, sid) => self.kill_free(k, sid),
+            Action::KillTerm(k, sid) => self.kill_term_now(k as usize, sid, event_loop),
             Action::RenameTerminal(k, sid) => self.rename_terminal(k, sid),
             Action::NewTerminalOn(k) => self.new_terminal_on(k),
             Action::Reconnect(k) => {

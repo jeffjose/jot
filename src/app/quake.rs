@@ -621,10 +621,6 @@ impl App {
             }
         }
         self.quake_scroll = self.quake_scroll.clamp(0, self.quake_scroll_max);
-        // The panes here, for the pictures of where each is.
-        let mut here_ids = Vec::new();
-        self.ws().root.panes(&mut here_ids);
-        let here_rects: Vec<(PaneId, Rect)> = here_ids.iter().filter_map(|id| self.panes.get(id).map(|p| (*id, p.rect))).collect();
         let clip_was = self.canvas.clip.replace(strip);
         let mut x = start - self.quake_scroll;
         for ((t, name), &w) in terms.iter().zip(&names).zip(&widths) {
@@ -647,38 +643,16 @@ impl App {
             }
             let mut cx = r.x + px(8.0);
             let ink = if current { c.text } else { c.dim };
-            // On screen: a picture of the panes here, its own filled.
-            let shown_in = t.pane.filter(|_| t.here).and_then(|p| here_rects.iter().find(|(id, _)| *id == p).map(|(_, r)| *r));
-            match shown_in {
-                Some(mine) if here_rects.len() > 1 => {
-                    let (gw, gh) = (px(16.0), px(11.0));
-                    let g = Rect { x: cx, y: bar.y + (h - gh) / 2, w: gw, h: gh };
-                    let x0 = here_rects.iter().map(|(_, r)| r.x).min().unwrap_or(0);
-                    let y0 = here_rects.iter().map(|(_, r)| r.y).min().unwrap_or(0);
-                    let x1 = here_rects.iter().map(|(_, r)| r.x + r.w).max().unwrap_or(1);
-                    let y1 = here_rects.iter().map(|(_, r)| r.y + r.h).max().unwrap_or(1);
-                    let (sw, shh) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
-                    for (_, pr) in &here_rects {
-                        let qx = g.x + ((pr.x - x0) as f32 / sw * gw as f32).round() as i32;
-                        let qy = g.y + ((pr.y - y0) as f32 / shh * gh as f32).round() as i32;
-                        let qw = ((pr.w as f32 / sw * gw as f32).round() as i32 - 1).max(1);
-                        let qh = ((pr.h as f32 / shh * gh as f32).round() as i32 - 1).max(1);
-                        let on = *pr == mine;
-                        self.canvas.round_fill(Rect { x: qx, y: qy, w: qw, h: qh }, px(1.5), if on { ink } else { mix(c.side, c.text, 50) }, 255);
-                    }
-                }
-                _ => {
-                    let icon_r = Rect { x: cx + (px(16.0) - ih) / 2, y: bar.y + (h - ih) / 2, w: ih, h: ih };
-                    if let Some(m) = t.prog {
-                        self.canvas.icon_in(m, icon_r, ih, ink);
-                    } else if let Some(pr) = &t.project {
-                        let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
-                        self.canvas.icon_in(pr.icon, icon_r, ih, tone);
-                    } else {
-                        let d = px(6.0);
-                        self.canvas.round_fill(Rect { x: icon_r.x + (ih - d) / 2, y: bar.y + (h - d) / 2, w: d, h: d }, d / 2, mix(c.side, c.text, 60), 255);
-                    }
-                }
+            // Its mark: the program it runs, else its project's, else a dot.
+            let icon_r = Rect { x: cx + (px(16.0) - ih) / 2, y: bar.y + (h - ih) / 2, w: ih, h: ih };
+            if let Some(m) = t.prog {
+                self.canvas.icon_in(m, icon_r, ih, ink);
+            } else if let Some(pr) = &t.project {
+                let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
+                self.canvas.icon_in(pr.icon, icon_r, ih, tone);
+            } else {
+                let d = px(6.0);
+                self.canvas.round_fill(Rect { x: icon_r.x + (ih - d) / 2, y: bar.y + (h - d) / 2, w: d, h: d }, d / 2, mix(c.side, c.text, 60), 255);
             }
             cx += px(16.0) + px(8.0);
             let name_end = r.x + r.w - px(6.0) - if chip_w > 0 { chip_w + px(8.0) } else { 0 };
@@ -1516,5 +1490,38 @@ impl App {
             self.redraw();
         }
         true
+    }
+}
+
+impl App {
+    /// A middle click on one of the quake bar's tabs: its terminal ended, as
+    /// a browser's tab is closed (the tab gone with it); asked first when it
+    /// runs a command. True when it was on one.
+    pub(super) fn quake_bar_middle(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !crate::quake_mode() {
+            return false;
+        }
+        let (x, y) = self.pointer;
+        match self.quake_hit_at(x, y) {
+            Some(QuakeHit::Term(sidebar::SideHit::Pane(p))) => {
+                self.set_focus(p);
+                self.kill_terminal(false, event_loop);
+                true
+            }
+            Some(QuakeHit::Term(sidebar::SideHit::Free(k, sid))) => {
+                let running = self.side_terminals().into_iter().find(|t| t.k == k && t.sid == sid && t.status == 1).map(|t| t.cmd.unwrap_or(t.label));
+                match running {
+                    Some(cmd) => {
+                        use crate::palette::{Action, Item};
+                        self.open_items_menu(vec![Some(Item { label: format!("Kill it, and {cmd}"), hint: "it is running".into(), action: Action::KillFree(k, sid) })]);
+                    }
+                    None => self.kill_free(k, sid),
+                }
+                self.quake_dirty = true;
+                self.redraw();
+                true
+            }
+            _ => false,
+        }
     }
 }

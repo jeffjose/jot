@@ -2821,6 +2821,9 @@ impl App {
             return;
         }
         // A tab middle clicked: closed, as a browser's is.
+        if button == MouseButton::Middle && self.quake_bar_middle(event_loop) {
+            return;
+        }
         if button == MouseButton::Middle && self.title_middle(event_loop) {
             return;
         }
@@ -2856,6 +2859,9 @@ impl App {
                 return;
             }
             if self.scroll_press() {
+                return;
+            }
+            if self.side_kill_click(event_loop) {
                 return;
             }
             if self.sidebar_click() {
