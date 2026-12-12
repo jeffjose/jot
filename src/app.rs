@@ -372,6 +372,8 @@ pub struct App {
     tools_hits: Vec<(Rect, PaneId, tools::Hit)>,
     tools_dirty: bool,
     tools_focus: Option<PaneId>,
+    /// The line between a pane and its Tools, held (tools/).
+    tools_drag: Option<PaneId>,
     tools_last: tools::Tab,
     tools_news: std::collections::HashSet<PaneId>,
     /// Commands run in the background for each pane, the timers set, the
@@ -949,6 +951,7 @@ impl App {
             tools_hits: Vec::new(),
             tools_dirty: false,
             tools_focus: None,
+            tools_drag: None,
             tools_last: tools::Tab::Find,
             tools_news: Default::default(),
             bg_runs: HashMap::new(),
@@ -2805,6 +2808,10 @@ impl App {
         if matches!(button, MouseButton::Left | MouseButton::Right) && self.qbar_click(button == MouseButton::Right) {
             return;
         }
+        // The line between a pane and its Tools: held, to drag (tools/).
+        if button == MouseButton::Left && self.tools_drag_start(self.pointer.0, self.pointer.1) {
+            return;
+        }
         // A pane's Tools: a press in it is its (tools/).
         if matches!(button, MouseButton::Left | MouseButton::Right) && self.tools_click(self.pointer.0, self.pointer.1, button == MouseButton::Right) {
             return;
@@ -2920,10 +2927,6 @@ impl App {
                         self.close_split_pop();
                         let dir = self.split_way(id);
                         self.split(dir);
-                    }
-                    watch::Tag::Tools => {
-                        self.set_focus(id);
-                        self.tools_toggle(id, None, true);
                     }
                     watch::Tag::Filter => self.stop_filter(id),
                     watch::Tag::Notify => self.set_notify(id, false),
@@ -3130,6 +3133,10 @@ impl App {
         if self.qbar_hover(x, y) {
             return;
         }
+        // The line between a pane and its Tools: dragged, or the pointer for it.
+        if self.tools_drag_move(x, y) {
+            return;
+        }
         // A pane's Tools: what the pointer is on lit; the move its there.
         if self.tools_hover(x, y) {
             return;
@@ -3283,6 +3290,9 @@ impl App {
     }
 
     fn mouse_release(&mut self) {
+        if self.tools_drag_end() {
+            return;
+        }
         if self.clips_release() {
             return;
         }
@@ -4704,10 +4714,10 @@ impl App {
         // minimize are in its menu.
         let mut buttons: Vec<(watch::Tag, char)> = Vec::new();
         // From the right (PC11): close, one split (the longer way; rested on,
-        // the rest: splitpop.rs), Tools. A narrow pane shows its × alone until
-        // the pointer is on its header; a pane with this one alone shows the
-        // way back in the split's place.
-        let tools_open = self.tools_open(id);
+        // the rest: splitpop.rs). Tools has no button (Ctrl Shift J, Ctrl F,
+        // the pane's menu). A narrow pane shows its × alone until the pointer
+        // is on its header; a pane with this one alone shows the way back in
+        // the split's place.
         if in_layout && focused {
             buttons.push((watch::Tag::Close, crate::canvas::icons::CLOSE));
             let narrow = bar.w < self.px(500.0) && !bar.contains(self.pointer.0, self.pointer.1);
@@ -4717,10 +4727,7 @@ impl App {
                 } else {
                     buttons.push((watch::Tag::Split, '\0'));
                 }
-                buttons.push((watch::Tag::Tools, '\0'));
             }
-        } else if in_layout && tools_open {
-            buttons.push((watch::Tag::Tools, '\0'));
         }
         let _ = many;
         for (kind, glyph) in buttons {
@@ -4743,19 +4750,6 @@ impl App {
                         self.canvas.fill(Rect { x: q.x + (s - line) / 2, y: q.y, w: line, h: s }, ink);
                     } else {
                         self.canvas.fill(Rect { x: q.x, y: q.y + (s - line) / 2, w: s, h: line }, ink);
-                    }
-                }
-                // Tools: lit while open; a dot when something there is new.
-                watch::Tag::Tools => {
-                    if tools_open && !lit {
-                        self.canvas.round_fill(r, self.px(5.0), lift, 18);
-                    }
-                    let s = icon;
-                    let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
-                    self.draw_tools_mark(q, if tools_open { fg } else { ink });
-                    if self.tools_news.contains(&id) {
-                        let d = self.px(6.0);
-                        self.canvas.round_fill(Rect { x: r.x + r.w - d - self.px(1.0), y: r.y + self.px(1.0), w: d, h: d }, d / 2, 0x8B7CF6, 255);
                     }
                 }
                 _ => self.canvas.icon_in(glyph, r, icon, ink),
@@ -5168,7 +5162,15 @@ impl App {
         let lift = if t.dark { 0xFFFFFF } else { 0x000000 };
         let edge = mix(t.bg, lift, if focused { 36 } else { 16 });
         let (radius, ground) = (self.card_radius(), self.card_ground());
-        self.canvas.card(r, radius, ground, edge);
+        // With its Tools: one card round both, a line where they meet.
+        match self.tools_card(id) {
+            Some((card, seam)) => {
+                self.canvas.card(card, radius, ground, edge);
+                self.canvas.fill(seam, mix(t.bg, lift, 16));
+                self.damage.push(card);
+            }
+            None => self.canvas.card(r, radius, ground, edge),
+        }
     }
 
     /// What a pane is doing, for its header: the program running, its mark,

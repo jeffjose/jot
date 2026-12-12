@@ -831,8 +831,6 @@ pub enum Tag {
     /// The one split button: along the pane's longer side; rested on, the
     /// rest (splitpop.rs).
     Split,
-    /// The pane's Tools (tools/): opened or shut.
-    Tools,
     /// The focus button: this pane alone, or all of them again.
     Focus,
     /// The close button: the pane closed, its terminal running on.

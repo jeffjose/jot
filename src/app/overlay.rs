@@ -475,6 +475,7 @@ impl App {
             Action::ToolsOpen(id) => self.tools_toggle(id, None, true),
             Action::PinNote => self.pin_selection(),
             Action::FindGo(id, k) => self.find_pick(id, k),
+            Action::ToolsTab(id, k) => self.tools_show(id, super::tools::Tab::ALL[(k as usize).min(5)]),
             Action::NoteLine(id, text) => self.add_note(id, &text, true),
             Action::QuickBar(id) => self.toggle_qbar(id),
             Action::QuickRun(id, cmd, bg) => self.quick_run(id, &cmd, bg),
@@ -1169,7 +1170,6 @@ impl App {
             Tag::Port(port) => return self.open_port_menu(id, port),
             Tag::Split => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
             Tag::Close => vec![c("Close pane (it runs on)", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
-            Tag::Tools => vec![c("Tools", "Ctrl Shift J", Action::ToolsOpen(id as u64))],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
             Tag::Project | Tag::Rename | Tag::PaneCog | Tag::Job | Tag::Bell => Vec::new(),
         };

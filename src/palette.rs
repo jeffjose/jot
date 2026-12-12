@@ -202,6 +202,8 @@ pub enum Action {
     PinNote,
     /// A Find result in a pane's Tools: shown where it is; kept in its notes.
     FindGo(u64, usize),
+    /// A tab of a pane's Tools shown (by its place in Tab::ALL).
+    ToolsTab(u64, u8),
     NoteLine(u64, String),
     /// The quick bar (app/quickbar.rs): shown or hidden in a pane; a
     /// command run there (in the background or not), kept on it or not.

@@ -80,7 +80,6 @@ impl App {
                 watch::Tag::Split if self.split_pop.is_some() => return None,
                 watch::Tag::Split if self.split_way(*id) == Dir::Down => "Split down  ·  rest on it for more".to_string(),
                 watch::Tag::Split => "Split right  ·  rest on it for more".to_string(),
-                watch::Tag::Tools => "Tools  ·  Ctrl Shift J".to_string(),
                 watch::Tag::Minimize => "Minimize to a row  ·  it runs on".to_string(),
                 watch::Tag::Keep => "Shown for a look, gone after a restart  ·  click or type to keep it".to_string(),
                 watch::Tag::Multi => "Typed into with the others  ·  click to leave it out".to_string(),

@@ -71,13 +71,6 @@ impl Tab {
             Tab::Clipboard => "Clipboard",
         }
     }
-    pub fn key(self) -> &'static str {
-        match self {
-            Tab::Find => "Ctrl F",
-            Tab::Outline => "Ctrl Shift O",
-            _ => "",
-        }
-    }
     fn index(self) -> usize {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }
@@ -99,6 +92,11 @@ pub enum Hit {
     Dock,
     /// One of the sides it can dock at, in the row ⋮ opens (by Dock::ALL's place).
     DockTo(u8),
+    /// The menu ⋮ opens: anywhere on it, and its Close.
+    Menu,
+    MenuClose,
+    /// », the tabs that do not fit.
+    More,
     Close,
     /// A tab's text field.
     Field,
@@ -127,6 +125,8 @@ pub struct ToolsView {
     pub lit: Option<Hit>,
     /// ⋮ pressed: the sides it can dock at shown in a row beside it, since when (they slide out).
     pub docking: Option<std::time::Instant>,
+    /// The tabs behind », as last drawn.
+    pub hidden: Vec<Tab>,
     pub find: find::FindTab,
     pub bg: background::BgTab,
     pub timers: background::TimerTab,
@@ -200,44 +200,59 @@ impl App {
     }
 
     /// The pane's room split between it and its Tools: the pane's part and
-    /// the panel's, when it is open. A side too narrow for both puts the
-    /// panel below; a room too small for any keeps it shut.
+    /// the panel's, when it is open, one card between them (no gap, a line
+    /// where they meet). Docked where it was put, however narrow (the
+    /// user's choice is kept); a room too small for both keeps it shut.
     pub(super) fn tools_split(&self, id: PaneId, r: Rect) -> Option<(Rect, Rect)> {
         let v = self.tools.get(&id).filter(|v| v.open)?;
-        let gap = self.card_gap();
-        let narrow = r.w < self.px(760.0);
-        let dock = match v.dock {
-            Dock::Right | Dock::Left if narrow => Dock::Bottom,
-            d => d,
-        };
+        let dock = v.dock;
         match dock {
             Dock::Right | Dock::Left => {
                 let want = if v.size > 0 { v.size } else { (r.w * 34 / 100).clamp(self.px(320.0), self.px(520.0)) };
-                let w = want.clamp(self.px(240.0), (r.w - gap - self.px(320.0)).max(self.px(240.0)));
-                let pane_w = r.w - w - gap;
-                if pane_w < self.px(200.0) {
+                let w = want.clamp(self.px(200.0), (r.w - self.px(160.0)).max(self.px(200.0)));
+                let pane_w = r.w - w;
+                if pane_w < self.px(120.0) {
                     return None;
                 }
                 Some(if dock == Dock::Right {
-                    (Rect { w: pane_w, ..r }, Rect { x: r.x + pane_w + gap, w, ..r })
+                    (Rect { w: pane_w, ..r }, Rect { x: r.x + pane_w, w, ..r })
                 } else {
-                    (Rect { x: r.x + w + gap, w: pane_w, ..r }, Rect { w, ..r })
+                    (Rect { x: r.x + w, w: pane_w, ..r }, Rect { w, ..r })
                 })
             }
             Dock::Bottom | Dock::Top => {
                 let want = if v.size > 0 { v.size } else { (r.h * 40 / 100).clamp(self.px(200.0), self.px(420.0)) };
-                let h = want.clamp(self.px(140.0), (r.h - gap - self.px(160.0)).max(self.px(140.0)));
-                let pane_h = r.h - h - gap;
-                if pane_h < self.px(120.0) {
+                let h = want.clamp(self.px(120.0), (r.h - self.px(120.0)).max(self.px(120.0)));
+                let pane_h = r.h - h;
+                if pane_h < self.px(90.0) {
                     return None;
                 }
                 Some(if dock == Dock::Bottom {
-                    (Rect { h: pane_h, ..r }, Rect { y: r.y + pane_h + gap, h, ..r })
+                    (Rect { h: pane_h, ..r }, Rect { y: r.y + pane_h, h, ..r })
                 } else {
-                    (Rect { y: r.y + h + gap, h: pane_h, ..r }, Rect { h, ..r })
+                    (Rect { y: r.y + h, h: pane_h, ..r }, Rect { h, ..r })
                 })
             }
         }
+    }
+
+    /// Pane `id` and its Tools as one card: the two together, and the line
+    /// where they meet (None without Tools shown).
+    pub(in crate::app) fn tools_card(&self, id: PaneId) -> Option<(Rect, Rect)> {
+        let panel = *self.tools_rects.get(&id)?;
+        let pane = self.panes.get(&id)?.rect;
+        let x0 = pane.x.min(panel.x);
+        let y0 = pane.y.min(panel.y);
+        let x1 = (pane.x + pane.w).max(panel.x + panel.w);
+        let y1 = (pane.y + pane.h).max(panel.y + panel.h);
+        let dock = self.tools.get(&id).map(|v| v.dock).unwrap_or_default();
+        let seam = match dock {
+            Dock::Right => Rect { x: panel.x, y: panel.y, w: 1, h: panel.h },
+            Dock::Left => Rect { x: panel.x + panel.w - 1, y: panel.y, w: 1, h: panel.h },
+            Dock::Bottom => Rect { x: panel.x, y: panel.y, w: panel.w, h: 1 },
+            Dock::Top => Rect { x: panel.x, y: panel.y + panel.h - 1, w: panel.w, h: 1 },
+        };
+        Some((Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, seam))
     }
 
     /// Opens pane `id`'s Tools at `tab` (the last one used when none), or
@@ -330,29 +345,31 @@ impl App {
         let Some(v) = self.tools.get(&id) else { return };
         let (tab, lit) = (v.tab, v.lit);
         let px = |app: &App, v: f32| app.px(v);
-        // The card: its ground at the corners, its body, its edge.
-        self.canvas.fill(r, ink.ground);
+        // Its part of the pane's card: square here, the card's corners and
+        // edge drawn round the two at the end.
+        self.canvas.fill(r, ink.body);
         let radius = self.card_radius();
-        self.canvas.round_fill(r, radius, ink.body, 255);
         // The tab strip, as tall as a pane's header, level with it.
         let strip_h = self.caption_h().max(self.px(32.0));
         let strip = Rect { h: strip_h, ..r };
-        self.canvas.round_fill(Rect { h: strip_h + radius, ..r }, radius, ink.strip, 255);
-        self.canvas.fill(Rect { y: r.y + strip_h, h: radius, ..r }, ink.body);
+        self.canvas.fill(strip, ink.strip);
         self.canvas.fill(Rect { x: r.x, y: r.y + strip_h, w: r.w, h: 1 }, ink.edge);
         let mut hits: Vec<(Rect, Hit)> = Vec::new();
-        // At its right: ⋮ (where it docks) and ×.
+        // At its right: ⋮ (its menu: where it docks) and ×.
         let b = strip_h - px(self, 8.0);
         let mut right = r.x + r.w - px(self, 4.0);
+        let mut dots = Rect::default();
+        let docking = self.tools.get(&id).is_some_and(|v| v.docking.is_some());
         for (hit, glyph) in [(Hit::Close, icons::CLOSE), (Hit::Dock, '\u{0}')] {
             let br = Rect { x: right - b, y: r.y + (strip_h - b) / 2, w: b, h: b };
-            let on = lit == Some(hit);
+            let on = lit == Some(hit) || (hit == Hit::Dock && docking);
             if on {
                 self.canvas.round_fill(br, px(self, 5.0), ink.lit_row, 255);
             }
             let color = if on { ink.text } else { ink.dim };
             if glyph == '\u{0}' {
                 // ⋮, three dots down.
+                dots = br;
                 let d = px(self, 2.5).max(2);
                 for i in -1..=1 {
                     let cy = br.y + br.h / 2 + i * px(self, 5.0) - d / 2;
@@ -365,87 +382,76 @@ impl App {
             hits.push((br, hit));
             right = br.x - px(self, 2.0);
         }
-        // The tabs, names after their icons; only icons where they do not
-        // fit.
+        // The tabs, by name as DevTools' are (no icons); those that do not
+        // fit behind », the one shown always in sight (in the last place
+        // when it would be behind it).
         let counts = self.tools_counts(id);
-        let small = self.fonts.ui.height;
-        let tab_room = right - (r.x + px(self, 4.0));
-        let icon = px(self, 14.0);
-        let pad = px(self, 8.0);
-        let named: i32 = Tab::ALL.iter().map(|t| icon + px(self, 6.0) + self.fonts.ui.width(t.name()) + counts[t.index()].as_ref().map_or(0, |n| px(self, 4.0) + self.fonts.ui.width(n)) + 2 * pad).sum();
-        let with_names = named <= tab_room;
-        let mut x = r.x + px(self, 4.0);
+        let uh = self.fonts.ui.height;
+        let pad = px(self, 10.0);
+        let (c5, mut widths) = (px(self, 5.0), [0i32; 6]);
         for t in Tab::ALL {
+            let count_w = counts[t.index()].as_ref().map_or(0, |n| c5 + self.fonts.ui.width(n));
+            widths[t.index()] = self.fonts.ui.width(t.name()) + count_w + 2 * pad;
+        }
+        let width = |t: Tab| widths[t.index()];
+        let start = r.x + px(self, 4.0);
+        let all: i32 = Tab::ALL.iter().map(|t| width(*t)).sum();
+        let more_w = b;
+        let room = right - start - if all > right - start { more_w + px(self, 2.0) } else { 0 };
+        let mut shown: Vec<Tab> = Vec::new();
+        let mut used = 0;
+        for t in Tab::ALL {
+            let w = width(t);
+            if used + w > room {
+                break;
+            }
+            shown.push(t);
+            used += w;
+        }
+        if !shown.contains(&tab) {
+            while !shown.is_empty() && used + width(tab) > room {
+                if let Some(t) = shown.pop() {
+                    used -= width(t);
+                }
+            }
+            shown.push(tab);
+        }
+        let hidden: Vec<Tab> = Tab::ALL.iter().copied().filter(|t| !shown.contains(t)).collect();
+        if let Some(v) = self.tools.get_mut(&id) {
+            v.hidden = hidden.clone();
+        }
+        let mut x = start;
+        for t in shown.iter().copied() {
             let count = counts[t.index()].clone();
-            let w = if with_names { icon + px(self, 6.0) + self.fonts.ui.width(t.name()) + count.as_ref().map_or(0, |n| px(self, 4.0) + self.fonts.ui.width(n)) + 2 * pad } else { icon + 2 * pad };
+            let w = width(t);
             let tr = Rect { x, y: r.y, w, h: strip_h };
             let on = t == tab;
             let hover = lit == Some(Hit::Tab(t));
+            if hover && !on {
+                self.canvas.fill(Rect { y: tr.y + 1, h: tr.h - 2, ..tr }, mix(ink.strip, ink.text, 10));
+            }
             let color = if on || hover { ink.text } else { ink.dim };
-            self.draw_tab_icon(t, Rect { x: x + pad, y: r.y + (strip_h - icon) / 2, w: icon, h: icon }, color);
-            if with_names {
-                let tx = x + pad + icon + px(self, 6.0);
-                let end = self.canvas.text(&mut self.fonts.ui, t.name(), tx as f32, r.y + (strip_h - small) / 2, color, strip);
-                if let Some(n) = &count {
-                    let nx = end + px(self, 4.0);
-                    self.canvas.text(&mut self.fonts.ui, n, nx as f32, r.y + (strip_h - small) / 2, ink.faint, strip);
-                }
+            let clip = Rect { w: (right - x).min(w), ..tr };
+            let end = self.canvas.text(&mut self.fonts.ui, t.name(), (x + pad) as f32, r.y + (strip_h - uh) / 2, color, clip);
+            if let Some(n) = &count {
+                self.canvas.text(&mut self.fonts.ui, n, (end + c5) as f32, r.y + (strip_h - uh) / 2, ink.faint, clip);
             }
             if on {
                 let u = px(self, 2.0).max(2);
-                self.canvas.fill(Rect { x: x + pad / 2, y: r.y + strip_h - u, w: w - pad, h: u }, ink.text);
+                self.canvas.fill(Rect { x: x + px(self, 4.0), y: r.y + strip_h - u, w: w - px(self, 8.0), h: u }, ink.text);
             }
             hits.push((tr, Hit::Tab(t)));
             x += w;
         }
-        // Too narrow for every name: icons alone, in places that do not move
-        // as the tab changes, the one shown named after them.
-        if !with_names && x + px(self, 10.0) < right {
-            let name = tab.name();
-            let nx = x + px(self, 6.0);
-            let room = right - nx - px(self, 4.0);
-            self.canvas.text_fit(&mut self.fonts.ui, name, nx, r.y + (strip_h - small) / 2, room, ink.dim, strip);
-        }
-        // ⋮ pressed: the four sides in a row out of it, leftwards over the
-        // tabs, as Chrome's DevTools put theirs in a row: each a small pane
-        // with its panel's side filled, the side it is on lit.
-        if let Some(since) = self.tools.get(&id).and_then(|v| v.docking) {
-            let now = self.tools.get(&id).map(|v| v.dock).unwrap_or_default();
-            let t = (since.elapsed().as_secs_f32() / super::ease::QUICK.as_secs_f32()).min(1.0);
-            if t < 1.0 {
-                self.redraw();
-                self.tools_dirty = true;
+        // », the rest in a menu.
+        if !hidden.is_empty() {
+            let mr = Rect { x: x + px(self, 2.0), y: r.y + (strip_h - b) / 2, w: more_w, h: b };
+            let on = lit == Some(Hit::More);
+            if on {
+                self.canvas.round_fill(mr, px(self, 5.0), ink.lit_row, 255);
             }
-            let e = super::ease::SNAP.at(t);
-            let (bw, gap) = (b, px(self, 2.0));
-            let full = 4 * bw + 3 * gap + px(self, 8.0);
-            let shown = ((full as f32) * e).round() as i32;
-            let end = right + px(self, 2.0) - px(self, 4.0);
-            let row = Rect { x: (end - shown).max(r.x + px(self, 4.0)), y: r.y + (strip_h - b) / 2 - px(self, 2.0), w: shown, h: b + px(self, 4.0) };
-            let clip_was = self.canvas.clip.replace(Rect { x: row.x, y: r.y, w: row.w, h: strip_h });
-            self.canvas.fill(Rect { x: row.x - px(self, 2.0), y: r.y + 1, w: row.w + px(self, 2.0), h: strip_h - 2 }, ink.strip);
-            self.canvas.round_fill(Rect { x: end - full, w: full, ..row }, px(self, 7.0), ink.lit_row, 255);
-            // In the order they sit around a pane: left, top, bottom, right.
-            let order = [Dock::Left, Dock::Top, Dock::Bottom, Dock::Right];
-            let mut x = end - full + px(self, 4.0);
-            for d in order {
-                let k = Dock::ALL.iter().position(|a| *a == d).unwrap_or(0) as u8;
-                let br = Rect { x, y: r.y + (strip_h - bw) / 2, w: bw, h: bw };
-                let on = lit == Some(Hit::DockTo(k));
-                let here = d == now;
-                if here {
-                    self.canvas.round_fill(br, px(self, 5.0), ink.body, 255);
-                    self.canvas.ring(br, px(self, 5.0), 1, ink.edge);
-                } else if on {
-                    self.canvas.round_fill(br, px(self, 5.0), mix(ink.lit_row, ink.text, 14), 255);
-                }
-                self.draw_dock_glyph(d, br, if here || on { ink.text } else { ink.dim });
-                if br.x >= row.x {
-                    hits.push((br, Hit::DockTo(k)));
-                }
-                x += bw + gap;
-            }
-            self.canvas.clip = clip_was;
+            self.canvas.icon_in(icons::CHEVRON_RIGHT, mr, px(self, 12.0), if on { ink.text } else { ink.dim });
+            hits.push((mr, Hit::More));
         }
         // The tab's body.
         let body = Rect { x: r.x, y: r.y + strip_h + 1, w: r.w, h: r.h - strip_h - 1 };
@@ -458,15 +464,72 @@ impl App {
             Tab::Notes => self.draw_notes_tab(id, body, ink, &mut body_hits),
             Tab::Clipboard => self.draw_clip_tab(id, body, ink, &mut body_hits),
         }
-        // The edge over all, its corners round.
+        // ⋮'s menu, under the strip at its right, as DevTools' is (never
+        // over the strip): "Dock side" with the four sides as icons in a
+        // row, the one it is on lit; Close below.
+        let mut menu_hits: Vec<(Rect, Hit)> = Vec::new();
+        if let Some(since) = self.tools.get(&id).and_then(|v| v.docking) {
+            let now = self.tools.get(&id).map(|v| v.dock).unwrap_or_default();
+            let t = (since.elapsed().as_secs_f32() / super::ease::QUICK.as_secs_f32()).min(1.0);
+            if t < 1.0 {
+                self.redraw();
+                self.tools_dirty = true;
+            }
+            let drop = ((1.0 - super::ease::SNAP.at(t)) * px(self, 6.0) as f32).round() as i32;
+            let (rowh, mpad, gap) = (row_h(self) + px(self, 4.0), px(self, 12.0), px(self, 2.0));
+            let ib = px(self, 28.0);
+            let label = "Dock side";
+            let w = (mpad + self.fonts.ui.width(label) + px(self, 24.0) + 4 * ib + 3 * gap + px(self, 8.0)).max(px(self, 220.0)).min(r.w - px(self, 8.0));
+            let sep = px(self, 9.0);
+            let h = 2 * rowh + sep + px(self, 8.0);
+            let mr = Rect { x: (dots.x + dots.w - w).max(r.x + px(self, 4.0)), y: r.y + strip_h + px(self, 4.0) - drop, w, h };
+            let clip_was = self.canvas.clip.replace(Rect { y: r.y + strip_h + 1, h: r.h - strip_h - 1, ..r });
+            self.canvas.panel(mr, px(self, 8.0), mix(ink.body, ink.text, 8), mix(ink.body, ink.text, 28));
+            // Dock side, its icons at the right.
+            let y0 = mr.y + px(self, 4.0);
+            self.canvas.text(&mut self.fonts.ui, label, (mr.x + mpad) as f32, y0 + (rowh - uh) / 2, ink.text, mr);
+            let order = [Dock::Left, Dock::Bottom, Dock::Top, Dock::Right];
+            let mut ix = mr.x + mr.w - px(self, 8.0) - (4 * ib + 3 * gap);
+            for d in order {
+                let k = Dock::ALL.iter().position(|a| *a == d).unwrap_or(0) as u8;
+                let br = Rect { x: ix, y: y0 + (rowh - ib) / 2, w: ib, h: ib };
+                let on = lit == Some(Hit::DockTo(k));
+                let here = d == now;
+                if on {
+                    self.canvas.round_fill(br, px(self, 5.0), mix(ink.body, ink.text, 22), 255);
+                }
+                self.draw_dock_glyph(d, br, if here || on { ink.text } else { ink.dim }, here);
+                menu_hits.push((br, Hit::DockTo(k)));
+                ix += ib + gap;
+            }
+            let sy = y0 + rowh + sep / 2;
+            self.canvas.fill(Rect { x: mr.x + 1, y: sy, w: mr.w - 2, h: 1 }, mix(ink.body, ink.text, 20));
+            // Close, its keys at the right.
+            let cr = Rect { x: mr.x + px(self, 4.0), y: y0 + rowh + sep, w: mr.w - px(self, 8.0), h: rowh };
+            if lit == Some(Hit::MenuClose) {
+                self.canvas.round_fill(cr, px(self, 5.0), mix(ink.body, ink.text, 18), 255);
+            }
+            self.canvas.text(&mut self.fonts.ui, "Close", (mr.x + mpad) as f32, cr.y + (rowh - uh) / 2, ink.text, cr);
+            let keys = "Ctrl Shift J";
+            let kw = self.fonts.ui.width(keys) + px(self, 12.0);
+            self.canvas.text(&mut self.fonts.ui, keys, (mr.x + mr.w - kw) as f32, cr.y + (rowh - uh) / 2, ink.faint, cr);
+            menu_hits.push((cr, Hit::MenuClose));
+            // The menu itself takes the pointer (nothing under it lit).
+            menu_hits.insert(0, (mr, Hit::Menu));
+            self.canvas.clip = clip_was;
+        }
+        // One card round the pane and its Tools, a line where they meet.
         let focused = self.focused() == Some(id);
         let t = self.cur_theme;
-        let edge = mix(t.bg, if t.dark { 0xFFFFFF } else { 0x000000 }, if focused { 36 } else { 16 });
-        self.canvas.card(r, radius, ink.ground, edge);
-        self.damage.push(r);
-        // Later pushes win (the body's buttons over its rows).
+        let lift = if t.dark { 0xFFFFFF } else { 0x000000 };
+        let edge = mix(t.bg, lift, if focused { 36 } else { 16 });
+        let (card, seam) = self.tools_card(id).unwrap_or((r, Rect::default()));
+        self.canvas.card(card, radius, ink.ground, edge);
+        self.canvas.fill(seam, mix(t.bg, lift, 16));
+        self.damage.push(card);
+        // Later pushes win (the body's buttons over its rows, the menu over all).
         self.tools_hits.push((body, id, Hit::Body));
-        for (hr, h) in hits.into_iter().chain(body_hits) {
+        for (hr, h) in hits.into_iter().chain(body_hits).chain(menu_hits) {
             self.tools_hits.push((hr, id, h));
         }
     }
@@ -481,43 +544,24 @@ impl App {
         [None, None, n(running), n(timers), n(notes), None]
     }
 
-    /// A tab's mark, drawn: the icon font's where it has one, lines where
-    /// it has not (a clock, a list).
-    pub(super) fn draw_tab_icon(&mut self, t: Tab, r: Rect, color: u32) {
-        match t {
-            Tab::Find => self.canvas.icon_in(icons::SEARCH, r, r.w, color),
-            Tab::Background => self.canvas.icon_in(icons::LAYERS, r, r.w, color),
-            Tab::Notes => self.canvas.icon_in(icons::PENCIL, r, r.w, color),
-            Tab::Clipboard => self.canvas.icon_in(icons::COPY, r, r.w, color),
-            Tab::Timers => self.draw_clock(r, color),
-            Tab::Outline => {
-                // Three rows, a dot before each.
-                let line = self.px(1.4).max(1);
-                for i in 0..3 {
-                    let y = r.y + r.h / 4 + i * r.h / 4;
-                    let d = line + 1;
-                    self.canvas.fill(Rect { x: r.x + r.w / 8, y: y - d / 2, w: d, h: d }, color);
-                    self.canvas.fill(Rect { x: r.x + r.w * 3 / 8, y: y - line / 2, w: r.w * 5 / 8, h: line }, color);
-                }
-            }
-        }
-    }
-
-    /// A side to dock at: a small pane, a line where the panel begins and
-    /// its side filled.
-    fn draw_dock_glyph(&mut self, d: Dock, button: Rect, color: u32) {
+    /// A side to dock at, as DevTools draws it: a small pane, a line where
+    /// the panel begins; the side it is on filled.
+    fn draw_dock_glyph(&mut self, d: Dock, button: Rect, color: u32, here: bool) {
         let line = self.px(1.25).max(1);
-        let s = self.px(14.0);
+        let s = self.px(16.0);
         let q = Rect { x: button.x + (button.w - s) / 2, y: button.y + (button.h - s) / 2, w: s, h: s };
         self.canvas.ring(q, self.px(2.5), line, color);
         let k = s * 4 / 10;
-        let side = match d {
-            Dock::Left => Rect { w: k, ..q },
-            Dock::Right => Rect { x: q.x + s - k, w: k, ..q },
-            Dock::Top => Rect { h: k, ..q },
-            Dock::Bottom => Rect { y: q.y + s - k, h: k, ..q },
+        let (side, cut) = match d {
+            Dock::Left => (Rect { w: k, ..q }, Rect { x: q.x + k, w: line, ..q }),
+            Dock::Right => (Rect { x: q.x + s - k, w: k, ..q }, Rect { x: q.x + s - k - line, w: line, ..q }),
+            Dock::Top => (Rect { h: k, ..q }, Rect { y: q.y + k, h: line, ..q }),
+            Dock::Bottom => (Rect { y: q.y + s - k, h: k, ..q }, Rect { y: q.y + s - k - line, h: line, ..q }),
         };
-        self.canvas.round_fill(side, self.px(2.5), color, 140);
+        self.canvas.fill(cut, color);
+        if here {
+            self.canvas.round_fill(side, self.px(2.5), color, 200);
+        }
     }
 
     /// A clock: a ring, its hands.
@@ -529,21 +573,6 @@ impl App {
         let c = (q.x + s / 2, q.y + s / 2);
         self.canvas.fill(Rect { x: c.0 - line / 2, y: q.y + s / 4, w: line, h: s / 4 + line / 2 }, color);
         self.canvas.fill(Rect { x: c.0, y: c.1 - line / 2, w: s / 5, h: line }, color);
-    }
-
-    /// The Tools mark (the header's button, the pane's menu): a pane with a
-    /// side docked at its right, three short tab lines in it.
-    pub(in crate::app) fn draw_tools_mark(&mut self, r: Rect, color: u32) {
-        let line = self.px(1.25).max(1);
-        let s = r.w.min(r.h);
-        let q = Rect { x: r.x + (r.w - s) / 2, y: r.y + (r.h - s) / 2, w: s, h: s };
-        self.canvas.ring(q, self.px(2.5), line, color);
-        let x = q.x + s * 6 / 10;
-        self.canvas.fill(Rect { x, y: q.y, w: line, h: s }, color);
-        for i in 1..=3 {
-            let y = q.y + s * i / 4 - line / 2;
-            self.canvas.fill(Rect { x: x + line + self.px(1.5), y, w: q.x + s - x - line - self.px(3.5), h: line }, color);
-        }
     }
 
     /// The pointer over a panel: what it is on lit. True when it is on one.
@@ -575,7 +604,7 @@ impl App {
         let hit_now = self.tools_hits.iter().rev().find(|(r, _, _)| r.contains(x, y)).map(|(_, i, h)| (*i, *h));
         let mut closed = false;
         for (pid, v) in self.tools.iter_mut() {
-            let keep = matches!(hit_now, Some((i, Hit::Dock | Hit::DockTo(_))) if i == *pid);
+            let keep = matches!(hit_now, Some((i, Hit::Dock | Hit::DockTo(_) | Hit::Menu)) if i == *pid);
             if v.docking.is_some() && !keep {
                 v.docking = None;
                 closed = true;
@@ -628,6 +657,20 @@ impl App {
                 }
                 self.tools_dock(id, k);
                 return true;
+            }
+            Hit::Menu => {}
+            Hit::MenuClose => {
+                if let Some(v) = self.tools.get_mut(&id) {
+                    v.docking = None;
+                }
+                self.tools_toggle(id, None, false);
+                return true;
+            }
+            Hit::More => {
+                // The tabs that do not fit, in a menu under ».
+                let hidden = self.tools.get(&id).map(|v| v.hidden.clone()).unwrap_or_default();
+                let items = hidden.iter().map(|t| Some(crate::palette::Item { label: t.name().to_string(), hint: String::new(), action: crate::palette::Action::ToolsTab(id, t.index() as u8) })).collect();
+                self.open_items_menu(items);
             }
             Hit::Field => self.tools_focus = Some(id),
             Hit::Body => self.tools_focus = None,
@@ -846,11 +889,8 @@ impl App {
         let (r, id, h) = self.tools_hits.iter().rev().find(|(r, _, _)| r.contains(x, y))?;
         let tab = self.tools.get(id)?.tab;
         let words = match h {
-            Hit::Dock => "Dock".to_string(),
             Hit::DockTo(k) => format!("Dock {}", Dock::ALL.get(*k as usize).copied().unwrap_or_default().name().to_lowercase()),
             Hit::Close => "Close Tools  ·  Ctrl Shift J".to_string(),
-            Hit::Tab(t) if !t.key().is_empty() => format!("{}  ·  {}", t.name(), t.key()),
-            Hit::Tab(t) => t.name().to_string(),
             Hit::Act(_, a) => match (tab, a) {
                 (Tab::Background, 0) => "Open in pane".into(),
                 (Tab::Background, 1) => "Stop".into(),
@@ -916,5 +956,73 @@ impl App {
             self.full = true;
             self.relayout();
         }
+    }
+}
+
+impl App {
+    /// The line between a pane and its Tools under the point (a few pixels
+    /// either side of it), and which way it moves.
+    fn tools_seam_at(&self, x: i32, y: i32) -> Option<(PaneId, bool)> {
+        let grab = self.px(4.0);
+        self.tools_rects.keys().find_map(|id| {
+            let (_, seam) = self.tools_card(*id)?;
+            let across = seam.w == 1;
+            let zone = if across { Rect { x: seam.x - grab, w: 2 * grab + 1, ..seam } } else { Rect { y: seam.y - grab, h: 2 * grab + 1, ..seam } };
+            zone.contains(x, y).then_some((*id, across))
+        })
+    }
+
+    /// A press on that line: it is held, to be dragged (as DevTools' is).
+    pub(super) fn tools_drag_start(&mut self, x: i32, y: i32) -> bool {
+        let Some((id, _)) = self.tools_seam_at(x, y) else { return false };
+        self.tools_drag = Some(id);
+        true
+    }
+
+    /// The pointer moved: the held line follows it, the panel as wide (or
+    /// tall) as that leaves it; not held, the resize pointer over the line.
+    /// True when the move was the line's.
+    pub(super) fn tools_drag_move(&mut self, x: i32, y: i32) -> bool {
+        let Some(id) = self.tools_drag else {
+            let on = self.tools_seam_at(x, y);
+            if let (Some((_, across)), Some(w)) = (on, &self.window) {
+                w.set_cursor(if across { CursorIcon::ColResize } else { CursorIcon::RowResize });
+            }
+            return on.is_some();
+        };
+        let Some((card, _)) = self.tools_card(id) else {
+            self.tools_drag = None;
+            return false;
+        };
+        let dock = self.tools.get(&id).map(|v| v.dock).unwrap_or_default();
+        let size = match dock {
+            Dock::Right => card.x + card.w - x,
+            Dock::Left => x - card.x,
+            Dock::Bottom => card.y + card.h - y,
+            Dock::Top => y - card.y,
+        };
+        let least = self.px(120.0);
+        if let Some(v) = self.tools.get_mut(&id) {
+            if v.size == size {
+                return true;
+            }
+            v.size = size.max(least);
+        }
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.full = true;
+        }
+        self.tools_dirty = true;
+        self.full = true;
+        self.relayout();
+        true
+    }
+
+    /// The line let go: the size kept.
+    pub(super) fn tools_drag_end(&mut self) -> bool {
+        if self.tools_drag.take().is_none() {
+            return false;
+        }
+        self.save_tools();
+        true
     }
 }
