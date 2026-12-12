@@ -467,6 +467,12 @@ pub struct App {
     /// pointer is on, and the height its grip has made so far.
     quake_hits: Vec<(Rect, quake::QuakeHit)>,
     quake_lit: Option<quake::QuakeHit>,
+    /// The quake bar's tabs scrolled sideways: how far, how far they can go,
+    /// where they are drawn, and the pane last brought into view (quake.rs).
+    quake_scroll: i32,
+    quake_scroll_max: i32,
+    quake_strip: Rect,
+    quake_tab_shown: Option<PaneId>,
     quake_drag_h: Option<(i32, i32)>,
     /// Names given to terminals, as the file every window shares holds them.
     term_names: Vec<(String, u64, String)>,
@@ -1004,6 +1010,10 @@ impl App {
             quake_shown: false,
             quake_hits: Vec::new(),
             quake_lit: None,
+            quake_scroll: 0,
+            quake_scroll_max: 0,
+            quake_strip: Rect::default(),
+            quake_tab_shown: None,
             quake_drag_h: None,
             term_names: persist::load_term_names(),
             term_names_mtime: std::fs::metadata(persist::state_dir().join("names")).ok().and_then(|m| m.modified().ok()),
@@ -5699,7 +5709,7 @@ impl ApplicationHandler<()> for App {
                     }
                     MouseScrollDelta::PixelDelta(p) => -(p.y / self.fonts.cell_h as f64) as isize,
                 };
-                if lines != 0 && !self.finder_wheel(lines) && !self.title_wheel(lines) && !self.settings_scroll(lines) && !self.tools_wheel(self.pointer.0, self.pointer.1, lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
+                if lines != 0 && !self.finder_wheel(lines) && !self.title_wheel(lines) && !self.quake_bar_wheel(lines) && !self.settings_scroll(lines) && !self.tools_wheel(self.pointer.0, self.pointer.1, lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
                     self.scroll(lines);
                 }
             }

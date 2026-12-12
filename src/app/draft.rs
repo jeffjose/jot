@@ -109,7 +109,9 @@ impl App {
     /// what `old` was saved as, unless that is what it shows now; else kept.
     pub(super) fn peeked(&mut self, old: PaneId, new: PaneId, peek: bool) {
         let was = self.peeks.remove(&old).unwrap_or_else(|| base_id(old));
-        if peek && was != base_id(new) {
+        // The quake window has no looks: its one layout is what you work in,
+        // so a terminal clicked into a pane there stays (no KEEP).
+        if peek && !crate::quake_mode() && was != base_id(new) {
             self.peeks.insert(new, was);
         }
         self.side_dirty = true;

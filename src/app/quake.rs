@@ -571,79 +571,145 @@ impl App {
             hits.push((tall, QuakeHit::Height));
             left_of = tall.x;
         }
-        // The machine's terminals, as its sidebar rows laid flat: those in a
-        // pane here first, then a hairline, then the rest. Each the
-        // sidebar's mark (the program it runs, else its project's, else a
-        // dot), its name, and its number at the right, ringed while a pane
-        // here shows it; the one you are in on the row's fill. Then +.
+        // The machine's terminals, as tabs (QK1 to QK6 on the "jot: not
+        // built yet" canvas). In their numbers' order always: a click never
+        // moves one. Each: where it is when a pane here shows it (a tiny
+        // picture of the panes, its own filled), else the sidebar's mark;
+        // a name that tells it from the others (what runs, with its first
+        // word after it; else its folder, with the one above it where
+        // another has the same); its number, ringed while on screen. More
+        // than fit: they scroll sideways under the wheel, a fade at an end
+        // with more, the one you are in brought into view, as the title
+        // bar's. Then +.
         let plus_w = bh + px(4.0);
-        let end = left_of - px(12.0) - plus_w;
+        let start = tile.x + tile.w + px(4.0);
+        let room = (left_of - px(12.0) - plus_w - px(4.0) - start).max(0);
         let focus = self.focused().map(crate::mux::base_id);
-        let mut x = tile.x + tile.w + px(4.0);
-        // In their numbers' order, always: a click never moves a tab (one on
-        // screen or not is said by its ring and ink, not by where it sits),
-        // so what is under the pointer stays what was clicked.
         let mut terms: Vec<_> = self.side_terminals().into_iter().filter(|t| t.k == k).collect();
         terms.sort_by_key(|t| (self.term_numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.sid));
         let (ih, sh) = (px(13.0), self.fonts.small.height);
-        // More than fit: the first ones left out until the one you are in
-        // fits, the rest after it as fit.
-        let tab_w = |app: &mut App, t: &sidebar::SideTerm| {
-            let num = app.term_numbers.get(&(t.k, t.sid)).map(|n| n.to_string());
-            let chip_w = num.as_ref().map_or(0, |n| (app.fonts.small.width(n) + px(10.0)).max(px(22.0)));
-            let fixed = px(8.0) + ih + px(8.0) + if chip_w > 0 { px(8.0) + chip_w } else { 0 } + px(6.0);
-            (fixed + app.fonts.ui.width(&t.label)).min(px(200.0)) + px(2.0)
-        };
-        let widths: Vec<i32> = terms.iter().map(|t| tab_w(self, t)).collect();
-        if let Some(cur) = terms.iter().position(|t| t.here && t.pane.map(crate::mux::base_id) == focus) {
-            let mut skip = 0;
-            while skip < cur && x + widths[skip..=cur].iter().sum::<i32>() > end {
-                skip += 1;
-            }
-            terms.drain(..skip);
-        }
-        for t in terms {
+        // Their names: what runs ("cargo build"), else the folder; the same
+        // folder twice, the one above it said too.
+        let base: Vec<String> = terms
+            .iter()
+            .map(|t| match &t.cmd {
+                Some(cmd) => {
+                    let words: Vec<&str> = super::commands::without_cd(cmd).split_whitespace().take(2).collect();
+                    let first = words.first().map(|w| w.rsplit('/').next().unwrap_or(w)).unwrap_or("");
+                    match words.get(1).filter(|w| !w.starts_with('-')) {
+                        Some(second) => format!("{first} {second}"),
+                        None => first.to_string(),
+                    }
+                }
+                None => t.label.clone(),
+            })
+            .collect();
+        // (Only where the same name stands for two folders: the same folder
+        // twice is told apart by the numbers.)
+        let cwds: Vec<Option<String>> = terms.iter().map(|t| t.pane.and_then(|p| self.panes.get(&p)).and_then(|p| p.pty.cwd()).filter(|_| t.cmd.is_none()).map(|c| crate::persist::shorten(&c))).collect();
+        let names: Vec<String> = (0..terms.len())
+            .map(|i| {
+                let n = &base[i];
+                let Some(path) = &cwds[i] else { return n.clone() };
+                let apart = (0..terms.len()).any(|j| j != i && base[j] == *n && cwds[j].as_ref().is_some_and(|o| o != path));
+                let parts: Vec<&str> = path.trim_end_matches('/').rsplit('/').take(2).collect();
+                if apart && parts.len() == 2 { format!("{}/{}", parts[1], parts[0]) } else { n.clone() }
+            })
+            .collect();
+        let gap = px(2.0);
+        let mut widths = Vec::with_capacity(terms.len());
+        for (t, name) in terms.iter().zip(&names) {
             let num = self.term_numbers.get(&(t.k, t.sid)).map(|n| n.to_string());
-            let label = t.label.clone();
             let chip_w = num.as_ref().map_or(0, |n| (self.fonts.small.width(n) + px(10.0)).max(px(22.0)));
             let editing = self.inline.as_ref().is_some_and(|i| i.target == super::inline::Target::Terminal(t.k, t.sid));
-            let fixed = px(8.0) + ih + px(8.0) + if chip_w > 0 { px(8.0) + chip_w } else { 0 } + px(6.0);
-            let w = (fixed + self.fonts.ui.width(&label)).min(px(200.0)).max(if editing { px(220.0) } else { 0 });
-            if x + w > end {
-                break;
+            let fixed = px(8.0) + px(16.0) + px(8.0) + if chip_w > 0 { px(8.0) + chip_w } else { 0 } + px(6.0);
+            widths.push((fixed + self.fonts.ui.width(name)).min(px(220.0)).max(if editing { px(220.0) } else { 0 }));
+        }
+        let total: i32 = widths.iter().map(|w| w + gap).sum();
+        let seen = total.min(room);
+        let strip = Rect { x: start, y: bar.y, w: seen, h };
+        let resized = self.quake_strip.w != strip.w;
+        self.quake_strip = strip;
+        self.quake_scroll_max = (total - room).max(0);
+        let is_current = |t: &sidebar::SideTerm| t.here && t.pane.map(crate::mux::base_id) == focus;
+        if let Some(cur) = terms.iter().position(is_current) {
+            let cur_id = terms[cur].pane.map(crate::mux::base_id);
+            if self.quake_tab_shown != cur_id || resized {
+                let l: i32 = widths[..cur].iter().map(|w| w + gap).sum();
+                let r = l + widths[cur];
+                if l < self.quake_scroll {
+                    self.quake_scroll = l;
+                } else if r > self.quake_scroll + room {
+                    self.quake_scroll = r - room;
+                }
+                self.quake_tab_shown = cur_id;
             }
+        }
+        self.quake_scroll = self.quake_scroll.clamp(0, self.quake_scroll_max);
+        // The panes here, for the pictures of where each is.
+        let mut here_ids = Vec::new();
+        self.ws().root.panes(&mut here_ids);
+        let here_rects: Vec<(PaneId, Rect)> = here_ids.iter().filter_map(|id| self.panes.get(id).map(|p| (*id, p.rect))).collect();
+        let clip_was = self.canvas.clip.replace(strip);
+        let mut x = start - self.quake_scroll;
+        for ((t, name), &w) in terms.iter().zip(&names).zip(&widths) {
+            if x > strip.x + strip.w || x + w < strip.x {
+                x += w + gap;
+                continue;
+            }
+            let num = self.term_numbers.get(&(t.k, t.sid)).map(|n| n.to_string());
+            let chip_w = num.as_ref().map_or(0, |n| (self.fonts.small.width(n) + px(10.0)).max(px(22.0)));
             let r = Rect { x, y: by, w, h: bh };
             let hit = match t.pane {
                 Some(p) => QuakeHit::Term(sidebar::SideHit::Pane(p)),
                 None => QuakeHit::Term(sidebar::SideHit::Free(t.k, t.sid)),
             };
-            let current = t.here && t.pane.map(crate::mux::base_id) == focus;
+            let current = is_current(t);
             if current {
                 self.canvas.round_fill(r, px(6.0), lift, 34);
             } else if lit == Some(hit) {
                 self.canvas.round_fill(r, px(6.0), lift, 16);
             }
             let mut cx = r.x + px(8.0);
-            let icon_r = Rect { x: cx, y: bar.y + (h - ih) / 2, w: ih, h: ih };
-            if let Some(m) = t.prog {
-                self.canvas.icon_in(m, icon_r, ih, if current { c.text } else { c.dim });
-            } else if let Some(pr) = &t.project {
-                let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
-                self.canvas.icon_in(pr.icon, icon_r, ih, tone);
-            } else {
-                let d = px(6.0);
-                let dot = match t.status {
-                    1 => 0x3DBB7E,
-                    2 => 0xE5484D,
-                    _ => mix(c.side, c.text, 60),
-                };
-                self.canvas.round_fill(Rect { x: cx + (ih - d) / 2, y: bar.y + (h - d) / 2, w: d, h: d }, d / 2, dot, 255);
+            let ink = if current { c.text } else { c.dim };
+            // On screen: a picture of the panes here, its own filled.
+            let shown_in = t.pane.filter(|_| t.here).and_then(|p| here_rects.iter().find(|(id, _)| *id == p).map(|(_, r)| *r));
+            match shown_in {
+                Some(mine) if here_rects.len() > 1 => {
+                    let (gw, gh) = (px(16.0), px(11.0));
+                    let g = Rect { x: cx, y: bar.y + (h - gh) / 2, w: gw, h: gh };
+                    let x0 = here_rects.iter().map(|(_, r)| r.x).min().unwrap_or(0);
+                    let y0 = here_rects.iter().map(|(_, r)| r.y).min().unwrap_or(0);
+                    let x1 = here_rects.iter().map(|(_, r)| r.x + r.w).max().unwrap_or(1);
+                    let y1 = here_rects.iter().map(|(_, r)| r.y + r.h).max().unwrap_or(1);
+                    let (sw, shh) = ((x1 - x0).max(1) as f32, (y1 - y0).max(1) as f32);
+                    for (_, pr) in &here_rects {
+                        let qx = g.x + ((pr.x - x0) as f32 / sw * gw as f32).round() as i32;
+                        let qy = g.y + ((pr.y - y0) as f32 / shh * gh as f32).round() as i32;
+                        let qw = ((pr.w as f32 / sw * gw as f32).round() as i32 - 1).max(1);
+                        let qh = ((pr.h as f32 / shh * gh as f32).round() as i32 - 1).max(1);
+                        let on = *pr == mine;
+                        self.canvas.round_fill(Rect { x: qx, y: qy, w: qw, h: qh }, px(1.5), if on { ink } else { mix(c.side, c.text, 50) }, 255);
+                    }
+                }
+                _ => {
+                    let icon_r = Rect { x: cx + (px(16.0) - ih) / 2, y: bar.y + (h - ih) / 2, w: ih, h: ih };
+                    if let Some(m) = t.prog {
+                        self.canvas.icon_in(m, icon_r, ih, ink);
+                    } else if let Some(pr) = &t.project {
+                        let tone = if !pr.colored { c.dim } else if self.cur_theme.dark { mix(pr.color, 0xFFFFFF, 40) } else { pr.color };
+                        self.canvas.icon_in(pr.icon, icon_r, ih, tone);
+                    } else {
+                        let d = px(6.0);
+                        self.canvas.round_fill(Rect { x: icon_r.x + (ih - d) / 2, y: bar.y + (h - d) / 2, w: d, h: d }, d / 2, mix(c.side, c.text, 60), 255);
+                    }
+                }
             }
-            cx += ih + px(8.0);
+            cx += px(16.0) + px(8.0);
             let name_end = r.x + r.w - px(6.0) - if chip_w > 0 { chip_w + px(8.0) } else { 0 };
             let color = if current { c.text } else if t.here { mix(c.dim, c.text, 160) } else { c.dim };
             if self.draw_inline(super::inline::Target::Terminal(t.k, t.sid), cx, ty, (name_end - cx).max(0), false, bar).is_none() {
-                self.canvas.text_fit(&mut self.fonts.ui, &label, cx, ty, (name_end - cx).max(0), color, r);
+                self.canvas.text_fit(&mut self.fonts.ui, name, cx, ty, (name_end - cx).max(0), color, r);
             }
             if let Some(n) = &num {
                 let chip = Rect { x: r.x + r.w - px(6.0) - chip_w, y: bar.y + (h - sh - px(4.0)) / 2, w: chip_w, h: sh + px(4.0) };
@@ -654,9 +720,25 @@ impl App {
                 let ncolor = if current { c.text } else if t.here { c.dim } else { mix(c.side, c.dim, 160) };
                 self.canvas.text(&mut self.fonts.small, n, (chip.x + (chip_w - tw) / 2) as f32, chip.y + px(2.0), ncolor, r);
             }
-            hits.push((r, hit));
-            x += w + px(2.0);
+            // Its place, the part in sight only.
+            let (a, b) = (r.x.max(strip.x), (r.x + r.w).min(strip.x + strip.w));
+            if b > a {
+                hits.push((Rect { x: a, w: b - a, ..r }, hit));
+            }
+            x += w + gap;
         }
+        // Where there are more past an end: the tabs fade into the bar.
+        let fade = px(24.0);
+        for (more, left) in [(self.quake_scroll > 0, true), (self.quake_scroll < self.quake_scroll_max, false)] {
+            if more {
+                for s in 0..fade {
+                    let col = if left { strip.x + s } else { strip.x + strip.w - 1 - s };
+                    self.canvas.round_fill(Rect { x: col, y: bar.y + 1, w: 1, h: h - 2 }, 0, c.side, (255 - 255 * s / fade) as u32);
+                }
+            }
+        }
+        self.canvas.clip = clip_was;
+        let mut x = start + seen;
         // A new terminal on the machine, beside the pane you are in (the
         // sidebar's +).
         let plus = Rect { x: x + px(2.0), y: by, w: plus_w, h: bh };
@@ -1440,5 +1522,24 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+}
+
+impl App {
+    /// The wheel over the quake bar's tabs, more of them than fit: they
+    /// scroll sideways (down to the right), as the title bar's. True when
+    /// it was theirs.
+    pub(super) fn quake_bar_wheel(&mut self, lines: isize) -> bool {
+        let (x, y) = self.pointer;
+        if !crate::quake_mode() || !self.quake_strip.contains(x, y) || self.quake_scroll_max == 0 {
+            return false;
+        }
+        let to = (self.quake_scroll + lines as i32 * self.px(20.0)).clamp(0, self.quake_scroll_max);
+        if to != self.quake_scroll {
+            self.quake_scroll = to;
+            self.quake_dirty = true;
+            self.redraw();
+        }
+        true
     }
 }
