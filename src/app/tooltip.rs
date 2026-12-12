@@ -1,13 +1,16 @@
 //! Tooltips, as jog draws them: what a button does, and its key, in a
 //! small box of its own with a little shadow, standing clear of the button
 //! (under it, the buttons being along the tops of panes), kept inside the
-//! window. Shown as soon as the pointer is on the button, gone as it leaves.
+//! window. Shown once the pointer has rested on the button a moment (at
+//! once while one was just up), gone as it leaves.
 
 use super::ease;
 use super::*;
 
 /// How long after a tooltip goes the next comes up without fading in.
-const TIP_WARM: Duration = Duration::from_millis(600);
+pub(super) const TIP_WARM: Duration = Duration::from_millis(600);
+/// How long the pointer rests on a button before its tooltip comes up.
+pub(super) const TIP_DELAY: Duration = Duration::from_millis(500);
 
 impl App {
     /// What the pointer is on that has a tooltip: the button's place, and
@@ -177,5 +180,23 @@ impl App {
             self.appear_at.insert("tip".into(), Instant::now() - ease::QUICK);
         }
         self.appear_float("tip", area, 0, 0);
+    }
+}
+
+impl App {
+    /// A tooltip waited for: the time to wake for it, and once that has
+    /// come, drawn (it shows at once from then on).
+    pub(super) fn tip_tick(&mut self) -> Option<Instant> {
+        let (r, at, now) = self.tip_wait?;
+        if now || self.tip_shown.is_some() {
+            return None;
+        }
+        let due = at + TIP_DELAY;
+        if due > Instant::now() {
+            return Some(due);
+        }
+        self.tip_wait = Some((r, at, true));
+        self.redraw();
+        None
     }
 }

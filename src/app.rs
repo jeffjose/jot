@@ -487,6 +487,8 @@ pub struct App {
     replaced: Vec<(PaneId, PaneId)>,
     /// The tooltip drawn: where its button is, and what it says.
     tip_shown: Option<(Rect, String)>,
+    /// The tooltip waited for: its button, since when, and whether it shows at once (tooltip.rs).
+    tip_wait: Option<(Rect, Instant, bool)>,
     /// When a tooltip was last up: another shown soon after (the pointer
     /// moving along a row of buttons) does not fade in again.
     tip_last: Option<Instant>,
@@ -1008,6 +1010,7 @@ impl App {
             stepping: None,
             replaced: Vec::new(),
             tip_shown: None,
+            tip_wait: None,
             tip_last: None,
             tip_quiet: None,
             tip_quiet_at: None,
@@ -3821,6 +3824,27 @@ impl App {
                 self.tip_quiet = None;
             }
         }
+        // Not at once: after the pointer rests on it a moment, as Chrome's
+        // and Claude Code's (tooltip.rs); at once again while one was just up.
+        match (&self.tip_shown, self.tip_wait) {
+            (Some((r, _)), Some((wr, at, now))) if wr == *r => {
+                if !now && at.elapsed() < tooltip::TIP_DELAY {
+                    self.tip_shown = None;
+                }
+            }
+            (Some((r, _)), _) => {
+                let warm = self.tip_last.is_some_and(|t| t.elapsed() < tooltip::TIP_WARM);
+                self.tip_wait = Some((*r, Instant::now(), warm));
+                if !warm {
+                    self.tip_shown = None;
+                }
+            }
+            (None, _) => {
+                if self.tooltip().is_none() {
+                    self.tip_wait = None;
+                }
+            }
+        }
         // If any floating overlay, tooltip, toast, or CPU fallback is active,
         // materialize any panes whose CPU canvas pixels were deferred during GPU
         // VRAM scroll-blitting before `floats_off` / overlays blend over them.
@@ -5824,6 +5848,11 @@ impl App {
         // A card due once the pointer has rested on a link, or a "Copied" to
         // let go: the window woken then (card.rs).
         let soon = match self.card_tick() {
+            Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
+            None => soon,
+        };
+        // A tooltip, due after a rest on its button (tooltip.rs).
+        let soon = match self.tip_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,
         };
