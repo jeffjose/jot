@@ -361,7 +361,8 @@ impl App {
         // Machine by machine, every terminal on it, in one flat list in the
         // order they were made: those a pane here shows (with its number
         // when it is in the workspace you are in) and those none does.
-        let terms = self.side_terminals();
+        let mut terms = self.side_terminals();
+        self.tell_apart(&mut terms);
         let focus = self.focused();
         let srow = nh + px(10.0);
         // By project: each project a heading (its mark, its name, its
@@ -410,7 +411,7 @@ impl App {
                     }
                     // Under its project's heading, by its own name: no mark,
                     // the project's name not said again.
-                    let mut own = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: None, ws: t.ws, mark: None, prog: t.prog };
+                    let mut own = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: None, ws: t.ws, mark: None, prog: t.prog, when: None };
                     if let Some(p) = &project {
                         own.label = super::projects::without_project(&t.label, &p.name).to_string();
                     }
@@ -425,23 +426,70 @@ impl App {
             self.damage.push(area);
             return;
         }
-        // Recent: every terminal on every machine in one list, the one you
-        // were in last first, then by when you were last in each; those
-        // you have never been in after, by number. Kept across restarts
-        // (recent.rs).
+        // Recent (SB4 on the "jot: not built yet" canvas): every terminal on
+        // every machine, in groups by when you were last in it (On screen,
+        // Last hour, Today, Earlier), by number inside each, so a row moves
+        // only when its terminal changes group, never under the pointer on
+        // a click; when, at its right. Kept across restarts (recent.rs).
         if view == 1 {
-            let at: HashMap<(usize, u64), Option<u64>> = terms.iter().map(|t| ((t.k, t.sid), self.recent_at(t.k, t.sid))).collect();
-            let numbers = &self.term_numbers;
-            let mut order: Vec<&SideTerm> = terms.iter().collect();
-            order.sort_by_key(|t| (std::cmp::Reverse(at[&(t.k, t.sid)]), numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid));
-            for t in order {
-
-                if !shows(y, srow) {
-                    y += srow;
+            let now = super::clips::now_secs();
+            let today = super::clips::local(now).0;
+            let numbers = self.term_numbers.clone();
+            // While the pointer is on the sidebar, each terminal stays in the
+            // group it was in as it came (a click putting one on screen moves
+            // it when the pointer leaves, not under it).
+            let (px_, py_) = self.pointer;
+            let inside = px_ >= 0 && px_ < self.sidebar_w() && py_ >= 0;
+            if !inside {
+                self.recent_held = None;
+            }
+            let mut fresh: HashMap<(usize, u64), usize> = HashMap::new();
+            let mut grouped: [Vec<SideTerm>; 4] = Default::default();
+            for t in &terms {
+                let at = self.recent_at(t.k, t.sid);
+                let on_screen = t.here && t.pane.is_some();
+                let g = match at {
+                    _ if on_screen => 0,
+                    Some(a) if now.saturating_sub(a) < 3600 => 1,
+                    Some(a) if super::clips::local(a).0 == today => 2,
+                    _ => 3,
+                };
+                fresh.insert((t.k, t.sid), g);
+                let g = self.recent_held.as_ref().and_then(|h| h.get(&(t.k, t.sid)).copied()).unwrap_or(g);
+                let mut t = t.clone();
+                t.when = at.filter(|_| !on_screen).map(|a| {
+                    let s = now.saturating_sub(a);
+                    match s {
+                        0..=59 => "now".to_string(),
+                        60..=3599 => format!("{}m", s / 60),
+                        3600..=86_399 => format!("{}h", s / 3600),
+                        _ => format!("{}d", s / 86_400),
+                    }
+                });
+                grouped[g].push(t);
+            }
+            if inside && self.recent_held.is_none() {
+                self.recent_held = Some(fresh);
+            }
+            for (g, list) in grouped.iter_mut().enumerate() {
+                if list.is_empty() {
                     continue;
                 }
-                let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
-                y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
+                list.sort_by_key(|t| (numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid));
+                let head = Rect { x: pad, y, w: inner_w, h: row_h - px(6.0) };
+                if shows(head.y, head.h) {
+                    let name = ["On screen", "Last hour", "Today", "Earlier"][g];
+                    self.canvas.text(&mut self.fonts.side_small, name, (head.x + px(4.0)) as f32, head.y + head.h - dh - px(3.0), c.faint, clip);
+                }
+                y += head.h;
+                for t in list.iter() {
+                    if !shows(y, srow) {
+                        y += srow;
+                        continue;
+                    }
+                    let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
+                    y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
+                }
             }
             self.side_clip_end(clip_rows);
             self.side_scrolled_to(y, bottom);
@@ -521,7 +569,7 @@ impl App {
                             y += srow;
                             continue;
                         }
-                        let mut t2 = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: t.project.clone(), ws: t.ws, mark: None, prog: t.prog };
+                        let mut t2 = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: t.project.clone(), ws: t.ws, mark: None, prog: t.prog, when: None };
                         t2.mark = t.ws.and_then(|wi| look.get(&wi).copied());
                         let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
                         y = self.side_term_row(&t2, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
@@ -1273,6 +1321,7 @@ impl App {
 /// A terminal as the sidebar lists it: its machine and name in that
 /// machine's session; the pane here that shows it, if one does; what to
 /// call it; what it runs now; and how it is (0 idle, 1 running, 2 failed).
+#[derive(Clone)]
 pub(super) struct SideTerm {
     pub k: usize,
     pub sid: u64,
@@ -1292,6 +1341,8 @@ pub(super) struct SideTerm {
     /// The mark of the program it runs, when jot carries one: in its dot's
     /// place, gray.
     pub prog: Option<char>,
+    /// When you were last in it ("4m", "2h"), at its row's right: Recent's.
+    pub when: Option<String>,
 }
 
 impl App {
@@ -1324,7 +1375,7 @@ impl App {
                 let cmd = running.filter(|r| r.split_whitespace().next() != Some(label.as_str()) || r.contains(' '));
                 let project = self.badge_of(*id).map(|(p, _)| p);
                 super::projects::remember(k, sid, project.clone());
-                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: Some(wi), mark: None, prog });
+                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: Some(wi), mark: None, prog, when: None });
             }
         }
         for f in self.free_terminals() {
@@ -1337,7 +1388,7 @@ impl App {
                 None => (f.label, None, u8::from(f.running)),
             };
             let seen_prog = if status == 1 { cmd.as_deref().or(Some(label.as_str())).and_then(crate::canvas::icons::program_mark) } else { None };
-            out.push(SideTerm { k: f.k, sid: f.sid, pane: None, label: self.given_name(f.k, f.sid).unwrap_or(label), cmd, status, here: false, project: super::projects::remembered(f.k, f.sid), ws: None, mark: None, prog: seen_prog });
+            out.push(SideTerm { k: f.k, sid: f.sid, pane: None, label: self.given_name(f.k, f.sid).unwrap_or(label), cmd, status, here: false, project: super::projects::remembered(f.k, f.sid), ws: None, mark: None, prog: seen_prog, when: None });
         }
         // One on its way into a pane, in no list for the moment: its row
         // stays where it is, as it was.
@@ -1347,7 +1398,7 @@ impl App {
                     continue;
                 }
                 let Some((l, c, s)) = self.term_seen.get(&(*k, sid)) else { continue };
-                out.push(SideTerm { k: *k, sid, pane: None, label: self.given_name(*k, sid).unwrap_or_else(|| l.clone()), cmd: c.clone(), status: *s, here: false, project: super::projects::remembered(*k, sid), ws: None, mark: None, prog: c.as_deref().and_then(crate::canvas::icons::program_mark) });
+                out.push(SideTerm { k: *k, sid, pane: None, label: self.given_name(*k, sid).unwrap_or_else(|| l.clone()), cmd: c.clone(), status: *s, here: false, project: super::projects::remembered(*k, sid), ws: None, mark: None, prog: c.as_deref().and_then(crate::canvas::icons::program_mark), when: None });
             }
         }
         // By machine, then by number (one new since numbers were last given
@@ -1412,6 +1463,13 @@ impl App {
             let color = if focused { c.text } else if t.here { c.dim } else { mix(c.side, c.dim, 160) };
             self.canvas.text(&mut self.fonts.side_small, &badge, (chip.x + (bw - tw) / 2) as f32, chip.y + px(2.0), color, clip);
             right = chip.x - px(6.0);
+        }
+        // When you were last in it (Recent's).
+        if let Some(when) = &t.when {
+            let dh = self.fonts.side_small.height;
+            let ww = self.fonts.side_small.width(when);
+            self.canvas.text(&mut self.fonts.side_small, when, (right - ww) as f32, y + (h - dh) / 2, c.faint, clip);
+            right -= ww + px(8.0);
         }
         // Its workspace's mark, under Elsewhere: whose it is.
         if let Some((color, mark)) = t.mark {
@@ -1820,6 +1878,43 @@ impl App {
                 ]);
             }
             _ => {}
+        }
+    }
+}
+
+impl App {
+    /// Each terminal named so it can be told from the others, wherever they
+    /// are listed (the sidebar, quake's tabs): what runs with its first word
+    /// after it ("cargo build"); else its folder, with the one above it
+    /// where one name stands for two folders (the same folder twice is told
+    /// apart by the numbers). A name given by hand stays as given.
+    pub(super) fn tell_apart(&self, terms: &mut [SideTerm]) {
+        let given: Vec<bool> = terms.iter().map(|t| self.given_name(t.k, t.sid).is_some()).collect();
+        let base: Vec<String> = terms
+            .iter()
+            .zip(&given)
+            .map(|(t, g)| match (&t.cmd, g) {
+                (Some(cmd), false) => {
+                    let words: Vec<&str> = super::commands::without_cd(cmd).split_whitespace().take(2).collect();
+                    let first = words.first().map(|w| w.rsplit('/').next().unwrap_or(w)).unwrap_or("");
+                    match words.get(1).filter(|w| !w.starts_with('-')) {
+                        Some(second) => format!("{first} {second}"),
+                        None => first.to_string(),
+                    }
+                }
+                _ => t.label.clone(),
+            })
+            .collect();
+        let cwds: Vec<Option<String>> = terms
+            .iter()
+            .zip(&given)
+            .map(|(t, g)| t.pane.filter(|_| t.cmd.is_none() && !g).and_then(|p| self.panes.get(&p)).and_then(|p| p.pty.cwd()).map(|c| crate::persist::shorten(&c)))
+            .collect();
+        for i in 0..terms.len() {
+            let n = &base[i];
+            let apart = cwds[i].as_ref().is_some_and(|path| (0..terms.len()).any(|j| j != i && base[j] == *n && cwds[j].as_ref().is_some_and(|o| o != path)));
+            let parts: Vec<&str> = cwds[i].as_deref().unwrap_or("").trim_end_matches('/').rsplit('/').take(2).collect();
+            terms[i].label = if apart && parts.len() == 2 { format!("{}/{}", parts[1], parts[0]) } else { n.clone() };
         }
     }
 }

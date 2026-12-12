@@ -154,7 +154,7 @@ pub(in crate::app) fn now_secs() -> u64 {
 
 /// A time as it is said locally: (the day, as a number to tell days apart;
 /// "Dec 05"; "22:45").
-fn local(at: u64) -> (i64, String, String) {
+pub(in crate::app) fn local(at: u64) -> (i64, String, String) {
     let t = at as libc::time_t;
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();

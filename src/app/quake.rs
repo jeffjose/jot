@@ -588,34 +588,9 @@ impl App {
         let mut terms: Vec<_> = self.side_terminals().into_iter().filter(|t| t.k == k).collect();
         terms.sort_by_key(|t| (self.term_numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.sid));
         let (ih, sh) = (px(13.0), self.fonts.small.height);
-        // Their names: what runs ("cargo build"), else the folder; the same
-        // folder twice, the one above it said too.
-        let base: Vec<String> = terms
-            .iter()
-            .map(|t| match &t.cmd {
-                Some(cmd) => {
-                    let words: Vec<&str> = super::commands::without_cd(cmd).split_whitespace().take(2).collect();
-                    let first = words.first().map(|w| w.rsplit('/').next().unwrap_or(w)).unwrap_or("");
-                    match words.get(1).filter(|w| !w.starts_with('-')) {
-                        Some(second) => format!("{first} {second}"),
-                        None => first.to_string(),
-                    }
-                }
-                None => t.label.clone(),
-            })
-            .collect();
-        // (Only where the same name stands for two folders: the same folder
-        // twice is told apart by the numbers.)
-        let cwds: Vec<Option<String>> = terms.iter().map(|t| t.pane.and_then(|p| self.panes.get(&p)).and_then(|p| p.pty.cwd()).filter(|_| t.cmd.is_none()).map(|c| crate::persist::shorten(&c))).collect();
-        let names: Vec<String> = (0..terms.len())
-            .map(|i| {
-                let n = &base[i];
-                let Some(path) = &cwds[i] else { return n.clone() };
-                let apart = (0..terms.len()).any(|j| j != i && base[j] == *n && cwds[j].as_ref().is_some_and(|o| o != path));
-                let parts: Vec<&str> = path.trim_end_matches('/').rsplit('/').take(2).collect();
-                if apart && parts.len() == 2 { format!("{}/{}", parts[1], parts[0]) } else { n.clone() }
-            })
-            .collect();
+        // Their names, told apart (sidebar.rs tell_apart).
+        self.tell_apart(&mut terms);
+        let names: Vec<String> = terms.iter().map(|t| t.label.clone()).collect();
         let gap = px(2.0);
         let mut widths = Vec::with_capacity(terms.len());
         for (t, name) in terms.iter().zip(&names) {

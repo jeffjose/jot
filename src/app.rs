@@ -715,6 +715,9 @@ pub struct App {
     /// you are in: the sidebar's Recent.
     term_recent: recent::Recent,
     term_last: Option<(usize, u64)>,
+    /// Recent's groups as they were when the pointer came onto the sidebar,
+    /// held while it is there (nothing moves under it): each terminal's.
+    recent_held: Option<HashMap<(usize, u64), usize>>,
     /// The workspace last shown there, so that one gone to is scrolled to.
     side_ws_seen: Option<usize>,
     /// Panes shown for a look (draft.rs): each with the terminal its
@@ -1138,6 +1141,7 @@ impl App {
             side_bar_lit: false,
             term_recent: recent::Recent::load(),
             term_last: None,
+            recent_held: None,
             side_ws_seen: None,
             peeks: HashMap::new(),
             layout_undo: HashMap::new(),
@@ -3102,6 +3106,13 @@ impl App {
     }
 
     fn mouse_move(&mut self, x: i32, y: i32) {
+        // Off the sidebar: Recent's held groups let go, its rows to where they
+        // are now (sidebar.rs).
+        if self.recent_held.is_some() && x >= self.sidebar_w() {
+            self.recent_held = None;
+            self.side_dirty = true;
+            self.redraw();
+        }
         self.pointer = (x, y);
         self.float_track(x, y);
         // The sidebar tucked away: shown over the panes from the left edge.
