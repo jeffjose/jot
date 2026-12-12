@@ -595,13 +595,12 @@ impl App {
                 self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if here { 18 } else { 12 }), 255);
                 self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 34));
             } else if here {
-                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 14 }), 255);
-                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 30));
+                // The one you are in (P1 on the "jot: not built yet" canvas):
+                // lighter, edged; the others a faint fill, no edge.
+                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 42 } else { 36 }), 255);
+                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 62));
             } else {
-                if on_tab {
-                    self.canvas.round_fill(tab, px(7.0), hover, 255);
-                }
-                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 12));
+                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 9 }), 255);
             }
             self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, color, marks.get(i).copied());
             if named(i) {
@@ -644,7 +643,7 @@ impl App {
             if let Some(xr) = close {
                 let on_x = lit == Some(TitleHit::TabClose(*d));
                 if on_tab || here {
-                    let ground = if here { mix(c.side, c.text, if on_tab { 18 } else { 14 }) } else { hover };
+                    let ground = if here { mix(c.side, c.text, if on_tab { 42 } else { 36 }) } else { mix(c.side, c.text, 18) };
                     let (top, tall) = (tab.y + px(3.0), th - px(6.0));
                     let cover = xr.x - px(4.0);
                     let fade = px(10.0);
