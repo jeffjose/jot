@@ -3,7 +3,8 @@
 //! Its C API, read into Rust, is kept in src/ghostty_sys.rs. Also tells
 //! the build which commit it is of, for `jot --version`.
 
-use std::path::PathBuf;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use vergen_gitcl::{Emitter, Gitcl};
@@ -32,15 +33,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=vendor/ghostty/src");
     println!("cargo:rerun-if-changed=vendor/ghostty/build.zig.zon");
 
+    // For any CPU of its kind, not only this machine's (Zig's default):
+    // jot is copied to other machines to run their sessions.
+    let zig_args = ["build", "-Demit-lib-vt=true", "-Doptimize=ReleaseFast", "-Dapp-runtime=none", "-Demit-xcframework=false", "-Dcpu=baseline"];
+
     // Zig's cache is kept under target/, shared by debug and release, so
-    // the library is compiled once (about two minutes) and not again until
+    // the library is compiled once (about a minute) and not again until
     // the submodule moves.
     let target_dir = root.join("target");
     let prefix = target_dir.join("ghostty-vt");
+
+    // `cargo install --git` has a new checkout, so an empty target/, for
+    // every commit of jot, and Zig's cache is no use from another path. So
+    // the library itself is kept in ~/.cache/jot too, and copied from there.
+    let lib = prefix.join("lib/libghostty-vt.a");
+    let kept = kept_lib(&ghostty, &zig_args);
+    if let Some(kept) = kept.as_ref().filter(|k| k.exists()) {
+        std::fs::create_dir_all(prefix.join("lib"))?;
+        std::fs::copy(kept, &lib)?;
+        link(&prefix);
+        return Ok(());
+    }
+
     let status = Command::new("zig")
-        // For any CPU of its kind, not only this machine's (Zig's default):
-        // jot is copied to other machines to run their sessions.
-        .args(["build", "-Demit-lib-vt=true", "-Doptimize=ReleaseFast", "-Dapp-runtime=none", "-Demit-xcframework=false", "-Dcpu=baseline"])
+        .args(zig_args)
         .arg("--prefix")
         .arg(&prefix)
         .arg("--cache-dir")
@@ -52,12 +68,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panic!("zig build of libghostty-vt failed");
     }
 
-    println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
-    println!("cargo:rustc-link-lib=static=ghostty-vt");
+    if let Some(kept) = kept {
+        // Not being able to keep it only makes the next build slower.
+        if let Err(e) = keep(&lib, &kept) {
+            println!("cargo:warning=libghostty-vt not kept in {}: {e}", kept.display());
+        }
+    }
+    link(&prefix);
 
     #[cfg(feature = "bindgen")]
     bindings(&prefix)?;
     Ok(())
+}
+
+fn link(prefix: &Path) {
+    println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
+    println!("cargo:rustc-link-lib=static=ghostty-vt");
+}
+
+/// Where the library built from this Ghostty, by this Zig, with these
+/// arguments is kept. None, so that Zig builds it, when that cannot be told:
+/// a Ghostty with changes not committed, or one that is not a git checkout.
+/// None too with `--features bindgen`, which needs the headers Zig installs.
+fn kept_lib(ghostty: &Path, zig_args: &[&str]) -> Option<PathBuf> {
+    if cfg!(feature = "bindgen") {
+        return None;
+    }
+    let run = |cmd: &str, args: &[&str]| {
+        let o = Command::new(cmd).args(args).current_dir(ghostty).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // Its own repository: in a plain directory git would answer for jot's.
+    // Untracked files do not count: cargo leaves a .cargo-ok in its checkouts.
+    if !ghostty.join(".git").exists() || !run("git", &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+        return None;
+    }
+    let commit = run("git", &["rev-parse", "HEAD"])?;
+    let zig = run("zig", &["version"])?;
+    let mut h = DefaultHasher::new();
+    zig_args.hash(&mut h);
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
+    let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
+    Some(cache.join("jot/ghostty-vt").join(format!("{commit}-zig{zig}-{arch}-{os}-{:016x}", h.finish())).join("libghostty-vt.a"))
+}
+
+/// Copied under another name and then renamed, so that a build at the same
+/// time never finds half of it.
+fn keep(lib: &Path, kept: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(kept.parent().unwrap())?;
+    let part = kept.with_extension(format!("{}.part", std::process::id()));
+    std::fs::copy(lib, &part)?;
+    std::fs::rename(&part, kept)
 }
 
 /// The C API read into Rust, for src/ghostty_sys.rs: only with
