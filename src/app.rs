@@ -703,10 +703,6 @@ pub struct App {
     /// where the workspaces' rows begin and how tall the room is.
     side_split: Option<(Rect, i32, i32)>,
     side_split_lit: bool,
-    /// When the card of the terminal row under the pointer is due, and
-    /// whether it was drawn since (see draw_side_preview).
-    side_preview_due: Option<Instant>,
-    side_preview_drawn: bool,
     /// Whether the pointer is over the sidebar: its scrollbars show.
     side_hovered: bool,
     /// Whether the pointer is on a sidebar scrollbar's strip.
@@ -1135,8 +1131,6 @@ impl App {
             side_ws_frac: sb_frac,
             side_split: None,
             side_split_lit: false,
-            side_preview_due: None,
-            side_preview_drawn: false,
             side_hovered: false,
             side_bar_lit: false,
             term_recent: recent::Recent::load(),
@@ -4004,7 +3998,6 @@ impl App {
         }
         // Last, over all else: the toasts, then the tooltip (see floats_off).
         self.draw_toasts();
-        self.draw_side_preview();
         self.draw_card();
         self.draw_chip_panel();
         self.draw_transfers();
@@ -5315,7 +5308,6 @@ impl App {
             || self.slash.is_some()
             || self.bar.is_some()
             || self.float_pane.is_some()
-            || self.side_preview_drawn
             || self.drag.is_some()
             || !self.editors.is_empty()
             || self.card.is_some()
@@ -5897,19 +5889,6 @@ impl App {
         let soon = match self.scroll_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,
-        };
-        let soon = match self.side_preview_due {
-            Some(at) if at > Instant::now() => {
-                self.side_preview_drawn = false;
-                soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(10))
-            }
-            Some(_) if !self.side_preview_drawn => {
-                self.side_preview_drawn = true;
-                self.full = true;
-                self.redraw();
-                soon
-            }
-            _ => soon,
         };
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + soon));
         // The window has kept its size: its programs told it, each drawing
