@@ -127,9 +127,11 @@ fn made_at(path: &Path, mtime: i64, ours: Option<i64>) -> i64 {
 impl App {
     /// The pointer moved with the card up: its Restart lit under it. The
     /// card comes only with a click on the pill (no card on hover).
-    pub(super) fn update_card_track(&mut self, x: i32, y: i32) {
+    /// True when the pointer is on the card (its arrow set: no text cursor
+    /// from the terminal under it).
+    pub(super) fn update_card_track(&mut self, x: i32, y: i32) -> bool {
         if self.update.ready.is_none() || !self.update.card_up {
-            return;
+            return false;
         }
         let lit = self.update.card_button.is_some_and(|b| b.contains(x, y));
         if lit != self.update.card_lit {
@@ -137,6 +139,13 @@ impl App {
             self.full = true;
             self.redraw();
         }
+        let on = self.update.card.is_some_and(|c| c.contains(x, y));
+        if on {
+            if let Some(w) = &self.window {
+                w.set_cursor(CursorIcon::Default);
+            }
+        }
+        on
     }
 
     /// The pill clicked: its card (U4: how old this jot is, how old the new

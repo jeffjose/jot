@@ -3099,8 +3099,11 @@ impl App {
         if self.histpop.is_some() {
             return self.histpop_hover(x, y);
         }
-        // Restart to update's card, up while the pointer is on it or the pill.
-        self.update_card_track(x, y);
+        // Restart to update's card, up: the pointer on it is its (an
+        // arrow, not the terminal's text cursor under it).
+        if self.update_card_track(x, y) {
+            return;
+        }
         // A narrow pane's header under the pointer shows its buttons: drawn
         // again as the pointer comes and goes.
         let narrow = self.px(500.0);
