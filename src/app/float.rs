@@ -72,7 +72,7 @@ impl App {
         let h = b + 2 * inset;
         // Clear of the pane's edge by more than the panel's shadow spreads.
         let margin = self.px(12.0);
-        let panel = Rect { x: rect.x + rect.w - margin - w, y: rect.y + self.pins_height(id) + self.px(8.0), w, h };
+        let panel = Rect { x: rect.x + rect.w - margin - w, y: rect.y + self.pins_height(id) + self.qbar_height(id) + self.px(8.0), w, h };
         if panel.x < rect.x || panel.y + h > rect.y + rect.h {
             return;
         }

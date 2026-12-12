@@ -8,7 +8,7 @@ use super::*;
 /// What a line must hold to count as an error.
 const ERROR_WORDS: [&str; 6] = ["error", "failed", "panicked", "exception", "fatal", "traceback"];
 
-pub(super) fn is_error(line: &str) -> bool {
+pub(in crate::app) fn is_error(line: &str) -> bool {
     let l = line.to_lowercase();
     ERROR_WORDS.iter().any(|w| l.contains(w))
 }

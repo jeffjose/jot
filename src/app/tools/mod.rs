@@ -24,6 +24,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 
 pub(super) use background::{Run, Timer};
 pub(super) use notes::NoteStore;
+pub(in crate::app) use find::is_error;
 
 /// Where the panel sits in the pane's room.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

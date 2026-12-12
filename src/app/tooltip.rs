@@ -22,7 +22,7 @@ impl App {
             return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));
         }
         // The split button's row; a pane's Tools (splitpop.rs, tools/).
-        if let Some(tip) = self.split_pop_tip().or_else(|| self.tools_tip()) {
+        if let Some(tip) = self.split_pop_tip().or_else(|| self.tools_tip()).or_else(|| self.qbar_tip()) {
             return Some(tip);
         }
         // A machine's cog in the machines panel (hosts.rs).

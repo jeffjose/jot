@@ -201,6 +201,11 @@ pub enum Action {
     ToolsDock(u64, u8),
     ToolsOpen(u64),
     PinNote,
+    /// The quick bar (app/quickbar.rs): shown or hidden in a pane; a
+    /// command run there (in the background or not), kept on it or not.
+    QuickBar(u64),
+    QuickRun(u64, String, bool),
+    QuickKeep(u64, String, bool),
     /// A pane header's command chip (chip.rs): its job stopped (Ctrl C),
     /// paused (Ctrl Z), killed, written to a file, a command queued after
     /// it, its row shown again, what it printed so far copied.

@@ -43,6 +43,7 @@ enum Hit {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
+    Keep,
     Insert,
     Edit,
     Copy,
@@ -142,6 +143,10 @@ impl App {
         let (cmd, block, running) = (r.cmd.clone(), r.block, r.running);
         self.close_histpop();
         match act {
+            Act::Keep => {
+                self.qbar_keep(id, &cmd, true);
+                self.toast("Kept on the quick bar", &cmd, None, None);
+            }
             Act::Insert => {
                 // What is typed there replaced by it, not run: to change, then
                 // Enter.
@@ -331,14 +336,14 @@ impl App {
             // has: a line typed has no output or place, what runs has no
             // place yet and is not to run again or put at a prompt).
             let edge = if k == sel {
-                let acts: Vec<Act> = [Act::Insert, Act::Edit, Act::Copy, Act::Output, Act::GoTo, Act::Rerun]
+                let acts: Vec<Act> = [Act::Keep, Act::Insert, Act::Edit, Act::Copy, Act::Output, Act::GoTo, Act::Rerun]
                     .into_iter()
                     .filter(|a| match a {
                         Act::Insert => waiting && !row.running,
                         Act::Output => row.output,
                         Act::GoTo => row.block.is_some(),
                         Act::Rerun => !row.running,
-                        Act::Edit | Act::Copy => true,
+                        Act::Edit | Act::Copy | Act::Keep => true,
                     })
                     .collect();
                 let (bw, iw) = (px(24.0), px(16.0));
@@ -351,6 +356,7 @@ impl App {
                         self.canvas.round_fill(br, px(5.0), mix(c.panel, c.text, 60), 255);
                     }
                     let icon = match a {
+                        Act::Keep => icons::PIN,
                         Act::Insert => icons::ARROW_DOWN,
                         Act::Edit => icons::PENCIL,
                         Act::Copy => icons::COPY,
@@ -388,7 +394,7 @@ impl App {
         // The keys.
         let fy = r.y + r.h - foot_h;
         self.canvas.fill(Rect { x: r.x + px(1.0), y: fy, w: r.w - px(2.0), h: 1 }, c.edge);
-        let keys = if waiting { "Enter run · Tab to prompt · Ctrl Shift E edit · Ctrl C copy" } else { "Enter queue · Ctrl Shift E edit · Ctrl C copy" };
+        let keys = if waiting { "Enter run · Tab to prompt · Ctrl Shift E edit · Ctrl Shift O all, in Tools" } else { "Enter queue · Ctrl Shift E edit · Ctrl Shift O all, in Tools" };
         self.canvas.text(&mut self.fonts.small, keys, (r.x + pad) as f32, fy + (foot_h - sh) / 2, c.faint, r);
         if let Some(h) = self.histpop.as_mut() {
             h.rect = r;
@@ -410,6 +416,7 @@ impl App {
             _ => None,
         })?;
         let words = match a {
+            Act::Keep => "Keep on the quick bar",
             Act::Insert => "Put at the prompt  ·  Tab",
             Act::Edit => "Edit  ·  Ctrl Shift E",
             Act::Copy => "Copy the command  ·  Ctrl C",

@@ -105,6 +105,7 @@ mod ease;
 mod histpop;
 mod appear;
 mod jobcard;
+mod quickbar;
 mod splitpop;
 mod tools;
 
@@ -377,6 +378,13 @@ pub struct App {
     timers: Vec<tools::Timer>,
     timers_loaded: bool,
     pane_notes: tools::NoteStore,
+    /// The quick bar (quickbar.rs): where it is shown and what is kept; the
+    /// scripts found in folders, now and then; what can be pressed on the
+    /// bars drawn, the one under the pointer.
+    qbar: quickbar::QuickStore,
+    qbar_found: HashMap<PathBuf, (Instant, Vec<String>)>,
+    qbar_hits: Vec<(Rect, PaneId, quickbar::QHit)>,
+    qbar_lit: Option<(PaneId, quickbar::QHit)>,
     /// Floating things coming into view: since when each has shown, and
     /// those drawn this frame (appear.rs).
     appear_at: HashMap<String, Instant>,
@@ -944,6 +952,10 @@ impl App {
             timers: Vec::new(),
             timers_loaded: false,
             pane_notes: tools::NoteStore::load(),
+            qbar: quickbar::QuickStore::load(),
+            qbar_found: HashMap::new(),
+            qbar_hits: Vec::new(),
+            qbar_lit: None,
             appear_at: HashMap::new(),
             appear_seen: Vec::new(),
             job_load: HashMap::new(),
@@ -1685,7 +1697,7 @@ impl App {
         let fit: Vec<(PaneId, Rect, Rect, u16, u16)> = shown
             .iter()
             .map(|&(id, rect)| {
-                let (bar, pins) = (self.bar_height(id), self.pins_height(id));
+                let (bar, pins) = (self.bar_height(id), self.pins_height(id) + self.qbar_height(id));
                 let content = Rect { x: rect.x + pad, y: rect.y + cap + top + pins, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top - bottom - bar - pins).max(0) };
                 let cols = (content.w / cw).clamp(1, u16::MAX as i32) as u16;
                 let rows = (content.h / ch).clamp(1, u16::MAX as i32) as u16;
@@ -2345,6 +2357,12 @@ impl App {
                         self.tools_toggle(id, None, true);
                     }
                 }
+                // The pane's quick bar shown or hidden (quickbar.rs).
+                KeyCode::KeyB => {
+                    if let Some(id) = self.focused() {
+                        self.toggle_qbar(id);
+                    }
+                }
                 KeyCode::KeyO => {
                     if let Some(id) = self.focused() {
                         self.tools_show(id, tools::Tab::Outline);
@@ -2780,6 +2798,10 @@ impl App {
         if (self.menu.is_some() && self.overlay_click(button, event_loop)) || (button == MouseButton::Left && (self.quake_bar_click() || self.offer_click(event_loop) || self.toast_click(event_loop) || self.mini_click() || self.pin_click() || self.editor_run_click() || self.editor_press() || self.bar_field_press() || self.bar_click())) || self.settings_click(event_loop) || self.overlay_click(button, event_loop) || (button == MouseButton::Left && self.find_click()) {
             return;
         }
+        // A pane's quick bar: a press on a chip is its (quickbar.rs).
+        if matches!(button, MouseButton::Left | MouseButton::Right) && self.qbar_click(button == MouseButton::Right) {
+            return;
+        }
         // A pane's Tools: a press in it is its (tools/).
         if matches!(button, MouseButton::Left | MouseButton::Right) && self.tools_click(self.pointer.0, self.pointer.1, button == MouseButton::Right) {
             return;
@@ -3099,6 +3121,10 @@ impl App {
         }
         // The split button's row, up or due (splitpop.rs).
         if self.split_pop_track(x, y) {
+            return;
+        }
+        // A pane's quick bar: its chip lit (quickbar.rs).
+        if self.qbar_hover(x, y) {
             return;
         }
         // A pane's Tools: what the pointer is on lit; the move its there.
@@ -4606,6 +4632,7 @@ impl App {
             self.draw_caption_of(id, n, focused, !full);
         }
         if full {
+            self.draw_qbar(id);
             self.draw_pins(id);
             self.draw_handle(id);
             self.draw_bar(id);
