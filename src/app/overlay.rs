@@ -684,7 +684,7 @@ impl App {
             c("Split down", "Alt S", Action::Split(Dir::Down)),
             c("Close pane", "Alt X", Action::Close),
             None,
-            self.focused().and_then(|f| c("Tools", "Ctrl Shift J", Action::ToolsOpen(f as u64))),
+            self.focused().and_then(|f| c("Tools", "Ctrl Shift I", Action::ToolsOpen(f as u64))),
             self.focused().and_then(|f| c(if self.qbar_on(f) { "Hide the quick bar" } else { "Quick bar" }, "Ctrl Shift B", Action::QuickBar(f as u64))),
             None,
             c("Pane", "›", Action::Submenu(0)),

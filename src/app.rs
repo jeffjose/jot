@@ -2359,9 +2359,9 @@ impl App {
                 KeyCode::ArrowUp => self.jump_prompt(-1),
                 KeyCode::ArrowDown => self.jump_prompt(1),
                 KeyCode::KeyE => self.open_editor(),
-                // The pane's Tools (tools/): open at the tab last used, or shut;
-                // its Outline.
-                KeyCode::KeyJ => {
+                // The pane's Tools (tools/), as DevTools' Ctrl Shift I (and J):
+                // open at the tab last used, or shut.
+                KeyCode::KeyI | KeyCode::KeyJ => {
                     if let Some(id) = self.focused() {
                         self.tools_toggle(id, None, true);
                     }
@@ -4738,7 +4738,7 @@ impl App {
         // minimize are in its menu.
         let mut buttons: Vec<(watch::Tag, char)> = Vec::new();
         // From the right (PC11): close, one split (the longer way; rested on,
-        // the rest: splitpop.rs). Tools has no button (Ctrl Shift J, Ctrl F,
+        // the rest: splitpop.rs). Tools has no button (Ctrl Shift I, Ctrl F,
         // the pane's menu). A narrow pane shows its × alone until the pointer
         // is on its header; a pane with this one alone shows the way back in
         // the split's place.

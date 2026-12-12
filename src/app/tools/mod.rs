@@ -6,7 +6,7 @@
 //! room for it (lay_out): the panel is a card of its own beside it, its
 //! tab strip level with the pane's header.
 //!
-//! Ctrl Shift J opens or shuts it; Ctrl F opens it at Find, Ctrl Shift O
+//! Ctrl Shift I (or J) opens or shuts it; Ctrl F opens it at Find, Ctrl Shift O
 //! at Outline; the header's Tools button and the pane's menu too. Esc in
 //! it goes back to the pane.
 
@@ -510,7 +510,7 @@ impl App {
                 self.canvas.round_fill(cr, px(self, 5.0), mix(ink.body, ink.text, 18), 255);
             }
             self.canvas.text(&mut self.fonts.ui, "Close", (mr.x + mpad) as f32, cr.y + (rowh - uh) / 2, ink.text, cr);
-            let keys = "Ctrl Shift J";
+            let keys = "Ctrl Shift I";
             let kw = self.fonts.ui.width(keys) + px(self, 12.0);
             self.canvas.text(&mut self.fonts.ui, keys, (mr.x + mr.w - kw) as f32, cr.y + (rowh - uh) / 2, ink.faint, cr);
             menu_hits.push((cr, Hit::MenuClose));
@@ -890,7 +890,7 @@ impl App {
         let tab = self.tools.get(id)?.tab;
         let words = match h {
             Hit::DockTo(k) => format!("Dock {}", Dock::ALL.get(*k as usize).copied().unwrap_or_default().name().to_lowercase()),
-            Hit::Close => "Close Tools  ·  Ctrl Shift J".to_string(),
+            Hit::Close => "Close Tools  ·  Ctrl Shift I".to_string(),
             Hit::Act(_, a) => match (tab, a) {
                 (Tab::Background, 0) => "Open in pane".into(),
                 (Tab::Background, 1) => "Stop".into(),
