@@ -1,25 +1,9 @@
-//! Tools' Outline (PC03): the pane's output as a document's outline.
-//! Each command a heading (how it went, when, how long); under it what
-//! stands out in what it printed: errors, warnings, failed tests, the
-//! summary line, a URL. A click takes the pane there. Newest at the bottom,
-//! as the pane has it.
+//! Tools' Outline (PC03): the pane's commands, as a document's outline:
+//! each how it went, when, how long; nothing of what they printed (Find
+//! has that). A click takes the pane there. Newest at the bottom, as the
+//! pane has it.
 
 use super::*;
-
-/// Lines worth a row under their command, and in what color.
-fn notable(line: &str) -> Option<u8> {
-    let l = line.to_lowercase();
-    if find::is_error(line) {
-        return Some(0);
-    }
-    if l.contains("warning") || l.starts_with("warn") {
-        return Some(1);
-    }
-    if l.contains("test result") || l.contains(" passed") || l.starts_with("finished") || l.contains("http://") || l.contains("https://") {
-        return Some(2);
-    }
-    None
-}
 
 /// A row of the outline: a command, or a line under it.
 #[derive(Clone)]
@@ -56,27 +40,11 @@ impl App {
             let (_, cur) = p.term.cursor_now();
             spans.push((commands::without_cd(cmd).trim().to_string(), jobrow::clock(since.elapsed()), 2, *start, p.shell.out_row.max(*start), cur));
         }
-        for (cmd, right, kind, from, out_at, to) in spans {
+        for (cmd, right, kind, from, _, _) in spans {
             if cmd.is_empty() {
                 continue;
             }
             out.push(OutlineRow { head: true, text: cmd, right, kind, row: from });
-            let mut seen = [false; 3];
-            let mut n = 0;
-            for r in out_at.max(from + 1)..=to.min(out_at + 4000) {
-                if n >= 4 {
-                    break;
-                }
-                let line = self.row_text(id, r);
-                if let Some(k) = notable(&line) {
-                    if seen[k as usize] && k != 0 {
-                        continue;
-                    }
-                    seen[k as usize] = true;
-                    n += 1;
-                    out.push(OutlineRow { head: false, text: line.trim().to_string(), right: String::new(), kind: k, row: r });
-                }
-            }
         }
         out
     }

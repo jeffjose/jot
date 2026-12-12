@@ -118,7 +118,7 @@ impl App {
             let count = n.to_string();
             let cw = self.fonts.ui.width(&count);
             let small = self.fonts.ui.height;
-            self.canvas.text(&mut self.fonts.ui, &count, (field.x + field.w - px(10.0) - cw) as f32, field.y + (field.h - small) / 2, ink.faint, field);
+            self.canvas.text(&mut self.fonts.ui, &count, (field.x + field.w - if typed { px(32.0) } else { px(10.0) } - cw) as f32, field.y + (field.h - small) / 2, ink.faint, field);
         }
         // Filters, adding up: the whole pane by default.
         let cy = field.y + fh + px(8.0);

@@ -374,6 +374,8 @@ pub struct App {
     tools_focus: Option<PaneId>,
     /// The line between a pane and its Tools, held (tools/).
     tools_drag: Option<PaneId>,
+    /// Presses in a Tools field: when the last was, and how many in a row (tools/).
+    tools_clicks: Option<(Instant, u8)>,
     tools_last: tools::Tab,
     tools_news: std::collections::HashSet<PaneId>,
     /// Commands run in the background for each pane, the timers set, the
@@ -954,6 +956,7 @@ impl App {
             tools_dirty: false,
             tools_focus: None,
             tools_drag: None,
+            tools_clicks: None,
             tools_last: tools::Tab::Find,
             tools_news: Default::default(),
             bg_runs: HashMap::new(),

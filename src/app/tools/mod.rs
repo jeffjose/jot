@@ -95,6 +95,8 @@ pub enum Hit {
     /// The menu ⋮ opens: anywhere on it, and its Close.
     Menu,
     MenuClose,
+    /// × in a text field: cleared.
+    Clear,
     /// », the tabs that do not fit.
     More,
     Close,
@@ -592,7 +594,8 @@ impl App {
         }
         if on.is_some() {
             if let Some(w) = &self.window {
-                w.set_cursor(CursorIcon::Default);
+                // The text cursor over a field, as a browser's.
+                w.set_cursor(if matches!(on, Some((_, Hit::Field))) { CursorIcon::Text } else { CursorIcon::Default });
             }
         }
         on.is_some()
@@ -620,7 +623,7 @@ impl App {
             self.set_focus(id);
         }
         let hit = self.tools_hits.iter().rev().find(|(r, i, _)| *i == id && r.contains(x, y)).map(|(r, _, h)| (*r, *h));
-        let Some((_, hit)) = hit else { return true };
+        let Some((hr, hit)) = hit else { return true };
         if right {
             // A Find result: its menu (copy, go to, pin).
             let tab = self.tools.get(&id).map(|v| v.tab).unwrap_or_default();
@@ -672,7 +675,8 @@ impl App {
                 let items = hidden.iter().map(|t| Some(crate::palette::Item { label: t.name().to_string(), hint: String::new(), action: crate::palette::Action::ToolsTab(id, t.index() as u8) })).collect();
                 self.open_items_menu(items);
             }
-            Hit::Field => self.tools_focus = Some(id),
+            Hit::Field => self.tools_field_press(id, hr, x),
+            Hit::Clear => self.tools_field_clear(id),
             Hit::Body => self.tools_focus = None,
             h => {
                 let tab = self.tools.get(&id).map(|v| v.tab).unwrap_or_default();
@@ -849,7 +853,7 @@ impl App {
     }
 
     /// A tab's text field: its box, its words or what it is for, lit while
-    /// keys go to it.
+    /// keys go to it; with words in it, × at its right to clear them.
     pub(super) fn tools_field(&mut self, id: PaneId, r: Rect, hint: &str, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let typing = self.tools_focus == Some(id);
         self.canvas.round_fill(r, self.px(6.0), ink.field, 255);
@@ -857,7 +861,10 @@ impl App {
         let uh = self.fonts.ui.height;
         let tx = r.x + self.px(10.0);
         let ty = r.y + (r.h - uh) / 2;
-        let clip = Rect { x: tx, y: r.y, w: r.w - self.px(20.0), h: r.h };
+        let xs = self.px(20.0);
+        let clear = Rect { x: r.x + r.w - self.px(5.0) - xs, y: r.y + (r.h - xs) / 2, w: xs, h: xs };
+        let clip = Rect { x: tx, y: r.y, w: clear.x - tx - self.px(4.0), h: r.h };
+        let lit = self.tools.get(&id).and_then(|v| v.lit);
         let Some(v) = self.tools.get_mut(&id) else { return };
         let Some(field) = v.field_mut() else { return };
         let empty = field.string().is_empty();
@@ -869,6 +876,48 @@ impl App {
             field.draw(&mut self.canvas, &mut self.fonts.ui, tx, ty, ink.text, mix(ink.accent, ink.body, 140), typing, clip);
         }
         hits.push((r, Hit::Field));
+        if !empty {
+            let on = lit == Some(Hit::Clear);
+            if on {
+                self.canvas.round_fill(clear, self.px(4.0), ink.lit_row, 255);
+            }
+            self.canvas.icon_in(icons::CLOSE, clear, self.px(12.0), if on { ink.text } else { ink.dim });
+            hits.push((clear, Hit::Clear));
+        }
+    }
+
+    /// A press in a tab's field: the caret put there (Shift: the selection
+    /// taken to there); twice, all of it chosen, as a browser's find box.
+    fn tools_field_press(&mut self, id: PaneId, field_rect: Rect, x: i32) {
+        let n = match self.tools_clicks {
+            Some((at, n)) if at.elapsed() < std::time::Duration::from_millis(450) => n + 1,
+            _ => 1,
+        };
+        self.tools_clicks = Some((std::time::Instant::now(), n));
+        let dx = x - (field_rect.x + self.px(10.0));
+        let shift = self.mods.shift_key();
+        let Some(v) = self.tools.get_mut(&id) else { return };
+        let Some(field) = v.field_mut() else { return };
+        let at = field.index_at(&mut self.fonts.ui, dx);
+        if n >= 2 {
+            field.select_all();
+        } else {
+            field.place(at, shift);
+        }
+        self.tools_focus = Some(id);
+    }
+
+    /// × in a field: its words gone, and what they found.
+    fn tools_field_clear(&mut self, id: PaneId) {
+        let Some(v) = self.tools.get_mut(&id) else { return };
+        let tab = v.tab;
+        if let Some(field) = v.field_mut() {
+            *field = TextField::new("");
+        }
+        self.tools_focus = Some(id);
+        if tab == Tab::Find {
+            self.find_refresh(id);
+        }
     }
 
     /// A row lit under the pointer, or picked.
