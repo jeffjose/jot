@@ -1697,6 +1697,44 @@ impl Canvas {
         }
     }
 
+    /// The four `radius`-square corners of `r`, as they are now: to put back
+    /// what lies outside a round corner after something square covers it.
+    pub fn save_corners(&self, r: Rect, radius: i32) -> Vec<u32> {
+        let mut out = Vec::with_capacity((4 * radius * radius).max(0) as usize);
+        for (cx, cy) in [(r.x, r.y), (r.x + r.w - radius, r.y), (r.x, r.y + r.h - radius), (r.x + r.w - radius, r.y + r.h - radius)] {
+            for y in cy..cy + radius {
+                for x in cx..cx + radius {
+                    let inside = x >= 0 && y >= 0 && x < self.width && y < self.height;
+                    out.push(if inside { self.pixels[(y * self.width + x) as usize] } else { 0 });
+                }
+            }
+        }
+        out
+    }
+
+    /// What `save_corners` kept, put back outside the round corners of `r`.
+    pub fn restore_corners(&mut self, r: Rect, radius: i32, saved: &[u32]) {
+        if radius <= 0 || saved.len() < (4 * radius * radius) as usize {
+            return;
+        }
+        let rf = radius as f32;
+        let mut i = 0;
+        // Each corner's arc centre, relative to its square.
+        for (k, (cx, cy)) in [(r.x, r.y), (r.x + r.w - radius, r.y), (r.x, r.y + r.h - radius), (r.x + r.w - radius, r.y + r.h - radius)].into_iter().enumerate() {
+            let (ax, ay) = (if k % 2 == 0 { rf } else { 0.0 }, if k < 2 { rf } else { 0.0 });
+            for y in 0..radius {
+                for x in 0..radius {
+                    let (dx, dy) = (x as f32 + 0.5 - ax, y as f32 + 0.5 - ay);
+                    let (px, py) = (cx + x, cy + y);
+                    if dx * dx + dy * dy > rf * rf && px >= 0 && py >= 0 && px < self.width && py < self.height {
+                        self.pixels[(py * self.width + px) as usize] = saved[i];
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
     /// A rounded outline `width` thick, the inside left as it is.
     /// Draws only the 4 straight border strips and 4 corner squares, skipping
     /// the empty interior completely.

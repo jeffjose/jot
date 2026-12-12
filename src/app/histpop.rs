@@ -305,7 +305,7 @@ impl App {
             self.canvas.text(&mut self.fonts.ui, "Filter", fx as f32, fy, c.faint, field_clip);
         }
         if let Some(h) = self.histpop.as_ref() {
-            h.field.draw(&mut self.canvas, &mut self.fonts.ui, fx, fy, c.text, mix(self.cur_accent, c.panel, 140), true, field_clip);
+            h.field.draw(&mut self.canvas, &mut self.fonts.ui, fx, fy, c.text, mix(c.panel, c.text, 60), true, field_clip);
         }
         self.canvas.fill(Rect { x: r.x + px(1.0), y: r.y + head_h, w: r.w - px(2.0), h: 1 }, c.edge);
         // The commands, oldest to newest.

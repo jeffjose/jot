@@ -3963,12 +3963,22 @@ impl App {
         }
         if self.roam_shown && (full || !floating) {
             if let Some(r) = self.roam {
+                // A floating card, as the other floating panels: its shadow,
+                // round corners, a neutral edge (no violet frame: the accent
+                // is kept for little).
+                let rect = self.panes[&r].rect;
+                let radius = self.card_radius();
+                let edge = mix(self.cur_theme.bg, if self.cur_theme.dark { 0xFFFFFF } else { 0x000000 }, 40);
                 if full {
-                    let rect = self.panes[&r].rect;
-                    let b = self.px(2.0);
-                    self.canvas.fill(Rect { x: rect.x - b, y: rect.y - b, w: rect.w + 2 * b, h: rect.h + 2 * b }, ROAM_BG);
+                    self.canvas.panel(rect, radius, self.cur_theme.bg, edge);
                 }
+                // What lies outside its round corners, kept, and put back
+                // after the terminal (drawn square) covers it.
+                let corners = self.canvas.save_corners(rect, radius);
                 self.draw_pane(r, 0, full, true);
+                self.canvas.restore_corners(rect, radius, &corners);
+                self.canvas.ring(rect, radius, 1, edge);
+                self.damage.push(rect);
             }
         }
         // Each pane's Tools, beside it (tools/).

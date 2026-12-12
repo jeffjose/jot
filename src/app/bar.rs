@@ -705,7 +705,7 @@ impl App {
         let s = self.px(20.0);
         self.float_save(Rect { x: area.x - s, y: area.y - s, w: area.w + 2 * s, h: area.h + 2 * s });
         let c = self.cur_theme.chrome();
-        self.canvas.panel(area, self.px(8.0), c.panel, self.cur_accent);
+        self.canvas.panel(area, self.px(8.0), c.panel, c.edge);
         self.draw_bar_in(id, area, true);
     }
 

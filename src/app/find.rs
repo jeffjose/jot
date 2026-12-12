@@ -199,7 +199,7 @@ impl App {
             self.canvas.text(ui, "Find", (field.x + px(8.0)) as f32, ty, c.faint, field);
             self.canvas.fill(Rect { x: field.x + px(8.0), y: ty, w: px(2.0).max(2), h: ui.height }, c.text);
         } else {
-            f.field.draw(&mut self.canvas, ui, field.x + px(8.0), ty, c.text, mix(self.cur_accent, c.panel, 140), true, field);
+            f.field.draw(&mut self.canvas, ui, field.x + px(8.0), ty, c.text, mix(c.panel, c.text, 60), true, field);
         }
         let color = if total == 0 && !f.field.text.is_empty() { 0xE5484D } else { c.dim };
         self.canvas.text(ui, &count, count_x as f32, ty, color, r);

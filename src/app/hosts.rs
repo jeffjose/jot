@@ -561,7 +561,7 @@ impl App {
             if find.text.is_empty() {
                 self.canvas.text(&mut self.fonts.small, "Find a machine", tx as f32, f.y + (f.h - sh) / 2, c.faint, f);
             } else {
-                find.draw(&mut self.canvas, &mut self.fonts.ui, tx, f.y + (f.h - uh) / 2, c.text, mix(self.cur_accent, c.panel, 140), true, f);
+                find.draw(&mut self.canvas, &mut self.fonts.ui, tx, f.y + (f.h - uh) / 2, c.text, mix(c.panel, c.text, 60), true, f);
             }
             y += row_h + px(8.0);
         } else {
@@ -689,11 +689,11 @@ impl App {
             y += head_h;
             let f = Rect { x: x0, y, w: right.w - px(24.0), h: row_h };
             self.canvas.round_fill(f, px(7.0), mix(c.panel, 0x000000, 60), 255);
-            self.canvas.ring(f, px(7.0), 1, self.cur_accent);
+            self.canvas.ring(f, px(7.0), 1, mix(c.panel, c.text, 110));
             if field.text.is_empty() {
                 self.canvas.text(&mut self.fonts.ui, "A name, user@host or an address", (f.x + px(10.0)) as f32, f.y + (f.h - uh) / 2, c.faint, f);
             }
-            field.draw(&mut self.canvas, &mut self.fonts.ui, f.x + px(10.0), f.y + (f.h - uh) / 2, c.text, mix(self.cur_accent, c.panel, 140), true, f);
+            field.draw(&mut self.canvas, &mut self.fonts.ui, f.x + px(10.0), f.y + (f.h - uh) / 2, c.text, mix(c.panel, c.text, 60), true, f);
             y += row_h + px(6.0);
             if !matches.is_empty() {
                 grp(self, "In ~/.ssh/config", x0, y - px(6.0), right);

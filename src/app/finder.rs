@@ -1633,7 +1633,7 @@ impl App {
             self.canvas.text(&mut self.fonts.ui, hint, (x + px(2.0)) as f32, mid - uh / 2, c.faint, r);
         }
         let field_clip = Rect { x, y: r.y, w: r.x + r.w - pad - x, h: head_h };
-        field.draw(&mut self.canvas, &mut self.fonts.ui, x, mid - uh / 2, c.text, mix(self.cur_accent, c.panel, 140), true, field_clip);
+        field.draw(&mut self.canvas, &mut self.fonts.ui, x, mid - uh / 2, c.text, mix(c.panel, c.text, 60), true, field_clip);
         self.canvas.fill(Rect { x: r.x + 1, y: r.y + head_h, w: r.w - 2, h: 1 }, c.edge);
 
         // The foot: what Enter does, in words, at the left; the scopes by

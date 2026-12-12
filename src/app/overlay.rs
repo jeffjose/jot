@@ -634,7 +634,7 @@ impl App {
         let (x, y) = (r.x + l.pad, r.y + l.pad);
         let after_label = self.canvas.text(ui, label, x as f32, y, c.dim, r);
         let typed_x = after_label + l.pad;
-        let selection = mix(self.cur_accent, c.panel, 140);
+        let selection = mix(c.panel, c.text, 60);
         field.draw(&mut self.canvas, ui, typed_x, y, c.text, selection, true, r);
         let note_w = ui.width(&note);
         self.canvas.text(ui, &note, (r.x + r.w - l.pad - note_w) as f32, y, c.dim, r);
