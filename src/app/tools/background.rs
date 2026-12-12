@@ -342,8 +342,8 @@ impl App {
 
     pub(super) fn draw_bg_tab(&mut self, id: PaneId, r: Rect, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let px = self.pxer();
-        let pad = px(10.0);
-        let fh = self.fonts.ui.height + px(14.0);
+        let pad = px(6.0);
+        let fh = self.fonts.ui.height + px(8.0);
         let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
         self.tools_field(id, field, "Command", ink, hits);
         let runs: Vec<(String, Option<bool>, String, bool)> = self
@@ -471,8 +471,8 @@ impl App {
 
     pub(super) fn draw_timers_tab(&mut self, id: PaneId, r: Rect, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let px = self.pxer();
-        let pad = px(10.0);
-        let fh = self.fonts.ui.height + px(14.0);
+        let pad = px(6.0);
+        let fh = self.fonts.ui.height + px(8.0);
         let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
         self.tools_field(id, field, "10m make test · 15:00 ./deploy · every 5m curl …", ink, hits);
         let small = self.fonts.ui.height;

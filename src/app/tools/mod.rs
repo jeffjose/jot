@@ -137,6 +137,7 @@ pub struct ToolsView {
     pub bg: background::BgTab,
     pub timers: background::TimerTab,
     pub notes: notes::NotesTab,
+    pub outline: outline::OutlineTab,
     pub clip: clip::ClipTab,
 }
 
@@ -148,7 +149,8 @@ impl ToolsView {
             Tab::Background => Some(&mut self.bg.field),
             Tab::Timers => Some(&mut self.timers.field),
             Tab::Notes => Some(&mut self.notes.field),
-            Tab::Outline | Tab::Clipboard => None,
+            Tab::Outline => Some(&mut self.outline.field),
+            Tab::Clipboard => None,
         }
     }
 }
@@ -172,9 +174,10 @@ pub(super) struct Ink {
     pub warn: u32,
 }
 
-/// The panel's rows: one size for every tab's list.
+/// The panel's rows: one size for every tab's list, as dense as the
+/// terminal's own lines.
 pub(super) fn row_h(app: &App) -> i32 {
-    app.fonts.ui.height + app.px(12.0)
+    app.fonts.cell_h.max(app.fonts.ui.height + app.px(2.0))
 }
 
 impl App {
@@ -711,7 +714,9 @@ impl App {
         let Some(id) = self.tools_at(x, y) else { return false };
         if let Some(v) = self.tools.get_mut(&id) {
             let i = v.tab.index();
-            v.scroll[i] = (v.scroll[i] as isize + lines.signum() * 2).max(0) as usize;
+            // Outline counts from its foot (newest at the bottom): up goes back.
+            let by = if v.tab == Tab::Outline { -lines.signum() * 2 } else { lines.signum() * 2 };
+            v.scroll[i] = (v.scroll[i] as isize + by).max(0) as usize;
         }
         self.tools_dirty = true;
         self.redraw();
@@ -785,6 +790,12 @@ impl App {
         if out == Outcome::Changed && tab == Tab::Find {
             self.find_refresh(id);
         }
+        // Outline's filter changed: back to its newest.
+        if out == Outcome::Changed && tab == Tab::Outline {
+            if let Some(v) = self.tools.get_mut(&id) {
+                v.scroll[Tab::Outline.index()] = 0;
+            }
+        }
         self.tools_touch(id);
         out != Outcome::Ignored || event.text.is_some()
     }
@@ -843,6 +854,19 @@ impl App {
             cx += widths[i];
         }
         x + total
+    }
+
+    /// How wide a row of checkboxes is, drawn by `tools_checks`.
+    pub(super) fn tools_checks_w(&mut self, items: &[(&str, bool)]) -> i32 {
+        let b = self.px(14.0);
+        let gaps = self.px(7.0) + self.px(6.0) + self.px(10.0);
+        items.iter().map(|(l, _)| b + gaps + self.fonts.ui.width(l)).sum::<i32>() - self.px(10.0)
+    }
+
+    /// How wide a row of choices is, drawn by `tools_choices`.
+    pub(super) fn tools_choices_w(&mut self, labels: &[&str]) -> i32 {
+        let pad = self.px(9.0);
+        labels.iter().map(|l| self.fonts.ui.width(l) + 2 * pad).sum::<i32>() + self.px(4.0)
     }
 
     /// A row of checkboxes (filters that add up): a box, ticked with the

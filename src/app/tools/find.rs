@@ -106,12 +106,19 @@ impl App {
 
     pub(super) fn draw_find_tab(&mut self, id: PaneId, r: Rect, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let px = self.pxer();
-        let pad = px(10.0);
-        let fh = self.fonts.ui.height + px(14.0);
-        let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
+        let pad = px(6.0);
+        let fh = self.fonts.ui.height + px(8.0);
+        // The field no wider than words to find need; the filters beside it
+        // on the same line (under it when the panel is narrow).
+        let (last, bg, errors) = self.tools.get(&id).map_or((false, false, false), |v| (v.find.last, v.find.bg, v.find.errors));
+        let checks = [("All", !last), ("Last command", last), ("Background", bg), ("Errors", errors)];
+        let checks_w = self.tools_checks_w(&checks);
+        let fw = (r.w - 2 * pad).min(px(280.0));
+        let beside = r.x + pad + fw + px(12.0) + checks_w <= r.x + r.w - pad;
+        let field = Rect { x: r.x + pad, y: r.y + pad, w: fw, h: fh };
         self.tools_field(id, field, "Find", ink, hits);
         let Some(v) = self.tools.get(&id) else { return };
-        let (last, bg, errors, n, sel) = (v.find.last, v.find.bg, v.find.errors, v.find.results.iter().filter(|r| !r.head).count(), v.find.sel);
+        let (n, sel) = (v.find.results.iter().filter(|r| !r.head).count(), v.find.sel);
         let typed = !v.find.field.string().trim().is_empty();
         let rows = v.find.results.clone();
         if typed || errors {
@@ -121,10 +128,11 @@ impl App {
             self.canvas.text(&mut self.fonts.ui, &count, (field.x + field.w - if typed { px(32.0) } else { px(10.0) } - cw) as f32, field.y + (field.h - small) / 2, ink.faint, field);
         }
         // Filters, adding up: the whole pane by default.
-        let cy = field.y + fh + px(8.0);
-        self.tools_checks(field.x, cy, &[("All", !last), ("Last command", last), ("Background", bg), ("Errors", errors)], ink, hits);
         let ch = self.fonts.ui.height + px(10.0);
-        let list = Rect { x: r.x, y: cy + ch + px(8.0), w: r.w, h: r.y + r.h - (cy + ch + px(8.0)) };
+        let (cx, cy) = if beside { (field.x + fw + px(12.0), field.y + (fh - ch) / 2) } else { (field.x, field.y + fh + px(4.0)) };
+        self.tools_checks(cx, cy, &checks, ink, hits);
+        let below = if beside { field.y + fh } else { cy + ch };
+        let list = Rect { x: r.x, y: below + px(6.0), w: r.w, h: r.y + r.h - (below + px(6.0)) };
         if !typed && !errors {
             return;
         }

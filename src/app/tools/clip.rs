@@ -63,7 +63,7 @@ impl App {
     pub(super) fn draw_clip_tab(&mut self, id: PaneId, r: Rect, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let px = self.pxer();
         self.clip_scope_set(id);
-        let pad = px(10.0);
+        let pad = px(6.0);
         let (uh, sh, mh) = (self.fonts.ui.height, self.fonts.small.height, self.fonts.mono.height);
         let scope = self.tools.get(&id).map(|v| v.clip.scope).unwrap_or_default();
         let chosen = match scope {
@@ -71,15 +71,24 @@ impl App {
             Scope::Workspace => 1,
             Scope::All => 2,
         };
-        // This pane · Workspace · All, and how they are grouped at the right.
-        self.tools_choices(r.x + pad, r.y + pad, &["This pane", "Workspace", "All"], chosen, ink, hits);
+        // One line: the search (no wider than it needs), This pane ·
+        // Workspace · All beside it, how they are grouped at the right;
+        // the choices under the search when the panel is narrow.
         let Some(panel) = self.clips_panel.as_ref() else { return };
         let (group, join, field, naming, picked_n, cur) = (panel.group, panel.join, panel.field.clone(), panel.naming.clone(), panel.picked.len(), panel.cur);
+        let labels = ["This pane", "Workspace", "All"];
         let ch = uh + px(10.0);
-        let gl = format!("{}", group.name());
+        let fh = uh + px(8.0);
+        let gl = group.name().to_string();
         let gw = self.fonts.ui.width(&gl) + px(30.0);
-        let gr = Rect { x: r.x + r.w - pad - gw, y: r.y + pad, w: gw, h: ch };
-        if gr.x > r.x + px(260.0) {
+        let cw = self.tools_choices_w(&labels);
+        let sw = (r.w - 2 * pad).min(px(260.0));
+        let beside = r.x + pad + sw + px(10.0) + cw + px(10.0) + gw <= r.x + r.w - pad;
+        let sf = Rect { x: r.x + pad, y: r.y + pad + (ch - fh) / 2, w: sw, h: fh };
+        let (cx, cy) = if beside { (sf.x + sw + px(10.0), r.y + pad) } else { (r.x + pad, r.y + pad + ch + px(4.0)) };
+        self.tools_choices(cx, cy, &labels, chosen, ink, hits);
+        let gr = Rect { x: r.x + r.w - pad - gw, y: cy, w: gw, h: ch };
+        if gr.x > cx + cw + px(6.0) {
             if self.tools_lit(id, Hit::Group) {
                 self.canvas.round_fill(gr, px(6.0), ink.lit_row, 255);
             }
@@ -88,8 +97,6 @@ impl App {
             hits.push((gr, Hit::Group));
         }
         // The search.
-        let fh = uh + px(14.0);
-        let sf = Rect { x: r.x + pad, y: r.y + pad + ch + px(8.0), w: r.w - 2 * pad, h: fh };
         let typing = self.tools_focus == Some(id);
         self.canvas.round_fill(sf, px(6.0), ink.field, 255);
         self.canvas.ring(sf, px(6.0), 1, if typing { ink.faint } else { ink.edge });
@@ -114,17 +121,17 @@ impl App {
         let items = self.clip_items();
         let shown = self.clip_shown(&items);
         let picked_texts = self.clip_picked();
-        let top_y = sf.y + sf.h + px(8.0);
+        let top_y = cy.max(sf.y) + ch + px(6.0);
         // The bar at the foot, and the one picked shown over it.
-        let bh = px(28.0);
+        let bh = px(26.0);
         let bar = Rect { x: r.x + pad, y: r.y + r.h - pad - bh, w: r.w - 2 * pad, h: bh };
         let something = shown.is_some() || picked_n >= 2;
-        let avail = bar.y - px(8.0) - top_y;
+        let avail = bar.y - px(6.0) - top_y;
         let pv_h = if something { (avail * 42 / 100).clamp(px(90.0), px(240.0)).min(avail / 2) } else { 0 };
-        let pv = Rect { x: r.x + pad, y: bar.y - px(8.0) - pv_h, w: r.w - 2 * pad, h: pv_h };
-        let list = Rect { x: r.x, y: top_y, w: r.w, h: (if something { pv.y - px(8.0) } else { bar.y - px(8.0) }) - top_y };
+        let pv = Rect { x: r.x + pad, y: bar.y - px(6.0) - pv_h, w: r.w - 2 * pad, h: pv_h };
+        let list = Rect { x: r.x, y: top_y, w: r.w, h: (if something { pv.y - px(6.0) } else { bar.y - px(6.0) }) - top_y };
         // The list: heads, Saved sets, clips.
-        let (rh, hh) = (uh + px(12.0), sh + px(14.0));
+        let (rh, hh) = (super::row_h(self), sh + px(8.0));
         let store_empty = self.clips.as_ref().is_none_or(|s| s.clips.is_empty() && s.sets.is_empty());
         if items.is_empty() {
             let msg = if store_empty || field.string().is_empty() { "Nothing copied" } else { "Nothing found" };

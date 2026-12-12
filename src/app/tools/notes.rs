@@ -129,7 +129,7 @@ impl App {
 
     pub(super) fn draw_notes_tab(&mut self, id: PaneId, r: Rect, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let px = self.pxer();
-        let pad = px(10.0);
+        let pad = px(6.0);
         let scope = self.tools.get(&id).map(|v| v.notes.scope).unwrap_or_default();
         let chosen = match scope {
             Scope::Pane => 0,
@@ -139,7 +139,7 @@ impl App {
         let cy = r.y + pad;
         self.tools_choices(r.x + pad, cy, &["This pane", "Workspace", "All"], chosen, ink, hits);
         let small = self.fonts.ui.height;
-        let fh = self.fonts.ui.height + px(14.0);
+        let fh = self.fonts.ui.height + px(8.0);
         // The field at the foot: a note, or "$ a command".
         let field = Rect { x: r.x + pad, y: r.y + r.h - pad - fh, w: r.w - 2 * pad, h: fh };
         self.tools_field(id, field, "Note, or $ command", ink, hits);
