@@ -125,34 +125,45 @@ fn made_at(path: &Path, mtime: i64, ours: Option<i64>) -> i64 {
 }
 
 impl App {
-    /// The pointer on the pill or its card: the card up (U4 on the "jot: not
-    /// built yet" canvas: how old this jot is, how old the new one, Restart);
-    /// off both, it goes.
+    /// The pointer moved with the card up: its Restart lit under it. The
+    /// card comes only with a click on the pill (no card on hover).
     pub(super) fn update_card_track(&mut self, x: i32, y: i32) {
-        if self.update.ready.is_none() {
+        if self.update.ready.is_none() || !self.update.card_up {
             return;
         }
-        let pill = self.title.hits.iter().find(|(_, h)| *h == super::titlebar::TitleHit::Update).map(|(r, _)| *r);
-        let slack = self.px(6.0);
-        let grow = |r: Rect| Rect { x: r.x - slack, y: r.y - slack, w: r.w + 2 * slack, h: r.h + 2 * slack };
-        let on = pill.is_some_and(|p| grow(p).contains(x, y)) || self.update.card.is_some_and(|c| grow(c).contains(x, y));
         let lit = self.update.card_button.is_some_and(|b| b.contains(x, y));
-        if on != self.update.card_up || lit != self.update.card_lit {
-            self.update.card_up = on;
+        if lit != self.update.card_lit {
             self.update.card_lit = lit;
-            if !on {
-                self.update.card = None;
-                self.update.card_button = None;
-            }
             self.full = true;
             self.redraw();
         }
     }
 
-    /// A press on the card's Restart. True when it was on the card.
+    /// The pill clicked: its card (U4: how old this jot is, how old the new
+    /// one, Restart) up, or gone again.
+    pub(super) fn update_card_toggle(&mut self) {
+        self.update.card_up = !self.update.card_up;
+        if !self.update.card_up {
+            self.update.card = None;
+            self.update.card_button = None;
+        }
+        self.full = true;
+        self.redraw();
+    }
+
+    /// A press with the card up: on its Restart, restarted; elsewhere on
+    /// it, nothing; off it (not on the pill, which toggles it), it goes and
+    /// the press does what it does there. True when it was the card's.
     pub(super) fn update_card_click(&mut self) -> bool {
         let (x, y) = self.pointer;
-        if !self.update.card_up || !self.update.card.is_some_and(|c| c.contains(x, y)) {
+        if !self.update.card_up {
+            return false;
+        }
+        if !self.update.card.is_some_and(|c| c.contains(x, y)) {
+            let on_pill = self.title.hits.iter().any(|(r, h)| *h == super::titlebar::TitleHit::Update && r.contains(x, y));
+            if !on_pill {
+                self.update_card_toggle();
+            }
             return false;
         }
         if self.update.card_button.is_some_and(|b| b.contains(x, y)) && !self.update.restarting {

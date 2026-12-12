@@ -390,9 +390,7 @@ impl App {
                 return true;
             }
             Some(TitleHit::Update) => {
-                if !self.update.restarting {
-                    self.update_restart();
-                }
+                self.update_card_toggle();
                 return true;
             }
             Some(TitleHit::Transfers) => {
