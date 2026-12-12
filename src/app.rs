@@ -5695,7 +5695,7 @@ impl ApplicationHandler<()> for App {
                     }
                     MouseScrollDelta::PixelDelta(p) => -(p.y / self.fonts.cell_h as f64) as isize,
                 };
-                if lines != 0 && !self.finder_wheel(lines) && !self.settings_scroll(lines) && !self.tools_wheel(self.pointer.0, self.pointer.1, lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
+                if lines != 0 && !self.finder_wheel(lines) && !self.title_wheel(lines) && !self.settings_scroll(lines) && !self.tools_wheel(self.pointer.0, self.pointer.1, lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
                     self.scroll(lines);
                 }
             }

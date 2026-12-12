@@ -1387,7 +1387,8 @@ impl Canvas {
             x1 = x1.min(c.x + c.w);
             y1 = y1.min(c.y + c.h);
         }
-        (x0, y0, x1, y1)
+        // Wholly outside: an empty range, never one turned inside out.
+        (x0, y0, x1.max(x0), y1.max(y0))
     }
 
     pub fn fill(&mut self, r: Rect, color: u32) {

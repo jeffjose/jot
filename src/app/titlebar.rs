@@ -69,6 +69,14 @@ pub struct TitleBar {
     drawn_was: Vec<(TabKey, Rect)>,
     anim: Option<(Instant, Vec<(TabKey, Rect)>)>,
     width_was: i32,
+    /// The tabs scrolled sideways, more of them than fit (as Chrome's are,
+    /// with the wheel): how far, how far they can go, where they are drawn,
+    /// and the workspace last brought into view (the one you are in kept
+    /// in sight as it changes, Ctrl Tab too).
+    scroll: i32,
+    scroll_max: i32,
+    strip: Rect,
+    shown: Option<u64>,
 }
 
 /// A tab, whatever its place: a workspace here by its id, one a machine
@@ -482,52 +490,54 @@ impl App {
         };
         // Every tab as wide as the others, as Chrome has them: full width
         // while they fit, then all narrower together as there are more, the
-        // names cut with …; too narrow for a name, the tabs you are not in
-        // keep their marks only.
+        // names cut with …; at their narrowest, the rest scroll sideways
+        // under the wheel (R3 on the "jot: not built yet" canvas): no
+        // scrollbar, no "+N", a fade at either end where there are more.
         let n = set.len().max(1) as i32;
         let (widest, least) = (px(180.0), px(6.0) + ts + px(8.0) + px(40.0));
         let even = ((room + gap) / n - gap).min(widest);
         // A tab just closed with the pointer: as wide as they were, until
         // the pointer leaves the bar (never wider than fits).
-        let even = self.title.frozen.map_or(even, |f| f.min(even));
+        let even = self.title.frozen.map_or(even, |f| f.min(even)).max(least);
         self.title.even_was = even;
-        let current = self.current;
-        let all_named = even >= least;
-        let named = |i: usize| all_named || set[i].0 == FootDot::Here(current);
-        let widths: Vec<(i32, i32)> = set
-            .iter()
-            .map(|(d, ..)| {
-                let here = *d == FootDot::Here(current);
-                let mut bare = px(6.0) + ts + px(6.0);
-                if !here && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
-                    bare += px(14.0);
+        let named = |_: usize| true;
+        // At their narrowest, the one you are in wider, its name readable
+        // beside its ×.
+        let here_at = set.iter().position(|(d, ..)| *d == FootDot::Here(self.current));
+        let wide = if even <= least { px(150.0).max(even) } else { even };
+        let width = |i: usize| if Some(i) == here_at { wide } else { even };
+        let total = (n * (even + gap) - gap + if here_at.is_some() { wide - even } else { 0 }).max(0);
+        let seen = total.min(room);
+        let strip = Rect { x: start, y: 0, w: seen, h };
+        self.title.strip = strip;
+        self.title.scroll_max = (total - room).max(0);
+        // The one you are in brought into view as it changes (a click, Ctrl
+        // Tab, a new one), the wheel free to take it out of sight after.
+        let cur_id = self.workspaces.get(self.current).map(|w| w.id);
+        if let Some(at) = here_at {
+            if self.title.shown != cur_id || self.title.width_was != x1 {
+                let (l, r) = (at as i32 * (even + gap), at as i32 * (even + gap) + wide);
+                let edge = px(24.0).min((room - wide).max(0) / 2);
+                if l - edge < self.title.scroll {
+                    self.title.scroll = l - edge;
+                } else if r + edge > self.title.scroll + room {
+                    self.title.scroll = r + edge - room;
                 }
-                (even.max(least), bare)
-            })
-            .collect();
-        // Short of room: the one you are in as wide as what the others
-        // leave it, up to the full width.
-        let widths: Vec<(i32, i32)> = if all_named {
-            widths
-        } else {
-            let others: i32 = set.iter().zip(&widths).filter(|((d, ..), _)| *d != FootDot::Here(current)).map(|(_, w)| w.1 + gap).sum();
-            let mine = (room - others).clamp(least, widest);
-            set.iter().zip(widths).map(|((d, ..), w)| if *d == FootDot::Here(current) { (mine, w.1) } else { w }).collect()
-        };
+                self.title.shown = cur_id;
+            }
+        }
+        self.title.scroll = self.title.scroll.clamp(0, self.title.scroll_max);
+        let scroll = self.title.scroll;
         // Each tab's place, then the tabs drawn: a tab held and dragged
         // last, over the others, where the pointer has it (its place left
         // empty for it), the others moving aside as it passes them.
-        let mut x = start;
+        let mut x = start - scroll;
         let mut slots: Vec<(usize, Rect)> = Vec::new();
-        for (i, (d, ..)) in set.iter().enumerate() {
-            let here = *d == FootDot::Here(self.current);
-            let w = if named(i) { widths[i].0 } else { widths[i].1 };
-            if x + w > start + room && !here {
-                continue;
-            }
-            slots.push((i, Rect { x, y: (h - th) / 2, w, h: th }));
-            x += w + gap;
+        for i in 0..set.len() {
+            slots.push((i, Rect { x, y: (h - th) / 2, w: width(i), h: th }));
+            x += width(i) + gap;
         }
+        let x = start + seen + gap;
         // Moved since last laid out (a tab closed or opened, the tabs let
         // go): each slides from where it was drawn to its new place, eased
         // out. Not for a window resized, nor while a tab is dragged.
@@ -566,7 +576,12 @@ impl App {
             slots.push(last);
         }
         // (The + after the last tab, sliding with it.)
-        let end_x = if slide.is_some() { slots.iter().map(|(_, r)| r.x + r.w + gap).max().unwrap_or(start) } else { x };
+        let end_x = x;
+        let clip_was = self.canvas.clip.replace(strip);
+        let seen_part = |r: Rect| {
+            let (a, b) = (r.x.max(strip.x), (r.x + r.w).min(strip.x + strip.w));
+            Rect { x: a, w: (b - a).max(0), ..r }
+        };
         for (n, &(i, slot)) in slots.iter().enumerate() {
             let (d, name, color) = (&set[i].0, &set[i].1, set[i].2);
             let here = *d == FootDot::Here(self.current);
@@ -644,17 +659,52 @@ impl App {
                     }
                     self.canvas.icon_in(icons::CLOSE, xr, px(12.0), if on_x || here { c.text } else { c.dim });
                 }
-                self.title.hits.push((xr, TitleHit::TabClose(*d)));
+                if seen_part(xr).w == xr.w {
+                    self.title.hits.push((xr, TitleHit::TabClose(*d)));
+                }
             }
-            // (Its place, held or not: where the others make room.)
-            self.title.hits.push((slot, hit));
+            // (Its place, held or not: where the others make room; the part
+            // in sight only.)
+            let part = seen_part(slot);
+            if part.w > 0 {
+                self.title.hits.push((part, hit));
+            }
         }
+        // Where there are more past an end: the tabs fade into the bar.
+        let fade = px(28.0);
+        for (more, left) in [(scroll > 0, true), (scroll < self.title.scroll_max, false)] {
+            if more {
+                for s in 0..fade {
+                    let a = 255 - 255 * s / fade;
+                    let col = if left { strip.x + s } else { strip.x + strip.w - 1 - s };
+                    self.canvas.round_fill(Rect { x: col, y: 0, w: 1, h }, 0, c.side, a as u32);
+                }
+            }
+        }
+        self.canvas.clip = clip_was;
         let plus = Rect { x: end_x, y: (h - px(24.0)) / 2, w: plus_w, h: px(24.0) };
         if lit == Some(TitleHit::NewWorkspace) {
             self.canvas.round_fill(plus, px(6.0), hover, 255);
         }
         self.canvas.icon_in(icons::PLUS, plus, px(16.0), if lit == Some(TitleHit::NewWorkspace) { c.text } else { c.dim });
         self.title.hits.push((plus, TitleHit::NewWorkspace));
+    }
+
+    /// The wheel over the tabs, more of them than fit: they scroll sideways
+    /// (down to the right, up to the left), as Chrome's do. True when it
+    /// was theirs.
+    pub(super) fn title_wheel(&mut self, lines: isize) -> bool {
+        let (x, y) = self.pointer;
+        if y >= self.title_h() || !self.title.strip.contains(x, y) || self.title.scroll_max == 0 {
+            return false;
+        }
+        let to = (self.title.scroll + lines as i32 * self.px(20.0)).clamp(0, self.title.scroll_max);
+        if to != self.title.scroll {
+            self.title.scroll = to;
+            self.full = true;
+            self.redraw();
+        }
+        true
     }
 
     /// A right click on the bar: a tab's menu. True when it was on one.
@@ -728,8 +778,10 @@ impl App {
         let mut left = find.x;
         if self.update.ready.is_some() {
             // Nothing more said, as asked: a click restarts, the pill dimmed meanwhile.
-            let words = "Restart to update";
-            let uw = px(10.0) + ih + px(7.0) + self.fonts.ui.width(words) + px(11.0);
+            // A very narrow window: its icon alone (R2), the card on hover
+            // saying the rest.
+            let words = if self.canvas.width < px(1000.0) { "" } else { "Restart to update" };
+            let uw = if words.is_empty() { px(10.0) + ih + px(10.0) } else { px(10.0) + ih + px(7.0) + self.fonts.ui.width(words) + px(11.0) };
             let ur = Rect { x: left - px(8.0) - uw, y: (h - bh) / 2, w: uw, h: bh };
             let on = lit == Some(TitleHit::Update);
             let green = 0x46C27A;
