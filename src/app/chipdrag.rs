@@ -112,28 +112,53 @@ impl App {
         let scale = self.scale;
         let px = |v: f32| (v * scale).round() as i32;
         if let Some(on) = self.drop_target() {
-            if let (Some((_, say)), Some(r)) = (self.drop_on(&what, on), self.panes.get(&on).map(|p| p.rect)) {
-                let inner = Rect { x: r.x + px(10.0), y: r.y + px(10.0), w: r.w - px(20.0), h: r.h - px(20.0) };
-                self.float_save(inner);
-                self.canvas.round_fill(inner, px(8.0), 0x000000, 110);
-                self.canvas.ring(inner, px(8.0), px(1.5).max(1), c.dim);
-                let tw = self.fonts.ui.width(&say);
-                let ty = inner.y + (inner.h - self.fonts.ui.height) / 2;
-                self.canvas.text(&mut self.fonts.ui, &say, (inner.x + (inner.w - tw) / 2) as f32, ty, c.text, inner);
-                self.damage.push(inner);
+            // (O2 and E1 on the "jot: not built yet" canvas.) The pane's
+            // own edge lit, nothing inset, nothing dimmed; what a drop
+            // types shown faint at its cursor, where it lands. A file sent
+            // to another machine says so in a small label at its foot.
+            if let (Some((todo, say)), Some(p)) = (self.drop_on(&what, on), self.panes.get(&on)) {
+                let (r, content, cur) = (p.rect, p.content, p.term.cursor());
+                let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+                self.float_save(r);
+                match todo {
+                    DropDo::Insert(text) => {
+                        let text = self.drop_word(on, &text);
+                        let (gx, gy) = (content.x + cur.x as i32 * cw, content.y + cur.y as i32 * ch);
+                        let room = (content.x + content.w - gx).max(0);
+                        let tw = self.fonts.mono.width(&text).min(room);
+                        let clip = Rect { x: gx, y: gy, w: room, h: ch };
+                        self.canvas.round_fill(Rect { x: gx - px(1.0), y: gy, w: tw + px(2.0), h: ch }, px(3.0), c.text, 30);
+                        let ty = gy + (ch - self.fonts.mono.height) / 2;
+                        self.canvas.text_fit(&mut self.fonts.mono, &text, gx, ty, room, mix(c.side, c.text, 140), clip);
+                    }
+                    DropDo::Send(..) => {
+                        let tw = self.fonts.small.width(&say) + px(18.0);
+                        let lh = self.fonts.small.height + px(8.0);
+                        let label = Rect { x: r.x + (r.w - tw) / 2, y: r.y + r.h - lh - px(10.0), w: tw, h: lh };
+                        self.canvas.round_fill(label, px(5.0), mix(c.panel, c.text, 40), 255);
+                        self.canvas.text(&mut self.fonts.small, &say, (label.x + px(9.0)) as f32, label.y + px(4.0), c.text, label);
+                    }
+                }
+                self.canvas.ring(r, self.card_radius(), px(1.5).max(1), mix(c.side, c.text, 200));
+                self.damage.push(r);
             }
         }
+        // What is carried, whole (C1 on the "jot: not built yet" canvas): a
+        // path from ~, a link as it is, in the terminal's font; a long one
+        // cut in the middle, so both its start and its name show.
         if let Carried::Chip(link) = &what {
-            let label = match &link.target {
-                links::Target::File(p, _) | links::Target::Folder(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            let full = match &link.target {
+                links::Target::File(p, _) | links::Target::Folder(p) => crate::persist::shorten(p),
                 other => other.text(),
             };
-            let w = (self.fonts.ui.width(&label) + px(18.0)).min(px(320.0));
-            let h = self.fonts.ui.height + px(10.0);
+            let max = px(420.0);
+            let label = cut_middle(&full, max, &mut |s| self.fonts.mono.width(s));
+            let w = self.fonts.mono.width(&label) + px(18.0);
+            let h = self.fonts.mono.height + px(10.0);
             let r = Rect { x: self.pointer.0 + px(12.0), y: self.pointer.1 + px(10.0), w, h };
             self.float_save(r);
             self.canvas.round_fill(r, px(6.0), mix(c.panel, c.text, 40), 255);
-            self.canvas.text_fit(&mut self.fonts.ui, &label, r.x + px(9.0), r.y + px(5.0), w - px(18.0), c.text, r);
+            self.canvas.text(&mut self.fonts.mono, &label, (r.x + px(9.0)) as f32, r.y + px(5.0), c.text, r);
             self.damage.push(r);
         }
     }
@@ -299,5 +324,35 @@ impl App {
         let text = if joined { format!(" {word}") } else { word };
         p.pty.write(&p.term.encode_paste(&text));
         self.set_focus(on);
+    }
+}
+
+/// `text` cut in the middle to fit `max` pixels (as `width` measures),
+/// its start and its end kept, an ellipsis between.
+fn cut_middle(text: &str, max: i32, width: &mut dyn FnMut(&str) -> i32) -> String {
+    if width(text) <= max {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut keep = chars.len();
+    while keep > 2 {
+        keep -= 1;
+        let head = keep / 2;
+        let tail = keep - head;
+        let s: String = chars[..head].iter().chain(['…'].iter()).chain(chars[chars.len() - tail..].iter()).collect();
+        if width(&s) <= max {
+            return s;
+        }
+    }
+    "…".to_string()
+}
+
+#[cfg(test)]
+mod cut_tests {
+    #[test]
+    fn cuts_in_the_middle() {
+        let mut w = |s: &str| s.chars().count() as i32;
+        assert_eq!(super::cut_middle("short", 10, &mut w), "short");
+        assert_eq!(super::cut_middle("~/aaaa/bbbb/bar.rs", 11, &mut w), "~/aaa…ar.rs");
     }
 }
