@@ -441,8 +441,9 @@ pub struct App {
     queue_drag: Option<(PaneId, usize)>,
     /// Where an open bar's slash commands rise from.
     bar_list_at: Option<(i32, i32)>,
-    /// Commands whose job row was hidden (⌄), by their line (jobrow.rs).
-    job_hidden: std::collections::HashSet<String>,
+    /// The runs whose next-command line was hidden (⌄): this run only, by
+    /// its pane and when it started; the next command shows it again.
+    job_hidden: std::collections::HashSet<(PaneId, Instant)>,
     /// Each job's processes and memory, and when they were read.
     job_stats: HashMap<PaneId, (Instant, String)>,
     /// When the job rows' clocks last moved on.

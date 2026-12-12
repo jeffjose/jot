@@ -63,21 +63,25 @@ impl App {
     /// run a moment, not hidden.
     pub(super) fn job_row_shown(&self, id: PaneId) -> bool {
         match self.running_job(id) {
-            Some((Job::Prints, since, cmd)) => since.elapsed() >= ROW_AFTER && !self.job_hidden.contains(&cmd),
+            Some((Job::Prints, since, _)) => since.elapsed() >= ROW_AFTER && !self.job_hidden.contains(&(id, since)),
             _ => false,
         }
     }
 
-    /// The job's row hidden (⌄), or shown again; for its command.
+    /// The next-command line hidden (⌄), or shown again (Tab, the chip's
+    /// Show row): for this run only; the next command shows it again.
     pub(super) fn hide_job_row(&mut self, id: PaneId, hide: bool) {
-        let Some((_, _, cmd)) = self.running_job(id) else { return };
+        let Some((_, since, _)) = self.running_job(id) else { return };
+        // Runs that have ended let go.
+        let live: Vec<(PaneId, Instant)> = self.job_hidden.iter().copied().filter(|(p, t)| self.running_job(*p).is_some_and(|j| j.1 == *t)).collect();
+        self.job_hidden = live.into_iter().collect();
         if hide {
-            self.job_hidden.insert(cmd);
+            self.job_hidden.insert((id, since));
             if self.bar.as_ref().is_some_and(|b| b.pane == id) {
                 self.bar = None;
             }
         } else {
-            self.job_hidden.remove(&cmd);
+            self.job_hidden.remove(&(id, since));
         }
         if let Some(p) = self.panes.get_mut(&id) {
             p.full = true;
@@ -87,7 +91,7 @@ impl App {
 
     /// Whether the row of pane `id`'s job is hidden by hand.
     pub(super) fn job_row_hidden(&self, id: PaneId) -> bool {
-        matches!(self.running_job(id), Some((Job::Prints, _, cmd)) if self.job_hidden.contains(&cmd))
+        matches!(self.running_job(id), Some((Job::Prints, since, _)) if self.job_hidden.contains(&(id, since)))
     }
 
     /// The tooltip on what a pane's header says it runs: the whole command,

@@ -35,7 +35,7 @@ impl App {
                     None,
                     if notify { item("Notify off", "", Action::NotifyOff(pane)) } else { item("Notify", "", Action::NotifyPane(pane)) },
                     if marked { item("Queue next…", "Alt ;", Action::JobQueue(pane)) } else { None },
-                    if hidden { item("Show row", "", Action::JobShowRow(pane)) } else { None },
+                    if hidden { item("Show next command", "Tab", Action::JobShowRow(pane)) } else { None },
                     item("Tee to file", "", Action::JobTee(pane)),
                     None,
                     item("Copy", "", Action::CopyText(cmd.clone())),
