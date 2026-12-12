@@ -321,21 +321,22 @@ impl App {
         let view = super::projects::sidebar_view();
         let by_project = view == 2;
         {
-            let seg_h = dh + px(10.0);
-            let sy = top + (b - seg_h) / 2;
             let mut sx = mx - px(4.0);
+            // As the rows' size, in the dim ink; the one shown underlined,
+            // as the Tools tabs are (SB2 on the "jot: not built yet" canvas).
+            let nh = self.fonts.side.height;
             for (word, on) in [("List", 0u8), ("Recent", 1), ("Projects", 2)] {
-                let sw = self.fonts.side_small.width(word) + px(16.0);
-                let r = Rect { x: sx, y: sy, w: sw, h: seg_h };
+                let sw = self.fonts.side.width(word) + px(16.0);
+                let r = Rect { x: sx, y: top, w: sw, h: b };
                 let picked = view == on;
+                let near = lit == Some(SideHit::View(on));
+                self.canvas.text(&mut self.fonts.side, word, (r.x + px(8.0)) as f32, top + (b - nh) / 2, if picked || near { c.text } else { c.dim }, clip);
                 if picked {
-                    self.canvas.round_fill(r, px(6.0), focus_fill, 255);
-                } else if lit == Some(SideHit::View(on)) {
-                    self.canvas.round_fill(r, px(6.0), hover, 255);
+                    let u = px(2.0).max(2);
+                    self.canvas.fill(Rect { x: r.x + px(6.0), y: top + b - u, w: sw - px(12.0), h: u }, c.text);
                 }
-                self.canvas.text(&mut self.fonts.side_small, word, (r.x + px(8.0)) as f32, sy + (seg_h - dh) / 2, if picked { c.text } else { c.faint }, clip);
                 self.side_hits.push((r, SideHit::View(on)));
-                sx += sw + px(2.0);
+                sx += sw;
             }
         }
         button(self, Rect { x: w - pad - b, y: top, w: b, h: b }, SideHit::AddMachine, icons::PLUS, true);
