@@ -237,7 +237,6 @@ impl App {
         let Some((_, since, cmd)) = self.running_job(id) else { return };
         let stats = self.job_stats(id);
         let c = self.cur_theme.chrome();
-        let accent = self.cur_accent;
         let scale = self.scale;
         let px = |v: f32| (v * scale).round() as i32;
         let (uh, mh) = (self.fonts.ui.height, self.fonts.mono.height);
@@ -256,21 +255,25 @@ impl App {
             let w = if word.is_empty() { bh } else { px(8.0) + iw + gap + ww + kw + px(10.0) };
             let b = Rect { x: right - w, y: mid - bh / 2, w, h: bh };
             let lit = b.contains(pointer.0, pointer.1);
-            if lead {
-                app.canvas.round_fill(b, bh / 2, accent, if lit { 60 } else { 36 });
+            // Quiet chips, as the quick bar's (J2 on the "jot: not built
+            // yet" canvas): a word's button on a soft ground always, lifted
+            // under the pointer; a mark alone only then. No color: the one
+            // turned on (Notifying) in full ink.
+            if !word.is_empty() {
+                app.canvas.round_fill(b, px(6.0), lift, if lit { 26 } else { 12 });
             } else if lit {
-                app.canvas.round_fill(b, bh / 2, lift, 24);
+                app.canvas.round_fill(b, px(6.0), lift, 24);
             }
             let ink = if lit || lead { c.text } else { c.dim };
             let ix = if word.is_empty() { b.x + (b.w - iw) / 2 } else { b.x + px(8.0) };
             let ir = Rect { x: ix, y: mid - iw / 2, w: iw, h: iw };
             match (hit, glyph) {
-                // Stop: a red square, drawn.
+                // Stop: a square, drawn, in the button's ink.
                 (bar::BarHit::Stop, _) => {
                     let s = Rect { x: ir.x + px(1.5), y: ir.y + px(1.5), w: iw - px(3.0), h: iw - px(3.0) };
-                    app.canvas.ring(s, px(2.0), px(1.75).max(1), 0xE5484D);
+                    app.canvas.ring(s, px(2.0), px(1.75).max(1), ink);
                 }
-                (_, Some(g)) => app.canvas.icon_in(g, ir, iw, if lead { accent } else { ink }),
+                (_, Some(g)) => app.canvas.icon_in(g, ir, iw, ink),
                 _ => {}
             }
             if !word.is_empty() {
@@ -295,7 +298,7 @@ impl App {
                 button(self, bar::BarHit::Restart, Some(crate::canvas::icons::RESTART), word("Restart"), "", false);
             }
         } else {
-            button(self, bar::BarHit::Next, Some(crate::canvas::icons::PLUS), word("Next"), if compact { "" } else { "Alt ;" }, true);
+            button(self, bar::BarHit::Next, Some(crate::canvas::icons::PLUS), word("Next"), if compact { "" } else { "Alt ;" }, false);
         }
         button(self, bar::BarHit::Stop, None, word(if shift { "Kill" } else { "Stop" }), "", false);
         // The dot: amber while it runs; a ring filled as far as its
