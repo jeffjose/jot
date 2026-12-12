@@ -64,7 +64,7 @@ impl Tab {
     pub fn name(self) -> &'static str {
         match self {
             Tab::Find => "Find",
-            Tab::Outline => "Outline",
+            Tab::Outline => "History",
             Tab::Background => "Background",
             Tab::Timers => "Timers",
             Tab::Notes => "Notes",
@@ -966,6 +966,7 @@ impl App {
                 (Tab::Clipboard, 0) => "Insert".into(),
                 (Tab::Clipboard, _) => "Keep".into(),
                 (Tab::Timers, _) => "Remove".into(),
+                (Tab::Outline, a) => return Self::outline_tip(*a).map(|w| (*r, w.to_string())),
                 _ => return None,
             },
             _ => return None,

@@ -229,7 +229,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Alt Shift O", "Move pane to a new window, and back"),
     ("Ctrl Shift ↑ ↓", "Previous / next prompt"),
     ("Ctrl Shift E", "Edit the command in a larger editor"),
-    ("Ctrl Shift I", "Tools: Find, Outline, Background, Timers, Notes, Clipboard"),
+    ("Ctrl Shift I", "Tools: Find, History, Background, Timers, Notes, Clipboard"),
     ("Alt `", "Toggle roaming terminal"),
     ("Ctrl Shift C", "Copy"),
     ("Ctrl Shift V", "Paste"),
