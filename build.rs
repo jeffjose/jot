@@ -185,6 +185,9 @@ fn browser(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let made = if build { wasm_jot(root, &dir) } else { Ok(()) };
     if let Err(e) = &made {
         println!("cargo:warning=jot is built without its browser half: {e}");
+        // Tried again at the next build, whatever changed: a file that is not
+        // there is always newer.
+        println!("cargo:rerun-if-changed=web/.failed");
     }
     let bytes = match made.is_ok() && wasm.exists() {
         true => Command::new("gzip").args(["-9", "-n", "-c"]).arg(&wasm).output().ok().filter(|o| o.status.success()).map(|o| o.stdout).unwrap_or_default(),
@@ -201,18 +204,37 @@ fn wasm_jot(root: &Path, dir: &Path) -> Result<(), String> {
     if !there && !Command::new("rustup").args(["target", "add", WEB]).status().is_ok_and(|s| s.success()) {
         return Err(format!("Rust's {WEB} is not installed (rustup target add {WEB})"));
     }
-    let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     // This build's own settings are not that one's.
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy().into_owned();
-        let kept = ["CARGO_HOME", "CARGO_NET_OFFLINE", "CARGO_HTTP_PROXY"].contains(&k.as_str());
-        if !kept && (k.starts_with("CARGO_") || ["RUSTFLAGS", "RUSTC_WORKSPACE_WRAPPER", "TARGET", "HOST", "PROFILE", "OPT_LEVEL", "DEBUG", "OUT_DIR", "NUM_JOBS", "MAKEFLAGS", "MFLAGS"].contains(&k.as_str())) {
-            c.env_remove(k);
+    let cargo = || {
+        let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+        for (k, _) in std::env::vars_os() {
+            let k = k.to_string_lossy().into_owned();
+            let kept = ["CARGO_HOME", "CARGO_NET_OFFLINE", "CARGO_HTTP_PROXY"].contains(&k.as_str());
+            if !kept && (k.starts_with("CARGO_") || ["RUSTFLAGS", "RUSTC_WORKSPACE_WRAPPER", "TARGET", "HOST", "PROFILE", "OPT_LEVEL", "DEBUG", "OUT_DIR", "NUM_JOBS", "MAKEFLAGS", "MFLAGS"].contains(&k.as_str())) {
+                c.env_remove(k);
+            }
+        }
+        c
+    };
+    // Kept for a checkout of cargo's own (cargo install): Cargo takes what
+    // is under its home as never changing, and gave the first page ever
+    // built there to every update after it. jot's own crates are built anew,
+    // the others kept.
+    let kept = !dir.starts_with(root.join("target"));
+    if kept {
+        let mut own = vec!["jot".to_string()];
+        for d in std::fs::read_dir(root.join("web")).into_iter().flatten().flatten() {
+            let said = std::fs::read_to_string(d.path().join("Cargo.toml")).unwrap_or_default();
+            own.extend(said.lines().find_map(|l| l.strip_prefix("name = ")).map(|n| n.trim_matches('"').to_string()));
+        }
+        for name in own {
+            // (One not built there yet is no failure.)
+            let _ = cargo().args(["clean", "--release", "--target", WEB, "-p", &name, "--target-dir"]).arg(dir).current_dir(root).output();
         }
     }
     // Its memory: as web/page/page.js makes it, in pages of 64 KB.
     let flags = "-Ctarget-feature=+simd128 -Clink-arg=--initial-memory=67108864 -Clink-arg=--max-memory=2147483648 -Clink-arg=-zstack-size=4194304 -Cstrip=symbols";
-    let o = c
+    let o = cargo()
         .args(["build", "--release", "--bin", "jot", "--target", WEB, "--target-dir"])
         .arg(dir)
         .env("CARGO_TARGET_WASM32_WASIP1_THREADS_RUSTFLAGS", flags)
@@ -220,6 +242,12 @@ fn wasm_jot(root: &Path, dir: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     if o.status.success() {
+        // Of this commit, or none: an old page is worse than no page.
+        let sha = Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(root).output().ok().map(|o| o.stdout.trim_ascii().to_vec()).filter(|s| !s.is_empty());
+        let wasm = std::fs::read(dir.join(WEB).join("release/jot.wasm")).unwrap_or_default();
+        if kept && sha.is_some_and(|s| !wasm.windows(s.len()).any(|w| w == s)) {
+            return Err("the page built is another commit's".into());
+        }
         return Ok(());
     }
     let said = String::from_utf8_lossy(&o.stderr).into_owned();
