@@ -129,6 +129,9 @@ impl App {
                 quake::QuakeHit::New => "New terminal".to_string(),
                 quake::QuakeHit::Full => "Full width  ·  or double-click a side".to_string(),
                 quake::QuakeHit::Height => "Default height".to_string(),
+                // (Its words there: nothing more to say.)
+                quake::QuakeHit::Update if r.w > self.px(60.0) => return None,
+                quake::QuakeHit::Update => "Restart to update".to_string(),
             };
             return Some((*r, words));
         }

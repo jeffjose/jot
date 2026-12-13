@@ -154,6 +154,9 @@ impl App {
     }
 
     pub(super) fn quake_hide(&mut self) {
+        if self.update.card_up {
+            self.update_card_toggle();
+        }
         if !wayland::hide() {
             if let Some(w) = &self.window {
                 w.set_visible(false);
@@ -460,6 +463,8 @@ pub(super) enum QuakeHit {
     Full,
     /// Its default height again (there while it is not).
     Height,
+    /// A newer jot installed: Restart to update (update.rs).
+    Update,
 }
 
 /// The workspace the quake window opens with, which its bar does not name.
@@ -594,7 +599,7 @@ impl App {
         // bar's. Then +.
         let plus_w = bh + px(4.0);
         let start = tile.x + tile.w + px(4.0);
-        let room = (left_of - px(12.0) - plus_w - px(4.0) - start).max(0);
+        let mut room = (left_of - px(12.0) - plus_w - px(4.0) - start).max(0);
         let focus = self.focused().map(crate::mux::base_id);
         let mut terms: Vec<_> = self.side_terminals().into_iter().filter(|t| t.k == k).collect();
         terms.sort_by_key(|t| (self.term_numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.sid));
@@ -612,6 +617,19 @@ impl App {
             widths.push((fixed + self.fonts.ui.width(name)).min(px(220.0)).max(if editing { px(220.0) } else { 0 }));
         }
         let total: i32 = widths.iter().map(|w| w + gap).sum();
+        // A newer jot installed: the title bar's pill, by the buttons at the
+        // right (R1 on the "jot: not built yet" canvas). Its icon alone where
+        // its words would take the tabs' room.
+        if self.update.ready.is_some() {
+            let full = "Restart to update";
+            let words = if total + self.update_pill_w(full) + px(6.0) <= room { full } else { "" };
+            let w = self.update_pill_w(words);
+            let pill = Rect { x: left_of - px(6.0) - w, y: by, w, h: bh };
+            self.draw_update_pill(pill, words, lit == Some(QuakeHit::Update));
+            hits.push((pill, QuakeHit::Update));
+            room = (room - w - px(6.0)).max(0);
+            left_of = pill.x;
+        }
         let seen = total.min(room);
         let strip = Rect { x: start, y: bar.y, w: seen, h };
         let resized = self.quake_strip.w != strip.w;
@@ -689,7 +707,7 @@ impl App {
         }
         // Where there are more past an end: the tabs fade into the bar.
         let fade = px(24.0);
-        for (more, left) in [(self.quake_scroll > 0, true), (self.quake_scroll < self.quake_scroll_max, false)] {
+        for (more, left) in [(self.quake_scroll > 0, true), (self.quake_scroll + gap < self.quake_scroll_max, false)] {
             if more {
                 for s in 0..fade {
                     let col = if left { strip.x + s } else { strip.x + strip.w - 1 - s };
@@ -768,6 +786,7 @@ impl App {
             }
             Some(QuakeHit::Full) => self.quake_full_width(),
             Some(QuakeHit::Height) => self.quake_reset_height(),
+            Some(QuakeHit::Update) => self.update_card_toggle(),
             None => {}
         }
         true

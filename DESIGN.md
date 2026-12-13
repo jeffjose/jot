@@ -252,7 +252,11 @@ time, and the reader always knows what it means.
   pill only when it is a label (`current`).
 - **Dropups** open from the foot bar's buttons, upward, their edges in line
   with the button.
-- **The quake window** speaks the same language. Its pane headers are the
+- **The quake window** speaks the same language. A newer
+  jot installed, its bar has the title bar's green "Restart to update" at
+  the right, by hide (R1 on the "jot: not built yet" canvas), its icon
+  alone where its words would take the tabs' room; its card opens over it
+  (under it with the bar on top). Its pane headers are the
   standalone ones, one for one (no sidebar button in them). Its bar is
   simple: the machine at the far left, a block the bar's height; then the
   sidebar's rows laid flat as tabs (the program's mark, else the project's,

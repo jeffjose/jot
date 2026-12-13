@@ -952,20 +952,9 @@ impl App {
             // A very narrow window: its icon alone (R2), the card on hover
             // saying the rest.
             let words = if self.canvas.width < px(1000.0) { "" } else { "Restart to update" };
-            let uw = if words.is_empty() { px(10.0) + ih + px(10.0) } else { px(10.0) + ih + px(7.0) + self.fonts.ui.width(words) + px(11.0) };
+            let uw = self.update_pill_w(words);
             let ur = Rect { x: left - px(8.0) - uw, y: (h - bh) / 2, w: uw, h: bh };
-            let on = lit == Some(TitleHit::Update);
-            let green = 0x46C27A;
-            // Clicked: still green, darker, its icon a turning arc until the
-            // window closes for the new jot.
-            let (fill, ink) = if self.update.restarting { (mix(c.side, green, 28), mix(green, c.text, 90)) } else { (mix(c.side, green, if on { 70 } else { 46 }), mix(green, c.text, 120)) };
-            self.canvas.round_fill(ur, px(6.0), fill, 255);
-            let icon = Rect { x: ur.x + px(10.0), y: ur.y + (bh - ih) / 2, w: ih, h: ih };
-            match self.update.restart_at {
-                Some(at) => self.draw_spinner(icon, at, ink),
-                None => self.canvas.icon_in(icons::RESTART, icon, ih, ink),
-            }
-            self.canvas.text(&mut self.fonts.ui, words, (ur.x + px(10.0) + ih + px(7.0)) as f32, (h - uh) / 2, ink, bar);
+            self.draw_update_pill(ur, words, lit == Some(TitleHit::Update));
             self.title.hits.push((ur, TitleHit::Update));
             left = ur.x;
             if n == 0 {

@@ -3,7 +3,9 @@
 //! few seconds; replaced (a build, an install) and settled, the title
 //! bar's bell steps aside for "Restart to update", whose click is the
 //! palette's Restart jot (`jot restart`): every window closed and
-//! opened again as it was, the terminals running on.
+//! opened again as it was, the terminals running on. The quake window, with
+//! no title bar, has it at the right of its own bar (R1 on the "jot: not
+//! built yet" canvas).
 
 use super::*;
 use std::os::unix::fs::MetadataExt;
@@ -79,6 +81,7 @@ impl App {
                 let started = u.started.map_or(now.mtime, |s| s.mtime);
                 let new = u.path.as_deref().map_or(now.mtime, |p| made_at(p, now.mtime, ours));
                 u.made = Some((ours.unwrap_or(started), new));
+                self.quake_dirty = true;
                 self.redraw();
             }
             Some((was, _)) if was == now => {}
@@ -160,6 +163,37 @@ impl App {
         self.redraw();
     }
 
+    /// Where the pill is, and whether its card goes over it, not under: in
+    /// the title bar, or on the quake window's bar (along its foot, unless it
+    /// comes up from the screen's).
+    fn update_pill(&self) -> Option<(Rect, bool)> {
+        let title = self.title.hits.iter().find(|(_, h)| *h == super::titlebar::TitleHit::Update).map(|(r, _)| (*r, false));
+        title.or_else(|| self.quake_hits.iter().find(|(_, h)| *h == super::quake::QuakeHit::Update).map(|(r, _)| (*r, !self.quake_bar_on_top())))
+    }
+
+    /// How wide the pill is with its `words` (none: its icon alone).
+    pub(super) fn update_pill_w(&mut self, words: &str) -> i32 {
+        let (pad, ih) = (self.px(10.0), self.px(16.0));
+        if words.is_empty() { 2 * pad + ih } else { pad + ih + self.px(7.0) + self.fonts.ui.width(words) + self.px(11.0) }
+    }
+
+    /// The pill: "Restart to update", a quiet green. Clicked: still green,
+    /// darker, its icon a turning arc until the window closes for the new jot.
+    pub(super) fn draw_update_pill(&mut self, r: Rect, words: &str, lit: bool) {
+        let c = self.cur_theme.chrome();
+        let green = 0x46C27A;
+        let ih = self.px(16.0);
+        let (fill, ink) = if self.update.restarting { (mix(c.side, green, 28), mix(green, c.text, 90)) } else { (mix(c.side, green, if lit { 70 } else { 46 }), mix(green, c.text, 120)) };
+        self.canvas.round_fill(r, self.px(6.0), fill, 255);
+        let icon = Rect { x: r.x + self.px(10.0), y: r.y + (r.h - ih) / 2, w: ih, h: ih };
+        match self.update.restart_at {
+            Some(at) => self.draw_spinner(icon, at, ink),
+            None => self.canvas.icon_in(crate::canvas::icons::RESTART, icon, ih, ink),
+        }
+        let (x, y) = (icon.x + ih + self.px(7.0), r.y + (r.h - self.fonts.ui.height) / 2);
+        self.canvas.text(&mut self.fonts.ui, words, x as f32, y, ink, r);
+    }
+
     /// A press with the card up: on its Restart, restarted; elsewhere on
     /// it, nothing; off it (not on the pill, which toggles it), it goes and
     /// the press does what it does there. True when it was the card's.
@@ -169,7 +203,7 @@ impl App {
             return false;
         }
         if !self.update.card.is_some_and(|c| c.contains(x, y)) {
-            let on_pill = self.title.hits.iter().any(|(r, h)| *h == super::titlebar::TitleHit::Update && r.contains(x, y));
+            let on_pill = self.update_pill().is_some_and(|(r, _)| r.contains(x, y));
             if !on_pill {
                 self.update_card_toggle();
             }
@@ -195,12 +229,12 @@ impl App {
         }
     }
 
-    /// The card, under the pill.
+    /// The card, under the pill (over it on the quake window's bar).
     pub(super) fn draw_update_card(&mut self) {
         if !self.update.card_up || self.update.ready.is_none() {
             return;
         }
-        let Some(pill) = self.title.hits.iter().find(|(_, h)| *h == super::titlebar::TitleHit::Update).map(|(r, _)| *r) else { return };
+        let Some((pill, over)) = self.update_pill() else { return };
         let (ours, new) = self.update.made.unwrap_or((0, 0));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let c = self.cur_theme.chrome();
@@ -213,7 +247,7 @@ impl App {
         let w = px(260.0);
         let h = px(8.0) + row_h * 2 + px(4.0) + foot_h;
         let x = (pill.x + pill.w - w).max(px(4.0));
-        let y = pill.y + pill.h + px(6.0);
+        let y = if over { (pill.y - px(6.0) - h).max(px(4.0)) } else { pill.y + pill.h + px(6.0) };
         let r = Rect { x, y, w, h };
         let s = px(18.0);
         let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
@@ -249,7 +283,7 @@ impl App {
         self.update.card = Some(r);
         self.update.card_button = Some(b);
         self.damage.push(area);
-        self.appear_float("updatecard", area, 0, -6);
+        self.appear_float("updatecard", area, 0, if over { 6 } else { -6 });
     }
 }
 
