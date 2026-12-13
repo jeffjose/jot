@@ -170,6 +170,8 @@ pub struct Pane {
     untold: Option<(u16, u16)>,
     /// The characters of each row as last drawn, to find links in.
     lines: Vec<Vec<char>>,
+    /// And of those drawn over its terminal's top, from the scrollback.
+    above: Vec<Vec<char>>,
     /// What the shell's marks have told of its commands.
     shell: commands::Shell,
     /// A picture has been sent to it (kitty graphics): only then are its
@@ -290,7 +292,9 @@ enum Drag {
     /// this far below its top.
     SideBar { ws: bool, grab: i32 },
     Divider(Divider),
-    Select { pane: PaneId, from: (u16, u16) },
+    /// Text, from a cell: its column, and its row of the scrollback and
+    /// screen together (see App::text_at).
+    Select { pane: PaneId, from: (u16, u64) },
     Pane(dnd::Carry),
     /// A terminal's row in the sidebar, held or dragged onto a pane.
     Side(sidebar::SideCarry),
@@ -529,7 +533,7 @@ pub struct App {
     pin_lit: Option<(PaneId, usize, pin::PinHit)>,
     /// Commands run now from a bar, as they end: pane, output, status.
     ran: Arc<std::sync::Mutex<Vec<(PaneId, String, i32)>>>,
-    last_click: Option<(Instant, (u16, u16), u8)>,
+    last_click: Option<(Instant, (u16, u64), u8)>,
     /// The last press on a divider, for a second one on it to swap the two
     /// sides: when, and which (its split's path and gap).
     divider_click: Option<(Instant, Vec<usize>, usize)>,
@@ -559,7 +563,7 @@ pub struct App {
     /// The link lit under the pointer: a chip behind it.
     link: Option<links::Link>,
     /// The cell the link under the pointer was last looked for at.
-    link_cell: Option<(PaneId, (u16, u16))>,
+    link_cell: Option<(PaneId, (u16, u64))>,
     /// Where a plain click on a link was pressed: let go there, it opens
     /// the link; dragged away, it selects, as any press does.
     link_press: Option<((i32, i32), links::Link)>,
@@ -1340,7 +1344,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
+            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -2706,6 +2710,33 @@ impl App {
         })
     }
 
+    /// The cell of pane `p`'s text nearest a point: its column, and its row
+    /// of the scrollback and screen together. Those from the scrollback that
+    /// fill a pane taller than its terminal (see place) are in it too.
+    fn text_cell(&self, p: &Pane, x: i32, y: i32) -> (u16, u64) {
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (_, offset, _) = p.term.scrollbar();
+        let above = ((p.content.y - p.view.y).max(0) / ch) as i64;
+        let row = (y - p.content.y).div_euclid(ch) as i64;
+        let row = row.clamp(-above, p.rows as i64 - 1);
+        (((x - p.content.x) / cw).clamp(0, p.cols as i32 - 1) as u16, offset.saturating_add_signed(row))
+    }
+
+    /// The pane at a point of the window, and the cell of its text there.
+    pub(super) fn text_at(&self, (x, y): (i32, i32)) -> Option<(PaneId, (u16, u64))> {
+        let (id, _) = self.pane_at(x, y)?;
+        Some((id, self.text_cell(self.panes.get(&id)?, x, y)))
+    }
+
+    /// What is selected in a pane changed: the rows over its terminal's top
+    /// are not its to say so of.
+    fn selection_moved(&mut self, id: PaneId) {
+        if let Some(p) = self.panes.get_mut(&id).filter(|p| p.content.y > p.view.y) {
+            p.full = true;
+        }
+        self.redraw();
+    }
+
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         // A press off a pane's Tools gives the keys back to the pane.
         if self.tools_focus.is_some() && self.tools_at(self.pointer.0, self.pointer.1).is_none() {
@@ -3029,12 +3060,13 @@ impl App {
                 return;
             }
         }
-        let Some((id, cell)) = self.pane_at(x, y) else { return };
+        let Some((id, _)) = self.pane_at(x, y) else { return };
         if !self.roam_shown {
             self.set_focus(id);
         }
         match button {
             MouseButton::Left => {
+                let Some((_, cell)) = self.text_at((x, y)) else { return };
                 // One click, two (a word), three (the line), then round again.
                 // The third may land anywhere on the row the second did.
                 let n = match self.last_click {
@@ -3067,7 +3099,7 @@ impl App {
                     // On a link: let go here, and it is copied.
                     self.link_press = on_link.map(|l| ((x, y), l));
                 }
-                self.redraw();
+                self.selection_moved(id);
             }
             MouseButton::Middle => self.paste(true),
             _ => {}
@@ -3279,13 +3311,10 @@ impl App {
             }
             Some(Drag::Select { pane, from }) => {
                 let (pane, from) = (*pane, *from);
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    let cx = ((x - p.content.x) / self.fonts.cell_w).clamp(0, p.cols as i32 - 1) as u16;
-                    let cy = ((y - p.content.y) / self.fonts.cell_h).clamp(0, p.rows as i32 - 1) as u16;
-                    if (cx, cy) != from {
-                        p.term.select(from, (cx, cy));
-                        self.redraw();
-                    }
+                let to = self.panes.get(&pane).map(|p| self.text_cell(p, x, y));
+                if let (Some(p), Some(to)) = (self.panes.get_mut(&pane), to.filter(|to| *to != from)) {
+                    p.term.select_rows(from, to);
+                    self.selection_moved(pane);
                 }
             }
             None => {
@@ -3298,7 +3327,7 @@ impl App {
                 }
                 // The link under the pointer looked for again only as the
                 // pointer goes to another cell (a path is looked for on disk).
-                let cell = self.pane_at(x, y).map(|(id, c)| (id, c));
+                let cell = self.text_at((x, y));
                 if cell != self.link_cell {
                     self.link_cell = cell;
                     self.update_link();
@@ -3901,7 +3930,10 @@ impl App {
         // The sidebar alone drawn again would go over the palette, a menu
         // or the settings, when one is up: the window then.
         let over = self.palette.is_some() || self.menu.is_some() || self.settings.is_some();
-        let full = asked || (self.side_dirty && over);
+        // So too a menu from a link's strip: the strip under the menu, which
+        // is no float, and neither over the other.
+        let held = self.menu.is_some() && self.card.as_ref().is_some_and(|c| c.held.is_some());
+        let full = asked || (self.side_dirty && over) || held;
         crate::debuglog::count(match (full, asked) {
             (false, _) => "frame partial",
             (true, true) => "frame full (asked)",
@@ -4031,6 +4063,9 @@ impl App {
         // over what changed, none making the window draw whole. The menu
         // has its own way (draw_menu).
         self.draw_palette();
+        if held {
+            self.draw_card();
+        }
         if full {
             self.draw_menu(true);
         } else if self.menu_relit {
@@ -4048,7 +4083,9 @@ impl App {
         }
         // Last, over all else: the toasts, then the tooltip (see floats_off).
         self.draw_toasts();
-        self.draw_card();
+        if !held {
+            self.draw_card();
+        }
         self.draw_chip_panel();
         self.draw_transfers();
         self.draw_carried();
@@ -4207,9 +4244,7 @@ impl App {
         }
         use crate::font::LIG_SYM;
         // A row drawn with its top at `top`: row `y` of the grid, or one
-        // from the scrollback over it (y NOT_GRID: no cursor, link or match
-        // is on it).
-        const NOT_GRID: u16 = u16::MAX;
+        // from the scrollback over it (below 0, as vt::Span has it).
         let has_hl = !hl_all.is_empty() || !hl_pick.is_empty();
         let mut chars_buf: Vec<char> = Vec::with_capacity(cols_n);
         let mut joined_buf: Vec<char> = Vec::new();
@@ -4217,7 +4252,7 @@ impl App {
         let mut hide_buf: Vec<bool> = Vec::new();
         let mut ligs_buf: Vec<u16> = Vec::with_capacity(cols_n);
         let mut run_buf: String = String::with_capacity(cols_n);
-        let mut paint = |canvas: &mut Canvas, top: i32, y: u16, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
+        let mut paint = |canvas: &mut Canvas, top: i32, y: i32, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
             if top < view.y || top + ch > view.y + view.h.max(ch) || top + ch > rect.y + rect.h {
                 return;
             }
@@ -4232,7 +4267,7 @@ impl App {
             let left_edge = if content.x < view.x { view.x } else { rect.x };
             let right_edge = rect.x + rect.w;
             let clip = Rect { x: left_edge, y: top, w: right_edge - left_edge, h: ch };
-            let raw_colors = |c: &Cell, x: u16, y: u16| -> (u32, u32) {
+            let raw_colors = |c: &Cell, x: u16, y: i32| -> (u32, u32) {
                 let (mut fg, mut bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
                 if c.flags & vt::INVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
@@ -4490,7 +4525,7 @@ impl App {
             }
             let on_dbg = if row_has_chips { crate::canvas::on(dbg) } else { 0 };
             let mut last_pair: (u32, u32, u32) = (u32::MAX, u32::MAX, 0);
-            let cursor_block_y = cursor.visible && focused && cursor.y == y && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
+            let cursor_block_y = cursor.visible && focused && cursor.y as i32 == y && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
             let draw_len = if cursor_block_y { active_len.max((cursor.x as usize + 1).min(cells.len())) } else { active_len };
             let row_solid_ok = !row_has_chips && over_buf.is_empty();
             let font_gen = fonts.cache_gen;
@@ -4566,14 +4601,14 @@ impl App {
                     prev_right = prev_right.max(left + cw);
                 }
             }
-            if let Some((cx, _)) = copy_cur.filter(|(_, cy)| *cy == y) {
+            if let Some((cx, _)) = copy_cur.filter(|(_, cy)| *cy as i32 == y) {
                 let left = content.x + cx as i32 * cw;
                 canvas.fill(Rect { x: left, y: top, w: cw, h: 2 }, link_color);
                 canvas.fill(Rect { x: left, y: top + ch - 2, w: cw, h: 2 }, link_color);
                 canvas.fill(Rect { x: left, y: top, w: 2, h: ch }, link_color);
                 canvas.fill(Rect { x: left + cw - 2, y: top, w: 2, h: ch }, link_color);
             }
-            if cursor.visible && cursor.y == y && copy_cur.is_none() {
+            if cursor.visible && cursor.y as i32 == y && copy_cur.is_none() {
                 let left = content.x + cursor.x as i32 * cw;
                 let color = cursor.color.unwrap_or(tfg);
                 let t = (cw / 8).max(1);
@@ -4686,7 +4721,7 @@ impl App {
                 // The rows it is one line with, as the terminal wrapped it.
                 let prev = (goes_on && y > 0).then(|| rows_now.get(y as usize - 1)).flatten().map(|r| r.as_slice());
                 let next = wraps.then(|| rows_now.get(y as usize + 1)).flatten().map(|r| r.as_slice());
-                paint(canvas, content.y + y as i32 * ch, y, cells, prev, next, &mut wrapped);
+                paint(canvas, content.y + y as i32 * ch, y as i32, cells, prev, next, &mut wrapped);
             }
         });
         if scrolled_gpu_only {
@@ -4694,12 +4729,19 @@ impl App {
         }
         // The pane taller than its terminal (another window's size): the
         // rows from over its top, from the scrollback, fill it above.
+        if above == 0 {
+            p.above.clear();
+        }
         if above > 0 && (full || dirty != 0) {
             let (_, offset, _) = p.term.scrollbar();
             let mut hist = Vec::new();
+            p.above.clear();
             for i in 0..above {
-                p.term.screen_row(offset - (above - i) as u64, p.cols, &mut hist);
-                paint(canvas, view.y + i * ch, NOT_GRID, &hist, None, None, &mut wrapped);
+                let y = offset - (above - i) as u64;
+                p.term.screen_row(y, p.cols, &mut hist);
+                p.term.mark_selected(y, &mut hist);
+                p.above.push(hist.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect());
+                paint(canvas, view.y + i * ch, i - above, &hist, None, None, &mut wrapped);
             }
         }
         // A wrapped colour drawn in part of the rows: all of them again next

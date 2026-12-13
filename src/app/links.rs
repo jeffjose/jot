@@ -1075,12 +1075,14 @@ fn joined_line(rows: &[Vec<char>], cols: usize, y: usize, x: usize) -> Option<(V
 
 impl App {
     /// The link under a cell of a pane, if there is one.
-    pub(super) fn link_at(&self, id: PaneId, x: u16, y: u16) -> Option<Link> {
+    /// (`y`: its row, as Span has it.)
+    pub(super) fn link_at(&self, id: PaneId, x: u16, y: i32) -> Option<Link> {
         let p = self.panes.get(&id)?;
+        let row = p.term.scrollbar().1.checked_add_signed(y as i64)?;
         // A link the program put on its text (OSC 8: "Click here", the URL
         // hidden): all the cells of the row that have it.
-        if let Some(uri) = p.term.hyperlink(x, y) {
-            let same = |c: u16| p.term.hyperlink(c, y).as_deref() == Some(uri.as_str());
+        if let Some(uri) = p.term.hyperlink((x, row)) {
+            let same = |c: u16| p.term.hyperlink((c, row)).as_deref() == Some(uri.as_str());
             let (mut x0, mut x1) = (x, x);
             while x0 > 0 && same(x0 - 1) {
                 x0 -= 1;
@@ -1090,7 +1092,10 @@ impl App {
             }
             return Some(Link { pane: id, spans: vec![Span { y, x0, x1 }], target: Target::Url(uri) });
         }
-        let (joined, at, cells) = joined_line(&p.lines, p.cols as usize, y as usize, x as usize)?;
+        // With the rows over its top: a line may go on from one to the other.
+        let over = p.above.len() as i32;
+        let rows: std::borrow::Cow<[Vec<char>]> = if over == 0 { (&p.lines).into() } else { p.above.iter().chain(&p.lines).cloned().collect::<Vec<_>>().into() };
+        let (joined, at, cells) = joined_line(&rows, p.cols as usize, usize::try_from(y + over).ok()?, x as usize)?;
         let url = urls(&joined).into_iter().find(|(s, e)| at >= *s && at < *e).map(|(s, e)| (s, e, joined[s..e].iter().collect::<String>()));
         // Else an address a server printed, with no scheme (opened over http).
         let url = url.or_else(|| hosts(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e));
@@ -1110,8 +1115,6 @@ impl App {
                 let cwd = p.pty.cwd()?;
                 // A name in what `ls media` printed is in media: looked for
                 // there first, then in the pane's folder.
-                let (_, offset, _) = p.term.scrollbar();
-                let row = offset + y as u64;
                 let listed = p.shell.blocks.iter().rev().find(|b| b.row < row && row <= b.end).and_then(|b| listing_dir(&b.command, &cwd));
                 let path = listed.and_then(|dir| path_at(&joined, at, &dir)).or_else(|| path_at(&joined, at, &cwd));
                 // Else a thing to copy: a size, a hash, a UUID...
@@ -1125,8 +1128,8 @@ impl App {
         let mut spans: Vec<Span> = Vec::new();
         for &(ry, rx) in &cells[start..end] {
             match spans.last_mut() {
-                Some(s) if s.y as usize == ry && s.x1 as usize + 1 == rx => s.x1 = rx as u16,
-                _ => spans.push(Span { y: ry as u16, x0: rx as u16, x1: rx as u16 }),
+                Some(s) if s.y == ry as i32 - over && s.x1 as usize + 1 == rx => s.x1 = rx as u16,
+                _ => spans.push(Span { y: ry as i32 - over, x0: rx as u16, x1: rx as u16 }),
             }
         }
         Some(Link { pane: id, spans, target })
@@ -1136,7 +1139,12 @@ impl App {
     pub(super) fn link_at_point(&self, (x, y): (i32, i32)) -> Option<Link> {
         // On its text only: pane_at takes the header (and the edges) to the
         // nearest cell, and the pencil there lit the first row's path.
-        self.pane_at(x, y).filter(|(id, _)| self.panes.get(id).is_some_and(|p| p.content.contains(x, y))).and_then(|(id, (cx, cy))| self.link_at(id, cx, cy))
+        let (id, (cx, row)) = self.text_at((x, y))?;
+        let p = self.panes.get(&id)?;
+        // (Over its top, rows from the scrollback: see App::place.)
+        let text = Rect { y: p.content.y.min(p.view.y), h: p.content.h + (p.content.y - p.view.y).max(0), ..p.content };
+        let at = (row as i64 - p.term.scrollbar().1 as i64) as i32;
+        if text.contains(x, y) { self.link_at(id, cx, at) } else { None }
     }
 
     /// The link under the pointer is the one lit: a chip behind it as the

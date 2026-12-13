@@ -1145,10 +1145,23 @@ fn short(v: &str) -> String {
     v.split_once('(').and_then(|(_, r)| r.split_once(')')).map(|(s, _)| s.to_string()).unwrap_or_else(|| v.trim_start_matches("jot ").to_string())
 }
 
-/// What `jot restart` lists: the terminals, the windows here, the quake
-/// window, then another machine's windows by its name; each how many, and a
-/// few words only where one is not the jot `me`.
-fn restarted(panes: u32, list: &[(String, String, u32)], me: &str, host: &str) -> Vec<(String, u32, String)> {
+/// A row of what `jot status` and `jot restart` list: what, how many, and a
+/// few words only where there is something to say, lit when it is not as it
+/// should be.
+#[derive(Debug, PartialEq)]
+struct Row {
+    name: String,
+    n: u32,
+    note: String,
+    warn: bool,
+}
+
+/// The terminals (`free` of them in no window), the windows here, the quake
+/// window, then another machine's windows by its name. Noted: those that
+/// are not the jot `me` (the session's: all of them behind is said once, not
+/// a row each); after a restart (`left`), what is left to do.
+fn overview(panes: u32, free: u32, list: &[(String, String, u32)], me: &str, host: &str, left: bool) -> Vec<Row> {
+
     let mut rows: Vec<(String, u32, Vec<String>)> = Vec::new();
     for (about, _, _) in list {
         let mut parts = about.split(" · ");
@@ -1169,19 +1182,37 @@ fn restarted(panes: u32, list: &[(String, String, u32)], me: &str, host: &str) -
         "quake" => 1,
         _ => 2,
     });
-    let mut out = vec![("terminals".to_string(), panes, String::new())];
+    let mut out = vec![Row { name: "terminals".into(), n: panes, note: if free > 0 { format!("{free} in no window") } else { String::new() }, warn: false }];
     out.extend(rows.into_iter().map(|(name, n, old)| {
         let here = name == "windows" || name == "quake";
         let which = old.first().cloned().unwrap_or_default();
-        let note = match (old.len() as u32, here) {
+        let k = old.len() as u32;
+        let many = if k == n { String::new() } else { format!("{k} ") };
+        let note = match (k, left) {
             (0, _) => String::new(),
-            (k, true) if k == n => format!("still {which}, reopen to update"),
-            (k, true) => format!("{k} still {which}, reopen to update"),
-            (_, false) => format!("{which}, update it there"),
+            (_, false) => format!("{many}on {which}"),
+            (_, true) if here => format!("{many}still {which}, reopen to update"),
+            (_, true) => format!("{which}, update it there"),
         };
-        (name, n, note)
+        Row { name, n, warn: !note.is_empty(), note }
     }));
     out
+}
+
+/// Bold, dim, yellow and back, where a terminal reads them.
+fn inks() -> [&'static str; 4] {
+    if unsafe { libc::isatty(1) } == 1 { ["\x1b[1m", "\x1b[2m", "\x1b[33m", "\x1b[0m"] } else { [""; 4] }
+}
+
+/// The rows, their names dim, their numbers in line.
+fn print_rows(rows: &[Row]) {
+    let [_, dim, warn, off] = inks();
+    let w = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
+    let d = rows.iter().map(|r| r.n.to_string().len()).max().unwrap_or(1);
+    for Row { name, n, note, warn: lit } in rows {
+        let note = if note.is_empty() { String::new() } else { format!("   {}{note}{off}", if *lit { warn } else { dim }) };
+        println!("  {dim}{name:w$}{off}   {n:>d$}{note}");
+    }
 }
 
 /// `jot restart`: the session's server swapped for this jot (the one
@@ -1219,7 +1250,7 @@ fn restart() -> i32 {
         std::thread::sleep(Duration::from_millis(50));
         if matches!(peek(), Ok(ToClient::Info { .. })) {
             let me = crate::version();
-            let (bold, dim, warn, off) = if unsafe { libc::isatty(1) } == 1 { ("\x1b[1m", "\x1b[2m", "\x1b[33m", "\x1b[0m") } else { ("", "", "", "") };
+            let [bold, dim, _, off] = inks();
             let from = if was.is_empty() || was == me { String::new() } else { format!("{dim}{} →{off} ", short(&was)) };
             println!("jot {from}{bold}{}{off}", short(&me));
             if had > 0 {
@@ -1232,19 +1263,15 @@ fn restart() -> i32 {
             let mut rows = Vec::new();
             for _ in 0..40 {
                 let Ok(ToClient::Info { panes, list, .. }) = peek() else { continue };
-                rows = restarted(panes, &list, &me, host);
-                let back = list.len() as u32 >= had && rows.iter().all(|(name, _, note)| note.is_empty() || !matches!(name.as_str(), "windows" | "quake"));
+                rows = overview(panes, 0, &list, &me, host, true);
+                let back = list.len() as u32 >= had && rows.iter().all(|r| !r.warn || !matches!(r.name.as_str(), "windows" | "quake"));
                 if back {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
             println!();
-            let (w, d) = (rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0), rows.iter().map(|r| r.1.to_string().len()).max().unwrap_or(1));
-            for (name, n, note) in &rows {
-                let note = if note.is_empty() { String::new() } else { format!("   {warn}{note}{off}") };
-                println!("  {dim}{name:w$}{off}   {n:>d$}{note}");
-            }
+            print_rows(&rows);
             if before.is_none() || server_pid(&path) != before {
                 crate::debuglog::log("jot restart: the server is a new process".to_string());
             }
@@ -1276,71 +1303,25 @@ fn reopen_windows(exe: &str, had: u32) {
 pub fn command(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("status") => match peek() {
-            // An overview: the machine, its terminals; each window, the
-            // workspace it shows, its terminals and whether it runs this jot
-            // (a window says which when it connects; one from before windows
-            // did says nothing: older); and the session's jot.
-            Ok(ToClient::Info { panes, version, windows, free, list, detail, .. }) if !list.is_empty() || windows == 0 && !version.is_empty() => {
+            // The session's jot, what it holds, and what to do where a part
+            // of it is not this jot; -v, its state in full.
+            Ok(ToClient::Info { panes, version, windows, free, mut list, detail, .. }) => {
+                let [bold, _, warn, off] = inks();
                 let me = crate::version();
-                let host = hostname();
-                let exe = std::env::current_exe().map(|p| crate::persist::shorten(&p)).unwrap_or_default();
-                let (bold, dim, warn, off) = if unsafe { libc::isatty(1) } == 1 { ("\x1b[1m", "\x1b[2m", "\x1b[33m", "\x1b[0m") } else { ("", "", "", "") };
-                let plural = |n: u32, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
-                println!("{bold}{host}{off}  {} in {}", plural(panes, "terminal", "terminals"), plural(windows, "window", "windows"));
-                if !list.is_empty() {
-                    println!();
-                    // Each window: what, what it shows, its terminals, its jot.
-                    let rows: Vec<(String, String, u32, String, bool)> = list
-                        .iter()
-                        .map(|(about, showing, n)| {
-                            let mut parts = about.split(" · ");
-                            let (v, on, quake) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next() == Some("quake"));
-                            let what = if quake { "quake".to_string() } else if !on.is_empty() && on != host { on.to_string() } else { "window".to_string() };
-                            let (jot, ok) = match v {
-                                "" => ("older, reopen to update".to_string(), false),
-                                v if v == me => ("up to date".to_string(), true),
-                                v => (format!("{}, reopen to update", short(v)), false),
-                            };
-                            (what, showing.clone(), *n, jot, ok)
-                        })
-                        .collect();
-                    let w0 = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0).max(6);
-                    let w1 = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0).max(7);
-                    println!("  {dim}{:w0$}   {:w1$}   TERMINALS   JOT{off}", "WINDOW", "SHOWING");
-                    for (what, showing, n, jot, ok) in &rows {
-                        let jot = if *ok { format!("{dim}{jot}{off}") } else { format!("{warn}{jot}{off}") };
-                        println!("  {what:w0$}   {showing:w1$}   {n:>9}   {jot}");
-                    }
-                }
-                if free > 0 {
-                    println!("  {}", plural(free, "terminal in no window", "terminals in no window"));
-                }
+                println!("jot {bold}{}{off}", if version.is_empty() { "older than jot restart".to_string() } else { short(&version) });
                 println!();
-                if version == me {
-                    println!("{dim}session  jot {}, up to date ({exe}){off}", short(&me));
-                } else {
-                    println!("session  {warn}jot {}, jot restart updates it to {}{off}", short(&version), short(&me));
+                // (A session from before windows said what they are.)
+                list.resize(list.len().max(windows as usize), Default::default());
+                let rows = overview(panes, free, &list, &version, hostname(), false);
+                print_rows(&rows);
+                if version.is_empty() {
+                    println!("\n{warn}jot kill (its shells end), then jot, updates to {}{off}", short(&me));
+                } else if version != me || rows.iter().any(|r| r.warn && matches!(r.name.as_str(), "windows" | "quake")) {
+                    println!("\n{warn}jot restart updates to {}{off}", short(&me));
                 }
-                // -v: the session's state in full, for working out what went wrong.
                 if args.iter().any(|a| a == "-v") && !detail.is_empty() {
                     println!();
                     print!("{detail}");
-                }
-                0
-            }
-            Ok(ToClient::Info { attached, panes, names, version, windows, .. }) => {
-                let panes = if panes == 1 { "1 pane".to_string() } else { format!("{panes} panes") };
-                let shown = match (attached, windows) {
-                    (false, _) => "no window".to_string(),
-                    (true, 0 | 1) => "in a window".to_string(),
-                    (true, n) => format!("in {n} windows"),
-                };
-                println!("{panes} · {shown}{}", if names.is_empty() { String::new() } else { format!(" · {names}") });
-                // Which jot it runs: after an update, jot restart swaps it.
-                match version.as_str() {
-                    "" => println!("server: a jot older than jot restart (jot kill once, to be done with it)"),
-                    v if v != crate::version() => println!("server: {v} (this is {}; jot restart swaps it)", crate::version()),
-                    v => println!("server: {v}"),
                 }
                 0
             }
@@ -1354,6 +1335,8 @@ pub fn command(args: &[String]) -> i32 {
             }
         },
         Some("kill") => {
+            // What it held, asked before it goes.
+            let held = peek();
             let mut ended = 0;
             for path in std::iter::once(socket()).chain(old_sessions().into_iter().map(|(_, p)| p)) {
                 if let Some(pid) = server_pid(&path) {
@@ -1362,7 +1345,23 @@ pub fn command(args: &[String]) -> i32 {
                 }
                 let _ = std::fs::remove_file(&path);
             }
-            println!("{}", if ended == 0 { "No session running.".to_string() } else { "The session ended, and its panes.".to_string() });
+            if ended == 0 {
+                println!("No session running.");
+                return 0;
+            }
+            let [bold, dim, _, off] = inks();
+            match held {
+                Ok(ToClient::Info { panes, version, windows, mut list, .. }) => {
+                    println!("jot {bold}{}{off} {dim}ended{off}", if version.is_empty() { "older".to_string() } else { short(&version) });
+                    println!();
+                    list.resize(list.len().max(windows as usize), Default::default());
+                    let mut rows = overview(panes, 0, &list, &version, hostname(), false);
+                    // (Which jot each ran no longer matters.)
+                    rows.iter_mut().for_each(|r| r.note.clear());
+                    print_rows(&rows);
+                }
+                _ => println!("jot {dim}ended{off}"),
+            }
             0
         }
         Some("restart") => restart(),
@@ -1834,11 +1833,15 @@ mod quake_tests {
 
 #[cfg(test)]
 mod restart_words {
-    use super::restarted;
+    use super::overview;
 
     fn said(list: &[&str]) -> Vec<String> {
+        rows(0, list, true)
+    }
+
+    fn rows(free: u32, list: &[&str], left: bool) -> Vec<String> {
         let list: Vec<(String, String, u32)> = list.iter().map(|a| (a.to_string(), String::new(), 1)).collect();
-        restarted(7, &list, "jot 0.1.0 (new)", "woodwind").into_iter().map(|(a, n, note)| format!("{a} {n} {note}").trim_end().to_string()).collect()
+        overview(7, free, &list, "jot 0.1.0 (new)", "woodwind", left).into_iter().map(|r| format!("{} {} {}", r.name, r.n, r.note).trim_end().to_string()).collect()
     }
 
     /// Counts alone when all is well; a few words where something is not.
@@ -1850,5 +1853,11 @@ mod restart_words {
         assert_eq!(said(&[new, old]), ["terminals 7", "windows 2 1 still old, reopen to update"]);
         assert_eq!(said(&[""]), ["terminals 7", "windows 1 still an older jot, reopen to update"]);
         assert_eq!(said(&[new, &format!("{old} · skyfall")]), ["terminals 7", "windows 1", "skyfall 1 old, update it there"]);
+    }
+
+    #[test]
+    fn status_is_the_same_rows() {
+        let (new, old) = ("jot 0.1.0 (new)", "jot 0.1.0 (old)");
+        assert_eq!(rows(2, &[new, old, &format!("{old} · woodwind · quake")], false), ["terminals 7 2 in no window", "windows 2 1 on old", "quake 1 on old"]);
     }
 }

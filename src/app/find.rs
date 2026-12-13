@@ -115,7 +115,7 @@ impl App {
     }
 
     /// The colors of a cell in a match: the picked one's, or any match's.
-    pub(super) fn match_colors(all: &[Span], picked: &[Span], x: u16, y: u16, fg: u32, bg: u32) -> (u32, u32) {
+    pub(super) fn match_colors(all: &[Span], picked: &[Span], x: u16, y: i32, fg: u32, bg: u32) -> (u32, u32) {
         let inside = |s: &&Span| s.y == y && x >= s.x0 && x <= s.x1;
         if picked.iter().any(|s| inside(&s)) {
             (on(PICKED), PICKED)
