@@ -74,11 +74,16 @@ time, and the reader always knows what it means.
   clicked twice to rename it in place, right-clicked for its menu, dragged
   to move it among the others (it follows the pointer, over the tabs, which
   move aside as its edge passes their middle; every window and the session keep the
-  order). With the pointer on a named tab, a × at its right, over the end
-  of its name (faded into it; no room kept), while the machine has another
-  workspace: it asks, in a one-row menu
-  under it ("Close NAME · its N terminals run on"; a click elsewhere or Esc
-  keeps it), then closes the workspace, its terminals running on. The
+  order). The tab you are in has its × always, the others with the
+  pointer on them, over the end of the name, while the machine has another
+  workspace: a click closes it at once, its terminals running on. A new tab
+  grows from nothing where the + was, the others narrowing as it does; one
+  closed narrows away, the + sliding with them (180 ms on FADE: a whole row
+  on SNAP is too much). While the pointer is on the bar, what you click
+  stays under it: close a tab and the next one's × comes there, after the
+  last the rest widen so the × of the one before it does; add one where the
+  tabs must narrow and the + does not move. Off the bar, they go back to
+  equal shares. The
   window's buttons at the right. `workspace-tabs = false` puts the
   workspaces back at the sidebar's top; with the desktop's title bar they
   are there anyway.
