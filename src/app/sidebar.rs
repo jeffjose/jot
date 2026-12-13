@@ -48,7 +48,7 @@ const CLOSE: f32 = 110.0;
 
 /// This machine's name, as the sidebar heads its workspaces with.
 fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_else(|_| "this machine".into())
+    crate::mux::this_machine()
 }
 
 /// A name for a new workspace: two words, as "amber-harbor".

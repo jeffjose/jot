@@ -72,7 +72,7 @@ the whole screen, where Chrome leaves it `Ctrl W`, `Ctrl T` and `Ctrl N`. It
 is built in with jot, by the same `cargo build --release`; `JOT_WEB=0` leaves
 it out.
 
-Off in Settings, or with `web = false`; another port with `web-port`.
+Off in Settings › Browser, or with `web = false`; another port with `web-port`.
 
 ### And the small things
 

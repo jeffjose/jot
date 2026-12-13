@@ -717,6 +717,7 @@ pub mod event_loop {
         }
 
         pub fn run_app<A: ApplicationHandler<()>>(self, app: &mut A) -> Result<(), Unsupported> {
+            jot_web_std::draws_here();
             let at = ActiveEventLoop::default();
             // Its size first: a window is as large as the page.
             {

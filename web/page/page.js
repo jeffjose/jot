@@ -183,6 +183,15 @@ async function wanted(m) {
   if (m.paste) front.navigator.clipboard.readText().then(t => answer(true, t), () => answer(false))
   if (m.tab) window.open(m.tab, '_blank', 'noopener')
   if (m.reload) lost()
+  // Off, or at another port, in Settings: this one is on its way out.
+  if (m.moved === 0) {
+    over = true
+    say('jot in the browser is off.\nSettings › Browser, in jot on the machine, turns it on again.', true)
+  } else if (m.moved) {
+    over = true
+    say(`Going to port ${m.moved}…`, true)
+    setTimeout(() => location.assign(`http://${location.hostname}:${m.moved}/`), 2500)
+  }
   if (m.fullscreen) {
     if (document.fullscreenElement) document.exitFullscreen()
     else {

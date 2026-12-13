@@ -195,7 +195,7 @@ impl App {
         match self.machines.get(k).and_then(|m| m.host.clone()) {
             // The name config.toml gives it, else its host.
             Some(h) => self.config.machine.iter().find(|s| s.host == h).map(|s| s.shown().to_string()).unwrap_or(h),
-            None => std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "this machine".into()),
+            None => crate::mux::this_machine(),
         }
     }
 

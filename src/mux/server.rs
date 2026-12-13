@@ -778,9 +778,9 @@ impl Server {
 
     /// Window `c`'s workspaces, as it says them, taken into those the
     /// session shares: one it made, added after the one before it; one it
-    /// changed (its layout's shape, its name or colors), changed, unless
+    /// changed (its layout's shape and sizes, its name or colors), changed, unless
     /// changed since by another (it had not seen that yet, and it is its
-    /// echo); one it had and has no more, closed. Sizes, folders and focus
+    /// echo); one it had and has no more, closed. Folders and focus
     /// are each window's own, and change nothing shared. Every window
     /// that shares them is told, when they change.
     fn take_shared(&mut self, c: u64, text: &str) {
@@ -1510,14 +1510,25 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                     s.projects_due = false;
                     s.tell_projects();
                 }
-                // Started but never taken up: nothing to keep it.
-                if s.windows.is_empty() && s.panes.is_empty() && started.elapsed() > Duration::from_secs(30) {
+                // Started but never taken up: nothing to keep it, but a
+                // browser that may come.
+                if !web.as_ref().is_some_and(|w| w.on()) && s.windows.is_empty() && s.panes.is_empty() && started.elapsed() > Duration::from_secs(30) {
                     break;
                 }
             }
         }
     }
     let _ = std::fs::remove_file(path);
+    // Its last terminal ended, with no window: the session is over. With
+    // jot in the browser on, one starts afresh in its place, for there to
+    // be something at that address.
+    if web.is_some_and(|w| w.on()) {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().map(|e| e.to_string_lossy().trim_end_matches(" (deleted)").to_string()).unwrap_or_else(|_| "jot".into());
+        crate::debuglog::log("session: over; one afresh, for the browser");
+        let e = std::process::Command::new(exe).arg("serve").arg(path).exec();
+        crate::debuglog::log(format!("session: not started afresh: {e}"));
+    }
 }
 
 /// Sessions' workspaces, one after another: several windows' layouts as
@@ -1938,14 +1949,17 @@ mod tests {
     }
 
     #[test]
-    fn sizes_and_folders_are_each_window_s_own() {
+    fn a_line_between_panes_moved_is_a_change_and_a_folder_is_not() {
         let mut s = server();
         window(&mut s, 1);
-        says(&mut s, 1, vec![ws("w1", 10, 0, across(vec![pane(1), pane(2)], vec![0.5, 0.5]))]);
-        let mut moved = ws("w1", 10, 1, across(vec![pane(1), pane(2)], vec![0.7, 0.3]));
-        moved.cwd = Some("/tmp".into());
-        says(&mut s, 1, vec![moved]);
-        assert_eq!(rev(&s, 10), Some(1), "only sizes changed: no new rev");
+        let halves = || across(vec![pane(1), pane(2)], vec![0.5, 0.5]);
+        says(&mut s, 1, vec![ws("w1", 10, 0, halves())]);
+        let mut elsewhere = ws("w1", 10, 1, halves());
+        elsewhere.cwd = Some("/tmp".into());
+        says(&mut s, 1, vec![elsewhere]);
+        assert_eq!(rev(&s, 10), Some(1), "only its folder changed: no new rev");
+        says(&mut s, 1, vec![ws("w1", 10, 1, across(vec![pane(1), pane(2)], vec![0.7, 0.3]))]);
+        assert_eq!(rev(&s, 10), Some(2), "every window is told");
     }
 
     #[test]

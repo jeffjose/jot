@@ -184,7 +184,7 @@ pub fn spec(node: &Node, pane: &impl Fn(PaneId) -> (String, Option<PathBuf>, Vec
         }
         Node::Split { dir, children, sizes } => {
             let kids = children.iter().map(|c| spec(c, pane)).collect();
-            let sizes = sizes.iter().map(|s| (s * 1000.0).round() / 1000.0).collect();
+            let sizes = shares(sizes, children.len()).into_iter().map(|s| s as f32 / 1000.0).collect();
             match dir {
                 Dir::Across => Spec::Across { v: kids, sizes },
                 Dir::Down => Spec::Down { h: kids, sizes },
@@ -368,7 +368,7 @@ pub struct Config {
     pub resume: Vec<crate::resume::Rule>,
 }
 
-fn default_web_port() -> u16 {
+pub fn default_web_port() -> u16 {
     5680
 }
 pub fn yes() -> bool {
@@ -1049,10 +1049,36 @@ pub fn save_folded(hosts: &std::collections::HashSet<String>) {
     let _ = std::fs::write(state_dir().join("sidebar-folded"), lines.iter().map(|h| format!("{h}\n")).collect::<String>());
 }
 
-/// What of a layout windows sharing it keep the same: which way each split
-/// goes and the terminals in it, in order; not the sizes (each window its
-/// own), nor the folders, commands and pins (which change as they are
-/// used).
+/// Each part's share of a split of `n`, in thousandths that add up to a
+/// thousand: the same again from what was written, so that windows telling
+/// theirs to one another settle. Equal, when they cannot be told.
+pub fn shares(sizes: &[f32], n: usize) -> Vec<i32> {
+    let total: f32 = sizes.iter().sum();
+    let told = sizes.len() == n && total > 0.0 && sizes.iter().all(|s| *s > 0.0);
+    let of = |i: usize| if told { sizes[i] / total } else { 1.0 / n as f32 };
+    let mut out: Vec<i32> = (0..n).map(|i| (of(i) * 1000.0).round() as i32).collect();
+    // What rounding added or took, from the largest.
+    let over = out.iter().sum::<i32>() - 1000;
+    if let Some(big) = out.iter_mut().max() {
+        *big -= over;
+    }
+    out
+}
+
+/// A layout's shape, with where the lines between its panes are: what
+/// windows sharing it keep the same. Not the folders, commands and pins
+/// (which change as they are used).
+fn sized_shape(spec: &Spec) -> String {
+    let split = |way: char, kids: &[Spec], sizes: &[f32]| format!("{way}{:?}({})", shares(sizes, kids.len()), kids.iter().map(sized_shape).collect::<Vec<_>>().join(","));
+    match spec {
+        Spec::Across { v, sizes } => split('a', v, sizes),
+        Spec::Down { h, sizes } => split('d', h, sizes),
+        _ => shape(spec),
+    }
+}
+
+/// How a layout is split: which way each split goes and the terminals in
+/// it, in order, and nothing else of it.
 pub fn shape(spec: &Spec) -> String {
     match spec {
         Spec::Command(c) => format!("c{c:?}"),
@@ -1063,10 +1089,10 @@ pub fn shape(spec: &Spec) -> String {
 }
 
 impl WorkspaceSpec {
-    /// What windows sharing it keep the same (see shape): the layout's
-    /// shape, its name, accent and theme, and the shape it was saved as.
+    /// What windows sharing it keep the same: the layout's shape and
+    /// sizes, its name, accent and theme, and the shape it was saved as.
     pub fn shared_shape(&self) -> String {
-        format!("{}|{:?}|{:?}|{}|{}", self.name, self.accent, self.theme, self.layout.as_ref().map(shape).unwrap_or_default(), self.saved.as_ref().map(shape).unwrap_or_default())
+        format!("{}|{:?}|{:?}|{}|{}", self.name, self.accent, self.theme, self.layout.as_ref().map(sized_shape).unwrap_or_default(), self.saved.as_ref().map(shape).unwrap_or_default())
     }
 
     /// Whether the session it is written for shares it: its home (it was
@@ -1089,6 +1115,17 @@ pub fn panes_in_order(spec: &Spec) -> Vec<(Option<String>, u64)> {
 #[cfg(test)]
 mod sharing_tests {
     use super::*;
+
+    #[test]
+    fn shares_written_and_read_again_are_the_same() {
+        for sizes in [vec![1.0 / 3.0; 3], vec![0.5005, 0.24975, 0.24975], vec![0.123456, 0.3, 0.576544], vec![2.0, 1.0, 1.0], vec![0.05; 20]] {
+            let once = shares(&sizes, sizes.len());
+            assert_eq!(once.iter().sum::<i32>(), 1000, "{sizes:?}");
+            let written: Vec<f32> = once.iter().map(|s| *s as f32 / 1000.0).collect();
+            assert_eq!(shares(&written, written.len()), once, "{sizes:?}");
+        }
+        assert_eq!(shares(&[], 2), [500, 500]);
+    }
 
     fn pane(host: Option<&str>, id: u64) -> Spec {
         Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(id), host: host.map(str::to_string), key: None }

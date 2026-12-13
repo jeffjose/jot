@@ -3,6 +3,7 @@
 //! reads it and hands each message to whom it is for. Asking waits for the
 //! answer, as a system call does.
 
+use crate::known;
 use jot_web_wire::{self as wire, In, Out};
 use std::collections::HashMap;
 use std::io;
@@ -102,13 +103,12 @@ fn heard(m: Vec<u8>) {
     let (Some(id), Some(kind)) = (i.u32(), i.u8()) else { return };
     match kind {
         wire::OK | wire::ERR => {
-            let Some(slot) = l.asked.lock().unwrap().remove(&id) else { return };
-            let r = if kind == wire::OK {
-                Ok(i.0.to_vec())
-            } else {
-                Err(error(i.i32().unwrap_or(5), &i.str().unwrap_or_default()))
+            let mut r = move || if kind == wire::OK { Ok(i.0.to_vec()) } else { Err(error(i.i32().unwrap_or(5))) };
+            let Some(slot) = l.asked.lock().unwrap().remove(&id) else {
+                known::told(id, r);
+                return;
             };
-            *slot.done.lock().unwrap() = Some(r);
+            *slot.done.lock().unwrap() = Some(r());
             slot.ready.notify_one();
         }
         wire::DATA => {
@@ -133,7 +133,7 @@ fn heard(m: Vec<u8>) {
 
 /// An error as the server's machine had it: by its Linux number, as the
 /// wasi one std knows here.
-fn error(errno: i32, _said: &str) -> io::Error {
+fn error(errno: i32) -> io::Error {
     io::Error::from_raw_os_error(crate::wasi::errno(errno) as i32)
 }
 
@@ -149,15 +149,33 @@ pub fn tell(op: u8, fields: impl FnOnce(&mut Out)) {
     unsafe { host_send(o.0.as_ptr(), o.0.len()) };
 }
 
-/// Asked, and the answer waited for.
+/// A question (its op, and its fields), sent as `id`.
+pub(crate) fn send(id: u32, question: &[u8]) {
+    let m = [&id.to_le_bytes(), question].concat();
+    unsafe { host_send(m.as_ptr(), m.len()) };
+}
+
+/// Asked, and the answer waited for; or, of what was asked a moment ago by
+/// the thread that draws, given as last heard (known.rs).
 pub fn ask(op: u8, fields: impl FnOnce(&mut Out)) -> io::Result<Vec<u8>> {
-    let l = link();
+    link();
+    let mut o = Out(vec![op]);
+    fields(&mut o);
+    if !known::may_be(&o.0) {
+        return wait_for(&o.0);
+    }
+    known::heard(&o.0).unwrap_or_else(|| {
+        let said = wait_for(&o.0);
+        known::keep(&o.0, &said);
+        said
+    })
+}
+
+fn wait_for(question: &[u8]) -> io::Result<Vec<u8>> {
     let id = next_id();
     let slot = Arc::new(Slot { done: Mutex::new(None), ready: Condvar::new() });
-    l.asked.lock().unwrap().insert(id, slot.clone());
-    let mut o = Out::new(id, op);
-    fields(&mut o);
-    unsafe { host_send(o.0.as_ptr(), o.0.len()) };
+    link().asked.lock().unwrap().insert(id, slot.clone());
+    send(id, question);
     let mut done = slot.done.lock().unwrap();
     loop {
         if let Some(r) = done.take() {

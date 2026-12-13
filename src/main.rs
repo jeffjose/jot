@@ -35,6 +35,7 @@ mod theme;
 mod vt;
 #[cfg(not(target_arch = "wasm32"))]
 mod webhost;
+mod webstate;
 #[cfg(test)]
 mod bench_tests;
 

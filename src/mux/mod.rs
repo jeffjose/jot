@@ -1613,8 +1613,16 @@ fn about() -> String {
     format!("{} · {}{}", crate::version(), hostname(), if crate::quake_mode() { " · quake" } else { "" })
 }
 
-fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default()
+/// This machine's name, read once: it is asked for at every frame. Empty
+/// when it cannot be told.
+pub fn hostname() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default())
+}
+
+/// The same, for showing.
+pub fn this_machine() -> String {
+    Some(hostname()).filter(|h| !h.is_empty()).unwrap_or("this machine").to_string()
 }
 
 /// A window that shares workspaces with the other windows of a session

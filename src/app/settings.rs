@@ -12,11 +12,13 @@ use crate::font;
 use crate::theme::{ACCENTS, THEMES};
 
 
-const SECTIONS: [&str; 9] = ["Appearance", "Workspaces", "Projects", "Machines", "Fonts", "Quake", "Keys", "Debug", "About"];
+const SECTIONS: [&str; 10] = ["Appearance", "Workspaces", "Projects", "Machines", "Browser", "Fonts", "Quake", "Keys", "Debug", "About"];
 /// The Projects page's place among them.
 pub const PROJECTS: usize = 2;
 /// The Machines page's place.
 pub const MACHINES: usize = 3;
+/// The Browser page's.
+pub const BROWSER: usize = 4;
 
 /// A setting, for Reset.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -37,6 +39,7 @@ pub enum Key {
     CommandBars,
     PromptChips,
     Web,
+    WebPort,
     WsColors,
     Bold,
     QuakeHeight,
@@ -57,7 +60,7 @@ pub enum Key {
     Debug,
 }
 
-const ALL_KEYS: [Key; 25] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Web, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
+const ALL_KEYS: [Key; 26] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Web, Key::WebPort, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -117,6 +120,10 @@ pub enum Hit {
     EditConfig,
     EditCancel,
     EditSave,
+    /// Settings › Browser: its port typed; its page opened, its address copied.
+    WebPort,
+    WebOpen,
+    WebCopy,
 }
 
 pub struct Dropdown {
@@ -171,6 +178,11 @@ pub struct Settings {
     /// while it has the keys.
     pub medit: Option<MachineEdit>,
     pub madd: Option<crate::field::TextField>,
+    /// Settings › Browser: the port being typed; how it stood when last
+    /// drawn; its address just copied.
+    pub web_port: Option<crate::field::TextField>,
+    pub web_state: Option<crate::webstate::State>,
+    pub web_copied: bool,
 }
 
 
@@ -257,6 +269,7 @@ fn config_key(key: Key) -> &'static str {
         Key::CommandBars => "command-bars",
         Key::PromptChips => "prompt-chips",
         Key::Web => "web",
+        Key::WebPort => "web-port",
         Key::WsColors => "workspace-colors",
         Key::Bold => "bold-text",
         Key::QuakeHeight => "quake-height",
@@ -280,7 +293,7 @@ impl App {
         let read = persist::load_config();
         self.config.machine = read.machine;
         self.config.downloads = read.downloads;
-        self.settings = Some(Settings { scroll: 0, hover: None, hits: Vec::new(), content_h: 0, view_h: 1, tops: Vec::new(), section: 0, dropdown: None, accent_pop: None, renaming: None, closing: None, hex: crate::field::TextField::default(), drag: None, project: None, adding: None, mono: None, all: None, medit: None, madd: None });
+        self.settings = Some(Settings { scroll: 0, hover: None, hits: Vec::new(), content_h: 0, view_h: 1, tops: Vec::new(), section: 0, dropdown: None, accent_pop: None, renaming: None, closing: None, hex: crate::field::TextField::default(), drag: None, project: None, adding: None, mono: None, all: None, medit: None, madd: None, web_port: None, web_state: None, web_copied: false });
         self.full = true;
         self.redraw();
     }
@@ -358,6 +371,7 @@ impl App {
             Key::CommandBars => c.command_bars,
             Key::PromptChips => !c.prompt_chips,
             Key::Web => !c.web,
+            Key::WebPort => c.web_port != persist::default_web_port(),
             Key::WsColors => !c.workspace_colors,
             Key::Bold => c.bold_text,
             Key::QuakeHeight => c.quake_height != persist::default_quake_height(),
@@ -448,8 +462,12 @@ impl App {
                 self.config.prompt_chips = true;
                 self.refresh_panes();
             }
-            // The session's server sees it in the config (webhost.rs).
+            // The session's server sees them in the config (webhost.rs).
             Key::Web => self.config.web = true,
+            Key::WebPort => {
+                self.config.web_port = persist::default_web_port();
+                self.web_moved();
+            }
             Key::Ligatures => {
                 self.config.ligatures = true;
                 self.reload_fonts();
@@ -518,6 +536,8 @@ impl App {
                     s.section = i;
                     s.medit = None;
                     s.madd = None;
+                    s.web_port = None;
+                    s.web_copied = false;
                     s.scroll = 0;
                     s.dropdown = None;
                 }
@@ -529,6 +549,7 @@ impl App {
                 }
             }
             Hit::SetBack(sid) => self.set_back(sid),
+            h @ (Hit::WebPort | Hit::WebOpen | Hit::WebCopy) => self.web_hit(h),
             h @ (Hit::MachineEdit(_) | Hit::MachineTest(_) | Hit::MachineFix(_) | Hit::MachineReconnect(_) | Hit::MachineConfig | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditRemove | Hit::EditConfig | Hit::EditCancel | Hit::EditSave) => self.machine_hit(h),
             Hit::ProjIcon(i) => {
                 if let Some(name) = self.shown_project() {
@@ -618,6 +639,7 @@ impl App {
                     }
                     Key::Web => {
                         self.config.web = !self.config.web;
+                        self.web_moved();
                         self.config.web
                     }
                     Key::Ligatures => {
@@ -816,6 +838,9 @@ impl App {
         if self.machine_key(code, event.text.as_deref()) {
             return;
         }
+        if self.web_key(code, event.text.as_deref()) {
+            return;
+        }
         let page = self.settings.as_ref().map_or(400, |s| s.view_h * 9 / 10);
         let step = self.px(48.0);
         // A project's folder, or a new project's name, being typed.
@@ -968,6 +993,9 @@ impl App {
         if self.settings.as_ref().is_some_and(|s| s.renaming.as_ref().is_some_and(|(r, _)| hit != Some(Hit::WsName(*r)))) {
             self.finish_rename(true);
         }
+        if hit != Some(Hit::WebPort) {
+            self.web_port_typed(true);
+        }
         // A second click on a workspace's Close closes it; any other click
         // forgets the first.
         if let Some(wi) = self.settings.as_mut().and_then(|s| s.closing.take()) {
@@ -1115,7 +1143,8 @@ impl App {
         let bold_text = self.config.bold_text;
         let command_bars = self.config.command_bars;
         let prompt_chips = self.config.prompt_chips;
-        let web = (self.config.web, format!("These terminals at http://localhost:{}, on this machine only.", self.config.web_port));
+        let web = (self.config.web, self.config.web_port, if st.section == BROWSER { crate::webstate::read() } else { None });
+        st.web_state = web.2.clone();
         let q = &self.config;
         let quake = (q.quake_height, q.quake_width, capitalize(&q.quake_position), capitalize(&q.quake_align), capitalize(&q.quake_monitor), q.quake_all_workspaces, q.quake_hide_on_blur);
         let version = crate::version();
@@ -1217,6 +1246,19 @@ impl App {
             let w = fonts.ui.width(value);
             canvas.text(&mut fonts.ui, value, (minus.x + b + (vw - w) / 2) as f32, mid - uh / 2, c.text, view);
         };
+        let button = |canvas: &mut Canvas, fonts: &mut font::Fonts, page: &mut Vec<(Rect, Hit)>, r: Rect, label: &str, hit: Hit, filled: bool| {
+            let lit = hover == Some(hit);
+            if filled {
+                canvas.round_fill(r, px(7.0), if lit { mix(accent, 0xFFFFFF, 30) } else { accent }, 255);
+            } else {
+                canvas.round_fill(r, px(7.0), if lit { c.hover } else { c.field }, 255);
+                canvas.ring(r, px(7.0), 1, c.edge);
+            }
+            let tw = fonts.ui.width(label);
+            canvas.text(&mut fonts.ui, label, (r.x + (r.w - tw) / 2) as f32, r.y + (r.h - uh) / 2, if filled { on(accent) } else { c.text }, r);
+            page.push((r, hit));
+        };
+        let bw = |fonts: &mut font::Fonts, label: &str| fonts.ui.width(label) + px(28.0);
 
         // Each section is a page of its own.
         if section == 0 {
@@ -1356,7 +1398,6 @@ impl App {
             ("Status line", "Workspaces, host and clock along the bottom of the window.", Key::StatusLine, status_line),
             ("Command bars", "A green or red bar beside each command for success or failure, with the time slow ones took.", Key::CommandBars, command_bars),
             ("Chips at the prompt", "Paths and links on the line you type, as chips.", Key::PromptChips, prompt_chips),
-            ("jot in the browser", web.1.as_str(), Key::Web, web.0),
         ] {
             let mid = title(canvas, fonts, &mut page, y, name, what, key);
             let (sw, sh) = (px(40.0), px(22.0));
@@ -1708,19 +1749,6 @@ impl App {
         if section == MACHINES {
         // ---- Machines (the "jot: send to, and machines" canvas, 6 and 6b) ----
         heading(canvas, fonts, &mut y, &mut tops, "Machines");
-        let button = |canvas: &mut Canvas, fonts: &mut font::Fonts, page: &mut Vec<(Rect, Hit)>, r: Rect, label: &str, hit: Hit, filled: bool| {
-            let lit = hover == Some(hit);
-            if filled {
-                canvas.round_fill(r, px(7.0), if lit { mix(accent, 0xFFFFFF, 30) } else { accent }, 255);
-            } else {
-                canvas.round_fill(r, px(7.0), if lit { c.hover } else { c.field }, 255);
-                canvas.ring(r, px(7.0), 1, c.edge);
-            }
-            let tw = fonts.ui.width(label);
-            canvas.text(&mut fonts.ui, label, (r.x + (r.w - tw) / 2) as f32, r.y + (r.h - uh) / 2, if filled { on(accent) } else { c.text }, r);
-            page.push((r, hit));
-        };
-        let bw = |fonts: &mut font::Fonts, label: &str| fonts.ui.width(label) + px(28.0);
         // Open config.toml, at the heading's right.
         {
             let w = bw(fonts, "Open config.toml");
@@ -1960,7 +1988,72 @@ impl App {
             y += sh_ + px(10.0);
         }
         }
-        if section == 4 {
+        if section == BROWSER {
+        // ---- Browser (webhost.rs) ----
+        use crate::webstate::State;
+        heading(canvas, fonts, &mut y, &mut tops, "Browser");
+        let (on_, port, state) = web;
+        {
+            let mid = title(canvas, fonts, &mut page, y, "jot in the browser", "These terminals in Chrome, on this machine only.", Key::Web);
+            let (sw, sh) = (px(40.0), px(22.0));
+            let pill = Rect { x: right - sw, y: mid - sh / 2, w: sw, h: sh };
+            canvas.round_fill(pill, sh / 2, if on_ { accent } else { c.hover }, 255);
+            let k = sh - px(6.0);
+            let kx = if on_ { pill.x + sw - k - px(3.0) } else { pill.x + px(3.0) };
+            canvas.round_fill(Rect { x: kx, y: pill.y + px(3.0), w: k, h: k }, k / 2, 0xFFFFFF, 255);
+            page.push((Rect { x: pill.x - px(4.0), y: pill.y - px(4.0), w: sw + px(8.0), h: sh + px(8.0) }, Hit::Toggle(Key::Web)));
+            y += row_h;
+            canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
+        }
+        {
+            let mid = title(canvas, fonts, &mut page, y, "Port", "At the end of its address. From 1024 to 65535.", Key::WebPort);
+            let w = px(96.0);
+            let b = Rect { x: right - w, y: mid - field_h / 2, w, h: field_h };
+            let bad = st.web_port.as_ref().is_some_and(|f| crate::webstate::port(&f.string()).is_none());
+            canvas.round_fill(b, px(7.0), if hover == Some(Hit::WebPort) && st.web_port.is_none() { c.hover } else { c.field }, 255);
+            canvas.ring(b, px(7.0), 1, if bad { DANGER } else if st.web_port.is_some() { c.dim } else { c.edge });
+            let ty = b.y + (field_h - uh) / 2;
+            match &st.web_port {
+                Some(f) => {
+                    f.draw(canvas, &mut fonts.ui, b.x + px(12.0), ty, c.text, mix(c.panel, c.text, 50), true, b);
+                }
+                None => {
+                    canvas.text(&mut fonts.ui, &port.to_string(), (b.x + px(12.0)) as f32, ty, c.text, b);
+                }
+            }
+            page.push((b, Hit::WebPort));
+            y += row_h;
+            canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
+        }
+        // Its address, when it is there; else why not.
+        if on_ {
+            let (name, what, color) = match &state {
+                Some(State::On(p)) => (format!("http://localhost:{p}"), "Running".to_string(), 0x30A66D),
+                Some(State::Starting(p)) => (format!("http://localhost:{p}"), "Starting…".to_string(), c.faint),
+                Some(State::Taken(p, who)) => {
+                    let by = if who.is_empty() { "Another program has it".to_string() } else { format!("{who} has it") };
+                    (format!("Port {p} is taken"), format!("{by}. Pick another port, or end it and jot takes this one."), 0xE5484D)
+                }
+                None => ("Not running".to_string(), "The session is from an older jot: jot restart brings it up to date.".to_string(), 0xE5484D),
+            };
+            canvas.text(&mut fonts.ui, &name, body.x as f32, y + row_pad, c.text, view);
+            let d = px(7.0);
+            let sy = y + row_pad + uh + px(4.0);
+            canvas.round_fill(Rect { x: body.x, y: sy + (sh_ - d) / 2, w: d, h: d }, d / 2, color, 255);
+            canvas.text(&mut fonts.small, &what, (body.x + d + px(7.0)) as f32, sy, c.dim, view);
+            if matches!(state, Some(State::On(_))) {
+                let by = y + (row_h - field_h) / 2;
+                let w = bw(fonts, "Open");
+                button(canvas, fonts, &mut page, Rect { x: right - w, y: by, w, h: field_h }, "Open", Hit::WebOpen, false);
+                // As wide copied as not, so that nothing moves.
+                let cw = bw(fonts, "Copied");
+                button(canvas, fonts, &mut page, Rect { x: right - w - px(8.0) - cw, y: by, w: cw, h: field_h }, if st.web_copied { "Copied" } else { "Copy" }, Hit::WebCopy, false);
+            }
+            y += row_h;
+        }
+        y += px(32.0);
+        }
+        if section == 5 {
         // ---- Fonts ----
         heading(canvas, fonts, &mut y, &mut tops, "Fonts");
         let field_w = px(260.0).min(body.w / 2);
@@ -2006,7 +2099,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 5 {
+        if section == 6 {
         // ---- Quake ----
         heading(canvas, fonts, &mut y, &mut tops, "Quake");
         canvas.text(&mut fonts.small, "jot --quake shows a terminal over everything, and hides it again: bind a key to it in", body.x as f32, y - px(8.0), c.dim, view);
@@ -2044,7 +2137,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 6 {
+        if section == 7 {
         // ---- Keys ----
         heading(canvas, fonts, &mut y, &mut tops, "Keys");
         let key_h = sh_ + px(10.0);
@@ -2064,7 +2157,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 7 {
+        if section == 8 {
         // ---- Debug ----
         heading(canvas, fonts, &mut y, &mut tops, "Debug");
         {
@@ -2089,7 +2182,7 @@ impl App {
             }
         }
         }
-        if section == 8 {
+        if section == 9 {
         // ---- About ----
         heading(canvas, fonts, &mut y, &mut tops, "About");
         for (k, v) in [

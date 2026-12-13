@@ -1,9 +1,10 @@
 //! Workspaces shared among windows. A machine's session keeps the
 //! workspaces of every window on it that shares them (a regular window;
 //! not the quake window, whose workspace is its own): their names, colors,
-//! the terminals in them and how they are split. Each window shows them all
-//! and arranges nothing on its own but the sizes of its panes, which pane
-//! has the keys, and which workspace it shows.
+//! the terminals in them, how they are split and where the lines between
+//! them are (a terminal has one size, so its pane has one share). Each
+//! window shows them all and arranges nothing on its own but which pane has
+//! the keys, and which workspace it shows.
 //!
 //! A window says its workspaces as it always has (its layout, see
 //! App::save), each with its id and the change (rev) it is of; the session
@@ -242,6 +243,8 @@ impl App {
         self.workspaces[wi].root.panes(&mut was);
         let mine = self.ws_spec(wi, k).layout.map(|l| persist::shape(&l));
         if mine.as_deref() == Some(persist::shape(layout).as_str()) {
+            // Only a line between panes moved: moved here.
+            sizes_as(&mut self.workspaces[wi].root, layout);
             return;
         }
         // Those shown in its other workspaces (and pop-outs) are not this
@@ -471,6 +474,19 @@ impl App {
             0 => Some(hostname()),
             _ => self.machines.get(m).and_then(|x| x.host.clone()),
         }
+    }
+}
+
+/// A layout's lines between panes put where another of the same shape has
+/// them.
+fn sizes_as(node: &mut Node, spec: &Spec) {
+    let (Node::Split { children, sizes, .. }, Spec::Across { v: kids, sizes: theirs } | Spec::Down { h: kids, sizes: theirs }) = (node, spec) else { return };
+    if children.len() != kids.len() {
+        return;
+    }
+    *sizes = persist::shares(theirs, kids.len()).into_iter().map(|s| s as f32 / 1000.0).collect();
+    for (c, k) in children.iter_mut().zip(kids) {
+        sizes_as(c, k);
     }
 }
 

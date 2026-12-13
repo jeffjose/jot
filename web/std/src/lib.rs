@@ -8,6 +8,8 @@
 pub use std::*;
 
 pub mod link;
+pub use known::draws_here;
+mod known;
 mod wasi;
 
 pub mod env;

@@ -81,6 +81,7 @@ mod activity;
 mod machines;
 mod transfers;
 mod chipdrag;
+mod browser;
 mod chipmenu;
 #[cfg(test)]
 pub(crate) mod promptchips;
@@ -5838,7 +5839,9 @@ impl App {
         }
         // Soon after a change, as other windows sharing its workspaces show
         // it too (see shared.rs).
-        if self.unsaved && self.saved_at.elapsed() > SAVE_AFTER {
+        // A line between panes dragged: the other windows follow it.
+        let after = if matches!(self.drag, Some(Drag::Divider(_))) { SAVE_AFTER / 4 } else { SAVE_AFTER };
+        if self.unsaved && self.saved_at.elapsed() > after {
             self.save();
         }
         // Once a second for the captions and the clock, and to save the
@@ -5866,7 +5869,7 @@ impl App {
         // Scrollbars to go: when the soonest is.
         let bars = self.scrollbars_tick().map(|at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
         let holding = self.follow_desk_file();
-        let soon = if !due.is_empty() || printing || holding { Duration::from_millis(50) } else if self.unsaved { SAVE_AFTER } else { Duration::from_secs(1) };
+        let soon = if !due.is_empty() || printing || holding { Duration::from_millis(50) } else if self.unsaved { after } else { Duration::from_secs(1) };
         let soon = bars.map_or(soon, |b| b.min(soon));
         // A sidebar row's card, due once the pointer has rested on it: drawn
         // then, the window woken for it.
@@ -5918,6 +5921,8 @@ impl App {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,
         };
+        // Settings › Browser, as it starts or cannot (browser.rs).
+        let soon = self.web_tick().map_or(soon, |d| d.min(soon));
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + soon));
         // The window has kept its size: its programs told it, each drawing
         // itself again once. Only told: the panes are laid out and drawn

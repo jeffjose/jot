@@ -21,6 +21,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::webstate::{self, State};
 use jot_web_wire::{self as wire, In, Out, Stat};
 
 /// What the page is made of. The wasm is built by
@@ -52,8 +53,18 @@ pub struct Host {
 }
 
 impl Host {
+    /// Whether jot is in the browser: the session stays, with no terminals.
+    pub fn on(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Looked at now and then: whether the settings changed.
     pub fn check(&mut self) {
+        // Ended by itself: started again.
+        if self.running.as_ref().is_some_and(|r| unsafe { libc::kill(r.1, 0) } != 0) {
+            self.running = None;
+            self.config = None;
+        }
         let now = std::fs::metadata(crate::persist::config_path()).and_then(|m| m.modified()).ok();
         if self.config == Some(now) {
             return;
@@ -64,6 +75,7 @@ impl Host {
             return;
         }
         self.running = None;
+        webstate::say(want.map(State::Starting).as_ref());
         let Some(port) = want else { return };
         let Ok(exe) = std::env::current_exe() else { return };
         // The server's own children are reaped as they end (pty::reap).
@@ -81,18 +93,23 @@ pub fn run(port: u16) -> i32 {
         std::process::exit(0);
     });
     // The one before may be on its way out; another program's may stay.
-    let mut said = false;
+    let mut tried = 0;
     let listener = loop {
         match TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => break l,
             Err(e) => {
-                if !std::mem::replace(&mut said, true) {
-                    crate::debuglog::log(format!("web: port {port}: {e}"));
+                // Told once it has stayed a moment, not the one before it.
+                if tried == 3 {
+                    let who = holder(port).unwrap_or_default();
+                    crate::debuglog::log(format!("web: port {port}: {e} ({who})"));
+                    webstate::say(Some(&State::Taken(port, who)));
                 }
+                tried += 1;
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
     };
+    webstate::say(Some(&State::On(port)));
     for s in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let _ = s.set_nodelay(true);
@@ -155,6 +172,20 @@ fn admit(q: &Request, port: u16, uid: Option<u32>) -> Result<(), &'static str> {
         None if q.path != "/link" && matches!(q.head("sec-fetch-site"), "" | "same-origin" | "none") => Ok(()),
         _ => Err("from another site"),
     }
+}
+
+/// The program that has a port, by name, when it is this user's.
+fn holder(port: u16) -> Option<String> {
+    let sockets: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|t| std::fs::read_to_string(t).ok()).flat_map(|t| listening(&t, port)).map(|i| format!("socket:[{i}]")).collect();
+    let has = |p: &std::path::Path| std::fs::read_dir(p.join("fd")).into_iter().flatten().flatten().any(|f| std::fs::read_link(f.path()).is_ok_and(|l| sockets.iter().any(|s| l.as_os_str() == s.as_str())));
+    let found = std::fs::read_dir("/proc").ok()?.flatten().map(|e| e.path()).find(|p| has(p))?;
+    Some(std::fs::read_to_string(found.join("comm")).ok()?.trim().to_string())
+}
+
+/// The sockets listening at a port, by the kernel's list: their inodes.
+fn listening(table: &str, port: u16) -> Vec<String> {
+    let at = format!(":{port:04X}");
+    table.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|f| f.len() > 9 && f[1].ends_with(&at) && f[3] == "0A").map(|f| f[9].to_string()).collect()
 }
 
 /// Whose the program at the other end is, from the kernel's list.
@@ -713,6 +744,13 @@ mod tests {
         let t = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1630 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 1\n   1: 0100007F:D431 0100007F:1630 01 00000000:00000000 00:00000000 00000000  1001        0 2\n";
         assert_eq!(uid_in(t, 0xD431, 0x1630), Some(1001));
         assert_eq!(uid_in(t, 1, 0x1630), None);
+    }
+
+    #[test]
+    fn the_program_with_a_port_is_found() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = std::fs::read_to_string("/proc/self/comm").unwrap();
+        assert_eq!(holder(l.local_addr().unwrap().port()).as_deref(), Some(me.trim()));
     }
 
     #[test]
