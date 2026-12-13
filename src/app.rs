@@ -1527,7 +1527,7 @@ impl App {
                 // The shared workspace it showed, gone to when the session gives it.
                 self.want_current = s.current_id.filter(|id| !s.workspaces.iter().any(|w| w.id == Some(*id)));
                 self.roamer.cwd = s.roam.map(|r| persist::expand(&r));
-                (s.workspaces, s.current, s.roamer)
+                (s.workspaces, s.current, s.roamer.map(persist::RoamSpec::shared))
             }
             None if taking_up => (Vec::new(), 0, None),
             None if self.fresh_session && !self.config.workspaces.is_empty() && !crate::quake_mode() => (std::mem::take(&mut self.config.workspaces), 0, None),
@@ -1537,6 +1537,12 @@ impl App {
                 let name = if crate::quake_mode() { quake::QUAKE_WORKSPACE.to_string() } else { String::new() };
                 (vec![WorkspaceSpec { name, cwd: Some(cwd.display().to_string()), panes: vec![], split: None, layout: None, ..Default::default() }], 0, None)
             }
+        };
+        // The roamer among them, shared as they are: not a tab's.
+        let (specs, current, roamer) = {
+            let current = current.saturating_sub(specs.iter().take(current).filter(|w| w.roamer.is_some()).count());
+            let (roams, specs): (Vec<_>, Vec<_>) = specs.into_iter().partition(|w: &WorkspaceSpec| w.roamer.is_some());
+            (specs, current, roams.into_iter().next().or(roamer))
         };
         // The quake window has one workspace on each machine, its own: the
         // first of a machine's that the session kept, named so; any other
@@ -1572,7 +1578,7 @@ impl App {
         // out, roaming, or the layout lost): a workspace of their own.
         let popped: Vec<u64> = self.pending_popouts.iter().filter_map(|s| if let persist::Spec::Pane { id, .. } = s { *id } else { None }).collect();
         if let Some(spec) = roamer {
-            self.open_roamer(spec);
+            self.open_roamer(&spec);
         }
         self.keep_left(&popped);
         if self.workspaces.is_empty() {
@@ -5613,9 +5619,11 @@ impl App {
             .map(|ws| WorkspaceSpec { home: (ws.home != 0).then(|| machines.get(ws.home).and_then(|x| x.host.clone())).flatten(), ..spec_of(ws, &describe) })
             .collect();
         workspaces.extend(self.unreached.iter().cloned());
+        // The roamer, as one of them (for every window), after the tabs'.
+        workspaces.extend(self.roamer.ws.as_ref().map(|ws| WorkspaceSpec { roamer: Some(self.roam_place()), ..spec_of(ws, &describe) }));
         let roam = self.roam_all().first().and_then(|r| panes.get(r)).and_then(|p| p.pty.cwd()).or(self.roamer.cwd.clone()).map(|p| persist::shorten(&p));
         let popouts = self.popouts.iter().filter(|po| crate::mux::split_id(po.pane).0 == 0).map(|po| persist::spec(&Node::Pane(po.pane), &describe)).collect();
-        let session = Session { current: self.current, roam, roamer: self.roam_spec(&describe), workspaces, popouts, window: self.window_state(), more: 0, first: false, resume: Default::default(), windows: Vec::new(), current_id: None };
+        let session = Session { current: self.current, roam, roamer: None, workspaces, popouts, window: self.window_state(), more: 0, first: false, resume: Default::default(), windows: Vec::new(), current_id: None };
         // The window's machine's session keeps them all, for the next window
         // to take up (reaching the other machines again), and saves every
         // window's together for after a restart. Each other machine's keeps

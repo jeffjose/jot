@@ -205,7 +205,8 @@ time, and the reader always knows what it means.
   over. One taken is written to the themes folder beside config.toml, as
   Ghostty writes one; any Ghostty theme put there is listed (Yours).
 - **The roamer** (roamer.rs; the RT boards of the "jot: not built yet"
-  canvas): terminals of no workspace, one set a window, there as the
+  canvas): terminals of no workspace, one set for every window (and browser
+  tab) of the session, shared as a workspace is, there as the
   workspaces change. Alt ` brings it up with you in it, goes into it when
   it is up, puts it away when you are in it. Docked right (first), bottom,
   left or top, the panes make room; "Float" in the pin's menu has it over them, in
@@ -219,7 +220,8 @@ time, and the reader always knows what it means.
   the ⋮). Put away with something running, a slim
   tab keeps its place: what runs, amber when it waits on you, ✓ when done;
   the pointer on it looks, a click brings it up. In the sidebar it is over
-  the workspaces; kept with the window's layout (Session.roamer).
+  the workspaces; kept by the session (WorkspaceSpec.roamer), its place too,
+  but for which window has the keys in it.
   Alt Shift R (Move to roamer, in the ⋮) takes the pane you are in there,
   split beside what is there, the roamer coming up with it; in the roamer,
   back beside the pane you left, in the workspace you are in. A workspace's

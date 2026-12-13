@@ -17,7 +17,7 @@ pub struct Offer {
 impl App {
     /// The last session, held to be offered rather than brought back.
     pub(super) fn offer(&mut self, session: Session) {
-        let ws = session.workspaces.len();
+        let ws = session.workspaces.iter().filter(|w| w.roamer.is_none()).count();
         let panes: usize = session
             .workspaces
             .iter()

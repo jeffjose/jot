@@ -42,6 +42,14 @@ impl App {
         if self.workspaces.is_empty() {
             return;
         }
+        // The roamer is one of them, of this machine's session: the first, if
+        // two windows made one at once. Taken in as a workspace is, then out of
+        // the tabs again.
+        let its = specs.iter().find(|s| k == 0 && s.roamer.is_some()).and_then(|s| s.id);
+        let specs: Vec<WorkspaceSpec> = specs.into_iter().filter(|s| s.roamer.is_none() || s.id == its).collect();
+        let mine = self.roamer.ws.as_ref().filter(|_| k == 0).map(|w| w.id);
+        let apart = if k == 0 { self.roam_in(its) } else { None };
+        self.roamer.id = its.or(mine);
         let ids: Vec<u64> = specs.iter().filter_map(|s| s.id).collect();
         let showing = self.workspaces.get(self.current).map(|w| w.id);
         crate::debuglog::log(format!("machine {k}: {} shared workspaces", specs.len()));
@@ -64,6 +72,9 @@ impl App {
                     let ours = self.sent.get_mut(&id).is_some_and(|said| told_back(said, &shape));
                     let mine = self.ws_spec(wi, k).shared_shape();
                     crate::debuglog::log(format!("shared: {} rev {} -> {rev}: {}", spec.name, self.workspaces[wi].rev, if ours { "told back, this window's own" } else if mine == shape { "the same here" } else { "changed in another window, made again" }));
+                    if let (false, Some(place)) = (ours, &spec.roamer) {
+                        self.take_roam_place(place);
+                    }
                     if !ours && mine != shape {
                         self.reshape(wi, k, spec, &mut missing);
                     }
@@ -71,6 +82,9 @@ impl App {
                 }
                 None => {
                     let before = self.workspaces.len();
+                    if let Some(place) = &spec.roamer {
+                        self.take_roam_place(place);
+                    }
                     self.make_shared(k, spec, &mut missing);
                     if self.workspaces.len() > before {
                         let wi = self.workspaces.len() - 1;
@@ -80,6 +94,10 @@ impl App {
             }
         }
         self.order_like(k, &ids);
+        if k == 0 {
+            self.roam_out(self.roamer.id.unwrap_or(0), apart);
+            self.roamer.id = None;
+        }
         let want = self.want_current.take().or(showing);
         if let Some(wi) = want.and_then(|id| self.workspaces.iter().position(|w| w.id == id)) {
             self.current = wi;
@@ -184,7 +202,8 @@ impl App {
             }
         };
         let saved = ws.saved.as_ref().map(|n| persist::spec(n, &describe));
-        WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &describe)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), saved, mark: ws.mark, tint: ws.tint.clone(), focus: Some(crate::mux::split_id(crate::mux::base_id(ws.focus)).1), ..Default::default() }
+        let roamer = (self.roamer.id == Some(ws.id)).then(|| self.roam_place());
+        WorkspaceSpec { roamer, name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &describe)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), saved, mark: ws.mark, tint: ws.tint.clone(), focus: Some(crate::mux::split_id(crate::mux::base_id(ws.focus)).1), ..Default::default() }
     }
 
     /// Remembered as said to the session: told back, it is this window's.

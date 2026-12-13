@@ -9,7 +9,6 @@
 use super::tools::Dock;
 use super::*;
 use crate::canvas::icons;
-use crate::persist::RoamSpec;
 
 /// The roamer where a workspace's place is asked for: none of them.
 pub const ROAMER: usize = usize::MAX;
@@ -38,6 +37,8 @@ pub struct Roamer {
     pub dividers: Vec<Divider>,
     /// Its folder, for a first terminal (from a jot that kept only that).
     pub cwd: Option<PathBuf>,
+    /// Its name in the session, while it is among the workspaces (roam_in).
+    pub id: Option<u64>,
     /// The side it would dock at, its header carried to the window's edge.
     pub aim: Option<Dock>,
     /// When the line at its edge was last pressed, for twice on it.
@@ -46,7 +47,7 @@ pub struct Roamer {
 
 impl Default for Roamer {
     fn default() -> Self {
-        Roamer { ws: None, on: false, up: false, floaty: false, dock: Dock::Right, size: SIZES, slide: None, tab: false, dividers: Vec::new(), cwd: None, aim: None, edge_click: None }
+        Roamer { ws: None, on: false, up: false, floaty: false, dock: Dock::Right, size: SIZES, slide: None, tab: false, dividers: Vec::new(), cwd: None, id: None, aim: None, edge_click: None }
     }
 }
 
@@ -239,7 +240,7 @@ impl App {
 
     /// Its terminals as a workspace, in none of the window's.
     fn roam_ws(root: Node, focus: PaneId) -> Workspace {
-        Workspace { id: 0, rev: 0, home: 0, name: "Roamer".into(), root, focus, zoom: None, accent: None, theme: None, on_open: None, on_focus: None, broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved: None, mark: None, tint: None }
+        Workspace { id: new_ws_id(), rev: 0, home: 0, name: "Roamer".into(), root, focus, zoom: None, accent: None, theme: None, on_open: None, on_focus: None, broadcast: false, left_out: Vec::new(), minimized: Vec::new(), spaces: Vec::new(), open: true, saved: None, mark: None, tint: None }
     }
 
     /// Docked at `d`, the panes making room; its splits turn with it.
@@ -640,31 +641,87 @@ impl App {
         self.damage.push(area);
     }
 
-    /// As the window's layout keeps it.
-    pub(super) fn roam_spec(&self, pane: &impl Fn(PaneId) -> (String, Option<PathBuf>, bool, Option<String>)) -> Option<RoamSpec> {
+    /// Where it is, as the session has it for every window.
+    pub(super) fn roam_place(&self) -> persist::RoamPlace {
         let r = &self.roamer;
-        let ws = r.ws.as_ref()?;
-        Some(RoamSpec { layout: persist::spec(&ws.root, pane), dock: at(r.dock) as u8, floaty: r.floaty, up: r.up, tab: r.tab, size: r.size.to_vec() })
+        persist::RoamPlace { dock: at(r.dock) as u8, floaty: r.floaty, up: r.up, tab: r.tab, size: r.size.iter().map(|s| (s * 1000.0).round() as u32).collect() }
+    }
+
+    /// Put there, as another window has it. The keys, and how far in it is
+    /// over the panes, are this window's.
+    pub(super) fn take_roam_place(&mut self, p: &persist::RoamPlace) {
+        let r = &mut self.roamer;
+        r.dock = Dock::ALL.get(p.dock as usize).copied().unwrap_or_default();
+        (r.floaty, r.up, r.tab) = (p.floaty, p.up, p.tab);
+        for (to, from) in r.size.iter_mut().zip(&p.size) {
+            *to = (*from as f32 / 1000.0).clamp(0.1, 0.85);
+        }
+        if r.up {
+            r.slide = None;
+        } else if !r.floaty && r.slide.is_none() {
+            // Put away there: you are not left in what is not seen.
+            r.on = false;
+        }
+    }
+
+    /// Among the window's workspaces while the session's list is taken in
+    /// (shared.rs), as one of them; but for one the session has another of
+    /// (`its`): that one's it is added to, given back to be.
+    pub(super) fn roam_in(&mut self, its: Option<u64>) -> Option<Workspace> {
+        let ws = self.roamer.ws.take()?;
+        if its.is_some_and(|id| id != ws.id) {
+            return Some(ws);
+        }
+        self.workspaces.push(ws);
+        None
+    }
+
+    /// And out again: workspace `id`, gone if it was closed elsewhere.
+    pub(super) fn roam_out(&mut self, id: u64, apart: Option<Workspace>) {
+        if let Some(wi) = self.workspaces.iter().position(|w| w.id == id) {
+            let mut ws = self.workspaces.remove(wi);
+            (ws.saved, ws.mark, ws.tint) = (None, None, None);
+            self.roamer.ws = Some(ws);
+        }
+        if let Some(apart) = apart {
+            let mut ids = Vec::new();
+            apart.root.panes(&mut ids);
+            match &mut self.roamer.ws {
+                Some(ws) => {
+                    for id in ids {
+                        let last = ws.root.last_pane();
+                        ws.root.split_beside(last, id, if upright(self.roamer.dock) { Dir::Down } else { Dir::Across }, false);
+                    }
+                }
+                None => self.roamer.ws = Some(apart),
+            }
+        }
+        if self.roamer.ws.is_none() {
+            let r = &mut self.roamer;
+            (r.on, r.up, r.tab, r.slide) = (false, false, false, None);
+            r.dividers.clear();
+        }
     }
 
     /// Back as it was kept: its terminals taken up where they still run.
-    pub(super) fn open_roamer(&mut self, spec: RoamSpec) {
-        let r = &mut self.roamer;
-        r.dock = Dock::ALL.get(spec.dock as usize).copied().unwrap_or_default();
-        (r.floaty, r.up, r.tab, r.on, r.slide) = (spec.floaty, spec.up, spec.tab, false, None);
-        for (to, from) in r.size.iter_mut().zip(&spec.size) {
-            *to = from.clamp(0.1, 0.85);
-        }
-        let made = WorkspaceSpec { layout: Some(spec.layout), ..Default::default() };
-        let mut first = None;
+    pub(super) fn open_roamer(&mut self, spec: &WorkspaceSpec) {
+        let Some(layout) = &spec.layout else { return };
+        self.roamer.on = false;
+        self.take_roam_place(spec.roamer.as_ref().unwrap_or(&Default::default()));
+        let made = WorkspaceSpec { layout: Some(layout.clone()), ..Default::default() };
+        let mut ids = Vec::new();
         let root = made.build(&mut |start| {
             self.target = start.host.clone().map_or(0, |h| self.machine_for(&h));
             let id = self.spawn(start);
-            first.get_or_insert(id);
+            ids.push(id);
             id
         });
-        let focus = first.unwrap_or_else(|| root.last_pane());
-        self.roamer.ws = Some(Self::roam_ws(root, focus));
+        let saved = persist::ids_in_order(layout);
+        let focus = spec.focus.and_then(|sid| saved.iter().position(|s| *s == sid)).filter(|_| saved.len() == ids.len()).map(|i| ids[i]);
+        let mut ws = Self::roam_ws(root, focus.unwrap_or(ids[0]));
+        ws.id = spec.id.unwrap_or(ws.id);
+        ws.rev = spec.rev.unwrap_or(0);
+        self.roamer.ws = Some(ws);
     }
 }
 

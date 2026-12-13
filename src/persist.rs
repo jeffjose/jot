@@ -108,6 +108,9 @@ pub struct WorkspaceSpec {
     /// None from a jot before: the first pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<u64>,
+    /// The roamer, not a workspace of the tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roamer: Option<RoamPlace>,
 }
 
 /// A pane to be started: its command and folder.
@@ -451,7 +454,26 @@ impl Default for Config {
     }
 }
 
-/// The roamer (app/roamer.rs) as a window's layout keeps it: its
+/// Where the roamer is (app/roamer.rs): its side, whether it was up, how
+/// much of the window it takes at each side. Its terminals are a workspace's,
+/// shared among the windows as any; having this makes that one the roamer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RoamPlace {
+    #[serde(default)]
+    pub dock: u8,
+    #[serde(default)]
+    pub floaty: bool,
+    #[serde(default)]
+    pub up: bool,
+    #[serde(default)]
+    pub tab: bool,
+    /// In thousandths.
+    #[serde(default)]
+    pub size: Vec<u32>,
+}
+
+/// The same, with its terminals, as a window's own layout kept it before they
+/// were shared (read, not written): its
 /// terminals, the side it is at, whether it was up, how much of the window
 /// it takes at each side.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -467,6 +489,13 @@ pub struct RoamSpec {
     #[serde(default)]
     pub size: Vec<f32>,
     pub layout: Spec,
+}
+
+impl RoamSpec {
+    pub fn shared(self) -> WorkspaceSpec {
+        let place = RoamPlace { dock: self.dock, floaty: self.floaty, up: self.up, tab: self.tab, size: self.size.iter().map(|s| (s * 1000.0).round() as u32).collect() };
+        WorkspaceSpec { name: "Roamer".into(), layout: Some(self.layout), roamer: Some(place), ..Default::default() }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1099,7 +1128,7 @@ impl WorkspaceSpec {
     /// What windows sharing it keep the same: the layout's shape and
     /// sizes, its name, accent and theme, and the shape it was saved as.
     pub fn shared_shape(&self) -> String {
-        format!("{}|{:?}|{:?}|{}|{}", self.name, self.accent, self.theme, self.layout.as_ref().map(sized_shape).unwrap_or_default(), self.saved.as_ref().map(shape).unwrap_or_default())
+        format!("{}|{:?}|{:?}|{}|{}|{:?}", self.name, self.accent, self.theme, self.layout.as_ref().map(sized_shape).unwrap_or_default(), self.saved.as_ref().map(shape).unwrap_or_default(), self.roamer)
     }
 
     /// Whether the session it is written for shares it: its home (it was

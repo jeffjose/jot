@@ -612,7 +612,7 @@ pub fn commands() -> Vec<Item> {
         c("Settings", "Ctrl ,", Action::Settings),
         c("Connect to machine…", "", Action::ConnectPrompt),
         c("Show or hide the sidebar", "", Action::Sidebar),
-        c("Restart all windows", "", Action::RestartAll),
+        c("Restart jot", "", Action::RestartAll),
         c("Restore last session", "", Action::RestoreLast),
         c("Quit and end all panes", "", Action::QuitAll),
         c("Go to workspace, pane or folder", "Ctrl K", Action::Palette),
