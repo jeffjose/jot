@@ -149,7 +149,7 @@ impl App {
     /// one it showed runs on, and is next in turn.
     pub(super) fn step_terminal(&mut self, by: i32) {
         let Some(at) = self.focused() else { return };
-        if self.roam == Some(at) {
+        if self.roam_holds(at) {
             return;
         }
         // Down the sidebar's list, every terminal in it, round the end: from
@@ -269,7 +269,7 @@ impl App {
     /// A new terminal on machine `k`, in a pane beside the one you are in:
     /// in that pane's folder here, in its home on another machine.
     pub(super) fn new_terminal_on(&mut self, k: usize) {
-        if self.roam_shown || self.workspaces.is_empty() {
+        if self.workspaces.is_empty() {
             return;
         }
         let at = self.ws().focus;
@@ -511,7 +511,7 @@ impl App {
     /// its own folder is the new one's here (its home on another machine).
     pub(super) fn new_terminal_here(&mut self) {
         let Some(at) = self.focused() else { return };
-        if self.roam == Some(at) || self.roam_shown {
+        if self.roam_holds(at) {
             return;
         }
         // On the workspace's machine, whatever machine the pane's terminal is

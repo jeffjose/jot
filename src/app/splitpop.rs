@@ -118,7 +118,7 @@ impl App {
         self.float_save(area);
         self.canvas.panel(r, self.px(8.0), c.panel, c.edge);
         let way = self.split_way(id);
-        let zoomed = self.ws().zoom.is_some();
+        let zoomed = self.here().zoom.is_some();
         let mut hits = Vec::new();
         let mut bx = r.x + pad;
         let icon = self.px(16.0);
@@ -166,7 +166,7 @@ impl App {
             Do::Right => self.split(Dir::Across),
             Do::Down => self.split(Dir::Down),
             Do::Alone => {
-                let ws = self.ws_mut();
+                let ws = self.here_mut();
                 ws.zoom = if ws.zoom.is_some() { None } else { Some(id) };
                 self.changed();
             }
@@ -181,7 +181,7 @@ impl App {
         let pop = self.split_pop.as_ref()?;
         let (x, y) = self.pointer;
         let (r, d) = pop.hits.iter().find(|(r, _)| r.contains(x, y))?;
-        let zoomed = self.ws().zoom.is_some();
+        let zoomed = self.here().zoom.is_some();
         let words = match d {
             Do::Right => "Split right  ·  Alt V",
             Do::Down => "Split down  ·  Alt S",

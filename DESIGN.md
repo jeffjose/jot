@@ -191,6 +191,21 @@ time, and the reader always knows what it means.
   step (Name, Port, Login, jot), why in words and the fix when it is
   yours ("Check the key in a pane"). A red dot on the chip while any
   machine cannot be reached. The arrows move, Enter goes, Esc shuts.
+- **The roamer** (roamer.rs; the RT boards of the "jot: not built yet"
+  canvas): terminals of no workspace, one set a window, there as the
+  workspaces change. Alt ` brings it up with you in it, goes into it when
+  it is up, puts it away when you are in it. Docked right (first), bottom,
+  left or top, the panes make room; "Float" in its ⋮ has it over them, in
+  from its edge and away with the pointer as the sidebar is, staying while
+  you are in it. Alt Shift ` goes round the sides. Its splits, sizes and
+  zoom are its own (Alt V, S, arrows, Alt Shift F act on it when you are
+  in it; Alt h j k l cross into it) and turn when it goes from a tall side
+  to a wide one. A pane's header carried onto it moves the pane in, out of
+  it back into the workspace, to the window's edge docks it there. Its
+  first header starts with a pin. Put away with something running, a slim
+  tab keeps its place: what runs, amber when it waits on you, ✓ when done;
+  the pointer on it looks, a click brings it up. In the sidebar it is over
+  the workspaces; kept with the window's layout (Session.roamer).
 - **Ctrl K** (the "jot: Ctrl K and > rework" canvas, P1 to P5): one
   palette. Opened empty it is a map of where to go: Waiting (a program
   waiting on you), Recent (the panes you were in last), Workspaces,

@@ -275,7 +275,7 @@ impl App {
     /// and shown nowhere else here, left to the session (its last view
     /// gone, the session is told so; see Pty's drop).
     fn let_go_shown(&mut self, id: PaneId) {
-        if self.shown_ids().contains(&id) || self.roam == Some(id) {
+        if self.shown_ids().contains(&id) {
             return;
         }
         self.let_go(id);
@@ -310,7 +310,7 @@ impl App {
             ws.root.panes(&mut ids);
         }
         ids.extend(self.popouts.iter().map(|p| p.pane));
-        ids.extend(self.roam);
+        ids.extend(self.roam_all());
         ids
     }
 
@@ -415,7 +415,7 @@ impl App {
         for (k, m) in self.machines.iter().enumerate() {
             out += &format!("   {k} {}  {}{}{}\n", m.host.as_deref().unwrap_or("(this one)"), if m.client.connected() { "reached" } else { "not reached" }, if self.shares_with.contains(&k) { ", shares" } else { "" }, if self.sync_waiting.contains_key(&k) { ", waiting for terminals" } else { "" });
         }
-        if let Some(r) = self.roam {
+        for r in self.roam_all() {
             out += &format!("-- roaming {r:x}\n");
         }
         for p in &self.popouts {

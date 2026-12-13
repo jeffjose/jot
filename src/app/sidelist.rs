@@ -221,6 +221,13 @@ impl App {
             out.extend(waits.into_iter().map(|at| Line::Term { at, under: false, end: name_of(self, &terms[at]) }));
             out.push(Line::Gap(10.0));
         }
+        // The roamer's: of no workspace, over them all.
+        let roams: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.ws.is_none() && terms[i].t.pane.is_some_and(|p| self.roam_holds(p))).collect();
+        if !roams.is_empty() {
+            out.push(Line::Head("Roamer".into(), String::new()));
+            out.extend(roams.into_iter().map(|at| Line::Term { at, under: false, end: String::new() }));
+            out.push(Line::Gap(10.0));
+        }
         // The machine whose tabs show first, the others under their names.
         let shown = self.foot_machine();
         let mut order: Vec<usize> = (0..self.machines.len()).collect();

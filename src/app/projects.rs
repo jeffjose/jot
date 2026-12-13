@@ -587,7 +587,12 @@ impl App {
         let running = self.running_job(id).is_some();
         let notify = self.panes.get(&id).is_some_and(|p| p.shell.notify);
         let n = id as u64;
-        let mut items = vec![c("Rename", "", Action::RenameTerminal(k, sid))];
+        let roams = self.roam_holds(id);
+        let mut items = Vec::new();
+        if roams {
+            items.extend([c("Dock", "›", Action::Submenu(1)), c("Put away", "Alt `", Action::Roam), None]);
+        }
+        items.push(c("Rename", "", Action::RenameTerminal(k, sid)));
         if here {
             items.extend([
                 c("Icon…", "", Action::PaneIconMenu),
@@ -602,8 +607,8 @@ impl App {
             c("Split right", "Alt V", Action::Split(Dir::Across)),
             c("Split down", "Alt S", Action::Split(Dir::Down)),
             c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
-            c("Minimize", "", Action::Minimize),
-            c("Pop out", "Alt Shift O", Action::PopOut),
+            if roams { None } else { c("Minimize", "", Action::Minimize) },
+            if roams { None } else { c("Pop out", "Alt Shift O", Action::PopOut) },
             None,
             c("Find", "Ctrl F", Action::ToolsTab(n, 0)),
             c("Tools", "Ctrl Shift I", Action::ToolsOpen(n)),
@@ -622,9 +627,10 @@ impl App {
             None,
             c("Settings…", "Ctrl ,", Action::Settings),
         ]);
+        items.dedup_by(|a, b| a.is_none() && b.is_none());
         self.palette = None;
         self.menu_at = at;
-        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: vec![themes], open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
+        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: vec![themes, self.roam_dock_items()], open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
         self.full = true;
         self.redraw();
     }

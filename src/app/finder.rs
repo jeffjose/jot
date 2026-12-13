@@ -9,6 +9,7 @@
 //! chip in the field: Commands, Workspaces, Output, Run; Backspace on an
 //! empty field takes the chip off.
 
+use super::roamer::ROAMER;
 use super::*;
 use crate::canvas::{icons, mix, on};
 use crate::palette::{self, Action, Item, Look, Mark, Scope, Step};
@@ -630,6 +631,17 @@ impl App {
         self.palette.as_ref().and_then(|p| p.names.as_ref()).and_then(|n| n.get(&key)).cloned().unwrap_or_else(|| (self.terminal_label(id), String::new()))
     }
 
+    /// Where a pane is, for the right of its row: its workspace's mark and
+    /// name, or the roamer's. None once that workspace is gone.
+    fn whereabouts(&self, wi: usize) -> Option<(Option<(u32, Option<char>)>, String)> {
+        if wi == ROAMER {
+            return Some((Some((self.cur_theme.chrome().faint, Some(icons::PIN))), "Roamer".into()));
+        }
+        let ws = self.workspaces.get(wi)?;
+        let color = self.ws_accents().get(wi).map_or(self.accent, |a| a.0);
+        Some((Some((color, self.ws_mark(wi))), ws.name.clone()))
+    }
+
     /// A pane's row: its program's mark (else its project's), its name as
     /// the sidebar has it, its folder, what it runs and for how long, its
     /// workspace's mark and name at the right.
@@ -650,8 +662,7 @@ impl App {
         let since = p.shell.running.as_ref().filter(|_| running.is_some()).map(|(at, ..)| super::commands::short_time(at.elapsed())).unwrap_or_default();
         // Not what its mark or its name says already.
         let cmd = running.map(|r| commands::without_cd(&r).to_string()).filter(|r| program.is_none() && *r != name).unwrap_or_default();
-        let ws = self.workspaces.get(wi)?;
-        let color = self.ws_accents().get(wi).map_or(self.accent, |a| a.0);
+        let (tile, place) = self.whereabouts(wi)?;
         let here = self.focused() == Some(id);
         let (k, sid) = crate::mux::split_id(id);
         let look = Look {
@@ -659,10 +670,10 @@ impl App {
             detail,
             run: cmd,
             since,
-            tile: Some((color, self.ws_mark(wi))),
-            right: if here { format!("{} · here", ws.name) } else { ws.name.clone() },
-            ctrl: Some(Action::SplitTerminal(k, sid)),
-            alt: (!here).then_some(Action::ShowTerminal(k, sid)),
+            tile,
+            right: if here { format!("{place} · here") } else { place },
+            ctrl: (wi != ROAMER).then_some(Action::SplitTerminal(k, sid)),
+            alt: (!here && wi != ROAMER).then_some(Action::ShowTerminal(k, sid)),
             copy: p.pty.cwd().map(|c| c.display().to_string()),
             ..Default::default()
         };
@@ -673,7 +684,7 @@ impl App {
     /// you were in last first.
     fn all_panes(&self) -> Vec<(usize, PaneId)> {
         let mut all: Vec<(usize, PaneId)> = Vec::new();
-        for (wi, ws) in self.workspaces.iter().enumerate() {
+        for (wi, ws) in self.workspaces.iter().enumerate().chain(self.roamer.ws.as_ref().map(|ws| (ROAMER, ws))) {
             let mut ids = Vec::new();
             ws.root.panes(&mut ids);
             for id in ids {
@@ -914,10 +925,9 @@ impl App {
             if rows.items.len() - from >= most {
                 continue;
             }
-            let Some(ws) = self.workspaces.get(wi) else { continue };
-            let color = self.ws_accents().get(wi).map_or(self.accent, |a| a.0);
+            let Some((tile, right)) = self.whereabouts(wi) else { continue };
             let mark = if failed { Mark::Icon(icons::CLOSE) } else { Mark::None };
-            let look = Look { mono: true, mark, detail: commands::short_time(ago), tile: Some((color, self.ws_mark(wi))), right: ws.name.clone(), ctrl: Some(Action::RunHere(cmd.to_string())), copy: Some(cmd.to_string()), ..Default::default() };
+            let look = Look { mono: true, mark, detail: commands::short_time(ago), tile, right, ctrl: Some(Action::RunHere(cmd.to_string())), copy: Some(cmd.to_string()), ..Default::default() };
             rows.push("Ran", cmd, "", Action::RanAt(wi, id, i), look);
         }
         if most < seen.len() {

@@ -1008,20 +1008,21 @@ impl App {
     /// none does, in the order their sessions made them.
     pub(super) fn side_terminals(&self) -> Vec<SideTerm> {
         let mut out = Vec::new();
-        for (wi, ws) in self.workspaces.iter().enumerate() {
+        // (The roamer's after them, in no workspace.)
+        for (wi, ws) in self.workspaces.iter().enumerate().map(|(wi, ws)| (Some(wi), ws)).chain(self.roamer.ws.as_ref().map(|ws| (None, ws))) {
             let mut ids = Vec::new();
             ws.root.panes(&mut ids);
             ids.retain(|id| !ws.spaces.contains(id));
             for id in &ids {
                 let Some(p) = self.panes.get(id) else { continue };
                 let (k, sid) = crate::mux::split_id(*id);
-                let here = wi == self.current;
+                let here = wi == Some(self.current);
                 // A terminal in two panes is one row, the pane here first.
                 if let Some(t) = out.iter_mut().find(|t: &&mut SideTerm| (t.k, t.sid) == (k, sid)) {
                     if here && !t.here {
                         t.here = true;
                         t.pane = Some(*id);
-                        t.ws = Some(wi);
+                        t.ws = wi;
                     }
                     continue;
                 }
@@ -1033,7 +1034,7 @@ impl App {
                 let cmd = running.filter(|r| r.split_whitespace().next() != Some(label.as_str()) || r.contains(' '));
                 let project = self.badge_of(*id).map(|(p, _)| p);
                 super::projects::remember(k, sid, project.clone());
-                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: Some(wi), prog });
+                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: wi, prog });
             }
         }
         for f in self.free_terminals() {
@@ -1282,6 +1283,9 @@ impl App {
             // (Ctrl: beside it), as a terminal no pane shows would; the
             // pane there keeps it, and the layout stays.
             SideHit::Pane(id) => {
+                if self.roam_holds(id) {
+                    return self.go_roam(id);
+                }
                 let (k, sid) = crate::mux::split_id(id);
                 let at = self.focused().filter(|at| self.ws().root.contains(*at));
                 let here = self.views(id).into_iter().find(|v| self.ws().root.contains(*v));
@@ -1316,7 +1320,7 @@ impl App {
         }
         c.moving = true;
         let own = if let SideHit::Pane(id) = c.hit { Some(id) } else { None };
-        c.over = self.pane_at(x, y).map(|(id, _)| id).or_else(|| self.space_at(x, y)).filter(|id| Some(*id) != own).and_then(|id| self.panes.get(&id).map(|p| (id, dnd::zone(p.rect, x, y))));
+        c.over = self.pane_at(x, y).map(|(id, _)| id).or_else(|| self.space_at(x, y)).filter(|id| Some(*id) != own && !self.roam_holds(*id)).and_then(|id| self.panes.get(&id).map(|p| (id, dnd::zone(p.rect, x, y))));
         // Over the list: a place among the rows, to move it to; not a pane.
         c.slot = if self.side_shown() && x < self.sidebar_w() && !self.ws_on_top() { self.side_slot(c.hit, y) } else { None };
         if c.slot.is_some() {

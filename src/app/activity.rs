@@ -7,6 +7,7 @@
 //! list; a workspace's tab is ringed while one of its panes waits. Being in
 //! the pane puts away what it said, but for working.
 
+use super::roamer::ROAMER;
 use super::*;
 use crate::palette::{Action, Item};
 
@@ -25,7 +26,7 @@ impl App {
     /// Every pane's say, a pane once though it shows in two workspaces.
     pub(super) fn activity(&self) -> Vec<Doing> {
         let mut out: Vec<Doing> = Vec::new();
-        for (wi, ws) in self.workspaces.iter().enumerate() {
+        for (wi, ws) in self.workspaces.iter().enumerate().chain(self.roamer.ws.as_ref().map(|ws| (ROAMER, ws))) {
             let mut ids = Vec::new();
             ws.root.panes(&mut ids);
             for id in ids {
@@ -148,6 +149,9 @@ impl App {
 
     /// A row of Activity chosen: its pane, in its workspace.
     pub(super) fn go_pane(&mut self, id: PaneId) {
+        if self.roam_holds(id) {
+            return self.go_roam(id);
+        }
         if let Some(wi) = self.workspaces.iter().position(|w| w.root.contains(id)) {
             self.go_to(wi);
             self.set_focus(id);

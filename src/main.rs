@@ -146,7 +146,8 @@ Keys:
   Alt , / Alt .        the terminal before / after in this pane (those no pane shows)
   Alt '                show another terminal in this pane
   Ctrl n, Alt Shift n  new workspace, in this pane's folder
-  Alt `                toggle roaming terminal
+  Alt `                the roamer: up, in it, away
+  Alt Shift `          the roamer on to its next side
   Alt p                scroll mode (also /scroll, /grep)
   Ctrl f               find in pane (Enter: previous match, Shift Enter: next)
   Ctrl k               go to workspace, pane or folder

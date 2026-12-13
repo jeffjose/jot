@@ -66,7 +66,7 @@ impl App {
 
     /// The empty space at a point of the window, in this workspace.
     pub(super) fn space_at(&self, x: i32, y: i32) -> Option<PaneId> {
-        if self.roam_shown || self.ws().zoom.is_some() {
+        if self.ws().zoom.is_some() {
             return None;
         }
         self.ws().spaces.iter().copied().find(|id| self.panes.get(id).is_some_and(|p| p.rect.contains(x, y)))

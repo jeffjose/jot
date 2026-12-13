@@ -993,6 +993,9 @@ impl Server {
                     walk(l, &key);
                 }
             }
+            if let Some(r) = s.roamer.as_mut() {
+                walk(&mut r.layout, &key);
+            }
             for p in s.popouts.iter_mut() {
                 walk(p, &key);
             }
@@ -1058,11 +1061,14 @@ impl Server {
             if s.roam.is_none() {
                 s.roam = o.roam.clone();
             }
+            if s.roamer.is_none() {
+                s.roamer = o.roamer.clone();
+            }
         }
         let mut s = with_shared(s);
         // And each window on its own, to be opened as it was: the first with
         // the shared ones, which every other gets from the session.
-        let mut groups: Vec<(u64, Session)> = all.iter().filter(|(w, _)| !super::is_quake(*w)).filter(|(_, s)| !s.workspaces.is_empty() || !s.popouts.is_empty() || s.current_id.is_some() || s.window.is_some()).cloned().collect();
+        let mut groups: Vec<(u64, Session)> = all.iter().filter(|(w, _)| !super::is_quake(*w)).filter(|(_, s)| !s.workspaces.is_empty() || !s.popouts.is_empty() || s.roamer.is_some() || s.current_id.is_some() || s.window.is_some()).cloned().collect();
         groups.sort_by_key(|(w, _)| *w);
         if groups.len() > 1 {
             let first = groups.remove(0).1;
@@ -1565,6 +1571,9 @@ fn merge<'a>(texts: impl Iterator<Item = &'a str>) -> Option<crate::persist::Ses
                 if o.roam.is_none() {
                     o.roam = s.roam;
                 }
+                if o.roamer.is_none() {
+                    o.roamer = s.roamer;
+                }
             }
         }
     }
@@ -1847,7 +1856,7 @@ fn resume(file: &Path, tx: &Sender<Ev>) -> io::Result<(Server, i32)> {
 /// and its popped-out ones).
 fn layout_ids(text: &str) -> Vec<u64> {
     let Ok(s) = toml::from_str::<crate::persist::Session>(text) else { return Vec::new() };
-    s.workspaces.iter().filter_map(|w| w.layout.as_ref()).chain(s.popouts.iter()).flat_map(crate::persist::ids_in_order).collect()
+    s.workspaces.iter().filter_map(|w| w.layout.as_ref()).chain(s.popouts.iter()).chain(s.roamer.as_ref().map(|r| &r.layout)).flat_map(crate::persist::ids_in_order).collect()
 }
 
 impl Server {

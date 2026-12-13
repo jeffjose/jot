@@ -57,6 +57,7 @@ pub(crate) use projects::told_for;
 mod mouse;
 mod popout;
 mod restore;
+mod roamer;
 mod settings;
 mod slash;
 mod sidebar;
@@ -303,6 +304,8 @@ enum Drag {
     QuakeSide(bool),
     /// A pane's scrollbar, held where it was grabbed (from its top).
     Scroll { pane: PaneId, grab: i32 },
+    /// The line between the roamer and the panes.
+    Roam,
 }
 
 pub struct App {
@@ -343,10 +346,8 @@ pub struct App {
     panes: HashMap<PaneId, Pane>,
     workspaces: Vec<Workspace>,
     current: usize,
-    /// The roaming terminal: one for all workspaces, shown over them.
-    roam: Option<PaneId>,
-    roam_shown: bool,
-    roam_cwd: Option<PathBuf>,
+    /// The roamer: terminals of no workspace (roamer.rs).
+    roamer: roamer::Roamer,
     dividers: Vec<Divider>,
     /// The divider under the pointer or dragged: its line in the accent,
     /// to show it can be grabbed.
@@ -953,9 +954,7 @@ impl App {
             panes: HashMap::new(),
             workspaces: Vec::new(),
             current: 0,
-            roam: None,
-            roam_shown: false,
-            roam_cwd: None,
+            roamer: roamer::Roamer::default(),
             dividers: Vec::new(),
             divider_lit: None,
             switcher: None,
@@ -1508,12 +1507,13 @@ impl App {
         if restoring {
             self.unsaved = true;
         }
-        let (specs, current, roam) = match session {
+        let (specs, current, roamer) = match session {
             Some(s) => {
                 self.pending_popouts = s.popouts;
                 // The shared workspace it showed, gone to when the session gives it.
                 self.want_current = s.current_id.filter(|id| !s.workspaces.iter().any(|w| w.id == Some(*id)));
-                (s.workspaces, s.current, s.roam)
+                self.roamer.cwd = s.roam.map(|r| persist::expand(&r));
+                (s.workspaces, s.current, s.roamer)
             }
             None if taking_up => (Vec::new(), 0, None),
             None if self.fresh_session && !self.config.workspaces.is_empty() && !crate::quake_mode() => (std::mem::take(&mut self.config.workspaces), 0, None),
@@ -1557,13 +1557,15 @@ impl App {
         // Panes the session has that the layout did not take up (popped
         // out, roaming, or the layout lost): a workspace of their own.
         let popped: Vec<u64> = self.pending_popouts.iter().filter_map(|s| if let persist::Spec::Pane { id, .. } = s { *id } else { None }).collect();
+        if let Some(spec) = roamer {
+            self.open_roamer(spec);
+        }
         self.keep_left(&popped);
         if self.workspaces.is_empty() {
             let name = if crate::quake_mode() { quake::QUAKE_WORKSPACE.to_string() } else { String::new() };
             self.add_workspace(&WorkspaceSpec { name, ..Default::default() });
         }
         self.current = current.min(self.workspaces.len().saturating_sub(1));
-        self.roam_cwd = roam.map(|r| persist::expand(&r));
         if restoring {
             for (wi, ws) in self.workspaces.iter().enumerate() {
                 let mut ids = Vec::new();
@@ -1593,8 +1595,8 @@ impl App {
         if let Some(po) = self.focused_popout.and_then(|w| self.popouts.iter().find(|p| p.window.id() == w)) {
             return Some(po.pane);
         }
-        if self.roam_shown {
-            return self.roam;
+        if self.in_roamer() {
+            return Some(self.here().focus);
         }
         self.workspaces.get(self.current).map(|w| w.focus)
     }
@@ -1628,9 +1630,7 @@ impl App {
 
     /// Where the panes go: the area, the ground's width in from each side.
     fn panes_area(&self) -> Rect {
-        let a = self.area();
-        let g = self.card_gap();
-        Rect { x: a.x + g, y: a.y + g, w: (a.w - 2 * g).max(0), h: (a.h - 2 * g).max(0) }
+        self.beside_roamer()
     }
 
     /// Lays out every workspace, so panes not shown are the right size
@@ -1696,12 +1696,28 @@ impl App {
                 }
             }
             if i == self.current {
-                here = shown.len();
+                // The roamer's, on screen beside these or over them, or as
+                // it would be.
+                let seen = self.roam_beside() || self.roam_over();
+                if let Some(ws) = &self.roamer.ws {
+                    let (mut panes, mut dividers) = (Vec::new(), Vec::new());
+                    let r = self.roam_rect();
+                    match ws.zoom {
+                        Some(z) => panes.push((z, r)),
+                        None => ws.root.layout_with(r, &[], row_h, &mut panes, &mut Vec::new(), &mut dividers),
+                    }
+                    self.roamer.dividers = if seen { dividers } else { Vec::new() };
+                    if seen {
+                        shown.extend(panes);
+                        here = shown.len();
+                    } else {
+                        here = shown.len();
+                        shown.extend(panes);
+                    }
+                } else {
+                    here = shown.len();
+                }
             }
-        }
-        if let Some(r) = self.roam {
-            let m = self.px(24.0);
-            shown.push((r, Rect { x: area.x + m, y: area.y + m, w: area.w - 2 * m, h: area.h - 2 * m }));
         }
         // A pane's Tools take part of its room (tools/): the pane the rest,
         // the panel beside it (only the workspace shown here).
@@ -1749,8 +1765,7 @@ impl App {
         // Only what is on screen is resized: a terminal in a workspace not
         // shown here keeps its size (another window may be showing it, on
         // this machine or the one it runs on) until it is shown here.
-        let roam_on = if self.roam_shown { self.roam } else { None };
-        let on_screen: Vec<PaneId> = shown.iter().take(here).map(|(id, _)| *id).chain(roam_on).collect();
+        let on_screen: Vec<PaneId> = shown.iter().take(here).map(|(id, _)| *id).collect();
         for (id, rect, content, cols, rows) in sized {
             let bar_h = self.bar_height(id);
             let Some(p) = self.panes.get_mut(&id) else { continue };
@@ -1826,19 +1841,16 @@ impl App {
     }
 
     fn split_at(&mut self, dir: Dir, before: bool, start: Start) {
-        if self.roam_shown {
-            return;
-        }
-        let at = self.ws().focus;
+        let at = self.here().focus;
         // Beside it, on its machine.
         self.target = self.machine_of(at);
         let id = self.spawn(start);
-        let ws = self.ws_mut();
+        let ws = self.here_mut();
         ws.zoom = None;
         ws.root.split_beside(at, id, dir, before);
         // Closed again, its room goes back to `at`, and so does focus.
         self.split_from.insert(id, at);
-        let ws = self.ws_mut();
+        let ws = self.here_mut();
         ws.focus = id;
         self.changed();
     }
@@ -1853,7 +1865,7 @@ impl App {
     /// where it was and what ran in it for Ctrl Shift T.
     fn close_pane(&mut self, event_loop: &ActiveEventLoop) {
         let Some(id) = self.focused() else { return };
-        if self.roam != Some(id) {
+        if !self.roam_holds(id) {
             if let (Some(ws), Some(p)) = (self.workspaces.iter().find(|w| w.root.contains(id)), self.panes.get(&id)) {
                 self.closed.push(Closed { workspace: ws.name.clone(), near: ws.root.place_of(id), cmd: p.cmd.clone(), cwd: p.pty.cwd().unwrap_or_else(pty::home), pane: (!p.pty.end).then_some((p.pty.machine, p.pty.pane)) });
                 if self.closed.len() > 20 {
@@ -1877,7 +1889,7 @@ impl App {
     /// place, as closing a tab shows the one before, the workspace as it
     /// was. False when there is none, and the pane itself is to close.
     fn back_under(&mut self, id: PaneId) -> bool {
-        if self.roam == Some(id) || !self.workspaces.iter().any(|w| w.root.contains(id)) {
+        if !self.workspaces.iter().any(|w| w.root.contains(id)) {
             return false;
         }
         let free = self.free_terminals();
@@ -1922,7 +1934,7 @@ impl App {
                 self.go_to(self.workspaces.len() - 1);
             }
         }
-        self.roam_shown = false;
+        self.roamer.on = false;
         self.changed();
     }
 
@@ -1946,12 +1958,8 @@ impl App {
             self.find = None;
         }
         self.panes.remove(&id);
-        if self.roam == Some(id) {
-            self.roam = None;
-            self.roam_shown = false;
-            self.full = true;
-            self.relayout();
-            return;
+        if self.roam_holds(id) {
+            return self.close_in_roamer(id);
         }
         let Some(wi) = self.workspaces.iter().position(|w| w.root.contains(id)) else { return };
         // The pane it was split from, if it is there still: given its room
@@ -1993,36 +2001,63 @@ impl App {
         self.changed();
     }
 
+    /// To the pane that way, into the roamer and out of it as if it were
+    /// the next one.
     fn focus_dir(&mut self, dx: i32, dy: i32) {
-        if self.roam_shown || self.ws().zoom.is_some() {
-            return;
-        }
-        let (mut panes, mut divs) = (Vec::new(), Vec::new());
+        let Some(from) = self.focused() else { return };
         // Minimized rows and empty space are not gone to.
-        let (mut rows, row_h) = (Vec::new(), self.mini_row_h());
-        self.ws().root.layout_with(self.panes_area(), &self.ws().minimized, row_h, &mut panes, &mut rows, &mut divs);
-        panes.retain(|(p, _)| !self.ws().spaces.contains(p));
-        if let Some(id) = neighbour(&panes, self.ws().focus, dx, dy) {
+        let ids = roamer::drawn_in(self.ws()).into_iter().chain(self.roam_drawn());
+        let panes: Vec<(PaneId, Rect)> = ids.filter_map(|id| self.panes.get(&id).map(|p| (id, p.rect))).collect();
+        if let Some(id) = neighbour(&panes, from, dx, dy) {
             self.set_focus(id);
         }
     }
 
     fn set_focus(&mut self, id: PaneId) {
-        let old = self.ws().focus;
-        if old == id {
+        let old = self.focused();
+        let roam = self.roam_holds(id);
+        if old == Some(id) && self.roamer.on == roam {
             return;
         }
-        self.ws_mut().focus = id;
-        for p in [old, id] {
+        self.roamer.on = roam;
+        self.here_mut().focus = id;
+        // Looked at from its tab and gone into: up, where it lay.
+        if roam && !self.roam_beside() {
+            self.bring_roamer();
+        }
+        for p in old.into_iter().chain([id]) {
             if let Some(p) = self.panes.get_mut(&p) {
                 p.full = true;
             }
+        }
+        // Floaty, it goes as you go from it.
+        if !roam && old.is_some_and(|o| self.roam_holds(o)) {
+            self.roam_slide(false);
         }
         self.unsaved = true;
         self.redraw();
     }
 
+    /// The splits `span` is in: the roamer's or the workspace's.
+    fn split_in(&mut self, span: &Rect) -> &mut Workspace {
+        if self.roamer.dividers.iter().any(|d| d.span == *span) {
+            if let Some(ws) = &mut self.roamer.ws {
+                return ws;
+            }
+        }
+        &mut self.workspaces[self.current]
+    }
+
+    /// The lines between panes on screen, the roamer's first.
+    fn all_dividers(&self) -> impl Iterator<Item = &Divider> {
+        self.roamer.dividers.iter().chain(self.dividers.iter())
+    }
+
     fn go_to(&mut self, i: usize) {
+        // To the one you are in, from the roamer: back in its pane.
+        if i == self.current && self.in_roamer() {
+            return self.set_focus(self.ws().focus);
+        }
         if i < self.workspaces.len() && i != self.current {
             // Gone from as it is: a pane shown for a look stays one, there
             // when you come back, until a restart (draft.rs).
@@ -2035,7 +2070,9 @@ impl App {
             }
             self.current = i;
             self.run_hook(i, false);
-            self.roam_shown = false;
+            // The roamer stays, the keys the workspace's; floaty, it goes.
+            self.roamer.on = false;
+            self.roam_slide(false);
             let mut ids = Vec::new();
             self.ws().root.panes(&mut ids);
             for id in ids {
@@ -2065,30 +2102,16 @@ impl App {
         self.go_to(self.workspaces.len() - 1);
     }
 
-    fn toggle_roam(&mut self) {
-        if self.roam.is_none() {
-            let cwd = self.roam_cwd.clone().unwrap_or_else(pty::home);
-            self.target = 0;
-            self.roam = Some(self.spawn(Start { cmd: String::new(), cwd, pane: None, host: None, key: None }));
-        }
-        self.roam_shown = !self.roam_shown;
-        self.unsaved = true;
-        self.relayout();
-    }
-
     /// Every pane but the focused one closed: screen's `only`.
     fn only(&mut self) {
         self.find = None;
-        if self.roam_shown {
-            return;
-        }
-        let keep = self.ws().focus;
+        let keep = self.here().focus;
         let mut ids = Vec::new();
-        self.ws().root.panes(&mut ids);
+        self.here().root.panes(&mut ids);
         for id in ids.into_iter().filter(|&i| i != keep) {
             self.panes.remove(&id);
         }
-        let ws = self.ws_mut();
+        let ws = self.here_mut();
         ws.root = Node::Pane(keep);
         ws.zoom = None;
         self.changed();
@@ -2172,7 +2195,7 @@ impl App {
     /// into several, every pane of its workspace not clicked out.
     pub(super) fn input_targets(&self, id: PaneId) -> Vec<PaneId> {
         match self.workspaces.get(self.current) {
-            Some(ws) if ws.broadcast && !self.roam_shown && ws.root.contains(id) => {
+            Some(ws) if ws.broadcast && ws.root.contains(id) => {
                 let mut ids = Vec::new();
                 ws.root.panes(&mut ids);
                 ids.retain(|p| !ws.left_out.contains(p));
@@ -2292,14 +2315,12 @@ impl App {
                     self.close_pane(event_loop);
                 }
                 (KeyCode::KeyF, true) => {
-                    if !self.roam_shown {
-                        let ws = self.ws_mut();
-                        ws.zoom = if ws.zoom.is_some() { None } else { Some(ws.focus) };
-                        self.changed();
-                    }
+                    let ws = self.here_mut();
+                    ws.zoom = if ws.zoom.is_some() { None } else { Some(ws.focus) };
+                    self.changed();
                 }
                 (KeyCode::Equal, false) => {
-                    self.ws_mut().root.equalize();
+                    self.here_mut().root.equalize();
                     self.changed();
                 }
                 (KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown, _) => {
@@ -2309,8 +2330,8 @@ impl App {
                         KeyCode::ArrowUp => (Dir::Down, 0.05),
                         _ => (Dir::Down, -0.05),
                     };
-                    let focus = self.ws().focus;
-                    if !self.roam_shown && self.ws_mut().root.grow(focus, dir, by) {
+                    let focus = self.here().focus;
+                    if self.here_mut().root.grow(focus, dir, by) {
                         self.changed();
                     }
                 }
@@ -2336,6 +2357,7 @@ impl App {
                 (KeyCode::KeyP, true) => self.paste(false),
                 (KeyCode::KeyP, false) => self.open_copy_mode(),
                 (KeyCode::Backquote, false) => self.toggle_roam(),
+                (KeyCode::Backquote, true) => self.next_roam_side(),
                 (KeyCode::Semicolon, false) => self.toggle_bar(),
                 _ => return false,
             }
@@ -2431,7 +2453,7 @@ impl App {
         if ctrl && !shift && !alt && code == KeyCode::KeyW {
             // The quake window's one workspace, and the roaming pane over
             // the workspace, are not closed so: the pane is.
-            if crate::quake_mode() || self.roam_shown {
+            if crate::quake_mode() || self.in_roamer() {
                 self.close_pane(event_loop);
             } else {
                 self.delete_workspace(self.current, event_loop);
@@ -2682,20 +2704,15 @@ impl App {
     /// line either side, though the line is drawn 1 px.
     fn divider_at(&self, x: i32, y: i32) -> Option<&Divider> {
         let g = self.px(6.0);
-        self.dividers.iter().find(|d| Rect { x: d.rect.x - g, y: d.rect.y - g, w: d.rect.w + 2 * g, h: d.rect.h + 2 * g }.contains(x, y))
+        // Over the panes, the roamer hides the lines under it.
+        let covered = self.roam_over() && self.roam_covers(x, y);
+        self.all_dividers().filter(|d| !covered || self.roamer.dividers.iter().any(|e| e.span == d.span)).find(|d| Rect { x: d.rect.x - g, y: d.rect.y - g, w: d.rect.w + 2 * g, h: d.rect.h + 2 * g }.contains(x, y))
     }
 
     fn pane_at(&self, x: i32, y: i32) -> Option<(PaneId, (u16, u16))> {
-        let ids: Vec<PaneId> = if self.roam_shown {
-            self.roam.into_iter().collect()
-        } else if let Some(z) = self.ws().zoom {
-            vec![z]
-        } else {
-            let mut v = Vec::new();
-            self.ws().root.panes(&mut v);
-            v.retain(|p| !self.ws().minimized.contains(p) && !self.ws().spaces.contains(p));
-            v
-        };
+        // The roamer's, where it is: over the panes, it hides theirs.
+        let in_it = self.roam_beside() && self.roam_rect().contains(x, y) || self.roam_over() && self.roam_covers(x, y);
+        let ids = if in_it { self.roam_drawn() } else { roamer::drawn_in(self.ws()) };
         ids.into_iter().find_map(|id| {
             let p = self.panes.get(&id)?;
             p.rect.contains(x, y).then(|| {
@@ -2927,7 +2944,7 @@ impl App {
         // A tag on a caption: MULTI takes the pane in or out of typing into
         // several; TEE and FILTER stop. Without captions, there being no
         // tags, a click anywhere on a pane takes it in or out.
-        if button == MouseButton::Left && !self.roam_shown {
+        if button == MouseButton::Left {
             let tag = self.multi_tags.iter().find(|(r, _, _)| r.contains(x, y)).map(|(_, id, kind)| (*id, *kind));
             let bare = if self.config.captions { None } else { self.pane_at(x, y).map(|(id, _)| id).filter(|id| self.typed_into(*id).is_some()).map(|id| (id, watch::Tag::Multi)) };
             if let Some((id, kind)) = tag.or(bare) {
@@ -2975,7 +2992,7 @@ impl App {
                     }
                     watch::Tag::Focus => {
                         self.set_focus(id);
-                        let ws = self.ws_mut();
+                        let ws = self.here_mut();
                         ws.zoom = if ws.zoom.is_some() { None } else { Some(id) };
                         self.changed();
                     }
@@ -2993,12 +3010,15 @@ impl App {
         }
         // A divider, within reach of its line: before the pane it reaches
         // into gets the press (its program, its caption, its text).
-        if button == MouseButton::Left && !self.roam_shown {
+        if button == MouseButton::Left {
+            if self.roam_edge_press() || self.roam_press() {
+                return;
+            }
             if let Some(d) = self.divider_at(x, y).cloned() {
                 // Twice on the same line: what is either side of it swapped.
                 let again = self.divider_click.take().is_some_and(|(at, path, gap)| at.elapsed() < Duration::from_millis(400) && path == d.path && gap == d.gap);
                 if again {
-                    self.ws_mut().root.swap_at(&d.path, d.gap);
+                    self.split_in(&d.span).root.swap_at(&d.path, d.gap);
                     self.changed();
                     return;
                 }
@@ -3011,9 +3031,7 @@ impl App {
             // (A left click on a link lit is the link's, as its chip and hand say.)
             let on_link = button == MouseButton::Left && self.link.as_ref().is_some_and(|l| l.pane == id);
             if button != MouseButton::Right && self.mouse_to_program(id) && !self.mods.control_key() && !on_link && self.caption_at(x, y).is_none() {
-                if !self.roam_shown {
-                    self.set_focus(id);
-                }
+                self.set_focus(id);
                 self.mouse_held = Some((id, b));
                 self.send_mouse(id, sys::GHOSTTY_MOUSE_ACTION_PRESS, Some(b));
                 return;
@@ -3031,9 +3049,7 @@ impl App {
         }
         if button == MouseButton::Right {
             if let Some((id, _)) = self.pane_at(x, y) {
-                if !self.roam_shown {
-                    self.set_focus(id);
-                }
+                self.set_focus(id);
             }
             // On a chip: its own menu; anywhere else the pane's.
             if let Some(link) = self.link_at_point((x, y)) {
@@ -3061,9 +3077,7 @@ impl App {
             }
         }
         let Some((id, _)) = self.pane_at(x, y) else { return };
-        if !self.roam_shown {
-            self.set_focus(id);
-        }
+        self.set_focus(id);
         match button {
             MouseButton::Left => {
                 let Some((_, cell)) = self.text_at((x, y)) else { return };
@@ -3110,9 +3124,9 @@ impl App {
     /// pointer (when nothing floats over the panes).
     fn divider_to_light(&self, x: i32, y: i32) -> Option<Rect> {
         match &self.drag {
-            Some(Drag::Divider(d)) => self.dividers.iter().find(|e| e.path == d.path && e.gap == d.gap).map(|e| e.rect),
+            Some(Drag::Divider(d)) => self.all_dividers().find(|e| e.path == d.path && e.gap == d.gap && e.span == d.span).map(|e| e.rect),
             Some(_) => None,
-            None if self.roam_shown || self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.histpop.is_some() || self.hosts.is_some() => None,
+            None if self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.switcher.is_some() || self.histpop.is_some() || self.hosts.is_some() => None,
             None => self.divider_at(x, y).map(|d| d.rect),
         }
     }
@@ -3155,11 +3169,10 @@ impl App {
     fn draw_divider_lit(&mut self) {
         // The layout moved under it (the line dragged, a pane split): the
         // line where it is now, or none if it is gone.
-        if let Some(Drag::Divider(d)) = &self.drag {
-            self.divider_lit = self.dividers.iter().find(|e| e.path == d.path && e.gap == d.gap).map(|e| e.rect);
-        } else if self.divider_lit.is_some_and(|r| !self.dividers.iter().any(|d| d.rect == r)) {
-            self.divider_lit = None;
-        }
+        self.divider_lit = match &self.drag {
+            Some(Drag::Divider(d)) => self.all_dividers().find(|e| e.path == d.path && e.gap == d.gap && e.span == d.span).map(|e| e.rect),
+            _ => self.divider_lit.filter(|r| self.all_dividers().any(|d| d.rect == *r)),
+        };
         if let Some(r) = self.divider_lit {
             let r = self.divider_band(r);
             self.canvas.fill(r, self.cur_accent);
@@ -3172,6 +3185,7 @@ impl App {
         self.float_track(x, y);
         // The sidebar tucked away: shown over the panes from the left edge.
         self.peek_track(x, y);
+        self.roam_track(x, y);
         if self.histpop.is_some() {
             return self.histpop_hover(x, y);
         }
@@ -3280,11 +3294,12 @@ impl App {
                     Dir::Across => (x - d.span.x) as f32 / d.span.w.max(1) as f32,
                     Dir::Down => (y - d.span.y) as f32 / d.span.h.max(1) as f32,
                 };
-                let (path, gap) = (d.path.clone(), d.gap);
-                self.ws_mut().root.drag(&path, gap, fraction);
+                let (path, gap, span) = (d.path.clone(), d.gap, d.span);
+                self.split_in(&span).root.drag(&path, gap, fraction);
                 self.changed();
             }
             Some(Drag::Pane(_)) => self.carry_move(x, y),
+            Some(Drag::Roam) => self.roam_edge_drag(x, y),
             Some(Drag::Sidebar | Drag::SideSplit | Drag::SideBar { .. }) => {}
             Some(Drag::QuakeGrip) => self.quake_grip_move(),
             Some(Drag::Scroll { .. }) => self.scroll_drag(y),
@@ -3334,15 +3349,15 @@ impl App {
                 if let Some((id, _)) = self.pane_at(x, y).filter(|(id, _)| self.mouse_to_program(*id)) {
                     self.send_mouse(id, sys::GHOSTTY_MOUSE_ACTION_MOTION, None);
                 }
-                let on_divider = if self.roam_shown { None } else { self.divider_at(x, y) };
+                let on_divider = self.roam_edge(x, y).or_else(|| self.divider_at(x, y).map(|d| d.dir));
                 // On a pane's caption, the hand: it is clicked, and dragged to
                 // carry the pane. On empty space, the arrow: no text there.
                 let cap = self.caption_h();
                 let on_caption = self.pane_at(x, y).and_then(|(id, _)| self.panes.get(&id)).is_some_and(|p| y < p.rect.y + cap);
-                let on_space = !self.roam_shown && self.ws().spaces.iter().any(|s| self.panes.get(s).is_some_and(|p| p.rect.contains(x, y)));
+                let on_space = self.ws().spaces.iter().any(|s| self.panes.get(s).is_some_and(|p| p.rect.contains(x, y)));
                 if let Some(w) = &self.window {
                     w.set_cursor(match on_divider {
-                        Some(d) if d.dir == Dir::Across => CursorIcon::ColResize,
+                        Some(Dir::Across) => CursorIcon::ColResize,
                         Some(_) => CursorIcon::RowResize,
                         // As Chrome: the hand for a link only; its own buttons and
                         // headers the arrow.
@@ -3378,6 +3393,10 @@ impl App {
         }
         if matches!(self.drag, Some(Drag::QuakeGrip)) {
             return self.quake_grip_end();
+        }
+        if matches!(self.drag, Some(Drag::Roam)) {
+            self.drag = None;
+            return;
         }
         if matches!(self.drag, Some(Drag::Sidebar)) {
             self.drag = None;
@@ -3501,7 +3520,7 @@ impl App {
             if let Some(ws) = self.workspaces.get(self.current) {
                 ws.root.panes(&mut v);
             }
-            v.extend(self.roam);
+            v.extend(self.roam_all());
             v
         };
         let mut any = false;
@@ -3843,7 +3862,7 @@ impl App {
             // project's tint over that.
             wanted.extend(ids.into_iter().map(|id| (id, self.pane_theme(id, t))));
         }
-        wanted.extend(self.roam.map(|r| (r, self.theme)));
+        wanted.extend(self.roam_all().into_iter().map(|r| (r, self.theme)));
         for (id, t) in wanted {
             if let Some(p) = self.panes.get_mut(&id) {
                 if !std::ptr::eq(p.theme, t) {
@@ -3937,13 +3956,17 @@ impl App {
             // The sidebar's button, tucked away, is placed again this frame.
             self.side_toggle = None;
         }
-        let ids: Vec<PaneId> = if let Some(z) = self.ws().zoom {
+        let mut ids: Vec<PaneId> = if let Some(z) = self.ws().zoom {
             vec![z]
         } else {
             let mut v = Vec::new();
             self.ws().root.panes(&mut v);
             v
         };
+        // The roamer beside them: its panes as the others'.
+        if self.roam_beside() {
+            ids.extend(self.roam_drawn());
+        }
         if full {
             // The ground, but where a pane paints its own (all of it under
             // its caption, a full frame drawing every pane).
@@ -3961,15 +3984,13 @@ impl App {
             self.damage.push(whole);
         }
         let focus = self.focused();
-        // Under the roaming terminal, panes are drawn only when all of it
-        // is, so that what they write does not land on top of it.
-        // Under the palette, the menu or the roaming terminal, panes are
+        // Under the palette or the menu, panes are
         // drawn only when all of it is, so that what they write does not
         // land on top.
         let floating = self.palette.is_some() || self.menu.is_some() || self.settings.is_some();
         // Panes drawn again this frame: their editors go over them again.
         let mut drawn: Vec<PaneId> = Vec::new();
-        if full || !(self.roam_shown || floating) {
+        if full || !floating {
             for (n, id) in ids.iter().enumerate() {
                 // Empty space: plain ground, no more.
                 if self.ws().spaces.contains(id) {
@@ -3988,7 +4009,7 @@ impl App {
                 let before = self.damage.len();
                 // Its number, its terminal's: the same in the sidebar.
                 let number = self.term_number(*id).unwrap_or(n + 1);
-                let is_focus = Some(*id) == focus && !self.roam_shown;
+                let is_focus = Some(*id) == focus;
                 self.draw_pane(*id, number, full, is_focus);
                 if self.damage.len() > before {
                     drawn.push(*id);
@@ -3996,25 +4017,8 @@ impl App {
                 }
             }
         }
-        if self.roam_shown && (full || !floating) {
-            if let Some(r) = self.roam {
-                // A floating card, as the other floating panels: its shadow,
-                // round corners, a neutral edge (no violet frame: the accent
-                // is kept for little).
-                let rect = self.panes[&r].rect;
-                let radius = self.card_radius();
-                let edge = mix(self.cur_theme.bg, if self.cur_theme.dark { 0xFFFFFF } else { 0x000000 }, 40);
-                if full {
-                    self.canvas.panel(rect, radius, self.cur_theme.bg, edge);
-                }
-                // What lies outside its round corners, kept, and put back
-                // after the terminal (drawn square) covers it.
-                let corners = self.canvas.save_corners(rect, radius);
-                self.draw_pane(r, 0, full, true);
-                self.canvas.restore_corners(rect, radius, &corners);
-                self.canvas.ring(rect, radius, 1, edge);
-                self.damage.push(rect);
-            }
+        if full {
+            self.draw_roam_tab();
         }
         // Each pane's Tools, beside it (tools/).
         self.draw_tools(full);
@@ -4035,6 +4039,8 @@ impl App {
             self.draw_status();
         }
         self.draw_foot(full);
+        // The roamer, floaty or looked at from its tab: over the panes.
+        self.draw_roam_over();
         // A pane carried floats (see floats_off): drawn every frame, over
         // what changed under it, the window not drawn whole for each move.
         self.draw_carry();
@@ -4830,13 +4836,9 @@ impl App {
         self.multi_tags.retain(|(_, p, _)| *p != id);
         // The buttons, from the right: focus, minimize, restart.
         let mut right = bar.x + bar.w - self.px(4.0);
-        let zoomed = self.ws().zoom.is_some();
-        let many = {
-            let mut ids = Vec::new();
-            self.ws().root.panes(&mut ids);
-            ids.len() > 1
-        };
-        let in_layout = n > 0 && self.ws().root.contains(id);
+        let roams = self.roam_holds(id);
+        let zoomed = self.tree_of(id).is_some_and(|w| w.zoom.is_some());
+        let in_layout = n > 0 && self.tree_of(id).is_some();
         // On the pane you are in only, from the right: close, this pane
         // alone, split down, split right (P5a's cards). Restart and
         // minimize are in its menu.
@@ -4858,7 +4860,6 @@ impl App {
                 }
             }
         }
-        let _ = many;
         for (kind, glyph) in buttons {
             let r = Rect { x: right - b, y: bar.y + (h - b) / 2, w: b, h: b };
             let lit = self.multi_lit == Some((id, kind));
@@ -5121,6 +5122,13 @@ impl App {
         if !crate::quake_mode() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
             x = self.draw_side_button(bar);
         }
+        // The roamer's first starts with a pin, its headers a step lighter:
+        // never taken for one of the workspace's own.
+        if roams && self.roam_drawn().first() == Some(&id) {
+            let iw = self.px(14.0);
+            self.canvas.icon_in(crate::canvas::icons::PIN, Rect { x, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, dim);
+            x += iw + self.px(6.0);
+        }
         // Its machine, when another, and its project: one badge (L1 on the
         // "jot: pane header badge" canvas). Slim: 10px short of the
         // caption, 5px of air above and below; the outer corners alone
@@ -5367,10 +5375,9 @@ impl App {
             x = badge(&mut self.canvas, &mut self.fonts, x, &label, bg, fg);
             self.tabs.push((Rect { x: start, y: bar.y, w: x - start, h }, i));
         }
-        if self.roam.is_some() {
-            let fg = if self.roam_shown { 0xFFFFFF } else { STATUS_FG };
-            let bg = if self.roam_shown { ROAM_BG } else { STATUS_BG };
-            badge(&mut self.canvas, &mut self.fonts, x, "~ roam", bg, fg);
+        if self.roamer.ws.is_some() {
+            let on = self.in_roamer();
+            badge(&mut self.canvas, &mut self.fonts, x, "~ roam", if on { ROAM_BG } else { STATUS_BG }, if on { 0xFFFFFF } else { STATUS_FG });
         }
         let _ = BELL;
         let clock = self.clock.clone();
@@ -5390,7 +5397,7 @@ impl App {
             || self.palette.is_some()
             || self.menu.is_some()
             || self.settings.is_some()
-            || self.roam_shown
+            || self.roam_over()
             || self.find.is_some()
             || self.copy_mode.is_some()
             || self.switcher.is_some()
@@ -5568,9 +5575,9 @@ impl App {
             .map(|ws| WorkspaceSpec { home: (ws.home != 0).then(|| machines.get(ws.home).and_then(|x| x.host.clone())).flatten(), ..spec_of(ws, &describe) })
             .collect();
         workspaces.extend(self.unreached.iter().cloned());
-        let roam = self.roam.and_then(|r| panes.get(&r)).and_then(|p| p.pty.cwd()).or(self.roam_cwd.clone()).map(|p| persist::shorten(&p));
+        let roam = self.roam_all().first().and_then(|r| panes.get(r)).and_then(|p| p.pty.cwd()).or(self.roamer.cwd.clone()).map(|p| persist::shorten(&p));
         let popouts = self.popouts.iter().filter(|po| crate::mux::split_id(po.pane).0 == 0).map(|po| persist::spec(&Node::Pane(po.pane), &describe)).collect();
-        let session = Session { current: self.current, roam, workspaces, popouts, window: self.window_state(), more: 0, first: false, resume: Default::default(), windows: Vec::new(), current_id: None };
+        let session = Session { current: self.current, roam, roamer: self.roam_spec(&describe), workspaces, popouts, window: self.window_state(), more: 0, first: false, resume: Default::default(), windows: Vec::new(), current_id: None };
         // The window's machine's session keeps them all, for the next window
         // to take up (reaching the other machines again), and saves every
         // window's together for after a restart. Each other machine's keeps
@@ -5792,6 +5799,7 @@ impl ApplicationHandler<()> for App {
             WindowEvent::CursorLeft { .. } => {
                 self.title_leave();
                 self.peek_leave();
+                self.roam_leave();
                 self.light_divider(None);
                 self.float_leave();
             }

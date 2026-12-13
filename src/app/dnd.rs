@@ -55,7 +55,7 @@ impl App {
     /// Whether panes show their handle: not with one alone on screen.
     fn handles_shown(&self) -> bool {
         // With captions, the caption is what a pane is carried by.
-        if self.roam_shown || self.ws().zoom.is_some() || self.config.captions {
+        if self.ws().zoom.is_some() || self.config.captions {
             return false;
         }
         let mut ids = Vec::new();
@@ -122,13 +122,16 @@ impl App {
 
     /// The pane whose caption is at a point, to start a drag from.
     pub(super) fn caption_at(&self, x: i32, y: i32) -> Option<PaneId> {
-        if self.roam_shown || !self.config.captions || self.ws().zoom.is_some() {
+        if !self.config.captions {
             return None;
         }
         let cap = self.caption_h();
-        let mut ids = Vec::new();
-        self.ws().root.panes(&mut ids);
-        ids.into_iter().find(|id| self.panes.get(id).is_some_and(|p| Rect { x: p.rect.x, y: p.rect.y, w: p.rect.w, h: cap }.contains(x, y)))
+        let (id, _) = self.pane_at(x, y)?;
+        // One zoomed stays where it is.
+        if self.tree_of(id).is_some_and(|w| w.zoom.is_some()) {
+            return None;
+        }
+        self.panes.get(&id).is_some_and(|p| y < p.rect.y + cap).then_some(id)
     }
 
     pub(super) fn carry_move(&mut self, x: i32, y: i32) {
@@ -148,7 +151,9 @@ impl App {
         c.moving = true;
         // Over a pane, or empty space: both take a pane dropped on them.
         let under = self.pane_at(x, y).map(|(id, _)| id).or_else(|| self.space_at(x, y));
-        c.over = under.filter(|id| *id != c.pane).and_then(|id| self.panes.get(&id).map(|p| (id, zone(p.rect, x, y))));
+        // The roamer, carried to the edge of the window: docked there.
+        self.roamer.aim = self.roam_aim(c.pane, x, y);
+        c.over = under.filter(|id| *id != c.pane && self.roamer.aim.is_none()).and_then(|id| self.panes.get(&id).map(|p| (id, zone(p.rect, x, y))));
         self.drag = Some(Drag::Pane(c));
         if let Some(w) = &self.window {
             w.set_cursor(CursorIcon::Grabbing);
@@ -163,24 +168,40 @@ impl App {
         if let Some(w) = &self.window {
             w.set_cursor(CursorIcon::Default);
         }
+        if let Some(d) = self.roamer.aim.take().filter(|_| c.moving) {
+            self.dock_roamer(d);
+            return self.set_focus(c.pane);
+        }
         let Some((target, z)) = c.over.filter(|_| c.moving) else {
             // A click on a caption, not a drag: the pane is the one you are in.
             self.set_focus(c.pane);
             return;
         };
-        let ws = self.ws_mut();
+        let (dir, before) = match z {
+            Zone::Left => (Dir::Across, true),
+            Zone::Right => (Dir::Across, false),
+            Zone::Top => (Dir::Down, true),
+            _ => (Dir::Down, false),
+        };
+        // From the workspace into the roamer, or out of it.
+        let roams = self.roam_holds(c.pane);
+        if roams != self.roam_holds(target) {
+            if z == Zone::Swap {
+                self.swap_across(c.pane, target);
+            } else if !self.move_across(c.pane, target, dir, before) {
+                return;
+            }
+            self.set_focus(c.pane);
+            return self.changed();
+        }
+        self.roamer.on = roams;
+        let ws = self.here_mut();
         match z {
             Zone::Swap => ws.root.swap(c.pane, target),
             _ => {
                 if !ws.root.remove(c.pane) {
                     return;
                 }
-                let (dir, before) = match z {
-                    Zone::Left => (Dir::Across, true),
-                    Zone::Right => (Dir::Across, false),
-                    Zone::Top => (Dir::Down, true),
-                    _ => (Dir::Down, false),
-                };
                 ws.root.split_beside(target, c.pane, dir, before);
             }
         }
@@ -212,16 +233,20 @@ impl App {
             self.canvas.round_fill(r, 0, 0x000000, 90);
             parts.push(r);
         }
-        if let Some((target, z)) = c.over {
-            if let Some(r) = self.panes.get(&target).map(|p| p.rect) {
-                let r = zone_rect(r, z);
-                let m = self.px(4.0);
-                let inner = Rect { x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m };
-                self.carry_save(inner);
-                self.canvas.round_fill(inner, self.px(8.0), self.cur_accent, 70);
-                self.canvas.ring(inner, self.px(8.0), self.px(2.0), self.cur_accent);
-                parts.push(inner);
-            }
+        // Where it would land: the part of a pane, or the side of the window
+        // the roamer would dock at.
+        let land = match (self.roamer.aim, c.over) {
+            (Some(d), _) => Some(self.roam_would(d)),
+            (None, Some((target, z))) => self.panes.get(&target).map(|p| zone_rect(p.rect, z)),
+            _ => None,
+        };
+        if let Some(r) = land {
+            let m = self.px(4.0);
+            let inner = Rect { x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m };
+            self.carry_save(inner);
+            self.canvas.round_fill(inner, self.px(8.0), self.cur_accent, 70);
+            self.canvas.ring(inner, self.px(8.0), self.px(2.0), self.cur_accent);
+            parts.push(inner);
         }
         // The ghost: the pane's picture under the pointer, see-through.
         if let Some((pixels, w, h)) = self.ghost.take() {

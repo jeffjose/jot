@@ -284,7 +284,7 @@ impl App {
         ws.minimized.retain(|m| now.contains(m));
         ws.left_out.retain(|m| now.contains(m));
         for id in was.into_iter().filter(|id| !now.contains(id)) {
-            if !self.shown_ids().contains(&id) && self.roam != Some(id) {
+            if !self.shown_ids().contains(&id) {
                 self.let_go(id);
             }
         }

@@ -118,6 +118,9 @@ pub enum Action {
     WorkspaceRename(usize),
     WorkspaceLook(usize),
     Roam,
+    /// The roamer docked at a side (by Dock::ALL), or over the panes.
+    RoamDock(u8),
+    RoamFloat,
     Clear,
     Copy,
     Paste,
@@ -587,7 +590,7 @@ pub fn commands() -> Vec<Item> {
         c("Undo layout change", "Ctrl Shift Z", Action::WorkspaceUndo(usize::MAX)),
         c("Close workspace", "Ctrl W", Action::CloseWorkspace),
         c("Reopen closed workspace", "Ctrl Shift T", Action::ReopenWorkspace),
-        c("Toggle roaming terminal", "Alt `", Action::Roam),
+        c("Roamer", "Alt `", Action::Roam),
         c("Clear terminal", "", Action::Clear),
         c("Copy", "Ctrl Shift C", Action::Copy),
         c("Paste", "Ctrl Shift V", Action::Paste),

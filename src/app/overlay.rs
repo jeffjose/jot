@@ -394,14 +394,12 @@ impl App {
             Action::NewPane => self.new_pane(),
             Action::Reopen => self.reopen(),
             Action::Zoom => {
-                if !self.roam_shown {
-                    let ws = self.ws_mut();
-                    ws.zoom = if ws.zoom.is_some() { None } else { Some(ws.focus) };
-                    self.changed();
-                }
+                let ws = self.here_mut();
+                ws.zoom = if ws.zoom.is_some() { None } else { Some(ws.focus) };
+                self.changed();
             }
             Action::Equalize => {
-                self.ws_mut().root.equalize();
+                self.here_mut().root.equalize();
                 self.changed();
             }
             Action::Only => self.only(),
@@ -411,8 +409,11 @@ impl App {
                 self.go_to_block(id, block);
             }
             Action::Pane(wi, id) => {
+                if self.roam_holds(id) {
+                    return self.go_roam(id);
+                }
                 self.go_to(wi);
-                self.roam_shown = false;
+                self.roamer.on = false;
                 if let Some(ws) = self.workspaces.get_mut(wi) {
                     if ws.zoom.is_some_and(|z| z != id) {
                         ws.zoom = None;
@@ -474,6 +475,8 @@ impl App {
                 }
             }
             Action::Roam => self.toggle_roam(),
+            Action::RoamDock(i) => self.dock_roamer(super::tools::Dock::ALL[i as usize % 4]),
+            Action::RoamFloat => self.float_roamer(),
             Action::Clear => {
                 if let Some(p) = self.focused().and_then(|f| self.panes.get_mut(&f)) {
                     p.term.clear();
@@ -1299,7 +1302,7 @@ impl App {
         Some(match action {
             Action::Broadcast if self.ws().broadcast => "Stop multi",
             Action::Broadcast => "Start multi",
-            Action::Zoom if self.ws().zoom.is_some() => "Restore",
+            Action::Zoom if self.here().zoom.is_some() => "Restore",
             Action::Zoom => "Maximize",
             Action::StatusLine if self.config.status_line => "Hide status line",
             Action::StatusLine => "Show status line",

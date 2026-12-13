@@ -10,7 +10,7 @@ use crate::palette::{Action, Mode};
 
 /// What was there before the look, to be put back.
 pub struct Behind {
-    /// The workspace you were in, and whether the roaming terminal was up.
+    /// The workspace you were in, and whether you were in the roamer.
     home: (usize, u64),
     roam: bool,
     /// The workspace looked at: what it had zoomed and which pane was lit.
@@ -43,10 +43,10 @@ impl App {
                 self.unlook(&mut b);
                 b
             }
-            None => Behind { home: (self.current, self.ws().id), roam: self.roam_shown, seen: None, scrolled: None, found: false },
+            None => Behind { home: (self.current, self.ws().id), roam: self.roamer.on, seen: None, scrolled: None, found: false },
         };
         self.current = wi;
-        self.roam_shown = false;
+        self.roamer.on = false;
         let ws = &mut self.workspaces[wi];
         b.seen = Some(((wi, ws.id), ws.zoom, ws.focus));
         if let Some(id) = id.filter(|id| ws.root.contains(*id)) {
@@ -136,7 +136,7 @@ impl App {
         if let Some(wi) = self.still_at(b.home) {
             self.current = wi;
         }
-        self.roam_shown = b.roam && self.roam.is_some();
+        self.roamer.on = b.roam;
         self.relayout();
     }
 }

@@ -82,6 +82,8 @@ Off in Settings › Browser, or with `web = false`; another port with `web-port`
 - `Ctrl Shift ↑` `↓` jumps from prompt to prompt; a long command that ends out of sight says so.
 - Long commands open in an editor of their own (`/edit`), to break over lines.
 - `Alt Shift M` types into every pane at once; `Alt Shift O` moves a pane to a window of its own.
-- `` Alt ` `` brings a roaming terminal over whatever workspace you are in.
+- `` Alt ` `` brings the roamer: terminals that stay put as you change
+  workspace, docked at any side (`` Alt Shift ` `` for the next) or floating
+  in from the edge, with splits of their own. Drag a pane onto it, or out.
 
 Keys are listed in Settings (`Ctrl ,`); `jot --help` lists the rest.

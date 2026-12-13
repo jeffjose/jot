@@ -19,7 +19,7 @@ pub struct Popout {
 impl App {
     /// The pane you are in, out into a window of its own.
     pub(super) fn pop_out(&mut self, event_loop: &ActiveEventLoop) {
-        if self.roam_shown {
+        if self.in_roamer() {
             return;
         }
         let id = self.ws().focus;

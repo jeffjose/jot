@@ -505,7 +505,7 @@ impl App {
     /// Whether an editor's pane is on screen, so it is drawn and can be
     /// clicked.
     fn editor_shown(&self, e: &Editor) -> bool {
-        !self.roam_shown && self.ws().root.contains(e.pane) && !self.ws().minimized.contains(&e.pane) && self.ws().zoom.is_none_or(|z| z == e.pane)
+        self.roam_drawn().contains(&e.pane) || roamer::drawn_in(self.ws()).contains(&e.pane)
     }
 
     /// A menu, the palette or the settings over everything: their clicks,

@@ -79,7 +79,7 @@ impl App {
         }
         // A pane's caption: its buttons and its tags.
         if let Some((r, id, kind)) = self.multi_tags.iter().find(|(r, _, _)| r.contains(x, y)) {
-            let zoomed = self.ws().zoom.is_some();
+            let zoomed = self.tree_of(*id).is_some_and(|w| w.zoom.is_some());
             let tee = self.panes.get(id).and_then(|p| p.tee.as_ref().map(|t| t.path.display().to_string())).unwrap_or_default();
             let words = match kind {
                 watch::Tag::Close => "Close pane  ·  Alt X  ·  it runs on".to_string(),

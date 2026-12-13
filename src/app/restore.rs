@@ -59,8 +59,7 @@ impl App {
         self.popouts.clear();
         self.focused_popout = None;
         self.workspaces.clear();
-        self.roam = None;
-        self.roam_shown = false;
+        self.roamer = Default::default();
         for p in self.panes.values_mut() {
             p.pty.end = true;
         }

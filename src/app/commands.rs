@@ -132,7 +132,7 @@ impl App {
         }
         // When this happened: now, or when replayed output was printed.
         let now = self.replay_at.unwrap_or_else(Instant::now);
-        let shown = self.focused_window && (self.ws().root.contains(id) && !self.roam_shown || self.roam == Some(id) && self.roam_shown || self.popout_of(id).is_some());
+        let shown = self.focused_window && (self.ws().root.contains(id) || self.roam_drawn().contains(&id) || self.popout_of(id).is_some());
         let place = self.pane_label(id);
         // In its pane, or its old output played back on attaching: nothing
         // asks for you.

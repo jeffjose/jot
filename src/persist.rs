@@ -447,6 +447,24 @@ impl Default for Config {
     }
 }
 
+/// The roamer (app/roamer.rs) as a window's layout keeps it: its
+/// terminals, the side it is at, whether it was up, how much of the window
+/// it takes at each side.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoamSpec {
+    #[serde(default)]
+    pub dock: u8,
+    #[serde(default)]
+    pub floaty: bool,
+    #[serde(default)]
+    pub up: bool,
+    #[serde(default)]
+    pub tab: bool,
+    #[serde(default)]
+    pub size: Vec<f32>,
+    pub layout: Spec,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
@@ -465,9 +483,12 @@ pub struct Session {
     /// good (its key): an agent's session (see resume.rs).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resume: std::collections::BTreeMap<String, String>,
-    /// The roaming terminal's folder, when it was open.
+    /// Its first terminal's folder, all a jot before the roamer reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roam: Option<String>,
+    /// The roamer, with its terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roamer: Option<RoamSpec>,
     #[serde(default, rename = "workspace")]
     pub workspaces: Vec<WorkspaceSpec>,
     /// Panes that were in windows of their own.

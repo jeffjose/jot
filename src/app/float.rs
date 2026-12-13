@@ -8,7 +8,7 @@ impl App {
     /// The pointer has moved: the pane it is over shows its buttons, and
     /// the one it left stops.
     pub(super) fn float_track(&mut self, x: i32, y: i32) {
-        let over = if self.drag.is_some() || self.roam_shown { None } else { self.pane_at(x, y).map(|(id, _)| id) };
+        let over = if self.drag.is_some() { None } else { self.pane_at(x, y).map(|(id, _)| id) };
         // On the icons, or off them: the panel comes and goes.
         let near = self.float_rect.filter(|(id, _)| Some(*id) == over).map(|(_, r)| r.contains(x, y));
         if near != self.float_near {
@@ -55,7 +55,7 @@ impl App {
             return;
         }
         self.multi_tags.retain(|(_, p, k)| !(*p == id && matches!(k, watch::Tag::Focus | watch::Tag::Minimize)));
-        if self.float_pane != Some(id) || self.roam_shown || !self.ws().root.contains(id) || self.ws().minimized.contains(&id) {
+        if self.float_pane != Some(id) || !self.ws().root.contains(id) || self.ws().minimized.contains(&id) {
             return;
         }
         let zoomed = self.ws().zoom.is_some();

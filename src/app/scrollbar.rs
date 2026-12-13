@@ -276,13 +276,7 @@ impl App {
     /// Whether pane `id` is drawn now: in the workspace shown (and the one
     /// zoomed, when one is), or the roaming terminal shown.
     fn visible_pane(&self, id: PaneId) -> bool {
-        if self.roam_shown {
-            return self.roam == Some(id);
-        }
-        match self.ws().zoom {
-            Some(z) => z == id,
-            None => self.ws().root.contains(id),
-        }
+        self.roam_drawn().contains(&id) || roamer::drawn_in(self.ws()).contains(&id)
     }
 
     /// A press at the edge of a pane with more than it shows: on the pill,
