@@ -3,7 +3,7 @@
 // web/std/src/wasi.rs, which asks the session's machine; the clock, the
 // environment and waiting are answered here.
 
-let module, memory, ids, env, port, jot
+let module, memory, ids, args, env, port, jot
 let view = new DataView(new ArrayBuffer(0))
 let words = new Int32Array(0)
 const utf8 = new TextEncoder()
@@ -33,7 +33,7 @@ const list = all => [
   },
 ]
 const [environ_get, environ_sizes_get] = list(() => env)
-const [args_get, args_sizes_get] = list(() => ['jot'])
+const [args_get, args_sizes_get] = list(() => args)
 
 class Ended extends Error {}
 const lines = {}
@@ -143,7 +143,7 @@ const imports = () => {
 
 onmessage = ({ data }) => {
   if (data.module) {
-    ;({ module, memory, ids, env, port } = data)
+    ;({ module, memory, ids, args, env, port } = data)
     return
   }
   try {

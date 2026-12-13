@@ -181,6 +181,8 @@ async function wanted(m) {
   if (m.cursor && v) v.box.style.cursor = m.cursor
   if (m.copy !== undefined) front.navigator.clipboard.writeText(m.copy).catch(e => console.warn('jot: copy', e))
   if (m.paste) front.navigator.clipboard.readText().then(t => answer(true, t), () => answer(false))
+  if (m.tab) window.open(m.tab, '_blank', 'noopener')
+  if (m.reload) lost()
   if (m.fullscreen) {
     if (document.fullscreenElement) document.exitFullscreen()
     else {
@@ -210,6 +212,9 @@ async function start() {
   if (!got.ok) return say(await got.text())
   const module = await WebAssembly.compileStreaming(got)
   memory = new WebAssembly.Memory({ ...PAGES, shared: true })
+  // Opened to show one terminal (Open in new window).
+  const show = new URLSearchParams(location.search).get('show')
+  const args = /^\d+$/.test(show ?? '') ? ['jot', '--show', show] : ['jot']
   const ids = new Int32Array(new SharedArrayBuffer(4))
 
   link = new Worker('/link.js')
@@ -223,7 +228,7 @@ async function start() {
       w = new Worker('/thread.js')
       const { port1, port2 } = new MessageChannel()
       link.postMessage({ port: port2 }, [port2])
-      w.postMessage({ module, memory, ids, env: boot.env, port: port1 }, [port1])
+      w.postMessage({ module, memory, ids, args, env: boot.env, port: port1 }, [port1])
       w.onmessage = ({ data }) => {
         if (data.frame) views.get(data.window)?.frame(data.frame)
         else if (data.page) wanted(JSON.parse(data.page))

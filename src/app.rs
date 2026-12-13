@@ -108,6 +108,8 @@ mod jobcard;
 mod quickbar;
 mod splitpop;
 mod tools;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 /// How long a pane's header says its last command ended (✓ 2:07) before
 /// it folds to the ⌄.
@@ -6693,6 +6695,10 @@ fn open_more_windows(n: u32) {
 /// that it outlives it.
 pub(super) fn open_detached(exe: &std::path::Path, args: &[&std::ffi::OsStr]) {
     use std::os::unix::process::CommandExt;
+    #[cfg(target_arch = "wasm32")]
+    if std::env::current_exe().is_ok_and(|e| e == exe) && web::open(args) {
+        return;
+    }
     let quiet = || std::process::Stdio::null();
     let started = unsafe {
         std::process::Command::new(exe)

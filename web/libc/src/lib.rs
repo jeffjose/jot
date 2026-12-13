@@ -66,7 +66,9 @@ pub unsafe fn signal(_: c_int, _: sighandler_t) -> sighandler_t {
 pub unsafe fn isatty(_: c_int) -> c_int {
     0
 }
+/// Another jot in this one's place (jot restart --all): the page, loaded anew.
 pub unsafe fn execv(_: *const c_char, _: *const *const c_char) -> c_int {
+    link::page("{\"reload\":1}");
     -1
 }
 pub unsafe fn setsockopt(_: c_int, _: c_int, _: c_int, _: *const c_void, _: socklen_t) -> c_int {
