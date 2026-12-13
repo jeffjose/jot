@@ -166,9 +166,13 @@ fn admit(q: &Request, port: u16, uid: Option<u32>) -> Result<(), &'static str> {
         return Err("by another name");
     }
     // Who asks: the page itself. A socket always says; a plain request
-    // only when it is another site's.
+    // only when it is another site's. A link to the page followed from
+    // another site is only that: the page opens, apart from where the link
+    // was (it can be in no frame, and Cross-Origin-Opener-Policy).
+    let followed = q.method == "GET" && q.path.split('?').next() == Some("/") && q.head("sec-fetch-mode") == "navigate" && q.head("sec-fetch-dest") == "document";
     match q.head.get("origin") {
         Some(o) if *o == format!("http://{host}") => Ok(()),
+        None if followed => Ok(()),
         None if q.path != "/link" && matches!(q.head("sec-fetch-site"), "" | "same-origin" | "none") => Ok(()),
         _ => Err("from another site"),
     }
@@ -730,6 +734,15 @@ mod tests {
         assert!(admit(&asks("/link", &[page, ("origin", "https://evil.example")]), 5680, me).is_err());
         assert!(admit(&asks("/link", &[page]), 5680, me).is_err());
         assert!(admit(&asks("/boot.json", &[page, ("sec-fetch-site", "cross-site")]), 5680, me).is_err());
+        // But a link to it, followed there, opens it; not in a frame, and
+        // nothing but the page itself.
+        let from = |mode, dest| [page, ("sec-fetch-site", "cross-site"), ("sec-fetch-mode", mode), ("sec-fetch-dest", dest)];
+        assert!(admit(&asks("/", &from("navigate", "document")), 5680, me).is_ok());
+        assert!(admit(&asks("/?lag=80", &from("navigate", "document")), 5680, me).is_ok());
+        assert!(admit(&asks("/", &from("navigate", "iframe")), 5680, me).is_err());
+        assert!(admit(&asks("/", &from("no-cors", "script")), 5680, me).is_err());
+        assert!(admit(&asks("/boot.json", &from("navigate", "document")), 5680, me).is_err());
+        assert!(admit(&asks("/link", &from("websocket", "empty")), 5680, me).is_err());
         // Another local server's page, on its own port.
         assert!(admit(&asks("/link", &[page, ("origin", "http://localhost:3000")]), 5680, me).is_err());
         // A name made to mean 127.0.0.1.
