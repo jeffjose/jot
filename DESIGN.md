@@ -193,6 +193,12 @@ time, and the reader always knows what it means.
   step (Name, Port, Login, jot), why in words and the fix when it is
   yours ("Check the key in a pane"). A red dot on the chip while any
   machine cannot be reached. The arrows move, Enter goes, Esc shuts.
+- **Themes** (themes.rs): a few of jot's own (Default, Default Light, the
+  well known); the thousand and more of iTerm2-Color-Schemes not in jot but
+  asked for once, in the picker (Ctrl K, Theme; Settings' and a pane's More
+  themes…), from then on searched there as typed, each shown as it is moved
+  over. One taken is written to the themes folder beside config.toml, as
+  Ghostty writes one; any Ghostty theme put there is listed (Yours).
 - **The roamer** (roamer.rs; the RT boards of the "jot: not built yet"
   canvas): terminals of no workspace, one set a window, there as the
   workspaces change. Alt ` brings it up with you in it, goes into it when

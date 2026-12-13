@@ -222,6 +222,7 @@ impl App {
     }
 
     pub(super) fn close_overlay(&mut self) {
+        self.theme_back();
         self.theme_preview = None;
         self.look_back();
         if self.palette.take().is_some() | self.menu.take().is_some() {
@@ -499,7 +500,12 @@ impl App {
             Action::NewProject => self.new_project_prompt(),
             Action::PaneIcon(i) => self.set_pane_look(|l| l.icon = i),
             Action::PaneColor(c) => self.set_pane_look(|l| l.color = c),
-            Action::PaneTheme(t) => self.set_pane_look(|l| l.theme = t),
+            Action::PaneTheme(t) => {
+                if let Some(t) = &t {
+                    crate::themes::keep(t);
+                }
+                self.set_pane_look(|l| l.theme = t);
+            }
             Action::PaneIconMenu => return self.open_pane_icon_menu(),
             Action::PaneColorMenu => return self.open_pane_color_menu(),
             Action::PaneThemeMenu => return self.open_theme_menu(),
@@ -623,6 +629,8 @@ impl App {
             | Action::NotifyPane(_)
             | Action::OutputAt(..)
             | Action::ThemeStep
+            | Action::PaneThemeStep(_)
+            | Action::MoreThemes
             | Action::Theme(_)
             | Action::Confirmed(_)) => return self.finder_run(a, event_loop),
             Action::Submenu(_) => {}

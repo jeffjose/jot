@@ -86,5 +86,6 @@ Off in Settings › Browser, or with `web = false`; another port with `web-port`
   workspace, docked at any side (`` Alt Shift ` `` for the next) or floating
   in from the edge, with splits of their own. `Alt Shift R` moves a pane into
   it, and back; or drag it by its header.
+- `Ctrl K`, Theme: 1,200 and more to search, each shown as you move over it. A Ghostty theme in `~/.config/jot/themes` is listed too.
 
 Keys are listed in Settings (`Ctrl ,`); `jot --help` lists the rest.

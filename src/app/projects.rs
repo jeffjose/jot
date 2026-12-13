@@ -380,7 +380,7 @@ impl App {
     /// A pane's theme: its own, else its project's, else `ws` (its
     /// workspace's); its project's tint over that.
     pub(super) fn pane_theme(&self, id: PaneId, ws: &'static crate::theme::Theme) -> &'static crate::theme::Theme {
-        if let Some((_, t)) = self.theme_preview.filter(|(p, _)| *p == id && self.menu.is_some()) {
+        if let Some((_, t)) = self.theme_preview.filter(|(p, _)| *p == id && (self.menu.is_some() || self.palette.is_some())) {
             return t;
         }
         let project = self.project_of(id);
@@ -642,7 +642,8 @@ impl App {
         let tick = crate::canvas::icons::CHECK.to_string();
         let c = |label: &str, on: bool, action| Some(Item { label: label.into(), hint: if on { tick.clone() } else { String::new() }, action });
         let mut themes = vec![c(if self.project_of(id).is_some() { "As its project" } else { "As the workspace" }, own.is_none(), Action::PaneTheme(None)), None];
-        themes.extend(crate::theme::THEMES.iter().map(|t| c(t.name, own.as_deref() == Some(t.name), Action::PaneTheme(Some(t.name.to_string())))));
+        themes.extend(crate::themes::mine().into_iter().map(|(_, t)| c(t.name, own.as_deref() == Some(t.name), Action::PaneTheme(Some(t.name.to_string())))));
+        themes.extend([None, c("More…", false, Action::PaneThemeStep(id))]);
         themes
     }
 

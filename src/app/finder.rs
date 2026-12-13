@@ -13,7 +13,7 @@ use super::roamer::ROAMER;
 use super::*;
 use crate::canvas::{icons, mix, on};
 use crate::palette::{self, Action, Item, Look, Mark, Scope, Step};
-use crate::theme::THEMES;
+use crate::themes::{self, From};
 
 /// A section shows its first few until opened (▸ N more), or narrowed to.
 const FEW: usize = 5;
@@ -950,16 +950,8 @@ impl App {
         let mut rows = Rows::default();
         let open = |g: &str| unfolded.iter().any(|u| u == g) || !q.is_empty();
         match (step, scope) {
-            (Some(Step::Theme { was }), _) => {
-                for dark in [true, false] {
-                    for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark) {
-                        if palette::score(t.name, &q, true).is_none() {
-                            continue;
-                        }
-                        let look = Look { mark: Mark::Theme([t.bg, t.ansi[4], t.ansi[2], t.ansi[1]]), right: if t.name == was { "now".into() } else { String::new() }, ..Default::default() };
-                        rows.push(if dark { "Dark" } else { "Light" }, t.name, "", Action::Theme(i), look);
-                    }
-                }
+            (Some(Step::Theme { was, .. }), _) => {
+                self.theme_rows(&mut rows, &q, &was, unfolded.iter().any(|u| u == "More"));
             }
             (Some(Step::Confirm(action, what)), _) => {
                 let mut ids = Vec::new();
@@ -1163,7 +1155,7 @@ impl App {
             p.matches = rows.items;
             p.looks = rows.looks;
             p.selected = p.matches.iter().position(|i| !matches!(i.action, Action::Unfold(ref g) if g.is_empty())).unwrap_or(0);
-            if let Some(Step::Theme { was }) = &p.step {
+            if let Some(Step::Theme { was, .. }) = &p.step {
                 if q.is_empty() {
                     p.selected = p.matches.iter().position(|i| i.label == *was).unwrap_or(0);
                 }
@@ -1280,7 +1272,7 @@ impl App {
             rows.push("Clipboard", first, "", Action::CopyText(text.clone()), Look { mark: Mark::Icon(icons::COPY), mono: true, right: if more > 0 { format!("+{more} lines") } else { String::new() }, copy: Some(text), ..Default::default() });
         }
         // Commands.
-        let mut cmds: Vec<(i32, Item)> = self.command_items().into_iter().filter_map(|i| Some((palette::score(&i.label, q, false)?, i))).collect();
+        let mut cmds: Vec<(i32, Item)> = self.command_items().into_iter().chain([Item { label: "Theme".into(), hint: String::new(), action: Action::ThemeStep }]).filter_map(|i| Some((palette::score(&i.label, q, false)?, i))).collect();
         cmds.sort_by_key(|c| -c.0);
         for (_, i) in cmds.into_iter().take(3) {
             let mark = palette::command_mark(&i.action);
@@ -1303,28 +1295,130 @@ impl App {
         self.redraw();
     }
 
+    /// The themes: jot's dark and light, those kept, then the collection
+    /// (themes.rs), folded until opened or typed into; or, not had yet, how
+    /// to have it.
+    fn theme_rows(&self, rows: &mut Rows, q: &str, was: &str, open: bool) {
+        let there = themes::load();
+        if there {
+            themes::freshen();
+        }
+        let mut found: Vec<(i32, usize, &'static crate::theme::Theme, From)> = themes::all().into_iter().filter_map(|(i, t, f)| Some((palette::score(t.name, q, true)?, i, t, f))).collect();
+        // Typed: the nearest first; else as they are listed.
+        if !q.is_empty() {
+            found.sort_by_key(|f| -f.0);
+        }
+        let group = |t: &crate::theme::Theme, f: From| match f {
+            From::Jot if t.dark => "Dark",
+            From::Jot => "Light",
+            From::Kept => "Yours",
+            From::More => "More",
+        };
+        for g in ["Yours", "Dark", "Light", "More"] {
+            let of: Vec<_> = found.iter().filter(|(_, _, t, f)| group(t, *f) == g).collect();
+            if g == "More" && q.is_empty() && !open && !of.is_empty() {
+                let n = of.len();
+                rows.push(g, format!("{n} more themes"), "", Action::Unfold(g.into()), Look { mark: Mark::Icon(icons::CHEVRON_RIGHT), detail: "or type to search them".into(), ..Default::default() });
+                continue;
+            }
+            for (_, i, t, _) in of.into_iter().take(if q.is_empty() { usize::MAX } else { 60 }) {
+                let look = Look { mark: Mark::Theme([t.bg, t.ansi[4], t.ansi[2], t.ansi[1]]), detail: if g == "Yours" || g == "More" { if t.dark { "dark" } else { "light" }.into() } else { String::new() }, right: if t.name == was { "now".into() } else { String::new() }, ..Default::default() };
+                rows.push(g, t.name, "", Action::Theme(*i), look);
+            }
+        }
+        if !there {
+            let (label, detail, off) = match themes::getting() {
+                themes::Getting::No => ("Get 1,200 more themes", "170 KB, once, from iTerm2-Color-Schemes on GitHub".to_string(), false),
+                themes::Getting::Now => ("Getting them…", String::new(), true),
+                themes::Getting::Failed(why) => ("Get 1,200 more themes", why, false),
+            };
+            rows.push("More", label, "", Action::MoreThemes, Look { mark: Mark::Icon(icons::ARROW_DOWN), detail, off, ..Default::default() });
+        }
+    }
+
+    /// Ctrl K on the themes, for every pane or for one.
+    pub(super) fn open_theme_step(&mut self, pane: Option<PaneId>) {
+        if self.palette.as_ref().is_none_or(|p| p.mode != palette::Mode::Find) {
+            self.open_palette();
+        }
+        let was = match pane {
+            Some(id) => self.panes.get(&id).map_or("", |p| p.theme.name),
+            None => self.theme.name,
+        };
+        if let Some(p) = &mut self.palette {
+            p.step = Some(Step::Theme { was: was.to_string(), pane });
+            p.field = crate::field::TextField::default();
+            p.unfolded.clear();
+        }
+        self.finder_rows();
+        self.finder_moved();
+        self.full = true;
+        self.redraw();
+    }
+
+    /// The collection asked for; the rows made again as it is there.
+    pub(super) fn get_themes(&mut self) {
+        let (tx, proxy) = (self.card_tx.clone(), self.proxy.clone());
+        themes::get(move || {
+            let _ = tx.send(super::card::Made::Themes);
+            let _ = proxy.send_event(());
+        });
+        self.themes_came();
+    }
+
+    pub(super) fn themes_came(&mut self) {
+        let Some(p) = &mut self.palette else { return };
+        if !matches!(p.step, Some(Step::Theme { .. })) {
+            return;
+        }
+        let sel = p.selected;
+        if themes::load() {
+            p.unfolded.push("More".into());
+        }
+        self.finder_rows();
+        // Where the row asking for them was, the first of them.
+        if let Some(p) = &mut self.palette {
+            p.selected = sel.min(p.matches.len().saturating_sub(1));
+        }
+        self.finder_moved();
+        self.full = true;
+        self.redraw();
+    }
+
     /// The pick moved: a theme picked shown at once.
     pub(super) fn finder_moved(&mut self) {
         let Some(p) = &self.palette else { return };
-        if let (Some(Step::Theme { .. }), Some(Item { action: Action::Theme(i), .. })) = (&p.step, p.matches.get(p.selected)) {
-            if let Some(t) = THEMES.get(*i) {
-                if !std::ptr::eq(self.theme, t) {
-                    self.theme = t;
-                    self.retint();
-                    self.full = true;
-                }
-            }
+        let Some(Step::Theme { was, pane }) = &p.step else { return };
+        let (pane, t) = match p.matches.get(p.selected).map(|i| &i.action) {
+            Some(Action::Theme(i)) => (*pane, themes::at(*i)),
+            // On a row that is none: as it was.
+            _ => (*pane, Some(themes::by_name(was))),
+        };
+        let Some(t) = t else { return };
+        match pane {
+            Some(id) => self.theme_preview = Some((id, t)),
+            None => self.theme = t,
         }
+        self.retint();
+        self.full = true;
+    }
+
+    /// A theme shown and not taken: what was there put back.
+    pub(super) fn theme_back(&mut self) {
+        let Some(Step::Theme { was, pane }) = self.palette.as_mut().and_then(|p| p.step.take_if(|s| matches!(s, Step::Theme { .. }))) else { return };
+        match pane {
+            Some(_) => self.theme_preview = None,
+            None => self.theme = themes::by_name(&was),
+        }
+        self.retint();
+        self.full = true;
     }
 
     /// The step taken off: a theme shown put back.
     pub(super) fn drop_step(&mut self) {
-        let Some(p) = &mut self.palette else { return };
-        if let Some(Step::Theme { was }) = p.step.take() {
-            self.theme = crate::theme::Theme::by_name(&was);
-            self.retint();
-        }
+        self.theme_back();
         if let Some(p) = &mut self.palette {
+            p.step = None;
             p.field = crate::field::TextField::default();
         }
         self.finder_rows();
@@ -1408,6 +1502,7 @@ impl App {
             }
         }
         self.finder_rows();
+        self.finder_moved();
     }
 
     /// Enter on Ctrl K's own rows: true when done here.
@@ -1444,21 +1539,21 @@ impl App {
                 self.full = true;
                 self.redraw();
             }
-            Action::ThemeStep => {
-                if let Some(p) = &mut self.palette {
-                    p.step = Some(Step::Theme { was: self.theme.name.to_string() });
-                    p.field = crate::field::TextField::default();
-                }
-                self.finder_rows();
-                self.finder_moved();
-                self.full = true;
-                self.redraw();
-            }
+            Action::ThemeStep => self.open_theme_step(None),
+            Action::MoreThemes => self.get_themes(),
             Action::Theme(i) => {
-                if let Some(p) = &mut self.palette {
-                    p.step = None;
+                let pane = match self.palette.as_mut().and_then(|p| p.step.take()) {
+                    Some(Step::Theme { pane, .. }) => pane,
+                    _ => None,
+                };
+                match (pane, themes::at(i)) {
+                    (Some(_), Some(t)) => {
+                        themes::keep(t.name);
+                        self.set_pane_look(|l| l.theme = Some(t.name.to_string()));
+                    }
+                    _ => self.set_theme(i),
                 }
-                self.set_theme(i);
+                self.theme_preview = None;
                 self.retint();
                 self.close_overlay();
             }
@@ -1498,7 +1593,10 @@ impl App {
                 self.open_palette();
                 self.set_scope(Some(s));
             }
-            Action::Unfold(_) | Action::Fill(_) | Action::ThemeStep => {}
+            Action::Unfold(_) | Action::Fill(_) => {}
+            Action::ThemeStep => self.open_theme_step(None),
+            Action::PaneThemeStep(id) => self.open_theme_step(Some(id)),
+            Action::MoreThemes => self.get_themes(),
             Action::Theme(i) => self.set_theme(i),
             Action::CopyText(t) => {
                 self.clip_set(t, false);

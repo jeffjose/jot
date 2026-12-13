@@ -3966,7 +3966,10 @@ impl App {
         // So too a menu from a link's strip: the strip under the menu, which
         // is no float, and neither over the other.
         let held = self.menu.is_some() && self.card.as_ref().is_some_and(|c| c.held.is_some());
-        let full = asked || (self.side_dirty && over) || held;
+        // And one over what floats over the panes itself, drawn every frame: the
+        // sidebar slid in, the roamer. It went under them.
+        let floats = self.menu.is_some() && (self.peek_moving() || self.roam_over());
+        let full = asked || (self.side_dirty && over) || held || floats;
         crate::debuglog::count(match (full, asked) {
             (false, _) => "frame partial",
             (true, true) => "frame full (asked)",

@@ -9,7 +9,8 @@ use crate::canvas::icons;
 use super::*;
 use crate::canvas::{mix, on};
 use crate::font;
-use crate::theme::{ACCENTS, THEMES};
+use crate::theme::ACCENTS;
+use crate::themes;
 
 
 const SECTIONS: [&str; 10] = ["Appearance", "Workspaces", "Projects", "Machines", "Browser", "Fonts", "Quake", "Keys", "Debug", "About"];
@@ -67,6 +68,8 @@ const ALL_KEYS: [Key; 27] = [Key::WebSize, Key::Bold, Key::WsColors, Key::Comman
 pub enum Hit {
     Section(usize),
     Theme(usize),
+    /// The theme picker, with the collection (themes.rs).
+    MoreThemes,
     Accent(usize),
     Toggle(Key),
     Step(Key, i32),
@@ -393,7 +396,8 @@ impl App {
     }
 
     pub(super) fn set_theme(&mut self, i: usize) {
-        let Some(theme) = THEMES.get(i) else { return };
+        let Some(theme) = themes::at(i) else { return };
+        themes::keep(theme.name);
         self.theme = theme;
         self.config.theme = theme.name.to_string();
         // Each pane takes it, unless its workspace has a theme of its own,
@@ -415,7 +419,7 @@ impl App {
     fn reset(&mut self, key: Key) {
         match key {
             Key::Theme => {
-                let i = THEMES.iter().position(|t| t.name == persist::default_theme()).unwrap_or(0);
+                let i = themes::all().iter().find(|(_, t, _)| t.name == persist::default_theme()).map_or(0, |t| t.0);
                 self.set_theme(i);
             }
             Key::Accent => {
@@ -582,7 +586,8 @@ impl App {
                 let anchor = self.settings.as_ref().and_then(|s| s.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r)).unwrap_or_default();
                 let current = self.shown_project().and_then(|n| super::projects::look_of(&n).theme);
                 let mut items = vec!["As the workspace".to_string()];
-                items.extend(THEMES.iter().map(|t| t.name.to_string()));
+                themes::load();
+                items.extend(themes::all().iter().map(|(_, t, _)| t.name.to_string()));
                 let selected = current.and_then(|c| items.iter().position(|n| *n == c)).unwrap_or(0);
                 if let Some(s) = &mut self.settings {
                     s.dropdown = Some(Dropdown { key: Key::ProjTheme, ws: 0, items, filter: crate::field::TextField::default(), selected, first: selected.saturating_sub(4), anchor });
@@ -608,6 +613,10 @@ impl App {
                 }
             }
             Hit::Theme(i) => self.set_theme(i),
+            Hit::MoreThemes => {
+                self.settings = None;
+                self.open_theme_step(None);
+            }
             Hit::Accent(i) => {
                 let (name, color) = ACCENTS[i];
                 self.accent = color;
@@ -772,6 +781,7 @@ impl App {
                 match picked {
                     // The first of a workspace's themes is the settings' own.
                     Some((Key::WsTheme, wi, i, name)) => {
+                        themes::keep(&name);
                         if let Some(ws) = self.workspaces.get_mut(wi) {
                             ws.theme = (i > 0).then_some(name);
                         }
@@ -780,6 +790,7 @@ impl App {
                     }
                     // A project's theme; the first is its workspace's.
                     Some((Key::ProjTheme, _, i, theme)) => {
+                        themes::keep(&theme);
                         if let Some(name) = self.shown_project() {
                             super::projects::change(|b| b.looks.entry(name).or_default().theme = (i > 0).then_some(theme));
                         }
@@ -831,7 +842,8 @@ impl App {
                 let anchor = self.settings.as_ref().and_then(|s| s.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r)).unwrap_or_default();
                 let current = self.workspaces.get(wi).and_then(|w| w.theme.clone());
                 let mut items = vec!["Default theme".to_string()];
-                items.extend(THEMES.iter().map(|t| t.name.to_string()));
+                themes::load();
+                items.extend(themes::all().iter().map(|(_, t, _)| t.name.to_string()));
                 let selected = current.and_then(|c| items.iter().position(|n| *n == c)).unwrap_or(0);
                 if let Some(s) = &mut self.settings {
                     s.dropdown = Some(Dropdown { key: Key::WsTheme, ws: wi, items, filter: crate::field::TextField::default(), selected, first: selected.saturating_sub(4), anchor });
@@ -1149,7 +1161,7 @@ impl App {
         let (renaming, closing) = (st.renaming.clone(), st.closing);
         let adding = st.adding.clone();
         let modified: Vec<Key> = ALL_KEYS.into_iter().filter(|k| self.modified(*k)).collect();
-        let current_theme = THEMES.iter().position(|t| std::ptr::eq(t, self.theme));
+        let current_theme = themes::all().iter().find(|(_, t, _)| std::ptr::eq(*t, self.theme)).map(|t| t.0);
         let current_accent = ACCENTS.iter().position(|(_, c)| *c == self.accent);
         let (family, size, ui_family, ui_size, line_height) = (self.config.font_family.clone(), self.font_size, self.config.ui_font_family.clone(), self.config.ui_font_size, self.config.line_height);
         let (captions, status_line) = (self.config.captions, self.config.status_line);
@@ -1284,7 +1296,9 @@ impl App {
         if section == 0 {
         // ---- Appearance ----
         heading(canvas, fonts, &mut y, &mut tops, "Appearance");
-        title(canvas, fonts, &mut page, y, "Color theme", "Colors for the terminal and the window around it.", Key::Theme);
+        let mid = title(canvas, fonts, &mut page, y, "Color theme", "Colors for the terminal and the window around it.", Key::Theme);
+        let w = bw(fonts, "More themes…");
+        button(canvas, fonts, &mut page, Rect { x: right - w, y: mid - field_h / 2, w, h: field_h }, "More themes…", Hit::MoreThemes, false);
         y += row_h - row_pad / 2;
         for dark in [true, false] {
             canvas.text(&mut fonts.small, if dark { "DARK" } else { "LIGHT" }, body.x as f32, y, c.faint, view);
@@ -1293,7 +1307,7 @@ impl App {
             let cols = ((body.w + gap) / (px(180.0) + gap)).max(2);
             let card_w = (body.w - gap * (cols - 1)) / cols;
             let card_h = px(78.0);
-            let group: Vec<(usize, &crate::theme::Theme)> = THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark).collect();
+            let group: Vec<(usize, &crate::theme::Theme)> = themes::mine().into_iter().filter(|(_, t)| t.dark == dark).collect();
             for (k, (i, t)) in group.iter().enumerate() {
                 let (col, rowi) = (k as i32 % cols, k as i32 / cols);
                 let card = Rect { x: body.x + col * (card_w + gap), y: y + rowi * (card_h + gap), w: card_w, h: card_h };

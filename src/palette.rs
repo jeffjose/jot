@@ -239,6 +239,9 @@ pub enum Action {
     OutputAt(u64, String, usize),
     /// The themes, to pick one from (shown as moved over); one picked.
     ThemeStep,
+    /// The same for one pane; the collection asked for (themes.rs).
+    PaneThemeStep(u64),
+    MoreThemes,
     Theme(usize),
     /// Asked first in Ctrl K: done.
     Confirmed(Box<Action>),
@@ -404,7 +407,8 @@ pub struct Look {
 /// loses work.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    Theme { was: String },
+    /// For every pane, or one of them; the one it had.
+    Theme { was: String, pane: Option<u64> },
     Confirm(Box<Action>, String),
 }
 

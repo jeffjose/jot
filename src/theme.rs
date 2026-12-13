@@ -17,7 +17,7 @@ pub struct Theme {
 
 impl Theme {
     pub fn by_name(name: &str) -> &'static Theme {
-        THEMES.iter().find(|t| t.name.eq_ignore_ascii_case(name.trim())).unwrap_or(&THEMES[0])
+        crate::themes::by_name(name)
     }
 
 }
@@ -31,11 +31,11 @@ pub static THEMES: &[Theme] = &[
     // terminal ground, text, cursor and selection (its translucent blue
     // laid over the ground), and VS Code's own sixteen colors, which
     // neither changes.
-    t("Dark 2026", true, 0x191A1B, 0xCCCCCC, 0xBFBFBF, 0x1F323B, [
+    t("Default", true, 0x191A1B, 0xCCCCCC, 0xBFBFBF, 0x1F323B, [
         0x000000, 0xCD3131, 0x0DBC79, 0xE5E510, 0x2472C8, 0xBC3FBC, 0x11A8CD, 0xE5E5E5,
         0x666666, 0xF14C4C, 0x23D18B, 0xF5F543, 0x3B8EEA, 0xD670D6, 0x29B8DB, 0xE5E5E5,
     ]),
-    t("Light 2026", false, 0xFAFAFD, 0x3B3B3B, 0x202020, 0xD5E4F6, [
+    t("Default Light", false, 0xFAFAFD, 0x3B3B3B, 0x202020, 0xD5E4F6, [
         0x000000, 0xCD3131, 0x00BC00, 0x949800, 0x0451A5, 0xBC05BC, 0x0598BC, 0x555555,
         0x666666, 0xCD3131, 0x14CE14, 0xB5BA00, 0x0451A5, 0xBC05BC, 0x0598BC, 0xA5A5A5,
     ]),

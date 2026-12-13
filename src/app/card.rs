@@ -98,6 +98,8 @@ pub(super) enum Thumb {
 pub(super) enum Made {
     Thumb(PathBuf, (u32, u32), Option<Pic>),
     Info(PathBuf, String),
+    /// The theme collection there, or not (themes.rs).
+    Themes,
     /// A link's picture on the clipboard (its link), or why not
     /// (chipmenu.rs).
     Clipped(Result<String, String>),
@@ -899,6 +901,7 @@ impl App {
                     let name = url.rsplit('/').next().unwrap_or(&url).split(['?', '#']).next().unwrap_or("").to_string();
                     self.toast("Picture copied", &name, None, None);
                 }
+                Made::Themes => self.themes_came(),
                 Made::Clipped(Err(why)) => self.toast("Can't copy the picture", &why, None, None),
             }
             changed = true;

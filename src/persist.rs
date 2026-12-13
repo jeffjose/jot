@@ -438,7 +438,7 @@ pub fn default_color_marks() -> String {
 }
 
 pub fn default_theme() -> String {
-    "Dark 2026".into()
+    "Default".into()
 }
 
 fn default_projects() -> Vec<String> {

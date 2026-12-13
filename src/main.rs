@@ -32,6 +32,7 @@ mod pty;
 mod remote;
 mod resume;
 mod theme;
+mod themes;
 mod vt;
 #[cfg(not(target_arch = "wasm32"))]
 mod webhost;
