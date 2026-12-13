@@ -3933,7 +3933,10 @@ impl App {
         // The sidebar alone drawn again would go over the palette, a menu
         // or the settings, when one is up: the window then.
         let over = self.palette.is_some() || self.menu.is_some() || self.settings.is_some();
-        let full = asked || (self.side_dirty && over);
+        // So too a menu from a link's strip: the strip under the menu, which
+        // is no float, and neither over the other.
+        let held = self.menu.is_some() && self.card.as_ref().is_some_and(|c| c.held.is_some());
+        let full = asked || (self.side_dirty && over) || held;
         crate::debuglog::count(match (full, asked) {
             (false, _) => "frame partial",
             (true, true) => "frame full (asked)",
@@ -4063,6 +4066,9 @@ impl App {
         // over what changed, none making the window draw whole. The menu
         // has its own way (draw_menu).
         self.draw_palette();
+        if held {
+            self.draw_card();
+        }
         if full {
             self.draw_menu(true);
         } else if self.menu_relit {
@@ -4080,7 +4086,9 @@ impl App {
         }
         // Last, over all else: the toasts, then the tooltip (see floats_off).
         self.draw_toasts();
-        self.draw_card();
+        if !held {
+            self.draw_card();
+        }
         self.draw_chip_panel();
         self.draw_transfers();
         self.draw_carried();

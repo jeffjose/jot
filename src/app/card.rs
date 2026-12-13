@@ -194,6 +194,8 @@ pub(super) struct Card {
     pub peek_rect: Option<Rect>,
     pub hits: Vec<(Rect, Do)>,
     pub lit: Option<Do>,
+    /// The ⌄ or the ⋮ whose menu is up: the strip stays, that button lit.
+    pub held: Option<Do>,
     pub copied: Option<(Do, Instant)>,
     /// The peek shown: the eye pointed at, or the pointer rested on the
     /// link PEEK_AFTER longer.
@@ -468,7 +470,7 @@ impl App {
         let (px, py) = self.pointer;
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
         let (first, last) = (*rows.first()?, *rows.last()?);
-        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
+        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, held: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
             // A colour: its card shown at once, the colour as hex, rgb and
             // hsl to copy.
@@ -616,7 +618,7 @@ impl App {
             None => {}
         }
         // Rested on longer: the peek, by itself.
-        if let Some(c) = self.card.as_mut().filter(|c| !c.peek && c.buttons.contains(&Do::Peek)) {
+        if let Some(c) = self.card.as_mut().filter(|c| !c.peek && c.held.is_none() && c.buttons.contains(&Do::Peek)) {
             let due = c.since + PEEK_AFTER;
             if due <= now {
                 c.peek = true;
@@ -635,6 +637,10 @@ impl App {
             }
             Some(due) => next = Some(next.map_or(due, |n| n.min(due))),
             None => {}
+        }
+        // Its menu gone some other way (a panel opened over it): it too.
+        if self.menu.is_none() && self.card.as_ref().is_some_and(|c| c.held.is_some()) {
+            self.close_card();
         }
         if changed && (self.card.is_some() || self.chip_panel.is_some()) {
             self.full = true;
@@ -687,9 +693,51 @@ impl App {
         false
     }
 
+    /// The pointer moved while the strip's ⌄ or ⋮ has its menu up: on the
+    /// strip its buttons light as ever; off it, the one held stays lit.
+    /// True when it is on the strip.
+    pub(super) fn card_held_hover(&mut self, x: i32, y: i32) -> bool {
+        let Some(card) = self.card.as_mut().filter(|c| c.held.is_some()) else { return false };
+        let on = card.rect.contains(x, y);
+        let lit = card.hits.iter().find(|(r, _)| on && r.contains(x, y)).map(|(_, d)| d.clone());
+        if lit != card.lit {
+            card.lit = lit;
+            self.full = true;
+            self.redraw();
+        }
+        on
+    }
+
+    /// Its menu gone: the strip stays while the pointer is on it or on its
+    /// link, else it goes as well.
+    pub(super) fn card_let_go(&mut self) {
+        let (x, y) = self.pointer;
+        let Some(card) = self.card.as_mut() else { return };
+        if card.held.take().is_none() {
+            return;
+        }
+        // (The wait for its peek begun again: it does not come at once.)
+        card.since = Instant::now();
+        if !card.contains(x, y) && !card.anchor.contains(x, y) {
+            self.close_card();
+        }
+    }
+
     /// A click on the card: what its button does. True when it was on it.
     pub(super) fn card_click(&mut self) -> bool {
         let (x, y) = self.pointer;
+        // Its menu up: that goes first, and the button that opened it has
+        // done its part.
+        if let Some(held) = self.card.as_ref().filter(|c| c.rect.contains(x, y)).and_then(|c| c.held.clone()) {
+            let again = self.card.as_ref().is_some_and(|c| c.hits.iter().any(|(r, d)| *d == held && r.contains(x, y)));
+            self.close_overlay();
+            if again {
+                return true;
+            }
+        }
+        if self.menu.is_some() {
+            return false;
+        }
         let Some(card) = self.card.as_ref() else { return false };
         if !card.contains(x, y) {
             return false;
@@ -741,8 +789,22 @@ impl App {
     /// The strip's ⌄ or ⋮: a menu under it, the ways to copy it or all that
     /// can be done with it.
     fn strip_menu(&mut self, link: &Link, under: Rect, copy_as: bool) {
-        let at = (under.x, under.y + under.h + self.px(4.0));
-        self.chip_menu_at(link, at, copy_as);
+        let gap = self.px(6.0);
+        // (Opening a menu puts the card away: kept apart meanwhile.)
+        let card = self.card.take();
+        self.chip_menu_at(link, (under.x, under.y + under.h + gap), copy_as);
+        let Some(mut card) = card.filter(|_| self.menu.is_some()) else { return };
+        card.held = Some(if copy_as { Do::As } else { Do::More });
+        // With no room under the strip, over it, not on it.
+        if let Some((b, _)) = self.menu_boxes() {
+            let (m, s) = (b.rect, card.rect);
+            if m.y < s.y + s.h && s.y < m.y + m.h {
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.at.1 = (s.y - gap - m.h).max(0);
+                }
+            }
+        }
+        self.card = Some(card);
     }
 
     fn card_copied(&mut self, act: Do) {
@@ -1118,7 +1180,7 @@ impl App {
                 bx += line;
             }
             let br = Rect { x: bx, y: strip.y + inset, w: bw, h: bh };
-            let on = lit.as_ref() == Some(&act);
+            let on = lit.as_ref() == Some(&act) || card.held.as_ref() == Some(&act);
             let copied = card.copied.as_ref().is_some_and(|(d, _)| *d == act);
             let step = match act {
                 _ if on => 34,

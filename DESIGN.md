@@ -152,7 +152,9 @@ time, and the reader always knows what it means.
   Copy always, first; a ⌄ with the other ways to copy it (the menu's Copy
   as ›); Insert (at the prompt); Open (its tooltip where: Open in browser,
   at line N, in jog); Peek for a file, a folder, a picture or a video; and
-  a ⋮ with its whole menu. A folder has cd here and In a pane for Insert
+  a ⋮ with its whole menu. Either's menu hangs from its button, which stays
+  lit, the strip staying with it (over it with no room under); another
+  button clicked does its own thing, the same one shuts the menu. A folder has cd here and In a pane for Insert
   and Open, a picture Copy image for Insert, a video Play for Open; on
   another machine no Open of a file. Too narrow a window keeps the word on
   Copy alone. Copied, by the button or a click on the link, Copy says ✓

@@ -226,6 +226,7 @@ impl App {
         if self.palette.take().is_some() | self.menu.take().is_some() {
             self.full = true;
             self.redraw();
+            self.card_let_go();
         }
     }
 
@@ -1151,6 +1152,7 @@ impl App {
     /// The pointer over the menu or the palette: the row under it picked.
     pub(super) fn overlay_hover(&mut self, x: i32, y: i32) -> bool {
         if self.menu.is_some() {
+            self.card_held_hover(x, y);
             let hit = self.menu_hit(x, y);
             // Onto a cog or off it, in the same row: that row again.
             let on_cog = self.menu_cog_at(x, y).is_some();

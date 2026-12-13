@@ -1242,6 +1242,8 @@ pub fn command(args: &[String]) -> i32 {
             }
         },
         Some("kill") => {
+            // What it held, asked before it goes.
+            let held = peek();
             let mut ended = 0;
             for path in std::iter::once(socket()).chain(old_sessions().into_iter().map(|(_, p)| p)) {
                 if let Some(pid) = server_pid(&path) {
@@ -1250,7 +1252,23 @@ pub fn command(args: &[String]) -> i32 {
                 }
                 let _ = std::fs::remove_file(&path);
             }
-            println!("{}", if ended == 0 { "No session running.".to_string() } else { "The session ended, and its panes.".to_string() });
+            if ended == 0 {
+                println!("No session running.");
+                return 0;
+            }
+            let [bold, dim, _, off] = inks();
+            match held {
+                Ok(ToClient::Info { panes, version, windows, mut list, .. }) => {
+                    println!("jot {bold}{}{off} {dim}ended{off}", if version.is_empty() { "older".to_string() } else { short(&version) });
+                    println!();
+                    list.resize(list.len().max(windows as usize), Default::default());
+                    let mut rows = overview(panes, 0, &list, &version, hostname(), false);
+                    // (Which jot each ran no longer matters.)
+                    rows.iter_mut().for_each(|r| r.note.clear());
+                    print_rows(&rows);
+                }
+                _ => println!("jot {dim}ended{off}"),
+            }
             0
         }
         Some("restart") => restart(),
