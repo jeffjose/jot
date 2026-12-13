@@ -40,7 +40,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export DISPLAY=$DISP SHELL=/bin/bash XDG_CONFIG_HOME=$T/cfg PATH=$T/bin:$PATH
+export JOT_WEB_PORT=0 DISPLAY=$DISP SHELL=/bin/bash XDG_CONFIG_HOME=$T/cfg PATH=$T/bin:$PATH
 here1() { env XDG_RUNTIME_DIR="$R1" XDG_STATE_HOME="$T/s1" "$JOT" "$@"; }
 there() { env XDG_RUNTIME_DIR="$R2" XDG_STATE_HOME="$T/s2" "$JOT" "$@"; }
 

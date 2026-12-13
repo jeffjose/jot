@@ -26,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export DISPLAY=$DISP SHELL=/bin/bash XDG_CONFIG_HOME=$T/cfg XDG_RUNTIME_DIR=$R XDG_STATE_HOME=$T/s
+export JOT_WEB_PORT=0 DISPLAY=$DISP SHELL=/bin/bash XDG_CONFIG_HOME=$T/cfg XDG_RUNTIME_DIR=$R XDG_STATE_HOME=$T/s
 j() { "$JOT" "$@"; }
 check() {
     if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi

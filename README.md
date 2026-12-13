@@ -63,6 +63,21 @@ every terminal of a machine: pick one and the pane you are in shows it.
 
 <p align="center"><img src="docs/quake-window.png" width="900" alt="The quake window: two panes, and its bar with jot's mark and a machine's terminals"></p>
 
+### In a browser
+
+`http://localhost:5680` is jot too: the same terminals, beside the window or
+without one, in Chrome on the same machine. It is jot itself, built for wasm;
+what it asks of files and programs, the session answers. Maximize puts it over
+the whole screen, where Chrome leaves it `Ctrl W`, `Ctrl T` and `Ctrl N`. To
+build it in, before `cargo build`:
+
+```sh
+rustup target add wasm32-wasip1-threads
+tools/web.sh
+```
+
+Off in Settings, or with `web = false`; another port with `web-port`.
+
 ### And the small things
 
 - `Ctrl F` finds in a pane; `Alt P` walks its scrollback from the keyboard.

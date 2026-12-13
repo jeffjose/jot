@@ -36,6 +36,7 @@ pub enum Key {
     Ligatures,
     CommandBars,
     PromptChips,
+    Web,
     WsColors,
     Bold,
     QuakeHeight,
@@ -56,7 +57,7 @@ pub enum Key {
     Debug,
 }
 
-const ALL_KEYS: [Key; 24] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
+const ALL_KEYS: [Key; 25] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Web, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -255,6 +256,7 @@ fn config_key(key: Key) -> &'static str {
         Key::Ligatures => "ligatures",
         Key::CommandBars => "command-bars",
         Key::PromptChips => "prompt-chips",
+        Key::Web => "web",
         Key::WsColors => "workspace-colors",
         Key::Bold => "bold-text",
         Key::QuakeHeight => "quake-height",
@@ -355,6 +357,7 @@ impl App {
             Key::Ligatures => !c.ligatures,
             Key::CommandBars => c.command_bars,
             Key::PromptChips => !c.prompt_chips,
+            Key::Web => !c.web,
             Key::WsColors => !c.workspace_colors,
             Key::Bold => c.bold_text,
             Key::QuakeHeight => c.quake_height != persist::default_quake_height(),
@@ -445,6 +448,8 @@ impl App {
                 self.config.prompt_chips = true;
                 self.refresh_panes();
             }
+            // The session's server sees it in the config (webhost.rs).
+            Key::Web => self.config.web = true,
             Key::Ligatures => {
                 self.config.ligatures = true;
                 self.reload_fonts();
@@ -610,6 +615,10 @@ impl App {
                             self.prompt_chips_off();
                         }
                         self.config.prompt_chips
+                    }
+                    Key::Web => {
+                        self.config.web = !self.config.web;
+                        self.config.web
                     }
                     Key::Ligatures => {
                         self.config.ligatures = !self.config.ligatures;
@@ -1106,6 +1115,7 @@ impl App {
         let bold_text = self.config.bold_text;
         let command_bars = self.config.command_bars;
         let prompt_chips = self.config.prompt_chips;
+        let web = (self.config.web, format!("These terminals at http://localhost:{}, on this machine only.", self.config.web_port));
         let q = &self.config;
         let quake = (q.quake_height, q.quake_width, capitalize(&q.quake_position), capitalize(&q.quake_align), capitalize(&q.quake_monitor), q.quake_all_workspaces, q.quake_hide_on_blur);
         let version = crate::version();
@@ -1346,6 +1356,7 @@ impl App {
             ("Status line", "Workspaces, host and clock along the bottom of the window.", Key::StatusLine, status_line),
             ("Command bars", "A green or red bar beside each command for success or failure, with the time slow ones took.", Key::CommandBars, command_bars),
             ("Chips at the prompt", "Paths and links on the line you type, as chips.", Key::PromptChips, prompt_chips),
+            ("jot in the browser", web.1.as_str(), Key::Web, web.0),
         ] {
             let mid = title(canvas, fonts, &mut page, y, name, what, key);
             let (sw, sh) = (px(40.0), px(22.0));
