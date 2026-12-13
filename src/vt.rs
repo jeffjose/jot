@@ -966,6 +966,19 @@ impl Terminal {
         unsafe { ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_SELECTION, null()) };
     }
 
+    /// Whether a cell of the view is in what is selected.
+    pub fn selected_at(&self, x: u16, y: u16) -> bool {
+        unsafe {
+            let mut sel: GhosttySelection = std::mem::zeroed();
+            if ghostty_terminal_get(self.raw, GHOSTTY_TERMINAL_DATA_SELECTION, &mut sel as *mut _ as *mut c_void) != GHOSTTY_SUCCESS {
+                return false;
+            }
+            let point = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: u32::from(y) } } };
+            let mut on = false;
+            ghostty_terminal_selection_contains(self.raw, &sel, point, &mut on) == GHOSTTY_SUCCESS && on
+        }
+    }
+
     /// The text selected, as plain text, or None when nothing is.
     pub fn selection_text(&self) -> Option<String> {
         unsafe {

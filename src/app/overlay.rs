@@ -20,8 +20,49 @@ pub struct Menu {
     /// the row puts the pane in it).
     pub icons: Vec<Option<(char, u32)>>,
     pub cogs: Vec<Option<Action>>,
+    /// The pane's own menu: its three chips over the rows.
+    pub top: Option<MenuTop>,
     /// A chip's menu: a row at the top saying what it is (chipmenu.rs).
     pub head: Option<MenuHead>,
+}
+
+/// The top of a pane's menu (RM5 on the "jot: not built yet" canvas):
+/// Copy, Paste and Clear side by side, always in the same place, and the
+/// command clicked on, named under them.
+#[derive(Clone, Debug, Default)]
+pub struct MenuTop {
+    pub chips: Vec<TopChip>,
+    /// The chip under the pointer.
+    pub lit: Option<usize>,
+    pub caption: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TopChip {
+    pub label: &'static str,
+    /// Its key, said on hover.
+    pub key: &'static str,
+    /// None: nothing to do (Copy with nothing selected), dim.
+    pub action: Option<Action>,
+}
+
+/// The rows of a pane's menu: what was clicked on (text selected, else a
+/// command, by its pane), then Split › and More › (submenus 0 and 1).
+fn pane_rows(selection: bool, command: Option<(PaneId, &str)>, busy: bool) -> Vec<Option<Item>> {
+    let c = |label: &str, hint: &str, action| Some(Item { label: label.into(), hint: hint.into(), action });
+    let mut items = Vec::new();
+    if selection {
+        items.extend([c("Pin to Notes", "", Action::PinNote), c("Find in Tools", "", Action::FindSelection), None]);
+    } else if let Some((id, cmd)) = command {
+        items.extend([c("Copy output", "", Action::CopyOutput), c("Copy command", "", Action::CopyCommand)]);
+        // (One running still is not one to run again.)
+        if !busy {
+            items.push(c("Run again", "", Action::Rerun));
+        }
+        items.extend([c("Edit command", "", Action::EditCommand), c("Pin to quick bar", "", Action::QuickKeep(id, cmd.to_string(), true)), None]);
+    }
+    items.extend([c("Split", "›", Action::Submenu(0)), c("More", "›", Action::Submenu(1))]);
+    items
 }
 
 /// The row at the top of a chip's menu: its name, what it is (dim after
@@ -181,6 +222,7 @@ impl App {
     }
 
     pub(super) fn close_overlay(&mut self) {
+        self.theme_preview = None;
         if self.palette.take().is_some() | self.menu.take().is_some() {
             self.full = true;
             self.redraw();
@@ -450,6 +492,8 @@ impl App {
             Action::PaneTheme(t) => self.set_pane_look(|l| l.theme = t),
             Action::PaneIconMenu => return self.open_pane_icon_menu(),
             Action::PaneColorMenu => return self.open_pane_color_menu(),
+            Action::PaneThemeMenu => return self.open_theme_menu(),
+            Action::FindSelection => self.find_selection(),
             Action::ResetPane => self.reset_pane(),
             Action::MoveToProject => {
                 if let Some(id) = self.focused() {
@@ -662,81 +706,122 @@ impl App {
         (l.panel.contains(x, y) && (0..l.rows as i32).contains(&row)).then(|| p.first + row as usize)
     }
 
-    /// The right-click menu, at the pointer: what is used most on top,
-    /// the rest in Pane and Workspace. Everything is in Ctrl P as well.
+    /// The right-click menu, at the pointer (RM5 on the "jot: not built
+    /// yet" canvas): Copy, Paste and Clear as chips on top, what was
+    /// clicked on under them, the rest in Split › and More ›. Everything is
+    /// in Ctrl K as well.
     pub(super) fn open_menu(&mut self) {
         let c = |label: &str, hint: &str, action| Some(Item { label: label.into(), hint: hint.into(), action });
-        let pane = self.focused().and_then(|f| self.panes.get(&f));
-        let has_selection = pane.is_some_and(|p| p.term.selection_text().is_some());
-        // The pane's themes, hovered shown on it (Theme ›).
-        let theme_items = self.focused().map(|f| self.pane_theme_items(f)).unwrap_or_default();
-        let has_command = self.command_at(self.pointer).is_some();
-        // The pane under the pointer running a command: not one to rerun.
-        let busy = self.pane_at(self.pointer.0, self.pointer.1).and_then(|(id, _)| self.panes.get(&id)).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
-        let mut items = Vec::new();
-        if has_selection {
-            items.push(c("Copy", "Ctrl Shift C", Action::Copy));
-        }
-        items.extend([
-            c("Paste", "Ctrl Shift V", Action::Paste),
-            c("Clear terminal", "", Action::Clear),
-            if has_selection { c("Pin to Notes", "", Action::PinNote) } else { None },
-            if has_command { c("Copy output", "", Action::CopyOutput) } else { None },
-            if has_command { c("Copy command", "", Action::CopyCommand) } else { None },
-            None,
-            if has_command && !busy { c("Rerun", "", Action::Rerun) } else { None },
-            if has_command { c("Edit command", "", Action::EditCommand) } else { None },
-            if has_command { c("Pin", "", Action::Pin) } else { None },
-            None,
-            c("Split right", "Alt V", Action::Split(Dir::Across)),
-            c("Split down", "Alt S", Action::Split(Dir::Down)),
-            None,
-            self.focused().and_then(|f| c("Tools", "Ctrl Shift I", Action::ToolsOpen(f as u64))),
-            self.focused().and_then(|f| c(if self.qbar_on(f) { "Hide the quick bar" } else { "Quick bar" }, "Ctrl Shift B", Action::QuickBar(f as u64))),
-            None,
-            c("Pane", "›", Action::Submenu(0)),
-            if theme_items.is_empty() { None } else { c("Theme", "›", Action::Submenu(2)) },
-            None,
-            c("Settings", "Ctrl ,", Action::Settings),
-        ]);
-        let children = vec![
-            vec![
-                c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
-                c("Minimize", "", Action::Minimize),
-                c("Make empty space", "", Action::MakeSpace),
-                c("Swap terminal…", "Alt '", Action::PickTerminal),
-                c("Kill terminal", "", Action::EndPane),
-                c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)),
-                c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down)),
-                c("New pane", "Ctrl N", Action::NewPane),
-                c("Reopen closed pane", "", Action::Reopen),
-                c("Pop out", "Alt Shift O", Action::PopOut),
-                c("Command line", "Alt ;", Action::CommandLine),
-                c(self.state_label(&Action::Broadcast).unwrap_or_default(), "Alt Shift M", Action::Broadcast),
-            ],
-            // (Workspace's items gone from here, as asked: Ctrl K and the tab's
-            // own menu have them; the slot kept so Theme stays Submenu(2).)
-            Vec::new(),
-            theme_items,
+        let focused = self.focused();
+        let selection = focused.and_then(|f| self.panes.get(&f)).is_some_and(|p| p.term.selection_text().is_some());
+        let under = self.pane_at(self.pointer.0, self.pointer.1).map(|(id, _)| id);
+        let command = self.command_at(self.pointer).and_then(|cmd| under.map(|id| (id, cmd)));
+        // The pane under the pointer running a command: not one to run again.
+        let busy = under.and_then(|id| self.panes.get(&id)).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
+        // Clicked on what is selected: about that. Beside it (an output
+        // copied is left selected), about the command there; Copy still copies.
+        let on_selection = selection && self.pane_at(self.pointer.0, self.pointer.1).is_some_and(|(id, cell)| self.panes.get(&id).is_some_and(|p| p.term.selected_at(cell.0, cell.1)));
+        let items = pane_rows(on_selection, command.as_ref().map(|(id, cmd)| (*id, cmd.as_str())), busy);
+        let split = vec![
+            c("Right", "Alt V", Action::Split(Dir::Across)),
+            c("Down", "Alt S", Action::Split(Dir::Down)),
+            c("Left", "Alt Shift V", Action::SplitBefore(Dir::Across)),
+            c("Up", "Alt Shift S", Action::SplitBefore(Dir::Down)),
         ];
-        self.palette = None;
-        // No line where the menu starts, or two in a row.
-        let mut tidy: Vec<Option<Item>> = Vec::new();
-        for it in items {
-            if it.is_some() || tidy.last().is_some_and(|l| l.is_some()) {
-                tidy.push(it);
+        let mut more = Vec::new();
+        if let Some(f) = focused {
+            more.extend([c("Tools", "Ctrl Shift I", Action::ToolsOpen(f as u64)), c(if self.qbar_on(f) { "Hide quick bar" } else { "Quick bar" }, "Ctrl Shift B", Action::QuickBar(f as u64))]);
+            if command.is_some() && !on_selection {
+                more.push(c("Pin command on top", "", Action::Pin));
             }
+            more.push(None);
         }
+        more.extend([
+            c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
+            c("Minimize", "", Action::Minimize),
+            c("Pop out", "Alt Shift O", Action::PopOut),
+            c("Swap terminal…", "Alt '", Action::PickTerminal),
+            c("Make empty space", "", Action::MakeSpace),
+            c("New pane", "Ctrl N", Action::NewPane),
+            c("Reopen closed pane", "", Action::Reopen),
+            None,
+            c("Command line", "Alt ;", Action::CommandLine),
+            c(self.state_label(&Action::Broadcast).unwrap_or_default(), "Alt Shift M", Action::Broadcast),
+            None,
+            if focused.is_some() { c("Theme…", "", Action::PaneThemeMenu) } else { None },
+            c("Settings…", "Ctrl ,", Action::Settings),
+            None,
+            c("Kill terminal", "", Action::EndPane),
+        ]);
+        more.dedup_by(|a, b| a.is_none() && b.is_none());
+        let chips = vec![
+            TopChip { label: "Copy", key: "Ctrl Shift C", action: selection.then_some(Action::Copy) },
+            TopChip { label: "Paste", key: "Ctrl Shift V", action: Some(Action::Paste) },
+            TopChip { label: "Clear", key: "", action: Some(Action::Clear) },
+        ];
+        let caption = command.filter(|_| !on_selection).and_then(|(_, cmd)| cmd.lines().next().map(|l| l.trim().to_string())).unwrap_or_default();
+        self.palette = None;
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items: tidy, at: self.pointer, hover: None, children, open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
+        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: vec![split, more], open: None, icons: Vec::new(), cogs: Vec::new(), top: Some(MenuTop { chips, lit: None, caption }), head: None });
         self.full = true;
         self.redraw();
+    }
+
+    /// The pane's themes, as a menu where the last one was.
+    fn open_theme_menu(&mut self) {
+        let Some(f) = self.focused() else { return };
+        let (items, at) = (self.pane_theme_items(f), self.menu_at);
+        self.menu = Some(Menu { items, at, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
+        self.full = true;
+        self.redraw();
+    }
+
+    /// How tall a menu's chips are with the line and the command under
+    /// them, and how wide it is at least to hold them.
+    fn menu_top_size(&self, top: &MenuTop) -> (i32, i32) {
+        let pad = (self.scale * 8.0).round() as i32;
+        let caption = if top.caption.is_empty() { 0 } else { self.fonts.small.height + self.px(6.0) };
+        (pad / 2 + self.px(28.0) + pad + caption, self.px(250.0))
+    }
+
+    /// Where its chips are, side by side, as wide as each other.
+    fn top_chips(&self, b: &MenuBox, n: i32) -> Vec<Rect> {
+        let gap = self.px(4.0);
+        let (x0, w) = (b.rect.x + b.pad, b.rect.w - 2 * b.pad + gap);
+        (0..n).map(|i| Rect { x: x0 + w * i / n, y: b.rect.y + b.pad, w: w * (i + 1) / n - w * i / n - gap, h: self.px(28.0) }).collect()
+    }
+
+    /// The chip of the menu's top under a point, and where it is.
+    pub(super) fn top_chip_at(&mut self, x: i32, y: i32) -> Option<(usize, Rect)> {
+        let n = self.menu.as_ref()?.top.as_ref()?.chips.len() as i32;
+        let (main, _) = self.menu_boxes()?;
+        self.top_chips(&main, n).into_iter().enumerate().find(|(_, r)| r.contains(x, y))
+    }
+
+    fn draw_menu_top(&mut self, b: &MenuBox, top: &MenuTop) {
+        let c = self.cur_theme.chrome();
+        let uh = self.fonts.ui.height;
+        let rects = self.top_chips(b, top.chips.len() as i32);
+        for (i, (chip, r)) in top.chips.iter().zip(&rects).enumerate() {
+            let on = chip.action.is_some();
+            let step = if on && top.lit == Some(i) { 36 } else { 14 };
+            self.canvas.round_fill(*r, self.px(6.0), mix(c.panel, c.text, step), 255);
+            let w = self.fonts.ui.width(chip.label);
+            self.canvas.text(&mut self.fonts.ui, chip.label, (r.x + (r.w - w) / 2) as f32, r.y + (r.h - uh) / 2, if on { c.text } else { c.faint }, *r);
+        }
+        let Some(r) = rects.first() else { return };
+        let line = r.y + r.h + b.sep_h * 3 / 4;
+        self.canvas.fill(Rect { x: b.rect.x + b.pad, y: line, w: b.rect.w - 2 * b.pad, h: 1 }, c.edge);
+        if !top.caption.is_empty() {
+            let (x, y) = (b.rect.x + b.pad * 3 / 2, line + self.px(6.0));
+            self.canvas.text_fit(&mut self.fonts.small, &top.caption, x, y, b.rect.w - 3 * b.pad, c.faint, b.rect);
+        }
     }
 
     /// Where a list of items goes: at a point, kept inside the window; a
     /// submenu beside its parent, on the left when there is no room right.
     /// `head`: a chip's row at the top, as wide as its words.
-    fn menu_box(&mut self, items: &[Option<Item>], at: (i32, i32), beside: Option<Rect>, extra: i32, head: Option<&MenuHead>) -> MenuBox {
+    fn menu_box(&mut self, items: &[Option<Item>], at: (i32, i32), beside: Option<Rect>, extra: i32, (top_h, least): (i32, i32), head: Option<&MenuHead>) -> MenuBox {
         let ui = &mut self.fonts.ui;
         let pad = (self.scale * 8.0).round() as i32;
         // Rows on the scale: room for 16 icons and 14 text (the "jot: type
@@ -751,7 +836,8 @@ impl App {
             Some(h) => (ui.width(&h.title).min((self.scale * HEAD_ROOM).round() as i32) + if h.sub.is_empty() { 0 } else { pad + ui.width(&h.sub).min(room) } + if h.swatch.is_some() { ui.height + pad } else { 0 }, if items.is_empty() { row_h } else { row_h + sep_h }),
             None => (0, 0),
         };
-        let w = widest.max(head_w) + 4 * pad + extra;
+        let head_h = head_h + top_h;
+        let w = (widest.max(head_w) + 4 * pad + extra).max(least);
         let h = items.iter().map(|i| if i.is_some() { row_h } else { sep_h }).sum::<i32>() + pad + head_h;
         let (mut x, mut y) = at;
         match beside {
@@ -785,10 +871,11 @@ impl App {
             _ => None,
         });
         let head = m.head.clone();
-        let main = self.menu_box(&items, at, None, extra, head.as_ref());
+        let top = m.top.clone().map_or((0, 0), |t| self.menu_top_size(&t));
+        let main = self.menu_box(&items, at, None, extra, top, head.as_ref());
         let sub = sub.map(|(row, kids)| {
             let top = main.tops(&items)[row];
-            (self.menu_box(&kids, (0, top), Some(main.rect), 0, None), kids)
+            (self.menu_box(&kids, (0, top), Some(main.rect), 0, (0, 0), None), kids)
         });
         Some((main, sub))
     }
@@ -835,6 +922,9 @@ impl App {
         }
         if let Some(head) = self.menu.as_ref().filter(|_| own).and_then(|m| m.head.clone()) {
             self.draw_menu_head(&b, &head);
+        }
+        if let Some(top) = self.menu.as_ref().filter(|_| own).and_then(|m| m.top.clone()) {
+            self.draw_menu_top(&b, &top);
         }
         let (mark, gap, cog_icon) = (self.px(16.0), self.px(8.0), self.px(16.0));
         let room = self.px(HINT_ROOM);
@@ -992,6 +1082,17 @@ impl App {
                 }
                 return true;
             }
+            // One of its chips: done, or nothing where there is nothing to do.
+            if let Some((i, _)) = self.top_chip_at(x, y) {
+                let action = self.menu.as_ref().and_then(|m| m.top.as_ref()?.chips[i].action.clone());
+                if let Some(action) = action {
+                    self.close_overlay();
+                    if button == MouseButton::Left {
+                        self.run(action, event_loop);
+                    }
+                }
+                return true;
+            }
             let hit = self.menu_hit(x, y);
             let item = match hit {
                 Some((true, Some(row))) => self.menu.as_ref().and_then(|m| {
@@ -1058,8 +1159,16 @@ impl App {
                 self.menu_relit = true;
                 self.redraw();
             }
+            let lit = self.top_chip_at(x, y).map(|(i, _)| i);
+            if let Some(t) = self.menu.as_mut().and_then(|m| m.top.as_mut()).filter(|t| t.lit != lit) {
+                t.lit = lit;
+                self.menu_relit = true;
+                self.redraw();
+            }
             let Some(m) = &mut self.menu else { return true };
             let (hover, open) = match hit {
+                // On a chip: no row lit, no submenu.
+                _ if lit.is_some() => (None, None),
                 Some((true, h)) => (None, m.open.map(|(p, _)| (p, h))),
                 Some((false, Some(row))) => match m.items[row].as_ref().map(|i| &i.action) {
                     Some(Action::Submenu(_)) => (Some(row), Some((row, m.open.filter(|(p, _)| *p == row).and_then(|(_, h)| h)))),
@@ -1069,7 +1178,12 @@ impl App {
                 // cross to it.
                 _ => (None, m.open.map(|(p, _)| (p, None))),
             };
-            // A theme hovered in a Theme submenu: shown on the pane.
+            // A theme hovered in a Theme submenu, or in the themes' own menu:
+            // shown on the pane.
+            let of_row = hover.and_then(|row| match &m.items.get(row)?.as_ref()?.action {
+                Action::PaneTheme(Some(name)) => Some(crate::theme::Theme::by_name(name)),
+                _ => None,
+            });
             let previewing = open.and_then(|(parent, row)| match m.items.get(parent)?.as_ref()?.action {
                 Action::Submenu(k) => match &m.children.get(k)?.get(row?)?.as_ref()?.action {
                     Action::PaneTheme(Some(name)) => Some(crate::theme::Theme::by_name(name)),
@@ -1077,7 +1191,7 @@ impl App {
                 },
                 _ => None,
             });
-            let preview = previewing.and_then(|t| self.focused().map(|f| (f, t)));
+            let preview = of_row.or(previewing).and_then(|t| self.focused().map(|f| (f, t)));
             if preview.map(|p| (p.0, p.1 as *const _)) != self.theme_preview.map(|p| (p.0, p.1 as *const _)) {
                 self.theme_preview = preview;
                 self.full = true;
@@ -1182,7 +1296,7 @@ impl App {
         self.palette = None;
 
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
+        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
         self.full = true;
         self.redraw();
     }
@@ -1217,7 +1331,7 @@ impl App {
         }
         self.palette = None;
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), head: None });
+        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
         self.full = true;
         self.redraw();
     }
@@ -1251,5 +1365,25 @@ impl App {
     pub(super) fn add_machine_prompt(&mut self) {
         self.palette = Some(Palette::with(Mode::AddMachine, TextField::default()));
         self.palette_changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(selection: bool, command: Option<&str>, busy: bool) -> Vec<String> {
+        pane_rows(selection, command.map(|c| (7, c)), busy).iter().map(|i| i.as_ref().map_or("─".into(), |i| i.label.clone())).collect()
+    }
+
+    /// The pane's menu is about what was clicked on.
+    #[test]
+    fn a_panes_menu_is_about_what_was_clicked() {
+        assert_eq!(labels(false, None, false), ["Split", "More"]);
+        assert_eq!(labels(false, Some("git status"), false), ["Copy output", "Copy command", "Run again", "Edit command", "Pin to quick bar", "─", "Split", "More"]);
+        // Running still: not one to run again.
+        assert!(!labels(false, Some("cargo build"), true).contains(&"Run again".to_string()));
+        // Text selected: about that, whatever it is on.
+        assert_eq!(labels(true, Some("git status"), false), ["Pin to Notes", "Find in Tools", "─", "Split", "More"]);
     }
 }

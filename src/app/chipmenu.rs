@@ -31,6 +31,12 @@ use crate::palette::{Action, ChipDo, Item};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Whether a picture here can be put on the clipboard (a PNG as it is, else
+/// made one with ffmpeg).
+pub(super) fn copies_image(path: &Path) -> bool {
+    image_clipper().is_some() && (is_png(&path.display().to_string()) || ffmpeg())
+}
+
 /// What kind of thing a chip is, for its menu.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Kind {
@@ -450,8 +456,24 @@ pub(super) enum Panel {
 impl App {
     /// A right click on a chip: its menu.
     pub(super) fn open_chip_menu(&mut self, link: Link) {
-        let facts = self.chip_facts(&link);
-        self.show_chip_menu(facts);
+        self.chip_menu_at(&link, self.pointer, false);
+    }
+
+    /// A chip's menu at `at`; `copy_as`, its ways to copy it alone (the
+    /// strip's ⌄, card.rs), or the whole of it where there are none.
+    pub(super) fn chip_menu_at(&mut self, link: &Link, at: (i32, i32), copy_as: bool) {
+        let facts = self.chip_facts(link);
+        if copy_as {
+            let (items, mut kids) = build(&facts);
+            let forms = items.iter().flatten().find_map(|i| match i.action {
+                Action::Submenu(k) if i.label == "Copy as" => Some(k),
+                _ => None,
+            });
+            if let Some(k) = forms {
+                return self.put_chip_menu(kids.swap_remove(k), Vec::new(), None, at);
+            }
+        }
+        self.show_chip_menu(facts, at);
     }
 
     /// A right click on a pane's port chip: the server's menu.
@@ -459,10 +481,10 @@ impl App {
         let link = Link { pane, spans: Vec::new(), target: Target::Url(format!("http://localhost:{port}/")) };
         let mut facts = self.chip_facts(&link);
         facts.port_chip = true;
-        self.show_chip_menu(facts);
+        self.show_chip_menu(facts, self.pointer);
     }
 
-    fn show_chip_menu(&mut self, f: Facts) {
+    fn show_chip_menu(&mut self, f: Facts, at: (i32, i32)) {
         let (mut items, children) = build(&f);
         if items.is_empty() {
             return;
@@ -472,10 +494,14 @@ impl App {
         if self.panes.get(&f.pane).is_some_and(|p| p.term.selection_text().is_some()) {
             items.splice(0..0, [Some(Item { label: "Copy selection".into(), hint: "Ctrl Shift C".into(), action: Action::Copy }), None]);
         }
+        self.put_chip_menu(items, children, f.head, at);
+    }
+
+    fn put_chip_menu(&mut self, items: Vec<Option<Item>>, children: Vec<Vec<Option<Item>>>, head: Option<MenuHead>, at: (i32, i32)) {
         self.close_card();
         self.palette = None;
-        self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children, open: None, icons: Vec::new(), cogs: Vec::new(), head: f.head });
+        self.menu_at = at;
+        self.menu = Some(Menu { items, at, hover: None, children, open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head });
         self.full = true;
         self.redraw();
     }

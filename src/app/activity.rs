@@ -80,7 +80,7 @@ impl App {
             self.palette = None;
             self.menu_at = at;
             let head = super::overlay::MenuHead { title: "Nothing needs you".into(), sub: String::new(), swatch: None };
-            self.menu = Some(super::overlay::Menu { items: Vec::new(), at, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), head: Some(head) });
+            self.menu = Some(super::overlay::Menu { items: Vec::new(), at, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: Some(head) });
             self.hang_under(anchor);
             self.full = true;
             return self.redraw();

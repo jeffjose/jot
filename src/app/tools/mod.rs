@@ -311,6 +311,15 @@ impl App {
         self.tools_changed(id);
     }
 
+    /// The text selected (its first line) looked for in its pane's Tools.
+    pub(super) fn find_selection(&mut self) {
+        let Some(id) = self.focused() else { return };
+        let Some(text) = self.panes.get(&id).and_then(|p| p.term.selection_text()) else { return };
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        self.tools.entry(id).or_default().find.field = TextField::new(&line);
+        self.tools_show(id, Tab::Find);
+    }
+
     /// The pane's room changed with its panel: laid out again, all drawn.
     fn tools_changed(&mut self, id: PaneId) {
         self.save_tools();

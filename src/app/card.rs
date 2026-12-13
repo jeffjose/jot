@@ -2,9 +2,10 @@
 
 //! A link's or a path's card ("B" on the "jot: link card rework" canvas):
 //! rested on a moment (CARD_AFTER), a link gets a strip of buttons right
-//! over the pointer, above the link (under it with no room above): Copy
-//! (the URL, the path with its line), Open, and for a file, a folder, a
-//! picture or a video the eye, Peek. On the eye, or rested on PEEK_AFTER
+//! over the pointer, above the link (under it with no room above), each
+//! an icon and a word (strip_of): Copy always (the URL, the path with its
+//! line), a ⌄ with the other ways to copy it, what that kind is for, Peek
+//! for what has something to show, a ⋮ with the rest. On Peek, or rested on PEEK_AFTER
 //! longer, the peek, on top of the strip: a picture or a video (made by
 //! jog, `jog --thumb`; a video's play mark and length, a picture's size,
 //! as `jog --info` says them), a file's lines (or those round the line it
@@ -106,6 +107,69 @@ pub(super) enum Do {
     Insert,
     /// What is in it shown: the picture, the lines, the names.
     Peek,
+    /// Copy's ⌄: the other ways to copy it (the menu's Copy as ›).
+    As,
+    /// The ⋮: its whole menu, as a right click's.
+    More,
+    /// One of its menu's rows, on the strip: cd here, In a pane, Copy image.
+    Chip(crate::palette::ChipDo),
+}
+
+/// What a link's strip has, in order (H5 on the "jot: not built yet"
+/// canvas): Copy always, first; what that kind of thing is for; the rest
+/// behind the ⋮. `machine` is the one it is on, `peek` whether there is
+/// something in it to show, `image` whether a picture can be copied.
+fn strip_of(link: &Link, machine: usize, peek: bool, image: bool) -> Vec<Do> {
+    use crate::palette::ChipDo;
+    let here = machine == 0;
+    let mut out = vec![Do::Copy(link.target.text())];
+    match &link.target {
+        Target::Text(_, kind) => {
+            if *kind == super::links::Token::Hash {
+                out.push(Do::As);
+            }
+            out.push(Do::Insert);
+            return out;
+        }
+        Target::Url(_) => out.extend([Do::As, Do::Open, Do::Insert]),
+        Target::Folder(dir) => out.extend([Do::As, Do::Chip(ChipDo::Cd(link.pane, dir.clone())), Do::Chip(ChipDo::OpenPane(machine, dir.clone()))]),
+        Target::File(path, _) => {
+            out.push(Do::As);
+            match media_of(path) {
+                Some(Media::Picture) if here && image => out.push(Do::Chip(ChipDo::CopyImage(path.clone()))),
+                // (A video's Play before Insert: it is what it is for.)
+                Some(Media::Video) if here => out.extend([Do::Open, Do::Insert]),
+                _ => out.push(Do::Insert),
+            }
+            // (On another machine there is nothing here to open.)
+            if here && !out.contains(&Do::Open) {
+                out.push(Do::Open);
+            }
+        }
+    }
+    if peek {
+        out.push(Do::Peek);
+    }
+    out.push(Do::More);
+    out
+}
+
+/// A strip button's icon and its word; the ⌄ and the ⋮ have none.
+fn face(act: &Do, link: &Link) -> (char, &'static str) {
+    use crate::palette::ChipDo;
+    let video = matches!(&link.target, Target::File(p, _) if media_of(p) == Some(Media::Video));
+    match act {
+        Do::Copy(_) => (icons::COPY, "Copy"),
+        Do::As => (icons::CHEVRON_DOWN, ""),
+        Do::Insert => (icons::ARROW_DOWN, "Insert"),
+        Do::Open if video => (icons::PLAY, "Play"),
+        Do::Open => (icons::OPEN, "Open"),
+        Do::Peek => (icons::EYE, "Peek"),
+        Do::More => (icons::MORE, ""),
+        Do::Chip(ChipDo::Cd(..)) => (icons::TERMINAL, "cd here"),
+        Do::Chip(ChipDo::OpenPane(..)) => (icons::SPLIT_RIGHT, "In a pane"),
+        Do::Chip(_) => (icons::COPY, "Copy image"),
+    }
 }
 
 pub(super) struct Card {
@@ -123,8 +187,7 @@ pub(super) struct Card {
     /// A picture's or video's, whose details jog gives.
     pub media: Option<(PathBuf, Media)>,
     pub body: Body,
-    /// Its buttons, in the order drawn: Copy, Open, and Peek when there
-    /// is something to peek at.
+    /// Its buttons, in the order drawn (strip_of).
     pub buttons: Vec<Do>,
     /// Where its buttons are, and the peek when it is shown.
     pub rect: Rect,
@@ -404,16 +467,12 @@ impl App {
         let rows: Vec<Rect> = link.spans.iter().map(|s| Rect { x: p.content.x + s.x0 as i32 * cw, y: p.content.y + s.y as i32 * ch, w: (s.x1 - s.x0 + 1) as i32 * cw, h: ch }).collect();
         let (px, py) = self.pointer;
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
-        // Open, and Peek when there is something to peek at ("B" on the
-        // "jot: link card rework" canvas; a click copies, so no Copy). A hash,
-        // a size...: none; a colour: its card alone.
         let (first, last) = (*rows.first()?, *rows.last()?);
-        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: vec![Do::Insert, Do::Open], rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
+        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, copied: None, peek: false, since: Instant::now() };
         match &link.target {
-            // A size, a hash...: Copy alone. A colour: its card shown at
-            // once, the colour as hex, rgb and hsl to copy.
+            // A colour: its card shown at once, the colour as hex, rgb and
+            // hsl to copy.
             Target::Text(text, kind) => {
-                card.buttons = vec![Do::Insert];
                 if *kind == super::links::Token::Color {
                     if let Some((rgb, alpha)) = super::links::color_of(text) {
                         card.body = Body::Color { rgb, alpha, forms: super::links::color_forms(rgb, alpha) };
@@ -450,11 +509,10 @@ impl App {
                 }
             }
         }
-        if !matches!(card.body, Body::None | Body::Color { .. }) {
-            card.buttons.push(Do::Peek);
-        }
-        // A hash, a size...: nothing to show; the chip and a click say it.
-        (!card.buttons.is_empty() || card.peek).then_some(card)
+        let peek = !matches!(card.body, Body::None | Body::Color { .. });
+        let image = matches!(&link.target, Target::File(p, _) if super::chipmenu::copies_image(p));
+        card.buttons = strip_of(&link, crate::mux::split_id(link.pane).0, peek, image);
+        Some(card)
     }
 
     fn thumb_size(&self, (w, h): (f32, f32)) -> (u32, u32) {
@@ -667,8 +725,24 @@ impl App {
                 self.full = true;
                 self.redraw();
             }
+            Do::As | Do::More => {
+                let link = card.link.clone();
+                let under = card.hits.iter().find(|(_, d)| *d == act).map(|(r, _)| *r).unwrap_or_default();
+                self.strip_menu(&link, under, act == Do::As);
+            }
+            Do::Chip(d) => {
+                self.close_card();
+                self.chip_do(d);
+            }
         }
         true
+    }
+
+    /// The strip's ⌄ or ⋮: a menu under it, the ways to copy it or all that
+    /// can be done with it.
+    fn strip_menu(&mut self, link: &Link, under: Rect, copy_as: bool) {
+        let at = (under.x, under.y + under.h + self.px(4.0));
+        self.chip_menu_at(link, at, copy_as);
     }
 
     fn card_copied(&mut self, act: Do) {
@@ -800,18 +874,40 @@ impl App {
 
         // One anchor, the pointer (the "B, placed" board on the "jot: link
         // card rework" canvas): Copy's middle right over where it was as the
-        // strip opened, Open and the eye after it; the peek on top of the
+        // strip opened, the rest after it; the peek on top of the
         // strip, from its left edge. Above the link's first row; under its
         // last when there is no room above for them. Only the window's
         // edges move them sideways.
-        let (bw, bh, inset) = (px(28.0), px(28.0), px(3.0));
-        let n = card.buttons.len() as i32;
-        // No buttons (a colour: its card alone): no strip, the card right
-        // over the link.
-        let sw = if n > 0 { n * bw + (n - 1) * px(1.0) + 2 * inset } else { 0 };
-        let shh = if n > 0 { bh + 2 * inset } else { 0 };
+        let (bh, inset, ib) = (px(28.0), px(3.0), px(16.0));
+        // Each its icon and its word, a line between one and the next; the
+        // ⌄ and the ⋮ narrow. In a window too narrow for that, the words
+        // go but Copy's.
+        let line = px(2.0) + 1 + px(2.0);
+        let mut faces: Vec<(Do, char, &str, i32)> = Vec::new();
+        for words in [true, false] {
+            faces = card
+                .buttons
+                .iter()
+                .map(|act| {
+                    let (icon, word) = face(act, &card.link);
+                    let word = if words || matches!(act, Do::Copy(_)) { word } else { "" };
+                    let w = match (act, word) {
+                        (Do::As | Do::More, _) => px(22.0),
+                        (_, "") => px(28.0),
+                        _ => px(8.0) + ib + px(6.0) + self.fonts.ui.width(word) + px(9.0),
+                    };
+                    (act.clone(), icon, word, w)
+                })
+                .collect();
+            if faces.iter().map(|f| f.3 + line).sum::<i32>() + 2 * inset + 2 * margin <= cw {
+                break;
+            }
+        }
+        let sw = faces.iter().map(|f| f.3).sum::<i32>() + (faces.len() as i32 - 1).max(0) * line + 2 * inset;
+        let shh = bh + 2 * inset;
         let gap = px(3.0);
-        let sx = (card.at_x - inset - bw / 2).min(cw - sw - margin).max(margin);
+        let first_w = faces.first().map_or(0, |f| f.3);
+        let sx = (card.at_x - inset - first_w / 2).min(cw - sw - margin).max(margin);
 
         // The peek's size: what it will be when shown, so the strip need not
         // move when it comes (a picture as tall as it may be until its own
@@ -1010,17 +1106,20 @@ impl App {
             }
         }
 
-        // The strip's buttons: icons, Copy on a lighter step (it is what is
-        // most often wanted), the eye too while the peek is shown.
-        if n > 0 {
-            self.canvas.panel(strip, px(7.0), c.panel, c.edge);
-        }
+        // The strip's buttons: Copy on a lighter step (it is what is most
+        // often wanted), Peek too while the peek is shown.
+        self.canvas.panel(strip, px(7.0), c.panel, c.edge);
+        let uh = self.fonts.ui.height;
         let mut hits: Vec<(Rect, Do)> = Vec::new();
         let mut bx = strip.x + inset;
-        for act in &card.buttons {
+        for (i, (act, icon, word, bw)) in faces.into_iter().enumerate() {
+            if i > 0 {
+                self.canvas.fill(Rect { x: bx + px(2.0), y: strip.y + (shh - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
+                bx += line;
+            }
             let br = Rect { x: bx, y: strip.y + inset, w: bw, h: bh };
-            let on = lit.as_ref() == Some(act);
-            let copied = card.copied.as_ref().is_some_and(|(d, _)| d == act);
+            let on = lit.as_ref() == Some(&act);
+            let copied = card.copied.as_ref().is_some_and(|(d, _)| *d == act);
             let step = match act {
                 _ if on => 34,
                 Do::Copy(_) => 20,
@@ -1030,16 +1129,23 @@ impl App {
             if step > 0 {
                 self.canvas.round_fill(br, px(5.0), mix(c.panel, c.text, step), 255);
             }
-            let (icon, ink) = match act {
-                Do::Copy(_) if copied => (icons::CHECK, 0x8FD6A8),
-                Do::Copy(_) => (icons::COPY, c.text),
-                Do::Open => (icons::OPEN, if on { c.text } else { c.dim }),
-                Do::Peek => (icons::EYE, if on || card.peek { c.text } else { c.dim }),
-                Do::Insert => (icons::ARROW_DOWN, if on { c.text } else { mix(c.dim, c.text, 120) }),
+            let bright = on || step > 0;
+            let (icon, word, ink, text) = match act {
+                // (In Copy's own width: nothing moves.)
+                Do::Copy(_) if copied => (icons::CHECK, "Copied", 0x8FD6A8, 0x8FD6A8),
+                _ => (icon, word, if bright { c.text } else { c.dim }, if bright { c.text } else { mix(c.dim, c.text, 130) }),
             };
-            self.canvas.icon_in(icon, br, px(16.0), ink);
-            hits.push((br, act.clone()));
-            bx += bw + px(1.0);
+            if word.is_empty() {
+                self.canvas.icon_in(icon, br, if matches!(act, Do::As) { px(12.0) } else { ib }, ink);
+            } else {
+                let tw = self.fonts.ui.width(word);
+                let between = px(6.0).min((bw - ib - tw) / 3).max(0);
+                let x = br.x + (bw - ib - between - tw) / 2;
+                self.canvas.icon_in(icon, Rect { x, y: br.y, w: ib, h: bh }, ib, ink);
+                self.canvas.text(&mut self.fonts.ui, word, (x + ib + between) as f32, br.y + (bh - uh) / 2, text, br);
+            }
+            hits.push((br, act));
+            bx += bw;
         }
         card.rect = strip;
         card.peek_rect = peek;
@@ -1068,6 +1174,25 @@ pub(super) fn cover(t: &Pic, d: Rect) -> (u32, u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strip(target: Target, machine: usize, peek: bool) -> Vec<&'static str> {
+        let link = Link { pane: 1, spans: Vec::new(), target };
+        strip_of(&link, machine, peek, true).iter().map(|d| match d { Do::As => "⌄", Do::More => "⋮", d => face(d, &link).1 }).collect()
+    }
+
+    /// Copy always, first, whatever it is; the rest by its kind.
+    #[test]
+    fn a_links_strip_is_by_its_kind() {
+        let file = |p: &str| Target::File(p.into(), None);
+        assert_eq!(strip(file("/a/main.rs"), 0, true), ["Copy", "⌄", "Insert", "Open", "Peek", "⋮"]);
+        assert_eq!(strip(file("/a/main.rs"), 1, false), ["Copy", "⌄", "Insert", "⋮"]);
+        assert_eq!(strip(Target::Folder("/a".into()), 0, true), ["Copy", "⌄", "cd here", "In a pane", "Peek", "⋮"]);
+        assert_eq!(strip(Target::Url("http://localhost:5173/".into()), 0, false), ["Copy", "⌄", "Open", "Insert", "⋮"]);
+        assert_eq!(strip(file("/a/shot.png"), 0, true), ["Copy", "⌄", "Copy image", "Open", "Peek", "⋮"]);
+        assert_eq!(strip(file("/a/demo.mp4"), 0, true), ["Copy", "⌄", "Play", "Insert", "Peek", "⋮"]);
+        assert_eq!(strip(Target::Text("3553904".into(), super::super::links::Token::Hash), 0, false), ["Copy", "⌄", "Insert"]);
+        assert_eq!(strip(Target::Text("#3E63DD".into(), super::super::links::Token::Color), 0, false), ["Copy", "Insert"]);
+    }
 
     #[test]
     fn pictures_and_videos_are_known_by_their_names() {

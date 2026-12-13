@@ -90,6 +90,9 @@ pub enum Action {
     PaneColor(Option<u32>),
     PaneTheme(Option<String>),
     PaneIconMenu,
+    PaneThemeMenu,
+    /// The text selected, looked for in the pane's Tools.
+    FindSelection,
     PaneColorMenu,
     ResetPane,
     MoveToProject,

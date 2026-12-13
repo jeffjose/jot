@@ -59,7 +59,7 @@ impl App {
         self.palette = None;
         let at = (under.x, under.y + under.h + self.px(4.0));
         self.menu_at = at;
-        self.menu = Some(Menu { items, at, hover: None, children, open: None, icons: Vec::new(), cogs: Vec::new(), head });
+        self.menu = Some(Menu { items, at, hover: None, children, open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head });
         self.full = true;
         self.redraw();
     }

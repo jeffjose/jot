@@ -15,7 +15,14 @@ pub(super) const TIP_DELAY: Duration = Duration::from_millis(500);
 impl App {
     /// What the pointer is on that has a tooltip: the button's place, and
     /// what to say.
-    pub(super) fn tooltip(&self) -> Option<(Rect, String)> {
+    pub(super) fn tooltip(&mut self) -> Option<(Rect, String)> {
+        // A menu's chips: their keys (overlay.rs).
+        if self.menu.is_some() {
+            let (x, y) = self.pointer;
+            let (i, r) = self.top_chip_at(x, y)?;
+            let key = self.menu.as_ref()?.top.as_ref()?.chips[i].key;
+            return (!key.is_empty()).then(|| (r, key.to_string()));
+        }
         if self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.drag.is_some() || self.switcher.is_some() {
             return None;
         }
@@ -53,20 +60,19 @@ impl App {
             if let Some((r, act)) = card.hits.iter().find(|(r, _)| r.contains(x, y)) {
                 use super::card::Do;
                 use super::links::Target;
+                // (A button's word says it, but for where Open opens it.)
                 let words = match (act, &card.link.target) {
-                    (Do::Copy(_), Target::Url(_)) => "Copy link".to_string(),
-                    (Do::Copy(_), Target::Text(_, kind)) => format!("Copy {}", kind.name()),
+                    (Do::Copy(_) | Do::Chip(_), _) => return None,
+                    (Do::As, _) => "Copy as".to_string(),
+                    (Do::More, _) => "More".to_string(),
                     (Do::Open, Target::Text(..)) => return None,
-                    (Do::Copy(_), _) => "Copy path".to_string(),
                     (Do::Open, Target::Url(_)) => "Open in browser".to_string(),
                     (Do::Open, Target::Folder(_)) => "Open a pane here".to_string(),
                     (Do::Open, Target::File(..)) if card.media.is_some() => if super::card::jog() { "Open in jog" } else { "Open" }.to_string(),
                     (Do::Open, Target::File(_, Some(n))) => format!("Open at line {n}"),
                     (Do::Open, Target::File(..)) => "Open in editor".to_string(),
                     (Do::Insert, _) => "Insert at prompt".to_string(),
-                    (Do::Peek, Target::Folder(_)) => "Show what is in it".to_string(),
-                    (Do::Peek, Target::File(..)) if card.media.is_some() => "Preview".to_string(),
-                    (Do::Peek, _) => "Show its lines".to_string(),
+                    (Do::Peek, _) => return None,
                 };
                 return Some((*r, words));
             }
