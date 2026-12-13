@@ -2358,6 +2358,7 @@ impl App {
                 (KeyCode::KeyP, false) => self.open_copy_mode(),
                 (KeyCode::Backquote, false) => self.toggle_roam(),
                 (KeyCode::Backquote, true) => self.next_roam_side(),
+                (KeyCode::KeyR, true) => self.promote(),
                 (KeyCode::Semicolon, false) => self.toggle_bar(),
                 _ => return false,
             }

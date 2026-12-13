@@ -121,6 +121,8 @@ pub enum Action {
     /// The roamer docked at a side (by Dock::ALL), or over the panes.
     RoamDock(u8),
     RoamFloat,
+    /// The pane you are in into the roamer, or back out of it.
+    Promote,
     Clear,
     Copy,
     Paste,
@@ -578,6 +580,7 @@ pub fn commands() -> Vec<Item> {
         c("Next terminal in this pane", "Alt .", Action::NextTerminal),
         c("Previous terminal in this pane", "Alt ,", Action::PrevTerminal),
         c("Pop out pane", "Alt Shift O", Action::PopOut),
+        c("Move pane to roamer or back", "Alt Shift R", Action::Promote),
         c("Reopen closed pane", "", Action::Reopen),
         c("Maximize pane / restore", "Alt Shift F", Action::Zoom),
         c("Minimize pane", "", Action::Minimize),
@@ -659,6 +662,7 @@ pub fn command_mark(a: &Action) -> Mark {
         Action::NewPane | Action::NewWorkspace | Action::NewWindow | Action::NewTerminalHere => Mark::Icon(icons::PLUS),
         Action::PickTerminal | Action::NextTerminal | Action::PrevTerminal | Action::Roam | Action::CommandLine => Mark::Icon(icons::TERMINAL),
         Action::PopOut => Mark::Icon(icons::OPEN),
+        Action::Promote => Mark::Icon(icons::PIN),
         Action::Reopen | Action::ReopenWorkspace | Action::RestartAll | Action::RestoreLast | Action::WorkspaceRevert(_) | Action::WorkspaceUndo(_) => Mark::Icon(icons::RESTART),
         Action::Zoom | Action::Only => Mark::Icon(icons::FOCUS),
         Action::Minimize => Mark::Icon(icons::MINUS),

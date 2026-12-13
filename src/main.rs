@@ -140,6 +140,7 @@ Keys:
                        (Ctrl Enter there: stop what runs, run this now)
   Ctrl r               restart the running command (Ctrl Shift r: kill it first)
   Alt Shift o          move pane to a new window, and back
+  Alt Shift r          move pane into the roamer, and back
   Alt arrows, Alt =    resize pane, equalize pane sizes
   Alt 1-9              go to workspace
   Alt PgUp / PgDn      the workspace before / after

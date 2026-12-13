@@ -477,6 +477,7 @@ impl App {
             Action::Roam => self.toggle_roam(),
             Action::RoamDock(i) => self.dock_roamer(super::tools::Dock::ALL[i as usize % 4]),
             Action::RoamFloat => self.float_roamer(),
+            Action::Promote => self.promote(),
             Action::Clear => {
                 if let Some(p) = self.focused().and_then(|f| self.panes.get_mut(&f)) {
                     p.term.clear();
@@ -732,6 +733,7 @@ impl App {
             c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
             c("Minimize", "", Action::Minimize),
             c("Pop out", "Alt Shift O", Action::PopOut),
+            c(&self.promote_label(), "Alt Shift R", Action::Promote),
             c("Swap terminal…", "Alt '", Action::PickTerminal),
             c("Make empty space", "", Action::MakeSpace),
             c("New pane", "Ctrl N", Action::NewPane),

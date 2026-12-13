@@ -327,8 +327,8 @@ impl App {
     }
 
     /// Pane `id` from the roamer into the workspace or back, beside
-    /// `target` there. False when it cannot be: a workspace keeps one.
-    pub(super) fn move_across(&mut self, id: PaneId, target: PaneId, dir: Dir, before: bool) -> bool {
+    /// `target` there.
+    pub(super) fn move_across(&mut self, id: PaneId, target: PaneId, dir: Dir, before: bool) {
         if self.roam_holds(id) {
             self.leave_roamer(id, None);
             let ws = self.ws_mut();
@@ -337,26 +337,64 @@ impl App {
             ws.focus = id;
             self.roamer.on = false;
         } else {
-            let ws = self.ws_mut();
-            let beside = ws.root.place_of(id).map(|p| p.0);
-            if !ws.root.remove(id) {
-                self.toast("A workspace keeps one terminal", "", None, None);
-                return false;
+            self.leave_workspace(id);
+            if let Some(roam) = &mut self.roamer.ws {
+                roam.zoom = None;
+                roam.root.split_beside(target, id, dir, before);
+                roam.focus = id;
             }
-            ws.zoom = None;
-            ws.minimized.retain(|m| *m != id);
-            ws.left_out.retain(|m| *m != id);
-            if ws.focus == id {
-                ws.focus = beside.filter(|b| ws.root.contains(*b)).unwrap_or_else(|| ws.root.last_pane());
-            }
-            let Some(roam) = &mut self.roamer.ws else { return false };
-            roam.zoom = None;
-            roam.root.split_beside(target, id, dir, before);
-            roam.focus = id;
             self.roamer.on = true;
         }
         self.split_from.remove(&id);
-        true
+    }
+
+    /// Pane `id` out of the workspace, its terminal left as it is; its only
+    /// one, and a new shell in its folder stands in its place.
+    fn leave_workspace(&mut self, id: PaneId) {
+        if matches!(self.ws().root, Node::Pane(only) if only == id) {
+            let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).unwrap_or_else(pty::home);
+            self.target = self.machine_of(id);
+            let new = self.spawn(Start { cmd: String::new(), cwd, pane: None, host: None, key: None });
+            self.ws_mut().root.split_beside(id, new, Dir::Across, false);
+        }
+        let heir = self.split_from.remove(&id);
+        let ws = self.ws_mut();
+        let beside = ws.root.place_of(id).map(|p| p.0);
+        let heir = heir.filter(|h| *h != id && ws.root.contains(*h));
+        ws.root.remove_to(id, heir);
+        ws.zoom = None;
+        ws.minimized.retain(|m| *m != id);
+        ws.left_out.retain(|m| *m != id);
+        if ws.focus == id {
+            ws.focus = heir.or(beside).filter(|b| ws.root.contains(*b)).unwrap_or_else(|| ws.root.last_pane());
+        }
+    }
+
+    /// What that does now, for a menu.
+    pub(super) fn promote_label(&self) -> String {
+        if self.in_roamer() { format!("Move to {}", self.ws().name) } else { "Move to roamer".into() }
+    }
+
+    /// Alt Shift R: the pane you are in moved into the roamer, beside what
+    /// is there (A on the "Promote a pane" boards), which comes up with it;
+    /// in the roamer, back into the workspace, beside the pane you left.
+    pub(super) fn promote(&mut self) {
+        let Some(id) = self.focused().filter(|id| self.popout_of(*id).is_none()) else { return };
+        if self.roam_holds(id) {
+            let target = self.ws().focus;
+            let dir = self.split_way(target);
+            self.move_across(id, target, dir, false);
+            return self.changed();
+        }
+        match self.roamer.ws.as_ref().map(|w| w.focus) {
+            // Along its length, as its splits go.
+            Some(at) => self.move_across(id, at, if upright(self.roamer.dock) { Dir::Down } else { Dir::Across }, false),
+            None => {
+                self.leave_workspace(id);
+                self.roamer.ws = Some(Self::roam_ws(Node::Pane(id), id));
+            }
+        }
+        self.bring_roamer();
     }
 
     /// Two panes, one of the roamer's and one of the workspace's, each in

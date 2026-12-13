@@ -206,6 +206,10 @@ time, and the reader always knows what it means.
   tab keeps its place: what runs, amber when it waits on you, ✓ when done;
   the pointer on it looks, a click brings it up. In the sidebar it is over
   the workspaces; kept with the window's layout (Session.roamer).
+  Alt Shift R (Move to roamer, in the ⋮) takes the pane you are in there,
+  split beside what is there, the roamer coming up with it; in the roamer,
+  back beside the pane you left, in the workspace you are in. A workspace's
+  only pane gone, a new shell in its folder stands in its place.
 - **Ctrl K** (the "jot: Ctrl K and > rework" canvas, P1 to P5): one
   palette. Opened empty it is a map of where to go: Waiting (a program
   waiting on you), Recent (the panes you were in last), Workspaces,

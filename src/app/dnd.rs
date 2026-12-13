@@ -188,8 +188,8 @@ impl App {
         if roams != self.roam_holds(target) {
             if z == Zone::Swap {
                 self.swap_across(c.pane, target);
-            } else if !self.move_across(c.pane, target, dir, before) {
-                return;
+            } else {
+                self.move_across(c.pane, target, dir, before);
             }
             self.set_focus(c.pane);
             return self.changed();

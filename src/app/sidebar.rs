@@ -1543,6 +1543,7 @@ impl App {
                     c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
                     c("Minimize", "", Action::Minimize),
                     c("Pop out", "Alt Shift O", Action::PopOut),
+                    c(&self.promote_label(), "Alt Shift R", Action::Promote),
                     None,
                     c("Close pane", "Alt X", Action::Close),
                     c("Kill terminal", "", Action::EndPane),

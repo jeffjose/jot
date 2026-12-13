@@ -240,6 +240,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl R", "Restart the running command, or run the last again (Ctrl Shift R: kill it first)"),
     ("Alt P", "Scroll mode: j k to move, / to find, n N, v to select, y to copy, q to leave"),
     ("Alt Shift O", "Move pane to a new window, and back"),
+    ("Alt Shift R", "Move pane to the roamer, and back"),
     ("Ctrl Shift ↑ ↓", "Previous / next prompt"),
     ("Ctrl Shift E", "Edit the command in a larger editor"),
     ("Ctrl Shift I", "Tools: Find, History, Background, Timers, Notes, Clipboard"),

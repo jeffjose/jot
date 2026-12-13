@@ -84,6 +84,7 @@ Off in Settings › Browser, or with `web = false`; another port with `web-port`
 - `Alt Shift M` types into every pane at once; `Alt Shift O` moves a pane to a window of its own.
 - `` Alt ` `` brings the roamer: terminals that stay put as you change
   workspace, docked at any side (`` Alt Shift ` `` for the next) or floating
-  in from the edge, with splits of their own. Drag a pane onto it, or out.
+  in from the edge, with splits of their own. `Alt Shift R` moves a pane into
+  it, and back; or drag it by its header.
 
 Keys are listed in Settings (`Ctrl ,`); `jot --help` lists the rest.
