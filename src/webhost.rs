@@ -389,10 +389,6 @@ fn bad() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
 
-fn none() -> Answer {
-    Ok(Out::default())
-}
-
 fn stat(m: &std::fs::Metadata) -> Stat {
     let t = |s: i64, n: i64| (s.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(n.max(0) as u64);
     Stat { kind: kind(m.file_type()), mode: m.mode(), dev: m.dev(), ino: m.ino(), nlink: m.nlink(), size: m.size(), atime: t(m.atime(), m.atime_nsec()), mtime: t(m.mtime(), m.mtime_nsec()), ctime: t(m.ctime(), m.ctime_nsec()) }
