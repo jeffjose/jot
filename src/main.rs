@@ -120,7 +120,7 @@ jot: a terminal with splits and workspaces
   jot --quake    show or hide the quake (drop-down) terminal; bind a key to it
   jot setup      add jot and its icon to the desktop's programs
   jot ssh HOST    a window on HOST's session (jot installed there)
-  jot status      what the session holds, and whether a window shows it
+  jot status      which jot runs, and how many terminals and windows (-v: all of it)
   jot resume-as CMD  run in a pane (by a program's hook): what it is resumed with after a restart
   jot restart     after an update: the session, every window and the quake window started again as this jot,
                    each as it was, every pane kept running (Ctrl K, Restart jot)
