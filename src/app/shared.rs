@@ -179,8 +179,8 @@ impl App {
             // (A saved layout names terminals by base id: any view of one.)
             let pane = self.panes.get(&id).or_else(|| self.panes.iter().find(|(p, _)| crate::mux::base_id(**p) == crate::mux::base_id(id)).map(|(_, p)| p));
             match pane {
-                Some(p) => (p.cmd.clone(), p.pty.cwd(), p.pins.iter().map(|pin| pin.cmd.clone()).collect(), empty, host),
-                None => (String::new(), None, Vec::new(), empty, host),
+                Some(p) => (p.cmd.clone(), p.pty.cwd(), empty, host),
+                None => (String::new(), None, empty, host),
             }
         };
         let saved = ws.saved.as_ref().map(|n| persist::spec(n, &describe));

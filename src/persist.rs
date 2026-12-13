@@ -33,9 +33,6 @@ pub enum Spec {
         cmd: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
-        /// Commands pinned to the top of the pane.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pins: Vec<String>,
         /// Empty space, not a terminal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         empty: bool,
@@ -176,11 +173,11 @@ fn build(spec: &Spec, cwd: &Path, start: &mut impl FnMut(Start) -> PaneId) -> No
 
 /// A layout as it is now, to be saved: `pane` gives each pane's command
 /// and the folder it is in.
-pub fn spec(node: &Node, pane: &impl Fn(PaneId) -> (String, Option<PathBuf>, Vec<String>, bool, Option<String>)) -> Spec {
+pub fn spec(node: &Node, pane: &impl Fn(PaneId) -> (String, Option<PathBuf>, bool, Option<String>)) -> Spec {
     match node {
         Node::Pane(id) => {
-            let (cmd, cwd, pins, empty, host) = pane(*id);
-            Spec::Pane { cmd, cwd: cwd.map(|p| shorten(&p)), pins, empty, id: Some(crate::mux::split_id(*id).1), host, key: None }
+            let (cmd, cwd, empty, host) = pane(*id);
+            Spec::Pane { cmd, cwd: cwd.map(|p| shorten(&p)), empty, id: Some(crate::mux::split_id(*id).1), host, key: None }
         }
         Node::Split { dir, children, sizes } => {
             let kids = children.iter().map(|c| spec(c, pane)).collect();
@@ -602,7 +599,7 @@ mod tests {
         let node = s.workspaces[1].build(&mut |_| 9);
         assert!(matches!(node, Node::Split { dir: Dir::Down, .. }));
         // And back.
-        let spec = spec(&node, &|_| ("claude".into(), None, Vec::new(), false, None));
+        let spec = spec(&node, &|_| ("claude".into(), None, false, None));
         let text = toml::to_string(&WorkspaceSpec { name: "x".into(), cwd: None, panes: vec![], split: None, layout: Some(spec), ..Default::default() }).unwrap();
         let back: WorkspaceSpec = toml::from_str(&text).unwrap();
         assert!(matches!(back.layout, Some(Spec::Down { ref h, .. }) if h.len() == 2), "{text}");
@@ -743,21 +740,6 @@ pub fn keep_last_session() {
 
 pub fn session_saved_at() -> Option<std::time::SystemTime> {
     std::fs::metadata(state_dir().join("session.toml")).and_then(|m| m.modified()).ok()
-}
-
-/// The pins of each pane a layout makes, in the order its panes are made.
-pub fn pins_in_order(spec: &Spec) -> Vec<Vec<String>> {
-    match spec {
-        Spec::Command(_) => vec![Vec::new()],
-        Spec::Pane { pins, .. } => vec![pins.clone()],
-        Spec::Across { v: kids, .. } | Spec::Down { h: kids, .. } => {
-            if kids.is_empty() {
-                vec![Vec::new()]
-            } else {
-                kids.iter().flat_map(pins_in_order).collect()
-            }
-        }
-    }
 }
 
 /// Which panes a layout makes are empty space, in the order it makes them.
@@ -1066,7 +1048,7 @@ pub fn shares(sizes: &[f32], n: usize) -> Vec<i32> {
 }
 
 /// A layout's shape, with where the lines between its panes are: what
-/// windows sharing it keep the same. Not the folders, commands and pins
+/// windows sharing it keep the same. Not the folders and commands
 /// (which change as they are used).
 fn sized_shape(spec: &Spec) -> String {
     let split = |way: char, kids: &[Spec], sizes: &[f32]| format!("{way}{:?}({})", shares(sizes, kids.len()), kids.iter().map(sized_shape).collect::<Vec<_>>().join(","));
@@ -1128,7 +1110,7 @@ mod sharing_tests {
     }
 
     fn pane(host: Option<&str>, id: u64) -> Spec {
-        Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(id), host: host.map(str::to_string), key: None }
+        Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(id), host: host.map(str::to_string), key: None }
     }
 
     #[test]

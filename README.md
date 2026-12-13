@@ -25,12 +25,9 @@ makes another, `Alt 1`…`9` goes there.
 
 ### Commands, close at hand
 
-Pin the commands you keep running to the top of a pane and run one with a
-click. `Alt ;` opens the pane's own command line: type while something is
-still running and it waits its turn, each in the queue there to run now or
-take out.
-
-<p align="center"><img src="docs/commands.png" width="720" alt="A pane with three pinned commands, a build running, and two commands queued behind it"></p>
+The quick bar (`Ctrl Shift B`) keeps the commands you run often a click
+away. `Alt ;` opens the pane's own command line: type while something is
+still running and it waits its turn, to run now, edit or take out.
 
 Type `/` at a prompt for jot's own commands: stop or kill what is running,
 be told when it ends, write its output to a file, show only the lines that

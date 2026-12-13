@@ -114,7 +114,7 @@ impl App {
         if !self.machines.get(k).is_some_and(|m| m.client.connected()) {
             return;
         }
-        let layout = persist::Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(sid), host: None, key: None };
+        let layout = persist::Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(sid), host: None, key: None };
         // Its row as it is now, to stay so until a pane shows it.
         if !self.term_seen.contains_key(&(k, sid)) {
             if let Some(t) = self.side_terminals().into_iter().find(|t| (t.k, t.sid) == (k, sid)) {

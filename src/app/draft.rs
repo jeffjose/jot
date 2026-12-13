@@ -231,7 +231,7 @@ impl App {
         if !want.is_empty() {
             crate::debuglog::log(format!("workspace {}: reverting, taking back {want:?}", self.workspaces[wi].name));
             for (m, sids) in want {
-                let pane = |sid: u64| persist::Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(sid), host: None, key: None };
+                let pane = |sid: u64| persist::Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(sid), host: None, key: None };
                 let layout = persist::Spec::Across { v: sids.iter().map(|s| pane(*s)).collect(), sizes: Vec::new() };
                 self.taking.push((m, WorkspaceSpec { layout: Some(layout), ..Default::default() }, terminals::Place::Revert(ws_id)));
                 self.machines[m].client.take(sids);

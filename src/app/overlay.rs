@@ -511,12 +511,6 @@ impl App {
             Action::CopyOutput => self.copy_output_at(self.menu_at),
             Action::CopyCommand => self.copy_command_at(self.menu_at),
             Action::Rerun => self.rerun_at(self.menu_at),
-            Action::Pin => {
-                if let (Some(cmd), Some((id, _))) = (self.command_at(self.menu_at), self.pane_at(self.menu_at.0, self.menu_at.1)) {
-                    self.pin_add(id, &cmd);
-                }
-            }
-            Action::PinRun(id, i) => self.pin_run(id, i),
             Action::MiniRestore(id) => self.restore(id),
             Action::MiniFocus(id) => {
                 self.restore(id);
@@ -563,13 +557,6 @@ impl App {
             }
             Action::SpaceToTerminal(id) => self.space_to_terminal(id),
             Action::SpaceRemove(id) => self.remove_space(id),
-            Action::PinRemove(id, i) => self.pin_remove(id, i),
-            Action::PinEdit(id, i) => {
-                if let Some(cmd) = self.panes.get(&id).and_then(|p| p.pins.get(i)).map(|pin| pin.cmd.clone()) {
-                    let busy = !self.pane_waiting(id);
-                    self.open_editor_with(id, &cmd, busy);
-                }
-            }
             Action::EditCommand => self.edit_command_at(self.menu_at),
             Action::CommandLine => self.toggle_bar(),
             Action::Minimize => {
@@ -736,9 +723,6 @@ impl App {
         let mut more = Vec::new();
         if let Some(f) = focused {
             more.extend([c("Tools", "Ctrl Shift I", Action::ToolsOpen(f as u64)), c(if self.qbar_on(f) { "Hide quick bar" } else { "Quick bar" }, "Ctrl Shift B", Action::QuickBar(f as u64))]);
-            if command.is_some() && !on_selection {
-                more.push(c("Pin command on top", "", Action::Pin));
-            }
             more.push(None);
         }
         more.extend([

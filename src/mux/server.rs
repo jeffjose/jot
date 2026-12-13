@@ -898,7 +898,7 @@ impl Server {
             let Some(p) = self.panes.get(&id) else { continue };
             let proc = p.pty.proc();
             let label = if proc.busy && !proc.fg.is_empty() { proc.fg.clone() } else { crate::persist::shorten(std::path::Path::new(&proc.cwd)) };
-            let spec = Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(id), host: None, key: None };
+            let spec = Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(id), host: None, key: None };
             let ws = WorkspaceSpec { layout: Some(spec), ..Default::default() };
             workspaces.push(Listed { spec: toml::to_string(&ws).unwrap_or_default(), panes: vec![id], elsewhere: false, label, running: proc.busy });
         }
@@ -1919,11 +1919,11 @@ mod tests {
     }
 
     fn pane(id: u64) -> Spec {
-        Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(id), host: None, key: None }
+        Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(id), host: None, key: None }
     }
 
     fn remote(host: &str, id: u64) -> Spec {
-        Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(id), host: Some(host.into()), key: None }
+        Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(id), host: Some(host.into()), key: None }
     }
 
     fn across(kids: Vec<Spec>, sizes: Vec<f32>) -> Spec {

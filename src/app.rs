@@ -51,7 +51,6 @@ pub(crate) mod quake;
 mod float;
 mod foot;
 mod minimize;
-mod pin;
 mod projects;
 mod switcher;
 pub(crate) use projects::told_for;
@@ -188,8 +187,6 @@ pub struct Pane {
     /// The last line it printed, for its row when minimized.
     last_line: String,
     /// Commands pinned to its top, and how far their strip is scrolled.
-    pins: Vec<pin::Pin>,
-    pins_scroll: usize,
     /// The title the program running in it set (Claude Code its session's
     /// name), while it runs: what it is named by, everywhere.
     program_title: Option<String>,
@@ -531,8 +528,6 @@ pub struct App {
     /// Where the current workspace's minimized rows are, as laid out.
     mini_rows: Vec<(PaneId, Rect)>,
     /// Pin strips' buttons, and the one the pointer is on.
-    pin_hits: Vec<(Rect, PaneId, usize, pin::PinHit)>,
-    pin_lit: Option<(PaneId, usize, pin::PinHit)>,
     /// Commands run now from a bar, as they end: pane, output, status.
     ran: Arc<std::sync::Mutex<Vec<(PaneId, String, i32)>>>,
     last_click: Option<(Instant, (u16, u64), u8)>,
@@ -1052,8 +1047,6 @@ impl App {
             mini_lit: None,
             mini_btns: Vec::new(),
             mini_rows: Vec::new(),
-            pin_hits: Vec::new(),
-            pin_lit: None,
             ran: Default::default(),
             last_click: None,
             divider_click: None,
@@ -1349,7 +1342,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
+            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -1430,14 +1423,6 @@ impl App {
             ids.push(id);
             id
         });
-        // The pins each pane had when the session was saved.
-        if let Some(layout) = &spec.layout {
-            for (id, pins) in ids.iter().zip(persist::pins_in_order(layout)) {
-                if let Some(p) = self.panes.get_mut(id) {
-                    p.pins = pins.into_iter().map(|cmd| pin::Pin { cmd, last: None }).collect();
-                }
-            }
-        }
         // And which were empty space: their shells ended, the space kept.
         let mut spaces = Vec::new();
         if let Some(layout) = &spec.layout {
@@ -1684,7 +1669,6 @@ impl App {
         // left behind for a pane no longer on screen.
         self.multi_tags.clear();
         self.bar_hits.clear();
-        self.pin_hits.clear();
         self.lay_out_popouts();
         crate::layout::set_gap(self.card_gap());
         let area = self.panes_area();
@@ -1739,8 +1723,8 @@ impl App {
         let fit: Vec<(PaneId, Rect, Rect, u16, u16)> = shown
             .iter()
             .map(|&(id, rect)| {
-                let (bar, pins) = (self.bar_height(id), self.pins_height(id) + self.qbar_height(id));
-                let content = Rect { x: rect.x + pad, y: rect.y + cap + top + pins, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top - bottom - bar - pins).max(0) };
+                let (bar, qbar) = (self.bar_height(id), self.qbar_height(id));
+                let content = Rect { x: rect.x + pad, y: rect.y + cap + top + qbar, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top - bottom - bar - qbar).max(0) };
                 let cols = (content.w / cw).clamp(1, u16::MAX as i32) as u16;
                 let rows = (content.h / ch).clamp(1, u16::MAX as i32) as u16;
                 // What is left after whole rows, half above them and half
@@ -2863,7 +2847,7 @@ impl App {
         }
         // A menu open takes the click first: on a row it runs it, elsewhere
         // it goes, whatever was under it.
-        if (self.menu.is_some() && self.overlay_click(button, event_loop)) || (button == MouseButton::Left && (self.quake_bar_click() || self.offer_click(event_loop) || self.toast_click(event_loop) || self.mini_click() || self.pin_click() || self.editor_run_click() || self.editor_press() || self.bar_field_press() || self.bar_click())) || self.settings_click(event_loop) || self.overlay_click(button, event_loop) || (button == MouseButton::Left && self.find_click()) {
+        if (self.menu.is_some() && self.overlay_click(button, event_loop)) || (button == MouseButton::Left && (self.quake_bar_click() || self.offer_click(event_loop) || self.toast_click(event_loop) || self.mini_click() || self.editor_run_click() || self.editor_press() || self.bar_field_press() || self.bar_click())) || self.settings_click(event_loop) || self.overlay_click(button, event_loop) || (button == MouseButton::Left && self.find_click()) {
             return;
         }
         // A pane's quick bar: a press on a chip is its (quickbar.rs).
@@ -3036,7 +3020,7 @@ impl App {
             }
         }
         // The command line's text, right clicked: a text box's menu.
-        if button == MouseButton::Right && (self.quake_bar_menu() || self.title_menu() || self.sidebar_menu() || self.editor_menu() || self.bar_field_menu() || self.pin_menu() || self.mini_menu() || self.space_menu() || self.foot_menu()) {
+        if button == MouseButton::Right && (self.quake_bar_menu() || self.title_menu() || self.sidebar_menu() || self.editor_menu() || self.bar_field_menu() || self.mini_menu() || self.space_menu() || self.foot_menu()) {
             return;
         }
         // A tag on a caption, right clicked: what can be done with it.
@@ -3331,7 +3315,7 @@ impl App {
                 if self.transfers_hover(x, y) || self.sel_copy_hover(x, y) || self.card_hover(x, y) {
                     return;
                 }
-                if self.quake_bar_hover(x, y) || self.mini_hover(x, y) || self.pin_hover(x, y) || self.editor_drag(x, y) || self.edge_hover(x, y) || self.title_hover(x, y) || self.editor_run_hover(x, y) || self.editor_hover(x, y) || self.bar_field_drag(x, y) || self.bar_field_hover(x, y) || self.bar_hover(x, y) || self.multi_hover(x, y) || self.handle_hover(x, y) {
+                if self.quake_bar_hover(x, y) || self.mini_hover(x, y) || self.editor_drag(x, y) || self.edge_hover(x, y) || self.title_hover(x, y) || self.editor_run_hover(x, y) || self.editor_hover(x, y) || self.bar_field_drag(x, y) || self.bar_field_hover(x, y) || self.bar_hover(x, y) || self.multi_hover(x, y) || self.handle_hover(x, y) {
                     return;
                 }
                 // The link under the pointer looked for again only as the
@@ -4791,7 +4775,6 @@ impl App {
         }
         if full {
             self.draw_qbar(id);
-            self.draw_pins(id);
             self.draw_handle(id);
             self.draw_bar(id);
             self.draw_job_thread(id);
@@ -5570,13 +5553,13 @@ impl App {
                 // (A saved layout names terminals by base id: any view of one.)
                 let pane = panes.get(&id).or_else(|| panes.iter().find(|(p, _)| crate::mux::base_id(**p) == crate::mux::base_id(id)).map(|(_, p)| p));
                 match pane {
-                    Some(p) => (p.cmd.clone(), p.pty.cwd(), p.pins.iter().map(|pin| pin.cmd.clone()).collect(), spaces.contains(&id), host),
-                    None => (String::new(), None, Vec::new(), spaces.contains(&id), host),
+                    Some(p) => (p.cmd.clone(), p.pty.cwd(), spaces.contains(&id), host),
+                    None => (String::new(), None, spaces.contains(&id), host),
                 }
             }
         };
         let describe = describe_for(0);
-        let spec_of = |ws: &Workspace, d: &dyn Fn(PaneId) -> (String, Option<PathBuf>, Vec<String>, bool, Option<String>)| WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &d)), saved: ws.saved.as_ref().map(|n| persist::spec(n, &d)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), mark: ws.mark, tint: ws.tint.clone(), focus: Some(crate::mux::split_id(crate::mux::base_id(ws.focus)).1), ..Default::default() };
+        let spec_of = |ws: &Workspace, d: &dyn Fn(PaneId) -> (String, Option<PathBuf>, bool, Option<String>)| WorkspaceSpec { name: ws.name.clone(), layout: Some(persist::spec(&ws.root, &d)), saved: ws.saved.as_ref().map(|n| persist::spec(n, &d)), accent: ws.accent.clone(), theme: ws.theme.clone(), on_open: ws.on_open.clone(), on_focus: ws.on_focus.clone(), id: Some(ws.id), rev: Some(ws.rev), mark: ws.mark, tint: ws.tint.clone(), focus: Some(crate::mux::split_id(crate::mux::base_id(ws.focus)).1), ..Default::default() };
         // Every one, to be brought back; each marked with its home when it is
         // not this machine (its home's session shares it, not this one).
         let mut workspaces: Vec<WorkspaceSpec> = self
@@ -5826,7 +5809,7 @@ impl ApplicationHandler<()> for App {
                     }
                     MouseScrollDelta::PixelDelta(p) => -(p.y / self.fonts.cell_h as f64) as isize,
                 };
-                if lines != 0 && !self.finder_wheel(lines) && !self.title_wheel(lines) && !self.quake_bar_wheel(lines) && !self.settings_scroll(lines) && !self.tools_wheel(self.pointer.0, self.pointer.1, lines) && !self.sidebar_wheel(lines) && !self.pins_wheel(lines as f32) && !self.editor_wheel(lines) {
+                if lines != 0 && !self.finder_wheel(lines) && !self.title_wheel(lines) && !self.quake_bar_wheel(lines) && !self.settings_scroll(lines) && !self.tools_wheel(self.pointer.0, self.pointer.1, lines) && !self.sidebar_wheel(lines) && !self.editor_wheel(lines) {
                     self.scroll(lines);
                 }
             }
@@ -6349,7 +6332,7 @@ impl App {
             new
         };
         if !new.is_empty() {
-            let panes: Vec<persist::Spec> = new.iter().map(|id| persist::Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(*id), host: None, key: None }).collect();
+            let panes: Vec<persist::Spec> = new.iter().map(|id| persist::Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(*id), host: None, key: None }).collect();
             let layout = if panes.len() == 1 { panes.into_iter().next() } else { Some(persist::Spec::Across { v: panes, sizes: Vec::new() }) };
             let host = self.machines.get(k).and_then(|m| m.host.clone()).filter(|_| k > 0);
             let name = if crate::quake_mode() { quake::QUAKE_WORKSPACE.to_string() } else { sidebar::random_name() };
@@ -6486,7 +6469,7 @@ impl App {
         }
         for (m, mut left) in by_machine {
             left.sort();
-            let panes: Vec<persist::Spec> = left.iter().map(|p| persist::Spec::Pane { cmd: String::new(), cwd: None, pins: Vec::new(), empty: false, id: Some(*p), host: None, key: None }).collect();
+            let panes: Vec<persist::Spec> = left.iter().map(|p| persist::Spec::Pane { cmd: String::new(), cwd: None, empty: false, id: Some(*p), host: None, key: None }).collect();
             let layout = if panes.len() == 1 { panes.into_iter().next() } else { Some(persist::Spec::Across { v: panes, sizes: Vec::new() }) };
             let host = (m > 0).then(|| self.machines.get(m).and_then(|x| x.host.clone())).flatten();
             let name = if crate::quake_mode() { quake::QUAKE_WORKSPACE.to_string() } else { sidebar::random_name() };
