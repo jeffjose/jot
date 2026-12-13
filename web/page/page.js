@@ -45,9 +45,18 @@ function watchSize() {
   }
   new ResizeObserver(([e]) => {
     const d = e.devicePixelContentBoxSize?.[0]
-    if (d) told(d.inlineSize, d.blockSize)
-    else told(e.contentRect.width * devicePixelRatio, e.contentRect.height * devicePixelRatio)
+    const [w, h] = [e.contentRect.width * devicePixelRatio, e.contentRect.height * devicePixelRatio]
+    // The browser's own count of dots, where it is one: to the dot.
+    if (d && Math.abs(d.inlineSize - w) < 2 && Math.abs(d.blockSize - h) < 2) told(d.inlineSize, d.blockSize)
+    else told(w, h)
   }).observe(box, { box: 'device-pixel-content-box' })
+  // Moved to a screen of another scale, or zoomed, the box as large.
+  const rescaled = () => {
+    const r = box.getBoundingClientRect()
+    told(r.width * devicePixelRatio, r.height * devicePixelRatio)
+    matchMedia(`(resolution: dppx)`).addEventListener('change', rescaled, { once: true })
+  }
+  rescaled()
 }
 
 let memory
