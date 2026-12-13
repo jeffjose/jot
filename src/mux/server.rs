@@ -16,6 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// How much of a pane's output is kept, before the oldest half goes.
@@ -443,6 +444,9 @@ struct Server {
     /// The windows that close and open again when told (CAN_REOPEN,
     /// `jot restart`).
     reopening: Vec<u64>,
+    /// The jot they were told to open again as, when, and which were (by
+    /// their names): one back from the swap after that is told as it comes.
+    reopen: Option<(String, Instant, Vec<u64>)>,
     /// The windows told each terminal's project and name (CAN_PROJECT),
     /// what each was told of each (encoded), and whether to tell them at
     /// once (a terminal named), not at the next second.
@@ -1179,7 +1183,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
         // A session started afresh: the last one kept apart first, for jot
         // restore, whatever this one saves over session.toml.
         None => match { crate::persist::keep_last_session(); UnixListener::bind(path) } {
-            Ok(l) => (Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }, l),
+            Ok(l) => (Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), reopen: None, projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }, l),
             Err(e) => {
                 eprintln!("jot serve: {}: {e}", path.display());
                 return;
@@ -1268,13 +1272,19 @@ pub fn run(path: &Path, handover: Option<&Path>) {
             // open again as the jot at `exe`.
             Ev::Said(_, ToServer::Reopen { exe }) => {
                 crate::debuglog::log(format!("session: reopening {} windows as {exe}", s.reopening.len()));
+                let mut told = Vec::new();
                 for w in s.reopening.clone() {
+                    told.extend(s.names.get(&w));
                     s.send(w, ToClient::Reopen { exe: exe.clone() });
                 }
+                s.reopen = Some((exe, Instant::now(), told));
             }
             // `jot restart`: what the panes printed meanwhile passed on
             // first, then the server swapped for the jot installed now.
             Ev::Said(c, ToServer::Restart { exe }) => {
+                // No terminal read from here on: what each had read comes, the
+                // rest waits in it. (It went on as long as any printed.)
+                crate::pty::HOLD.store(true, Ordering::Release);
                 while let Ok(ev) = rx.recv_timeout(Duration::from_millis(30)) {
                     match ev {
                         Ev::Out(id, b) => s.output(id, b),
@@ -1290,6 +1300,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                 crate::pty::reap();
                 s.send(c, ToClient::Restarting);
                 let e = s.handover(&exe, listener_fd, path);
+                crate::pty::HOLD.store(false, Ordering::Release);
                 eprintln!("jot serve: could not restart as {exe}: {e}");
             }
             Ev::Said(c, ToServer::Hello { proto, window, again, want, about, caps }) => {
@@ -1323,6 +1334,15 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                 }
                 if again {
                     s.welcome_back(c, window, &want);
+                    // Back from the swap after the others were told.
+                    let can = caps & super::CAN_REOPEN != 0;
+                    let late = s.reopen.as_mut().filter(|(_, at, told)| can && at.elapsed() < Duration::from_secs(90) && !told.contains(&window)).map(|(exe, _, told)| {
+                        told.push(window);
+                        exe.clone()
+                    });
+                    if let Some(exe) = late {
+                        s.send(c, ToClient::Reopen { exe });
+                    }
                 } else {
                     s.welcome(c);
                 }
@@ -1849,7 +1869,7 @@ fn resume(file: &Path, tx: &Sender<Ev>) -> io::Result<(Server, i32)> {
         }
     }
     keep_on_exec(listener, false);
-    Ok((Server { panes, conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left, next_pane, desktop: None, abouts: HashMap::new(), shared, sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: true }, listener))
+    Ok((Server { panes, conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left, next_pane, desktop: None, abouts: HashMap::new(), shared, sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), reopen: None, projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: true }, listener))
 }
 
 /// The session's names of the panes a window's layout has (its workspaces'
@@ -1917,7 +1937,7 @@ mod tests {
     use crate::persist::{Session, Spec, WorkspaceSpec};
 
     fn server() -> Server {
-        Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }
+        Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), reopen: None, projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }
     }
 
     /// A window that shares workspaces, connected as `c`.

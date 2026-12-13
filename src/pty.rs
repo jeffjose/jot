@@ -67,6 +67,11 @@ fn winsize(cols: u16, rows: u16, w: u32, h: u32) -> libc::winsize {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Terminals not read for now: a server about to be swapped for a newer one
+/// (mux/server.rs handover) leaves what they print in them, for that one.
+pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Local {
     /// Starts `command` (or, when empty, a login shell) in `cwd`. A
     /// command is run by the shell, and the shell stays on after it ends,
@@ -148,6 +153,9 @@ impl Local {
                 const CAP: usize = 256 * 1024;
                 let mut buf = vec![0u8; CAP];
                 loop {
+                    while HOLD.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
                     let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                     if n > 0 {
                         let mut total = n as usize;

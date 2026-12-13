@@ -587,7 +587,7 @@ impl App {
         let argv: Vec<std::ffi::CString> = std::iter::once("jot").chain(args.iter().copied()).filter_map(|a| std::ffi::CString::new(a).ok()).collect();
         // After the answer has gone, and what was saved with it.
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(60));
             let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
             ptrs.push(std::ptr::null());
             unsafe { libc::execv(exe.as_ptr(), ptrs.as_ptr()) };

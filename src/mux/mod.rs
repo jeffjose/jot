@@ -1165,9 +1165,9 @@ fn overview(panes: u32, free: u32, list: &[(String, String, u32)], me: &str, hos
     let mut rows: Vec<(String, u32, Vec<String>)> = Vec::new();
     for (about, _, _) in list {
         let mut parts = about.split(" · ");
-        let (v, on, quake) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next() == Some("quake"));
+        let (v, on, kind) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         let away = !on.is_empty() && on != host;
-        let name = if away { on } else if quake { "quake" } else { "windows" };
+        let name = if away { on } else if kind.is_empty() { "windows" } else { kind };
         let at = rows.iter().position(|r| r.0 == name).unwrap_or_else(|| {
             rows.push((name.to_string(), 0, Vec::new()));
             rows.len() - 1
@@ -1180,7 +1180,8 @@ fn overview(panes: u32, free: u32, list: &[(String, String, u32)], me: &str, hos
     rows.sort_by_key(|r| match r.0.as_str() {
         "windows" => 0,
         "quake" => 1,
-        _ => 2,
+        "browser" => 2,
+        _ => 3,
     });
     let mut out = vec![Row { name: "terminals".into(), n: panes, note: if free > 0 { format!("{free} in no window") } else { String::new() }, warn: false }];
     out.extend(rows.into_iter().map(|(name, n, old)| {
@@ -1192,6 +1193,7 @@ fn overview(panes: u32, free: u32, list: &[(String, String, u32)], me: &str, hos
             (0, _) => String::new(),
             (_, false) => format!("{many}on {which}"),
             (_, true) if here => format!("{many}still {which}, reopen to update"),
+            (_, true) if name == "browser" => format!("{many}still {which}, reload its tab"),
             (_, true) => format!("{which}, update it there"),
         };
         Row { name, n, warn: !note.is_empty(), note }
@@ -1228,8 +1230,14 @@ fn restart() -> i32 {
         return 0;
     };
     let before = server_pid(&path);
+    // The windows of this machine, which are waited for: not one on
+    // another (its ssh is made again) nor a browser's tab (a hidden one
+    // takes its time), both told as they come.
+    let here = |list: &[(String, String, u32)]| list.iter().filter(|(about, ..)| matches!(about.split(" · ").skip(1).collect::<Vec<_>>()[..], [on] | [on, "quake"] if on == hostname())).count();
+    // (A tab of a jot before this says only that it is a window here.)
+    let tabs = |list: &[(String, String, u32)]| list.iter().filter(|(about, ..)| about.ends_with(" · browser")).count();
     let (had, was) = match peek() {
-        Ok(ToClient::Info { windows, version, .. }) => (windows, version),
+        Ok(ToClient::Info { version, list, .. }) => (here(&list), version),
         _ => (0, String::new()),
     };
     let exe = match std::env::current_exe() {
@@ -1246,29 +1254,27 @@ fn restart() -> i32 {
         return 1;
     }
     // The new server answering, in the same process.
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(50));
+    for _ in 0..500 {
+        std::thread::sleep(Duration::from_millis(10));
         if matches!(peek(), Ok(ToClient::Info { .. })) {
             let me = crate::version();
             let [bold, dim, _, off] = inks();
             let from = if was.is_empty() || was == me { String::new() } else { format!("{dim}{} →{off} ", short(&was)) };
             println!("jot {from}{bold}{}{off}", short(&me));
-            if had > 0 {
-                reopen_windows(&exe, had);
-            }
+            reopen_windows(&exe);
             crate::remote::quake_restart(&exe);
             // Said as it is, not as it should be: once every window here is
             // back as this jot, or has had its time to be.
             let host = hostname();
             let mut rows = Vec::new();
-            for _ in 0..40 {
+            for _ in 0..200 {
                 let Ok(ToClient::Info { panes, list, .. }) = peek() else { continue };
                 rows = overview(panes, 0, &list, &me, host, true);
-                let back = list.len() as u32 >= had && rows.iter().all(|r| !r.warn || !matches!(r.name.as_str(), "windows" | "quake"));
+                let back = here(&list) + tabs(&list) >= had && rows.iter().all(|r| !r.warn || !matches!(r.name.as_str(), "windows" | "quake"));
                 if back {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(20));
             }
             println!();
             print_rows(&rows);
@@ -1282,15 +1288,10 @@ fn restart() -> i32 {
     1
 }
 
-/// The session's windows (those that can) closed and opened again as the
-/// jot at `exe`, once the `had` of them have reached its new server.
-fn reopen_windows(exe: &str, had: u32) {
-    for _ in 0..100 {
-        if matches!(peek(), Ok(ToClient::Info { windows, .. }) if windows >= had) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+/// The session's windows (those that can) told to close and open again as
+/// the jot at `exe`: those back already at once, the others by the session
+/// as each comes.
+fn reopen_windows(exe: &str) {
     let told = UnixStream::connect(socket()).and_then(|mut s| s.write_all(&ToServer::Reopen { exe: exe.to_string() }.encode()));
     if let Err(e) = told {
         eprintln!("The windows could not be reopened: {e}");
@@ -1467,7 +1468,9 @@ impl Client {
             let _ = c.kill();
             let _ = c.wait();
         }
-        self.retry(true, Duration::from_secs(1));
+        // This machine's is back at once (`jot restart`, its socket open all
+        // along); another's link was lost.
+        self.retry(true, if self.host.is_none() { Duration::from_millis(20) } else { Duration::from_millis(500) });
     }
 
     /// Another machine's session, to be reached in the background: the
@@ -1577,7 +1580,8 @@ impl Client {
                             told = true;
                             (me.hear)(Heard::Failed(e.to_string()));
                         }
-                        wait = (wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(10));
+                        let least = if host.is_none() { Duration::from_millis(50) } else { Duration::from_secs(1) };
+                        wait = (wait * 2).clamp(least, Duration::from_secs(10));
                     }
                 }
             }
@@ -1767,7 +1771,8 @@ pub fn view_id(base: u64, v: u64) -> u64 {
 /// What the window says it is, for jot status: which jot, on which
 /// machine, and whether it is the quake window.
 fn about() -> String {
-    format!("{} · {}{}", crate::version(), hostname(), if crate::quake_mode() { " · quake" } else { "" })
+    let kind = if cfg!(target_arch = "wasm32") { " · browser" } else if crate::quake_mode() { " · quake" } else { "" };
+    format!("{} · {}{kind}", crate::version(), hostname())
 }
 
 /// This machine's name, read once: it is asked for at every frame. Empty
