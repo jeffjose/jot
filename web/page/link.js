@@ -4,6 +4,9 @@
 
 let memory, ring, socket
 const out = []
+// ?lag=80 on the page's address: as over a link that slow, each way.
+let lag = 0
+const later = f => (lag ? setTimeout(f, lag) : f())
 const early = []
 
 function put(id, kind, body) {
@@ -43,7 +46,7 @@ function heard({ data }) {
     const [at, cap] = data.ring
     ring = { cap, words: new Int32Array(memory.buffer, at, 32), bytes: new Uint8Array(memory.buffer, at + 128, cap) }
     for (const e of early.splice(0)) put(...e)
-  } else if (socket.readyState === 1) socket.send(data)
+  } else if (socket.readyState === 1) later(() => socket.send(data))
   else if (socket.readyState === 0) out.push(data)
 }
 
@@ -52,10 +55,11 @@ onmessage = ({ data }) => {
   else if (data.port) data.port.onmessage = heard
   else {
     memory = data.memory
+    lag = data.lag
     socket = new WebSocket(data.url)
     socket.binaryType = 'arraybuffer'
     socket.onopen = () => out.splice(0).forEach(m => socket.send(m))
-    socket.onmessage = e => put(null, 0, new Uint8Array(e.data))
+    socket.onmessage = e => later(() => put(null, 0, new Uint8Array(e.data)))
     socket.onclose = () => postMessage({ closed: true })
   }
 }

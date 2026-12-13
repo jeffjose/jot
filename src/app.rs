@@ -103,6 +103,7 @@ mod looks;
 mod chip;
 mod update;
 mod ease;
+mod guess;
 mod histpop;
 mod appear;
 mod jobcard;
@@ -214,6 +215,8 @@ pub struct Pane {
     /// Its header had a clock at the last tick: drawn once more when it
     /// has none, the command done.
     pub(super) clocked: bool,
+    /// What is typed, shown before it is answered (guess.rs).
+    pub(super) guess: guess::Guess,
 }
 
 /// What a pane is doing, as its header says it (App::pane_doing).
@@ -1340,7 +1343,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
+            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -2247,6 +2250,7 @@ impl App {
         for id in self.input_targets(id) {
             let Some(p) = self.panes.get_mut(&id) else { continue };
             let bytes = p.term.encode_paste(&text);
+            p.guess_key(guess::Typed::Other);
             p.pty.write(&bytes);
             p.term.scroll_to_bottom();
         }
@@ -2663,6 +2667,9 @@ impl App {
                 eprintln!("key {code:?} mods {m:?} text {:?} logical {logical:?} unshifted {unshifted:#x} -> {bytes:?}", event.text.as_deref());
             }
             if !bytes.is_empty() {
+                if event.state == ElementState::Pressed {
+                    p.guess_key(guess::typed(&bytes));
+                }
                 p.pty.write(&bytes);
                 if !p.term.at_bottom() {
                     p.term.scroll_to_bottom();
@@ -3540,6 +3547,9 @@ impl App {
                             self.note_last_line(id, slice);
                         }
                         self.shell_events(id);
+                        if let Some(p) = self.panes.get_mut(&id) {
+                            p.guess_heard();
+                        }
                         if n == 0 {
                             self.queue_tick(id);
                         }
@@ -4142,7 +4152,11 @@ impl App {
         let dirty = p.term.update();
         // The cursor moved with nothing written, as a shell moves it back
         // a word with backspaces: its old row and its new are drawn again.
-        let cursor = p.term.cursor();
+        let mut cursor = p.term.cursor();
+        let guessed = p.guess_drawn(&mut cursor);
+        let guess_was = p.guess.drawn.take();
+        p.guess.drawn = guessed.as_ref().map(|g| g.y);
+        let guess_stale = std::mem::take(&mut p.guess.stale) || guess_was != p.guess.drawn;
         let cursor_now = cursor.visible.then_some((cursor.x, cursor.y));
         // Where its grid goes in the pane: moved when its terminal is
         // another window's size and that changed what of it is in view.
@@ -4154,7 +4168,7 @@ impl App {
         // Its header alone due (its clock): drawn here when nothing else
         // is, else with the rest below.
         let caption_due = std::mem::take(&mut p.caption_due) && !full;
-        if dirty == 0 && !full && cursor_now == p.cursor_was {
+        if dirty == 0 && !full && cursor_now == p.cursor_was && !guess_stale {
             if caption_due {
                 self.draw_caption_of(id, n, focused, true);
             }
@@ -4176,6 +4190,9 @@ impl App {
         extra.extend(prev_cursor_was.map(|(_, y)| y));
         if cursor.visible {
             extra.push(cursor.y);
+        }
+        if guess_stale || guessed.is_some() {
+            extra.extend(guess_was.into_iter().chain(p.guess.drawn));
         }
         p.cursor_was = cursor_now;
         let mut row = Vec::new();
@@ -4649,6 +4666,9 @@ impl App {
                 }
             }
             vt::RowEvent::Row { y, cells, wraps: (wraps, goes_on) } => {
+                // With what was typed and not answered yet, as if it was.
+                let with = guessed.as_ref().filter(|g| g.y == y).map(|g| g.cells(cells));
+                let cells = with.as_deref().unwrap_or(cells);
                 // The row's characters, one a column, for finding links in.
                 if let Some(l) = lines.get_mut(y as usize) {
                     l.clear();
@@ -5921,6 +5941,8 @@ impl App {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,
         };
+        // Keys typed and never answered (guess.rs).
+        let soon = self.guess_tick().map_or(soon, |at| soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)));
         // Settings › Browser, as it starts or cannot (browser.rs).
         let soon = self.web_tick().map_or(soon, |d| d.min(soon));
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + soon));

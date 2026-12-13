@@ -25,8 +25,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SLOW: Duration = Duration::from_millis(300);
 /// The window's thread busy this long, with no frame, is a stall.
 const STALL: Duration = Duration::from_secs(2);
+/// In a browser every path is on another machine, and may be far: a word
+/// typed is not held for whether it is a file.
+const FAR: bool = cfg!(target_arch = "wasm32");
 /// How long an answer about a network path is kept.
-const KEEP: Duration = Duration::from_secs(20);
+const KEEP: Duration = Duration::from_secs(if FAR { 5 } else { 20 });
 
 /// What a path is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,7 +100,7 @@ fn look(path: &Path) -> Meta {
 /// What `path` is: at once for a local one; for a network one, as last
 /// found (looked at again apart from the window), else Unknown.
 pub fn meta(path: &Path) -> Meta {
-    if !path.is_absolute() || !is_remote(path) {
+    if !path.is_absolute() || !(FAR || is_remote(path)) {
         return look(path);
     }
     let Ok(mut c) = cache().lock() else { return Meta::Unknown };

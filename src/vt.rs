@@ -44,7 +44,7 @@ fn to_ghostty(c: Rgb) -> GhosttyColorRgb {
 
 /// One cell as it is to be drawn: its text (empty for a blank or for the
 /// second half of a wide character), colors resolved, and its attributes.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Cell {
     /// Its character, or NUL for none: a blank, or the second half of a
     /// wide one. Held as it is, not allocated, as it is read for every cell

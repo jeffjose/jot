@@ -162,9 +162,12 @@ pub fn ask(op: u8, fields: impl FnOnce(&mut Out)) -> io::Result<Vec<u8>> {
     let mut o = Out(vec![op]);
     fields(&mut o);
     if !known::may_be(&o.0) {
-        return wait_for(&o.0);
+        let said = wait_for(&o.0);
+        known::changed(&o.0);
+        return said;
     }
     known::heard(&o.0).unwrap_or_else(|| {
+        known::with_it(&o.0);
         let said = wait_for(&o.0);
         known::keep(&o.0, &said);
         said

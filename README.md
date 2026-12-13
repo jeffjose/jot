@@ -72,6 +72,10 @@ the whole screen, where Chrome leaves it `Ctrl W`, `Ctrl T` and `Ctrl N`. It
 is built in with jot, by the same `cargo build --release`; `JOT_WEB=0` leaves
 it out.
 
+What you type shows at once, however far the machine: it is drawn as it is
+sent, and put right by what comes back, as mosh does (a password is not shown).
+`?lag=80` after the address is a link that slow, to see how it feels.
+
 Off in Settings › Browser, or with `web = false`; another port with `web-port`.
 
 ### And the small things

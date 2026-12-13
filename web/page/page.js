@@ -227,7 +227,8 @@ async function start() {
   const ids = new Int32Array(new SharedArrayBuffer(4))
 
   link = new Worker('/link.js')
-  link.postMessage({ memory, url: `ws://${location.host}/link` })
+  const lag = Number(new URLSearchParams(location.search).get('lag')) || 0
+  link.postMessage({ memory, lag, url: `ws://${location.host}/link` })
   link.onmessage = ({ data }) => data.closed && lost()
 
   const idle = []
