@@ -223,6 +223,7 @@ impl App {
 
     pub(super) fn close_overlay(&mut self) {
         self.theme_preview = None;
+        self.look_back();
         if self.palette.take().is_some() | self.menu.take().is_some() {
             self.full = true;
             self.redraw();
@@ -285,6 +286,7 @@ impl App {
             Outcome::Changed => self.palette_changed(),
             Outcome::Moved => {
                 self.finder_moved();
+                self.look_behind();
                 self.full = true;
                 self.redraw();
             }
@@ -296,6 +298,7 @@ impl App {
         if self.finder_enter() {
             return;
         }
+        self.look_back();
         let Some(p) = self.palette.take() else { return };
         self.full = true;
         if let Mode::RenameTerminal(k, sid) = p.mode {

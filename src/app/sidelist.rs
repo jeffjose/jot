@@ -188,6 +188,11 @@ impl App {
         out
     }
 
+    /// Every terminal's name and folder, as the sidebar says them.
+    pub(super) fn said_names(&self) -> HashMap<(usize, u64), (String, String)> {
+        self.side_named().into_iter().map(|n| ((n.t.k, n.t.sid), (n.name, n.sub))).collect()
+    }
+
     /// The rows, top to bottom, of `terms`.
     fn side_lines(&mut self, terms: &[Named]) -> Vec<Line> {
         let name_of = |app: &App, n: &Named| n.t.ws.and_then(|wi| app.workspaces.get(wi)).map(|w| w.name.clone()).unwrap_or_default();

@@ -390,8 +390,6 @@ pub struct Look {
     pub ok: Option<bool>,
     /// The label in the terminal's font: a line printed, a command.
     pub mono: bool,
-    /// The part of the label to light: a match.
-    pub lit: Option<(usize, usize)>,
     /// Ctrl Enter and Alt Enter: beside, here.
     pub ctrl: Option<Action>,
     pub alt: Option<Action>,
@@ -429,6 +427,9 @@ pub struct Palette {
     pub follow: bool,
     /// Every pane's text, read once a search of the output needs it.
     pub texts: Option<Vec<(u64, Vec<String>)>>,
+    /// Each terminal as the sidebar names it, and its folder where that is
+    /// not its workspace's (by machine and session), read once.
+    pub names: Option<std::collections::HashMap<(usize, u64), (String, String)>>,
 }
 
 impl Palette {
@@ -437,7 +438,7 @@ impl Palette {
     }
 
     pub fn with(mode: Mode, field: crate::field::TextField) -> Palette {
-        Palette { mode, field, matches: Vec::new(), selected: 0, first: 0, scope: None, step: None, looks: Vec::new(), unfolded: Vec::new(), scroll: 0, follow: true, texts: None }
+        Palette { mode, field, matches: Vec::new(), selected: 0, first: 0, scope: None, step: None, looks: Vec::new(), unfolded: Vec::new(), scroll: 0, follow: true, texts: None, names: None }
     }
 
     pub fn look(&self, i: usize) -> Option<&Look> {

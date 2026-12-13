@@ -30,6 +30,7 @@ use crate::vt::{self, sys, Cell, Terminal};
 mod overlay;
 pub(crate) mod automate;
 mod bar;
+mod behind;
 mod jobrow;
 mod commands;
 mod copymode;
@@ -645,6 +646,9 @@ pub struct App {
     /// pointer at the window's left edge, or on its button): whether it is
     /// to show, how far shown it was when that was decided, and when.
     side_peek: Option<(bool, f32, Instant)>,
+    /// The window as it was, while Ctrl K shows what is picked behind it
+    /// (behind.rs).
+    behind: Option<behind::Behind>,
     /// What jot last put on the clipboard and the selection.
     copied: (Option<String>, Option<String>),
     saved_at: Instant,
@@ -1110,6 +1114,7 @@ impl App {
             reopen_at: None,
             update: Default::default(),
             side_peek: None,
+            behind: None,
             copied: (None, None),
             saved_at: Instant::now(),
             unsaved: false,
@@ -1766,7 +1771,7 @@ impl App {
             let bar_h = self.bar_height(id);
             let Some(p) = self.panes.get_mut(&id) else { continue };
             p.bar_h = bar_h;
-            if !on_screen.contains(&id) {
+            if !on_screen.contains(&id) || self.behind.is_some() {
                 p.rect = rect;
                 p.content = content;
                 p.view = content;
@@ -5915,13 +5920,14 @@ impl App {
         // it too (see shared.rs).
         // A line between panes dragged: the other windows follow it.
         let after = if matches!(self.drag, Some(Drag::Divider(_))) { SAVE_AFTER / 4 } else { SAVE_AFTER };
-        if self.unsaved && self.saved_at.elapsed() > after {
+        if self.unsaved && self.behind.is_none() && self.saved_at.elapsed() > after {
             self.save();
         }
         // Once a second for the captions and the clock, and to save the
         // folders the panes have moved to.
         self.expire_toasts();
         if ENDING.load(Ordering::SeqCst) {
+            self.look_back();
             self.save_scrollback();
             self.save();
             return event_loop.exit();

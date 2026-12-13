@@ -472,6 +472,7 @@ impl Terminal {
     /// Each row to draw (all, the dirty ones, or those in `extra`): its
     /// number, its cells, and whether it wraps onto the next row and goes on
     /// from the one before (one line the terminal wrapped).
+    #[cfg(test)]
     pub fn rows(&mut self, all: bool, extra: &[u16], row: &mut Vec<Cell>, mut draw: impl FnMut(u16, &[Cell], (bool, bool))) {
         let mut dummy = ScrollCache::default();
         self.rows_smart(all, false, 0, extra, &mut dummy, row, |ev, _| {
