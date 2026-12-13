@@ -11,6 +11,7 @@
 //! window is the server's too: /tee's file, and the queue of commands
 //! waiting their turn.
 
+#[cfg_attr(target_arch = "wasm32", path = "server_web.rs")]
 pub mod server;
 
 use std::io::{self, Read, Write};

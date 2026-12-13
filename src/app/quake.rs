@@ -230,7 +230,13 @@ fn quake_place_area(window: &Window, x: Option<&x11::X>, shape: &Shape) -> Optio
     Some((PhysicalPosition::new(x, y), PhysicalSize::new(w.max(1) as u32, h.max(1) as u32), (ax, ay, aw, ah)))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn x11_id(_: &Window) -> Option<u64> {
+    None
+}
+
 /// The window's X11 id, when it is on X11.
+#[cfg(not(target_arch = "wasm32"))]
 fn x11_id(window: &Window) -> Option<u64> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
@@ -246,8 +252,13 @@ pub(super) fn screen_pointer() -> Option<(i32, i32)> {
     x11::X::open()?.pointer()
 }
 
+#[cfg(target_arch = "wasm32")]
+#[path = "web/x11.rs"]
+mod x11;
+
 /// What winit does not say to the window manager: on every workspace, out
 /// of the taskbar and pager, and given the keys when shown.
+#[cfg(not(target_arch = "wasm32"))]
 mod x11 {
     use std::ffi::CString;
     use std::os::raw::{c_int, c_long, c_uchar, c_ulong};

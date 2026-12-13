@@ -1,0 +1,6 @@
+[package]
+name = "jot-web-wire"
+version = "0.1.0"
+edition = "2021"
+description = "What jot in a browser and `jot serve` say to each other"
+license = "MIT"

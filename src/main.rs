@@ -1,12 +1,26 @@
 //! jot: a small, fast terminal for Linux, on X11 and Wayland, with
 //! splits and workspaces and screen's keys.
 
+// In a browser, what jot is built on is these (web/): std is the session's
+// machine's files and processes, the rest the page.
+#[cfg(target_arch = "wasm32")]
+extern crate jot_web_arboard as arboard;
+#[cfg(target_arch = "wasm32")]
+extern crate jot_web_libc as libc;
+#[cfg(target_arch = "wasm32")]
+extern crate jot_web_softbuffer as softbuffer;
+#[cfg(target_arch = "wasm32")]
+extern crate jot_web_std as std;
+#[cfg(target_arch = "wasm32")]
+extern crate jot_web_winit as winit;
+
 mod app;
 mod canvas;
 mod field;
 mod fsprobe;
 mod emoji;
 mod font;
+#[cfg_attr(target_arch = "wasm32", path = "web_gpu.rs")]
 mod gpu;
 mod keys;
 mod debuglog;
@@ -19,6 +33,8 @@ mod remote;
 mod resume;
 mod theme;
 mod vt;
+#[cfg(not(target_arch = "wasm32"))]
+mod webhost;
 #[cfg(test)]
 mod bench_tests;
 
@@ -173,6 +189,12 @@ fn main() {
         let Some(path) = args.get(1) else { return eprintln!("jot serve: which socket?") };
         let handover = args.iter().position(|a| a == "--handover").and_then(|i| args.get(i + 1)).map(std::path::Path::new);
         return mux::server::run(std::path::Path::new(path), handover);
+    }
+    // `jot web-host PORT`: jot in a browser, given by this machine's
+    // session (started by jot serve).
+    #[cfg(not(target_arch = "wasm32"))]
+    if args.first().is_some_and(|a| a == "web-host") {
+        std::process::exit(webhost::run(args.get(1).and_then(|p| p.parse().ok()).unwrap_or(0)));
     }
     // The session: what it holds, or ended.
     if args.first().is_some_and(|a| a == "status" || a == "kill" || a == "restart") {

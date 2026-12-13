@@ -25,6 +25,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    // jot for a browser, as tools/web.sh last built it: given by webhost.rs.
+    // Empty when it was not; the page then says so.
+    let wasm = root.join("target/web/jot.wasm.gz");
+    println!("cargo:rerun-if-changed={}", wasm.display());
+    std::fs::write(PathBuf::from(std::env::var("OUT_DIR")?).join("jot.wasm.gz"), std::fs::read(&wasm).unwrap_or_default())?;
     let ghostty = root.join("vendor/ghostty");
     if !ghostty.join("build.zig").exists() {
         panic!("vendor/ghostty is empty: run `git submodule update --init`");
@@ -35,13 +40,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // For any CPU of its kind, not only this machine's (Zig's default):
     // jot is copied to other machines to run their sessions.
-    let zig_args = ["build", "-Demit-lib-vt=true", "-Doptimize=ReleaseFast", "-Dapp-runtime=none", "-Demit-xcframework=false", "-Dcpu=baseline"];
+    let mut zig_args = vec!["build", "-Demit-lib-vt=true", "-Doptimize=ReleaseFast", "-Dapp-runtime=none", "-Demit-xcframework=false", "-Dcpu=baseline"];
+    // For a browser (web/): made for threads, whose memory is shared.
+    let web = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
+    if web {
+        zig_args.pop();
+        zig_args.extend(["-Dtarget=wasm32-freestanding", "-Dcpu=baseline+simd128+atomics+bulk_memory"]);
+    }
 
     // Zig's cache is kept under target/, shared by debug and release, so
     // the library is compiled once (about a minute) and not again until
     // the submodule moves.
     let target_dir = root.join("target");
-    let prefix = target_dir.join("ghostty-vt");
+    let prefix = target_dir.join(if web { "ghostty-vt-web" } else { "ghostty-vt" });
 
     // `cargo install --git` has a new checkout, so an empty target/, for
     // every commit of jot, and Zig's cache is no use from another path. So
@@ -56,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let status = Command::new("zig")
-        .args(zig_args)
+        .args(&zig_args)
         .arg("--prefix")
         .arg(&prefix)
         .arg("--cache-dir")

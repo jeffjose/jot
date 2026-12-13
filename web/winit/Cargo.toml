@@ -1,0 +1,10 @@
+[package]
+name = "jot-web-winit"
+version = "0.1.0"
+edition = "2021"
+description = "winit for jot in a browser: what of it jot uses"
+license = "MIT"
+
+[dependencies]
+jot-web-std = { path = "../std" }
+jot-web-wire = { path = "../wire" }

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jot</title>
+<link rel="icon" href="/icon.png">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #181818; }
+  #window { position: fixed; inset: 0; outline: none; }
+  canvas { display: block; }
+  #note { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; color: #9d9d9d; font: 14px/1.5 system-ui, sans-serif; white-space: pre-line; pointer-events: none; }
+  #note.over { background: rgb(0 0 0 / .55); color: #e0e0e0; }
+  #note:empty { display: none; }
+</style>
+<div id="window"><canvas></canvas></div>
+<div id="note" role="status"></div>
+<script type="module" src="/page.js"></script>
+</html>

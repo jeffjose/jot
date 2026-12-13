@@ -1327,6 +1327,7 @@ fn emoji_by_default(c: char) -> bool {
 /// Read X11 `RESOURCE_MANAGER` directly via x11-dl (avoids spawning `xrdb`).
 /// Returns `Some(Some(s))` if X11 connected and had `RESOURCE_MANAGER`,
 /// `Some(None)` if X11 connected with no property set, or `None` if X11 could not open.
+#[cfg(not(target_arch = "wasm32"))]
 fn x11_resource_manager() -> Option<Option<String>> {
     let xlib = x11_dl::xlib::Xlib::open().ok()?;
     unsafe {
@@ -1343,6 +1344,11 @@ fn x11_resource_manager() -> Option<Option<String>> {
         (xlib.XCloseDisplay)(dpy);
         Some(res)
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn x11_resource_manager() -> Option<Option<String>> {
+    None
 }
 
 /// Subpixel text as the setting asks: "rgb", "bgr" or "none", or "auto"

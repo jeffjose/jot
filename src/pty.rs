@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A program on a pseudo-terminal of this process's: the session server's.
 pub struct Local {
     /// Our end of the pseudo-terminal.
@@ -55,14 +56,17 @@ pub enum Output {
     Gone(usize),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn shell() -> String {
     std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn winsize(cols: u16, rows: u16, w: u32, h: u32) -> libc::winsize {
     libc::winsize { ws_col: cols, ws_row: rows, ws_xpixel: (w.min(65535)) as u16, ws_ypixel: (h.min(65535)) as u16 }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Local {
     /// Starts `command` (or, when empty, a login shell) in `cwd`. A
     /// command is run by the shell, and the shell stays on after it ends,
@@ -205,6 +209,7 @@ impl Local {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Local {
     fn drop(&mut self) {
         unsafe {
@@ -219,6 +224,7 @@ impl Drop for Local {
 
 /// Reaps children that have ended, so none are left as zombies.
 pub fn reap() {
+    #[cfg(not(target_arch = "wasm32"))]
     unsafe { while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {} }
 }
 
@@ -238,6 +244,7 @@ pub struct Proc {
     pub busy: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Local {
     /// What its program is doing now, from /proc.
     pub fn proc(&self) -> Proc {
@@ -257,6 +264,7 @@ impl Local {
 /// A shell running a script (`up`, a file starting `#!/bin/bash`): the
 /// script's name, not the shell's, which says nothing; any other program,
 /// or a shell given `-c` or nothing to run, as it is called.
+#[cfg(not(target_arch = "wasm32"))]
 fn script_name(pid: &str, comm: &str) -> String {
     const SHELLS: [&str; 8] = ["bash", "sh", "dash", "zsh", "ksh", "fish", "tcsh", "csh"];
     if !SHELLS.contains(&comm) {
@@ -269,6 +277,7 @@ fn script_name(pid: &str, comm: &str) -> String {
 /// The script a shell's command line (NUL-separated, as /proc has it)
 /// runs: its first word after the shell's own that is not an option, its
 /// folder and a .sh left off; none with -c, whose next word is a command.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 fn script_of(cmdline: &[u8]) -> Option<String> {
     let mut args = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).skip(1);
     let file = args.find(|a| a == "-c" || !a.starts_with('-'))?;

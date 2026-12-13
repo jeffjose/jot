@@ -920,6 +920,12 @@ dependencies = [
  "arboard",
  "bindgen",
  "fontdue",
+ "jot-web-arboard",
+ "jot-web-libc",
+ "jot-web-softbuffer",
+ "jot-web-std",
+ "jot-web-winit",
+ "jot-web-wire",
  "libc",
  "png",
  "pollster",
@@ -936,6 +942,48 @@ dependencies = [
  "winit",
  "x11-dl",
 ]
+
+[[package]]
+name = "jot-web-arboard"
+version = "0.1.0"
+dependencies = [
+ "jot-web-std",
+]
+
+[[package]]
+name = "jot-web-libc"
+version = "0.1.0"
+dependencies = [
+ "jot-web-std",
+ "libc",
+]
+
+[[package]]
+name = "jot-web-softbuffer"
+version = "0.1.0"
+dependencies = [
+ "jot-web-std",
+ "jot-web-winit",
+]
+
+[[package]]
+name = "jot-web-std"
+version = "0.1.0"
+dependencies = [
+ "jot-web-wire",
+]
+
+[[package]]
+name = "jot-web-winit"
+version = "0.1.0"
+dependencies = [
+ "jot-web-std",
+ "jot-web-wire",
+]
+
+[[package]]
+name = "jot-web-wire"
+version = "0.1.0"
 
 [[package]]
 name = "js-sys"

@@ -1,0 +1,10 @@
+[package]
+name = "jot-web-softbuffer"
+version = "0.1.0"
+edition = "2021"
+description = "softbuffer for jot in a browser: what of it jot uses"
+license = "MIT"
+
+[dependencies]
+jot-web-std = { path = "../std" }
+jot-web-winit = { path = "../winit" }

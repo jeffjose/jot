@@ -1202,6 +1202,9 @@ pub fn run(path: &Path, handover: Option<&Path>) {
     let mut next_conn = 0u64;
     let started = Instant::now();
     let mut ticks: u64 = 0;
+    // jot in a browser: the machine's own session's only, not one by
+    // another socket (a test's).
+    let mut web = (path == super::socket()).then(crate::webhost::Host::default);
     let mut pending_ev: Option<Ev> = None;
     while let Some(ev) = pending_ev.take().or_else(|| rx.recv().ok()) {
         match ev {
@@ -1471,6 +1474,9 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                 }
             }
             Ev::Tick => {
+                if let Some(w) = web.as_mut().filter(|_| ticks % 10 == 0) {
+                    w.check();
+                }
                 crate::pty::reap();
                 let ids: Vec<u64> = s.panes.keys().copied().collect();
                 for id in ids {

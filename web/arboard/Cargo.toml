@@ -1,0 +1,9 @@
+[package]
+name = "jot-web-arboard"
+version = "0.1.0"
+edition = "2021"
+description = "arboard for jot in a browser: what of it jot uses"
+license = "MIT"
+
+[dependencies]
+jot-web-std = { path = "../std" }

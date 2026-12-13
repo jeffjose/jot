@@ -1,0 +1,9 @@
+[package]
+name = "jot-web-std"
+version = "0.1.0"
+edition = "2021"
+description = "std for jot in a browser: its files, processes and sockets are the session's machine's"
+license = "MIT"
+
+[dependencies]
+jot-web-wire = { path = "../wire" }
