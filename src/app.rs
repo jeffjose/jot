@@ -6121,7 +6121,14 @@ impl App {
             if !held {
                 restore_scrollback(self.panes.get_mut(&id), &format!("p{}", i + 1));
             }
-            self.open_popout_window(id, event_loop);
+            // No window for it (a page reloaded may open none): beside the
+            // pane you are in.
+            if !self.open_popout_window(id, event_loop) {
+                let ws = self.ws_mut();
+                let at = ws.focus;
+                ws.root.split(at, id, Dir::Across);
+                self.changed();
+            }
         }
         self.replay_held();
     }

@@ -5,6 +5,8 @@ use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 
+use jot_web_winit::window::Window;
+
 pub struct Context<D>(PhantomData<D>);
 impl<D> Context<D> {
     pub fn new(_: D) -> Result<Context<D>, Infallible> {
@@ -29,12 +31,13 @@ pub struct Surface<D, W> {
     old: Option<*mut [u32]>,
     width: usize,
     age: u8,
-    of: PhantomData<(D, W)>,
+    window: W,
+    of: PhantomData<D>,
 }
 
-impl<D, W> Surface<D, W> {
-    pub fn new(_: &Context<D>, _: W) -> Result<Surface<D, W>, Infallible> {
-        Ok(Surface { pixels: Vec::new(), shown: &mut [], old: None, width: 0, age: 0, of: PhantomData })
+impl<D, W: AsRef<Window>> Surface<D, W> {
+    pub fn new(_: &Context<D>, window: W) -> Result<Surface<D, W>, Infallible> {
+        Ok(Surface { pixels: Vec::new(), shown: &mut [], old: None, width: 0, age: 0, window, of: PhantomData })
     }
     pub fn resize(&mut self, w: NonZeroU32, h: NonZeroU32) -> Result<(), Infallible> {
         let n = w.get() as usize * h.get() as usize;
@@ -69,7 +72,7 @@ impl<D, W> std::ops::DerefMut for Buffer<'_, D, W> {
     }
 }
 
-impl<D, W> Buffer<'_, D, W> {
+impl<D, W: AsRef<Window>> Buffer<'_, D, W> {
     pub fn age(&self) -> u8 {
         self.0.age
     }
@@ -88,11 +91,12 @@ impl<D, W> Buffer<'_, D, W> {
                 }
             }
         }
-        jot_web_winit::event_loop::presented();
+        let id = s.window.as_ref().id();
+        jot_web_winit::event_loop::presented(id);
         // Safe: kept until two changes of size later.
         let shown: &'static [u32] = unsafe { std::slice::from_raw_parts(s.shown.as_ptr(), s.shown.len()) };
         for (i, r) in parts.iter().enumerate() {
-            jot_web_std::link::frame(shown, s.width as u32, r.x, r.y, r.width.get(), r.height.get(), i + 1 == parts.len());
+            jot_web_std::link::frame(u64::from(id) as u32, shown, s.width as u32, r.x, r.y, r.width.get(), r.height.get(), i + 1 == parts.len());
         }
         s.age = 1;
         Ok(())

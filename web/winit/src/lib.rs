@@ -1,4 +1,4 @@
-//! winit, as much of it as jot uses, for jot in a browser: one window, the
+//! winit, as much of it as jot uss.events.retain(|e| !matches!(e.1, s, for jot in a browser: one window, the
 //! page's canvas, its keys and pointer as the page says them (web/page).
 //! The loop waits on its own thread, as winit's does on a desktop: the
 //! page draws and listens on another.
@@ -35,17 +35,18 @@ pub mod dpi {
     pair!(PhysicalPosition, x, y);
     pair!(LogicalPosition, x, y);
 
-    /// The window is as large as the page: what is asked for is not used.
+    /// What a window is asked to be, in the screen's dots or not: used for a
+    /// second one; the first is as large as the page.
     #[derive(Clone, Copy, Debug)]
-    pub struct Size;
-    impl<P> From<PhysicalSize<P>> for Size {
-        fn from(_: PhysicalSize<P>) -> Size {
-            Size
+    pub struct Size(pub(crate) f64, pub(crate) f64, pub(crate) bool);
+    impl<P: Into<f64>> From<PhysicalSize<P>> for Size {
+        fn from(s: PhysicalSize<P>) -> Size {
+            Size(s.width.into(), s.height.into(), true)
         }
     }
-    impl<P> From<LogicalSize<P>> for Size {
-        fn from(_: LogicalSize<P>) -> Size {
-            Size
+    impl<P: Into<f64>> From<LogicalSize<P>> for Size {
+        fn from(s: LogicalSize<P>) -> Size {
+            Size(s.width.into(), s.height.into(), false)
         }
     }
 }
@@ -259,7 +260,7 @@ pub mod monitor {
             PhysicalPosition::new(0, 0)
         }
         pub fn size(&self) -> PhysicalSize<u32> {
-            crate::event_loop::size()
+            crate::event_loop::size(1)
         }
     }
 }
@@ -274,6 +275,11 @@ pub mod window {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
     pub struct WindowId(pub(crate) u64);
+    impl From<WindowId> for u64 {
+        fn from(id: WindowId) -> u64 {
+            id.0
+        }
+    }
 
     #[derive(Clone, Debug)]
     pub struct Icon;
@@ -326,8 +332,9 @@ pub mod window {
 
     #[derive(Clone, Debug, Default)]
     pub struct WindowAttributes {
-        title: String,
+        pub(crate) title: String,
         decorated: bool,
+        pub(crate) size: Option<Size>,
     }
     impl WindowAttributes {
         pub fn with_title(mut self, t: impl Into<String>) -> Self {
@@ -338,7 +345,8 @@ pub mod window {
             self.decorated = on;
             self
         }
-        pub fn with_inner_size(self, _: impl Into<Size>) -> Self {
+        pub fn with_inner_size(mut self, s: impl Into<Size>) -> Self {
+            self.size = Some(s.into());
             self
         }
         pub fn with_position(self, _: PhysicalPosition<i32>) -> Self {
@@ -355,7 +363,21 @@ pub mod window {
         }
     }
 
+    impl AsRef<Window> for Window {
+        fn as_ref(&self) -> &Window {
+            self
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            event_loop::closed(self.id);
+            page(&format!("{{\"window\":{},\"close\":1}}", self.id));
+        }
+    }
+
     pub struct Window {
+        id: u64,
         decorated: bool,
         cursor: RefCell<&'static str>,
         title: RefCell<String>,
@@ -363,40 +385,40 @@ pub mod window {
 
     impl Window {
         pub fn default_attributes() -> WindowAttributes {
-            WindowAttributes { title: String::new(), decorated: true }
+            WindowAttributes { title: String::new(), decorated: true, size: None }
         }
-        pub(crate) fn new(a: WindowAttributes) -> Window {
-            let w = Window { decorated: a.decorated, cursor: RefCell::new("default"), title: RefCell::new(String::new()) };
+        pub(crate) fn new(id: u64, a: WindowAttributes) -> Window {
+            let w = Window { id, decorated: a.decorated, cursor: RefCell::new("default"), title: RefCell::new(String::new()) };
             w.set_title(&a.title);
             w
         }
         pub fn id(&self) -> WindowId {
-            WindowId(1)
+            WindowId(self.id)
         }
         pub fn inner_size(&self) -> PhysicalSize<u32> {
-            event_loop::size()
+            event_loop::size(self.id)
         }
         pub fn outer_size(&self) -> PhysicalSize<u32> {
-            event_loop::size()
+            event_loop::size(self.id)
         }
         pub fn scale_factor(&self) -> f64 {
-            event_loop::scale()
+            event_loop::scale(self.id)
         }
         pub fn request_redraw(&self) {
-            event_loop::redraw();
+            event_loop::redraw(self.id);
         }
         pub fn pre_present_notify(&self) {}
         pub fn set_title(&self, t: &str) {
             if *self.title.borrow() != t {
                 *self.title.borrow_mut() = t.to_string();
-                page(&format!("{{\"title\":{}}}", quoted(t)));
+                page(&format!("{{\"window\":{},\"title\":{}}}", self.id, quoted(t)));
             }
         }
         pub fn set_cursor(&self, c: impl Into<CursorIcon>) {
             let n = c.into().name();
             if *self.cursor.borrow() != n {
                 *self.cursor.borrow_mut() = n;
-                page(&format!("{{\"cursor\":\"{n}\"}}"));
+                page(&format!("{{\"window\":{},\"cursor\":\"{n}\"}}", self.id));
             }
         }
         pub fn request_inner_size(&self, _: impl Into<Size>) -> Option<PhysicalSize<u32>> {
@@ -455,7 +477,7 @@ pub mod event_loop {
     pub(crate) use jot_web_std::link::page;
     use jot_web_wire::In;
     use std::cell::Cell;
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::marker::PhantomData;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -470,9 +492,14 @@ pub mod event_loop {
 
     /// What the page last said, and what waits to be handled.
     struct State {
-        events: VecDeque<WindowEvent>,
+        events: VecDeque<(u64, WindowEvent)>,
         user: bool,
         mods: u8,
+        windows: BTreeMap<u64, Win>,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Win {
         size: PhysicalSize<u32>,
         scale: f64,
         redraw: bool,
@@ -481,30 +508,43 @@ pub mod event_loop {
         drawing: Option<Instant>,
     }
 
-    static STATE: Mutex<State> = Mutex::new(State { events: VecDeque::new(), user: false, mods: 0, size: PhysicalSize::new(0, 0), scale: 1.0, redraw: false, drawing: None });
+    impl Win {
+        /// Whether to be drawn now; or, by a frame not drawn yet, when.
+        fn due(&self) -> Option<Option<Instant>> {
+            self.redraw.then(|| self.drawing.map(|t| t + LATE).filter(|t| *t > Instant::now()))
+        }
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { events: VecDeque::new(), user: false, mods: 0, windows: BTreeMap::new() });
     static WOKEN: Condvar = Condvar::new();
     /// A frame not said to be drawn in this time (a tab not shown) holds
     /// the next no longer.
     const LATE: Duration = Duration::from_millis(250);
 
-    pub(crate) fn size() -> PhysicalSize<u32> {
-        STATE.lock().unwrap().size
+    fn win<T>(id: u64, f: impl FnOnce(&mut Win) -> T) -> Option<T> {
+        STATE.lock().unwrap().windows.get_mut(&id).map(f)
     }
-    pub(crate) fn scale() -> f64 {
-        STATE.lock().unwrap().scale
+    pub(crate) fn size(id: u64) -> PhysicalSize<u32> {
+        win(id, |w| w.size).unwrap_or(PhysicalSize::new(1, 1))
     }
-    pub(crate) fn redraw() {
-        STATE.lock().unwrap().redraw = true;
+    pub(crate) fn scale(id: u64) -> f64 {
+        win(id, |w| w.scale).unwrap_or(1.0)
+    }
+    pub(crate) fn redraw(id: u64) {
+        win(id, |w| w.redraw = true);
+    }
+    pub(crate) fn closed(id: u64) {
+        STATE.lock().unwrap().windows.remove(&id);
     }
     /// A frame is on its way to the page (softbuffer's present).
-    pub fn presented() {
-        STATE.lock().unwrap().drawing = Some(Instant::now());
+    pub fn presented(id: WindowId) {
+        win(id.0, |w| w.drawing = Some(Instant::now()));
     }
 
     /// One thing the page said: see web/page/page.js, which writes it.
     fn said(m: &[u8]) -> Option<()> {
         let mut i = In(m);
-        let what = i.u8()?;
+        let (what, id) = (i.u8()?, i.u32()? as u64);
         let mut s = STATE.lock().unwrap();
         let state = |on: u8| if on != 0 { ElementState::Pressed } else { ElementState::Released };
         let device_id = DeviceId;
@@ -513,19 +553,19 @@ pub mod event_loop {
             let mods = i.u8()?;
             if mods != s.mods {
                 s.mods = mods;
-                s.events.push_back(WindowEvent::ModifiersChanged(Modifiers(ModifiersState::of(mods))));
+                s.events.push_back((id, WindowEvent::ModifiersChanged(Modifiers(ModifiersState::of(mods)))));
             }
         }
         match what {
             0 => {
                 let (size, scale) = (PhysicalSize::new(i.u32()?, i.u32()?), i.u32()? as f64 / 1000.0);
-                if scale != s.scale && s.size.width != 0 {
-                    s.events.push_back(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+                let w = s.windows.entry(id).or_default();
+                let was = std::mem::replace(w, Win { size, scale, ..*w });
+                if scale != was.scale && was.size.width != 0 {
+                    s.events.push_back((id, WindowEvent::ScaleFactorChanged { scale_factor: scale }));
                 }
-                s.scale = scale;
-                if size != s.size {
-                    s.size = size;
-                    s.events.push_back(WindowEvent::Resized(size));
+                if size != was.size {
+                    s.events.push_back((id, WindowEvent::Resized(size)));
                 }
             }
             1 => {
@@ -550,15 +590,15 @@ pub mod event_loop {
                     repeat,
                     plain: name(plain),
                 };
-                s.events.push_back(WindowEvent::KeyboardInput { device_id, event, is_synthetic: false });
+                s.events.push_back((id, WindowEvent::KeyboardInput { device_id, event, is_synthetic: false }));
             }
             2 => {
                 let position = PhysicalPosition::new(i.i32()? as f64, i.i32()? as f64);
                 // The last place only, as many come in a frame.
-                if let Some(WindowEvent::CursorMoved { position: p, .. }) = s.events.back_mut() {
+                if let Some((_, WindowEvent::CursorMoved { position: p, .. })) = s.events.back_mut().filter(|e| e.0 == id) {
                     *p = position;
                 } else {
-                    s.events.push_back(WindowEvent::CursorMoved { device_id, position });
+                    s.events.push_back((id, WindowEvent::CursorMoved { device_id, position }));
                 }
             }
             3 => {
@@ -571,25 +611,29 @@ pub mod event_loop {
                     4 => MouseButton::Forward,
                     b => MouseButton::Other(b as u16),
                 };
-                s.events.push_back(WindowEvent::MouseInput { device_id, state: state(on), button });
+                s.events.push_back((id, WindowEvent::MouseInput { device_id, state: state(on), button }));
             }
-            4 => s.events.push_back(WindowEvent::CursorLeft { device_id }),
+            4 => s.events.push_back((id, WindowEvent::CursorLeft { device_id })),
             5 => {
                 let lines = i.u8()? != 0;
                 let (x, y) = (i.i32()? as f64 / 100.0, i.i32()? as f64 / 100.0);
                 let delta = if lines { MouseScrollDelta::LineDelta(x as f32, y as f32) } else { MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y)) };
-                s.events.push_back(WindowEvent::MouseWheel { device_id, delta });
+                s.events.push_back((id, WindowEvent::MouseWheel { device_id, delta }));
             }
             6 => {
                 let on = i.u8()? != 0;
                 if !on && s.mods != 0 {
                     s.mods = 0;
-                    s.events.push_back(WindowEvent::ModifiersChanged(Modifiers::default()));
+                    s.events.push_back((id, WindowEvent::ModifiersChanged(Modifiers::default())));
                 }
-                s.events.push_back(WindowEvent::Focused(on));
+                s.events.push_back((id, WindowEvent::Focused(on)));
             }
-            8 => s.drawing = None,
-            9 => s.events.push_back(WindowEvent::CloseRequested),
+            8 => {
+                if let Some(w) = s.windows.get_mut(&id) {
+                    w.drawing = None;
+                }
+            }
+            9 => s.events.push_back((id, WindowEvent::CloseRequested)),
             _ => {}
         }
         WOKEN.notify_all();
@@ -631,7 +675,7 @@ pub mod event_loop {
     pub struct ActiveEventLoop {
         flow: Cell<ControlFlow>,
         ending: Cell<bool>,
-        window: Cell<bool>,
+        last: Cell<u64>,
     }
     impl ActiveEventLoop {
         pub fn exit(&self) {
@@ -643,12 +687,21 @@ pub mod event_loop {
         pub fn set_control_flow(&self, f: ControlFlow) {
             self.flow.set(f);
         }
-        /// The page is one window: a second is refused.
+        /// The first is the page; any other a window the page opens, which
+        /// the browser may refuse: it lets one be only just after a key or
+        /// a click.
         pub fn create_window(&self, a: WindowAttributes) -> Result<Window, Unsupported> {
-            if self.window.replace(true) {
-                return Err(Unsupported);
+            let id = self.last.get() + 1;
+            if id > 1 {
+                let crate::dpi::Size(w, h, dots) = a.size.unwrap_or(crate::dpi::Size(800.0, 600.0, false));
+                let by = if dots { scale(1) } else { 1.0 };
+                let ask = format!("{{\"open\":{id},\"title\":{},\"w\":{},\"h\":{}}}", link::quoted(&a.title), (w / by).ceil(), (h / by).ceil());
+                if link::ask_page(&ask, Duration::from_secs(5)).is_none_or(|a| a.first() != Some(&1)) {
+                    return Err(Unsupported);
+                }
             }
-            Ok(Window::new(a))
+            self.last.set(id);
+            Ok(Window::new(id, a))
         }
         pub fn available_monitors(&self) -> std::iter::Once<MonitorHandle> {
             std::iter::once(MonitorHandle)
@@ -665,14 +718,13 @@ pub mod event_loop {
 
         pub fn run_app<A: ApplicationHandler<()>>(self, app: &mut A) -> Result<(), Unsupported> {
             let at = ActiveEventLoop::default();
-            let id = WindowId(1);
             // Its size first: a window is as large as the page.
             {
                 let mut s = STATE.lock().unwrap();
-                while s.size.width == 0 {
+                while s.windows.get(&1).is_none_or(|w| w.size.width == 0) {
                     s = WOKEN.wait(s).unwrap();
                 }
-                s.events.retain(|e| !matches!(e, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }));
+                s.events.retain(|e| !matches!(e.1, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }));
             }
             app.resumed(&at);
             while !at.exiting() {
@@ -683,19 +735,25 @@ pub mod event_loop {
                 if user {
                     app.user_event(&at, ());
                 }
-                for e in events {
+                for (id, e) in events {
                     if at.exiting() {
                         break;
                     }
-                    app.window_event(&at, id, e);
+                    app.window_event(&at, WindowId(id), e);
                 }
-                let draw = {
+                let draw: Vec<u64> = {
                     let mut s = STATE.lock().unwrap();
-                    let free = s.drawing.is_none_or(|t| t.elapsed() > LATE);
-                    free && std::mem::take(&mut s.redraw)
+                    let due = s.windows.iter_mut().filter(|(_, w)| w.due() == Some(None));
+                    due.map(|(id, w)| {
+                        w.redraw = false;
+                        *id
+                    })
+                    .collect()
                 };
-                if draw && !at.exiting() {
-                    app.window_event(&at, id, WindowEvent::RedrawRequested);
+                for id in draw {
+                    if !at.exiting() {
+                        app.window_event(&at, WindowId(id), WindowEvent::RedrawRequested);
+                    }
                 }
                 if at.exiting() {
                     break;
@@ -708,11 +766,13 @@ pub mod event_loop {
                 };
                 let mut s = STATE.lock().unwrap();
                 while s.events.is_empty() && !s.user {
-                    if s.redraw && s.drawing.is_none_or(|t| t.elapsed() > LATE) {
+                    let now = Instant::now();
+                    // A window to be drawn now, or when its last frame is late.
+                    let due: Vec<_> = s.windows.values().filter_map(Win::due).collect();
+                    if due.contains(&None) {
                         break;
                     }
-                    let now = Instant::now();
-                    let late = s.drawing.filter(|_| s.redraw).map(|t| t + LATE);
+                    let late = due.into_iter().flatten().min();
                     let end = match (until, late) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),

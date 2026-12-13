@@ -21,8 +21,8 @@ unsafe extern "C" {
     fn host_notify(at: *const u32);
     /// Something for the page: JSON.
     fn host_page(at: *const u8, len: usize);
-    /// Pixels of the window, for the page to draw.
-    fn host_frame(at: *const u32, stride: u32, x: u32, y: u32, w: u32, h: u32, last: u32);
+    /// Pixels of a window, for the page to draw.
+    fn host_frame(window: u32, at: *const u32, stride: u32, height: u32, x: u32, y: u32, w: u32, h: u32, last: u32);
     /// Seconds east of UTC, where the browser is, at a time.
     fn host_zone(secs: f64) -> i32;
 }
@@ -194,10 +194,11 @@ pub fn page(json: &str) {
     unsafe { host_page(json.as_ptr(), json.len()) };
 }
 
-/// A part of the window for the page to draw, from pixels it copies after
+/// A part of a window for the page to draw, from pixels it copies after
 /// this returns: they must stay. `last`: the frame is whole with this one.
-pub fn frame(pixels: &'static [u32], stride: u32, x: u32, y: u32, w: u32, h: u32, last: bool) {
-    unsafe { host_frame(pixels.as_ptr(), stride, x, y, w, h, last as u32) };
+#[allow(clippy::too_many_arguments)]
+pub fn frame(window: u32, pixels: &'static [u32], stride: u32, x: u32, y: u32, w: u32, h: u32, last: bool) {
+    unsafe { host_frame(window, pixels.as_ptr(), stride, pixels.len() as u32 / stride.max(1), x, y, w, h, last as u32) };
 }
 
 pub fn zone(secs: i64) -> i32 {

@@ -23,6 +23,7 @@ impl App {
             return;
         }
         let id = self.ws().focus;
+        let before = self.ws().root.clone();
         // The last pane of a workspace stays: a workspace has one at least.
         if !self.ws_mut().root.remove(id) {
             return;
@@ -33,25 +34,33 @@ impl App {
         let ws = self.ws_mut();
         ws.zoom = None;
         ws.focus = ids[0];
-        self.open_popout_window(id, event_loop);
+        // No window for it (a browser that lets none be opened): where it was.
+        if !self.open_popout_window(id, event_loop) {
+            let ws = self.ws_mut();
+            ws.root = before;
+            ws.focus = id;
+            self.changed();
+        }
     }
 
-    /// A window of its own for pane `id`, which is in no workspace.
-    pub(super) fn open_popout_window(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
+    /// A window of its own for pane `id`, which is in no workspace; false
+    /// when there could be none.
+    pub(super) fn open_popout_window(&mut self, id: PaneId, event_loop: &ActiveEventLoop) -> bool {
         let (cols, rows) = self.panes.get(&id).map_or((80, 24), |p| (p.cols, p.rows));
         let size = winit::dpi::PhysicalSize::new((cols as i32 * self.fonts.cell_w + self.px(24.0)) as u32, (rows as i32 * self.fonts.cell_h + self.px(16.0) + self.caption_h()) as u32);
         let title = self.panes.get(&id).map(|p| p.caption.clone()).unwrap_or_default();
         let attrs = window_attributes(&format!("{title} · jot"), size);
-        let Ok(window) = event_loop.create_window(attrs) else { return };
+        let Ok(window) = event_loop.create_window(attrs) else { return false };
         let window = Rc::new(window);
-        let Ok(context) = Context::new(window.clone()) else { return };
-        let Ok(surface) = Surface::new(&context, window.clone()) else { return };
+        let Ok(context) = Context::new(window.clone()) else { return false };
+        let Ok(surface) = Surface::new(&context, window.clone()) else { return false };
         let mut popout = Popout { window, surface, canvas: Canvas::new(), pane: id, pointer: (0, 0), selecting: None, full: true };
         let inner = popout.window.inner_size();
         popout.canvas.resize(inner.width as i32, inner.height as i32);
         let _ = popout.surface.resize(NonZeroU32::new(inner.width.max(1)).unwrap(), NonZeroU32::new(inner.height.max(1)).unwrap());
         self.popouts.push(popout);
         self.changed();
+        true
     }
 
     /// A popped-out pane back in its workspace, beside the pane you are in.

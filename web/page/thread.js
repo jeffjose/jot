@@ -124,7 +124,7 @@ const host = {
   host_wait: (at, is) => void Atomics.wait(w(), at >> 2, is),
   host_notify: at => void Atomics.notify(w(), at >> 2),
   host_page: (at, n) => postMessage({ page: words8.decode(copy(at, n)) }),
-  host_frame: (at, ...rest) => postMessage({ frame: [at >>> 0, ...rest] }),
+  host_frame: (id, at, ...rest) => postMessage({ window: id, frame: [at >>> 0, ...rest] }),
   host_zone: s => -new Date(s * 1000).getTimezoneOffset() * 60,
 }
 
