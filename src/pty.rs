@@ -48,7 +48,7 @@ pub enum Output {
     Size(u64, u16, u16),
     /// A machine's server is being swapped for a newer one.
     Restarting(usize),
-    /// To close and open again as the jot at the path (`jot restart --all`).
+    /// To close and open again as the jot at the path (`jot restart`).
     Reopen(String),
     /// A machine's terminals' projects and names, as its session tells them.
     Projects(usize, Vec<(u64, String)>),

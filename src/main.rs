@@ -56,7 +56,7 @@ static RESTORING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static SHOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Opened again by `jot restart --all` (--again, its name in the session):
+/// Opened again by `jot restart` (--again, its name in the session):
 /// the same window as before, taking back its own workspaces, terminals
 /// and place.
 pub fn again() -> Option<u64> {
@@ -122,8 +122,8 @@ jot: a terminal with splits and workspaces
   jot ssh HOST    a window on HOST's session (jot installed there)
   jot status      what the session holds, and whether a window shows it
   jot resume-as CMD  run in a pane (by a program's hook): what it is resumed with after a restart
-  jot restart     swap the session's server for this jot (after an update), every pane kept running
-  jot restart --all  that, and every window closed and opened again as it was (Ctrl P, Restart jot)
+  jot restart     after an update: the session, every window and the quake window started again as this jot,
+                   each as it was, every pane kept running (Ctrl K, Restart jot)
   jot kill        end the session and every pane in it
   jot serve SOCK  a session (started by jot itself)
   jot --version

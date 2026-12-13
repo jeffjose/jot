@@ -3631,7 +3631,7 @@ impl App {
                         m.restarting = true;
                     }
                 }
-                // `jot restart --all`: this window closed and opened again as
+                // `jot restart`: this window closed and opened again as
                 // the jot installed now, as it was.
                 Output::Reopen(exe) => self.reopen_as(&exe),
                 // Another machine's terminals in its projects, with their names

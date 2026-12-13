@@ -561,7 +561,7 @@ impl App {
 }
 
 impl App {
-    /// `jot restart --all`, told by the session: this window closed and
+    /// `jot restart`, told by the session: this window closed and
     /// opened again as the jot at `exe`, as the same window (--again, its
     /// name in the session), which takes back its workspaces, terminals and
     /// place.
@@ -597,13 +597,13 @@ impl App {
 }
 
 impl App {
-    /// The palette's Restart jot: `jot restart --all`, run apart from the
+    /// The palette's Restart jot: `jot restart`, run apart from the
     /// window (which it closes and opens again), as the jot installed now.
     pub(super) fn restart_all(&mut self) {
         let exe = std::env::current_exe().map(|e| PathBuf::from(e.to_string_lossy().trim_end_matches(" (deleted)"))).unwrap_or_else(|_| PathBuf::from("jot"));
-        crate::debuglog::log(format!("restart --all as {}", exe.display()));
+        crate::debuglog::log(format!("restart as {}", exe.display()));
         self.save();
-        super::open_detached(&exe, &["restart".as_ref(), "--all".as_ref()]);
+        super::open_detached(&exe, &["restart".as_ref()]);
     }
 }
 

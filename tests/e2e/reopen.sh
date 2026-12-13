@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End to end: `jot restart --all` (the palette's Restart jot) closes every
+# End to end: `jot restart` closes every
 # window and opens it again, as the same window: its workspaces, its split,
 # its terminals (the same shells), on a display of its own (Xvfb).
 #
@@ -58,10 +58,8 @@ sleep 1
 echo "before:"; { windows; layouts; terms; } | sed "s/^/  /"
 before=$(windows; layouts; terms)
 geo=$(xdotool getwindowgeometry "$A" | grep -v Window)
-# The palette's Restart jot (it runs jot restart --all).
-key "$A" ctrl+p
-xdotool type --delay 30 "restart jot"; sleep 0.5
-key "$A" Return
+# With no flag: the session, then every window.
+j restart
 sleep 5
 echo "after:"; { windows; layouts; terms; } | sed "s/^/  /"
 after=$(windows; layouts; terms)

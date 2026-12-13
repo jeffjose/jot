@@ -24,7 +24,7 @@ pub enum Action {
     /// before.
     PickTerminal,
     NewWindow,
-    /// `jot restart --all`: the session, the quake window and every window
+    /// `jot restart`: the session, the quake window and every window
     /// as the jot installed now, each as it was.
     RestartAll,
     /// `jot restore`: the last session, kept as the session started afresh,

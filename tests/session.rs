@@ -536,7 +536,7 @@ const CAN_REOPEN: u32 = 4;
 const REOPEN_ASK: u8 = 16;
 const REOPEN: u8 = 17;
 
-/// `jot restart --all`'s word to the session, said apart from any window.
+/// `jot restart`'s word to the session, said apart from any window.
 fn ask_reopen(s: &Session, exe: &str) {
     let mut c = UnixStream::connect(s.socket()).unwrap();
     let mut o = vec![REOPEN_ASK];
@@ -553,6 +553,27 @@ fn reopen_is_told_to_the_windows_that_can_and_not_to_older_ones() {
     let f = a.expect(REOPEN, A_WHILE).expect("told to reopen");
     assert_eq!(In(&f[1..]).str(), "/some/jot");
     assert!(old.expect(REOPEN, A_WHILE).is_none(), "it would not know the message");
+}
+
+/// `jot restart` is the whole of it: the windows too, with nothing more
+/// said. The flag it once took for that, which a window from before says to
+/// the jot it updates to, is taken still.
+#[test]
+fn restart_opens_the_windows_again_with_no_flag() {
+    for args in [&["restart"][..], &["restart", "--all"][..]] {
+        let s = Session::start();
+        let a = Window::hello(&s.socket(), 1, false, CAN_SHARE | CAN_REOPEN);
+        let name = a.name;
+        std::thread::scope(|t| {
+            let out = t.spawn(|| s.jot(args));
+            std::thread::sleep(Duration::from_millis(800));
+            // Its server swapped: reached again, as a window does.
+            let mut again = Window::hello(&s.socket(), name, true, CAN_SHARE | CAN_REOPEN);
+            assert!(again.expect(REOPEN, Duration::from_secs(5)).is_some(), "{args:?}: told to open again");
+            let out = out.join().unwrap();
+            assert!(out.contains("The windows: opening again"), "{args:?}: {out}");
+        });
+    }
 }
 
 #[test]

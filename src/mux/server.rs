@@ -441,7 +441,7 @@ struct Server {
     /// The windows told terminals' numbers (Hello's caps).
     numbering: Vec<u64>,
     /// The windows that close and open again when told (CAN_REOPEN,
-    /// `jot restart --all`).
+    /// `jot restart`).
     reopening: Vec<u64>,
     /// The windows told each terminal's project and name (CAN_PROJECT),
     /// what each was told of each (encoded), and whether to tell them at
@@ -1237,7 +1237,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                     let _ = st.shutdown(std::net::Shutdown::Both);
                 }
             }
-            // `jot restart --all`: each window that can, told to close and
+            // `jot restart`: each window that can, told to close and
             // open again as the jot at `exe`.
             Ev::Said(_, ToServer::Reopen { exe }) => {
                 crate::debuglog::log(format!("session: reopening {} windows as {exe}", s.reopening.len()));

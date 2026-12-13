@@ -2,7 +2,7 @@
 //! restart goes"): the binary this window runs from is looked at every
 //! few seconds; replaced (a build, an install) and settled, the title
 //! bar's bell steps aside for "Restart to update", whose click is the
-//! palette's Restart jot (`jot restart --all`): every window closed and
+//! palette's Restart jot (`jot restart`): every window closed and
 //! opened again as it was, the terminals running on.
 
 use super::*;

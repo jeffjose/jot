@@ -100,7 +100,7 @@ pub enum ToServer {
     /// sidebar): each pane and its number. Said only to a session that told
     /// numbers (ToClient::Numbers), which knows it.
     Renumber { numbers: Vec<(u64, u32)> },
-    /// `jot restart --all`: every window that can (CAN_REOPEN) closed and
+    /// `jot restart`: every window that can (CAN_REOPEN) closed and
     /// opened again as the jot at `exe`, each as it was. Said by the jot
     /// command, not a window; the session tells the windows (ToClient::Reopen).
     Reopen { exe: String },
@@ -172,7 +172,7 @@ pub enum ToClient {
     /// comes and whenever they change.
     Numbers { numbers: Vec<(u64, u32)> },
     /// Close and open again as the jot at `exe`, as this same window (its
-    /// workspaces, terminals and place kept): `jot restart --all`, told to
+    /// workspaces, terminals and place kept): `jot restart`, told to
     /// a window that can (CAN_REOPEN).
     Reopen { exe: String },
     /// Each terminal's project and name as this machine has them (a
@@ -1049,9 +1049,11 @@ pub fn peek() -> io::Result<ToClient> {
 
 /// `jot restart`: the session's server swapped for this jot (the one
 /// installed now), every pane running on as it was, the windows reaching
-/// it again by themselves. `--all` (the palette's Restart jot): the windows
-/// too, each closed and opened again as this jot, as it was.
-fn restart(all: bool) -> i32 {
+/// it again by themselves; then the windows and the quake window too, each
+/// closed and opened again as this jot, as it was (the palette's Restart jot
+/// is this). It was asked for with --all; a window from then still says so
+/// to the jot installed now, so it is taken and means nothing.
+fn restart() -> i32 {
     let path = socket();
     let Ok(mut s) = UnixStream::connect(&path) else {
         println!("No session running.");
@@ -1082,7 +1084,7 @@ fn restart(all: bool) -> i32 {
             let same = before.is_some() && server_pid(&path) == before;
             let panes = if panes == 1 { "1 pane".to_string() } else { format!("{panes} panes") };
             println!("The session's server is now {}: {panes} running on{}.", crate::version(), if same { "" } else { " (in a new process)" });
-            if all {
+            if had > 0 {
                 reopen_windows(&exe, had);
             }
             if crate::remote::quake_restart(&exe) {
@@ -1207,7 +1209,7 @@ pub fn command(args: &[String]) -> i32 {
             println!("{}", if ended == 0 { "No session running.".to_string() } else { "The session ended, and its panes.".to_string() });
             0
         }
-        Some("restart") => restart(args.iter().any(|a| a == "--all")),
+        Some("restart") => restart(),
         _ => 2,
     }
 }
@@ -1557,7 +1559,7 @@ pub fn window_id() -> u64 {
         if crate::quake_mode() {
             return QUAKE_WINDOW;
         }
-        // Opened again by `jot restart --all`: the same window as before.
+        // Opened again by `jot restart`: the same window as before.
         if let Some(id) = crate::again() {
             return id;
         }
@@ -1634,7 +1636,7 @@ pub const CAN_SHARE: u32 = 1;
 pub const CAN_NUMBER: u32 = 2;
 
 /// A window that closes and opens again as a newer jot when told
-/// (ToClient::Reopen, `jot restart --all`).
+/// (ToClient::Reopen, `jot restart`).
 pub const CAN_REOPEN: u32 = 4;
 
 /// A window that shows another machine's terminals in that machine's
