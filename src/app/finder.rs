@@ -1445,6 +1445,9 @@ impl App {
                     self.finder_rows();
                     self.full = true;
                     self.redraw();
+                } else if self.settings_after && matches!(p.step, Some(Step::Theme { .. })) {
+                    self.close_overlay();
+                    self.settings_again();
                 } else if p.step.is_some() {
                     self.drop_step();
                 } else {
@@ -1556,6 +1559,7 @@ impl App {
                 self.theme_preview = None;
                 self.retint();
                 self.close_overlay();
+                self.settings_again();
             }
             Action::QuitAll if self.at_stake(&item.action) => {
                 // (Closing a workspace is not asked: its terminals run on.)

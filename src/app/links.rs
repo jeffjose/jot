@@ -339,7 +339,7 @@ pub fn color_of(text: &str) -> Option<(u32, u8)> {
     Some((rgb, alpha))
 }
 
-/// How colours written in a pane are shown (Settings › Colors in output;
+/// How colours written in a pane are shown (Settings › Terminal, Color previews;
 /// the "jot: colors in output" canvas).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ColorMarks {

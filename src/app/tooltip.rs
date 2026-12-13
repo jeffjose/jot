@@ -23,6 +23,9 @@ impl App {
             let key = self.menu.as_ref()?.top.as_ref()?.chips[i].key;
             return (!key.is_empty()).then(|| (r, key.to_string()));
         }
+        if let Some(tip) = self.settings_tip() {
+            return Some(tip);
+        }
         if self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.drag.is_some() || self.switcher.is_some() {
             return None;
         }

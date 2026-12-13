@@ -3731,7 +3731,6 @@ pub mod icons {
     pub const CLOSE: char = '\u{e1b1}';
     pub const MINUS: char = '\u{e2a4}';
     pub const CHEVRON_DOWN: char = '\u{e2a5}';
-    pub const ARROW_RIGHT: char = '\u{e04d}';
     pub const SIDEBAR: char = '\u{e300}';
     pub const PLUS: char = '\u{e301}';
     pub const MONITOR: char = '\u{e302}';

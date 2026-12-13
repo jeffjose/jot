@@ -32,7 +32,7 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    fn of(c: &Config) -> Shape {
+    pub(super) fn of(c: &Config) -> Shape {
         // As dragged; else as its width and alignment say.
         let width = c.quake_width.clamp(10, 100) as f32;
         let (left, right) = if c.quake_left >= 0.0 && c.quake_right >= 0.0 {
@@ -54,6 +54,18 @@ impl Shape {
             bottom: c.quake_position.eq_ignore_ascii_case("bottom"),
             pointer: !c.quake_monitor.eq_ignore_ascii_case("primary"),
             all_workspaces: c.quake_all_workspaces,
+        }
+    }
+
+    /// Which side it keeps to: as dragged, when its edges say so (one
+    /// against the screen's, or both as far in), else as set.
+    pub(super) fn align<'a>(&self, set: &'a str) -> &'a str {
+        let (l, r) = (self.left > 0.5, self.right > 0.5);
+        match (l, r) {
+            (false, true) => "left",
+            (true, false) => "right",
+            (true, true) if (self.left - self.right).abs() < 1.0 => "center",
+            _ => set,
         }
     }
 

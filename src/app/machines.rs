@@ -59,7 +59,7 @@ impl App {
             }).count();
             w += self.machines.get(k).map_or(0, |m| m.listing.len());
             let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
-            format!("{} · {}", plural(w, "workspace"), plural(t, "terminal"))
+            format!("{}, {}", plural(w, "workspace"), plural(t, "terminal"))
         };
         let mut rows = vec![MachineRow { host: String::new(), name: self.machine_name(0), state: "This computer".into(), why: None, counts: counts(0), k: Some(0), downloads: self.config.downloads.clone() }];
         for spec in &self.config.machine {
@@ -132,6 +132,11 @@ impl App {
             let at = lines.iter().position(|l| l.trim() == want)?;
             Some(lines[..at].iter().rposition(|l| l.trim() == "[[machine]]").unwrap_or(at) + 1)
         });
+        self.open_in_editor(&path, line);
+    }
+
+    /// A file of jot's in your editor, in a pane to the right, at `line`.
+    pub(super) fn open_in_editor(&mut self, path: &std::path::Path, line: Option<usize>) {
         let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "vi".into());
         let at = line.map(|n| format!(" +{n}")).unwrap_or_default();
         let quoted = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
@@ -163,13 +168,12 @@ impl App {
                     name: TextField::new(&spec.as_ref().map(|s| s.shown().to_string()).unwrap_or_else(|| row.name.clone())),
                     host: TextField::new(&row.host),
                     downloads: TextField::new(&row.downloads),
-                    focus: 0,
+                    focus: if row.host.is_empty() { 3 } else { 1 },
                     start: spec.as_ref().is_none_or(|s| s.on_start()),
                 };
                 if let Some(s) = &mut self.settings {
                     s.medit = Some(edit);
                     s.madd = None;
-                    s.scroll = 0;
                 }
             }
             Hit::MachineReconnect(k) => {
@@ -201,10 +205,6 @@ impl App {
                     }
                 }
             }
-            Hit::MachineConfig => {
-                self.close_settings();
-                self.open_config_at(None);
-            }
             Hit::MachineAddField => {
                 if let Some(s) = &mut self.settings {
                     if s.madd.is_none() {
@@ -235,18 +235,6 @@ impl App {
                 if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
                     e.start = start;
                 }
-            }
-            Hit::EditRemove => {
-                let Some(e) = self.settings.as_mut().and_then(|s| s.medit.take()) else { return };
-                if let Some(k) = self.machines.iter().position(|m| m.host.as_deref() == Some(e.was.as_str())) {
-                    self.machines[k].added = false;
-                }
-                self.forget_machine(&e.was);
-            }
-            Hit::EditConfig => {
-                let was = self.settings.as_ref().and_then(|s| s.medit.as_ref()).map(|e| e.was.clone()).unwrap_or_default();
-                self.close_settings();
-                self.open_config_at(Some(&was).filter(|h| !h.is_empty()).map(String::as_str));
             }
             Hit::EditCancel => {
                 if let Some(s) = &mut self.settings {
@@ -602,4 +590,43 @@ pub(super) fn ssh_where(host: &str) -> (String, u16, Option<String>) {
     let me = std::env::var("USER").unwrap_or_default();
     let user = get("user ").filter(|u| *u != me);
     (get("hostname ").unwrap_or_else(|| host.to_string()), get("port ").and_then(|p| p.parse().ok()).unwrap_or(22), user)
+}
+
+impl App {
+    /// Row `i`'s machine in config.toml, in your editor.
+    pub(super) fn machine_config(&mut self, i: usize) {
+        let host = self.machine_rows().get(i).map(|r| r.host.clone()).unwrap_or_default();
+        self.close_settings();
+        self.open_config_at(Some(host.as_str()).filter(|h| !h.is_empty()));
+    }
+
+    /// Row `i`'s machine taken out.
+    pub(super) fn machine_remove(&mut self, i: usize) {
+        let Some(host) = self.machine_rows().get(i).map(|r| r.host.clone()).filter(|h| !h.is_empty()) else { return };
+        if let Some(k) = self.machines.iter().position(|m| m.host.as_deref() == Some(host.as_str())) {
+            self.machines[k].added = false;
+        }
+        self.forget_machine(&host);
+        if let Some(s) = &mut self.settings {
+            s.medit = None;
+        }
+        self.side_dirty = true;
+    }
+}
+
+/// Why a machine cannot be reached, as its row in Settings has it; in full
+/// under the pointer. From what explain() made of ssh's words.
+pub(super) fn reason(why: &str) -> &'static str {
+    match short_why(why) {
+        "key changed" => "Host key changed",
+        "key not trusted" => "Host key not trusted",
+        "name not known" => "Unknown host",
+        "keys refused" => "Permission denied",
+        "no ssh there" => "Connection refused",
+        "no answer" => "Connection timed out",
+        "no route" => "Network unreachable",
+        "jot missing" => "jot not installed",
+        "other jot" => "Different version of jot",
+        _ => "Cannot connect",
+    }
 }

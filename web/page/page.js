@@ -186,7 +186,7 @@ async function wanted(m) {
   // Off, or at another port, in Settings: this one is on its way out.
   if (m.moved === 0) {
     over = true
-    say('jot in the browser is off.\nSettings › Browser, in jot on the machine, turns it on again.', true)
+    say('jot in the browser is off.\nSettings › Machines, in jot on the machine, turns it on again.', true)
   } else if (m.moved) {
     over = true
     say(`Going to port ${m.moved}…`, true)

@@ -302,7 +302,7 @@ pub struct Config {
     #[serde(default = "default_web_port")]
     pub web_port: u16,
     /// The size of the text in a browser's tab, as last set there (Ctrl - and
-    /// +, or Settings › Browser); none, as everywhere.
+    /// +, or Settings › Machines); none, as everywhere.
     #[serde(default)]
     pub web_font_size: Option<f32>,
     /// Bold text drawn in the font's bold; off (the default), in its

@@ -92,7 +92,7 @@ pub const MARK_NAMES: [&str; 16] = ["Pen", "Moon", "Server", "Code", "Play", "Ga
 /// its name.
 pub const COLORS: [(u32, &str); 8] = [(0x3E63DD, "Indigo"), (0x00A2C7, "Cyan"), (0x12A594, "Teal"), (0x46A758, "Grass"), (0xFFC53D, "Amber"), (0xF76B15, "Orange"), (0xD6409F, "Pink"), (0x8E4EC6, "Purple")];
 
-/// A project as Settings › Projects shows it.
+/// A project as Settings › Workspaces shows it.
 pub struct ProjectRow {
     pub project: Project,
     /// The repositories its terminals are in, shortened (~/scripts/jot).
@@ -367,7 +367,7 @@ impl App {
     }
 
     /// A pane's project as its folder says, nothing set by hand counted:
-    /// a project whose folders hold it (Settings › Projects); on this
+    /// a project whose folders hold it (Settings › Workspaces); on this
     /// machine, the git repository it is in; on another, whose files are
     /// not here to look in, a folder of a project's name on its way down
     /// (~/src/jot there is jot, as ~/scripts/jot is here).
@@ -541,7 +541,7 @@ impl App {
         self.redraw();
     }
 
-    /// Each project known here as Settings › Projects lists it: the
+    /// Each project known here as Settings › Workspaces lists it: the
     /// folders its terminals are in (their repositories), and the
     /// terminals put in it by hand, by name.
     pub(super) fn project_rows(&self) -> Vec<ProjectRow> {
@@ -987,7 +987,7 @@ impl Told {
 
 thread_local! {
     /// When the projects file was read, as its time of change: read again
-    /// once it changes (Settings › Projects in a window here).
+    /// once it changes (Settings › Workspaces in a window here).
     static READ_AT: RefCell<Option<std::time::SystemTime>> = const { RefCell::new(None) };
 }
 

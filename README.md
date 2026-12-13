@@ -40,7 +40,7 @@ matter, see the ports it listens on.
 Every terminal runs in a session that outlives the window. Close the window
 and the shells, builds and logs carry on; run `jot` and they are back where
 you left them. After a reboot, jot brings your layout and scrollback back, and resumes
-Claude Code, agy and Codex where they were; Settings › Startup opens it by
+Claude Code, agy and Codex where they were; Settings › General opens it by
 itself as you log in.
 
 <p align="center"><img src="docs/restore.png" width="520" alt="jot offering to restore the last session"></p>
@@ -75,7 +75,7 @@ What you type shows at once, however far the machine: it is drawn as it is
 sent, and put right by what comes back, as mosh does (a password is not shown).
 `?lag=80` after the address is a link that slow, to see how it feels.
 
-Off in Settings › Browser, or with `web = false`; another port with `web-port`.
+Off in Settings › Machines, or with `web = false`; another port with `web-port`.
 
 ### And the small things
 

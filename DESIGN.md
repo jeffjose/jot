@@ -16,8 +16,8 @@ time, and the reader always knows what it means.
   weights of text, `text`, `dim`, `faint`. No surface has a color of its
   own; a new theme recolors everything.
 - **The accent is for what you pick**: the menu row under the pointer, the
-  chosen theme card, a switch that is on, the field being typed in, the
-  one filled button. Never for where you are.
+  one filled button. A switch, on or off, a field and a list are neutral.
+  Never for where you are.
 - **Where you are is neutral**: a lighter step behind a row or a caption, a
   thin light ring with a gap around a dot or a picture. Focus never tints.
 - **The workspace's color is the one hue that identifies.** It lives on
@@ -25,7 +25,7 @@ time, and the reader always knows what it means.
   one too, its red (`#E54D2E`), for the quake window's square.
   A project is gray: its badge, its mark in the sidebar, its mark and
   name only, so one thing never wears two colors. It wears a color only
-  when given one by hand (Settings › Projects, or a pane's badge menu).
+  when given one by hand (Settings › Workspaces, or a pane's badge menu).
 - **No status colors.** No green for done, red for failed, blue for
   running, amber for news. They read as another workspace's color, and
   most of the time say "fine". State, when it has to be shown, is a word
@@ -56,7 +56,12 @@ time, and the reader always knows what it means.
 - **Geist** for the interface, **Fira Code** in the terminal. One UI size
   (13 px) with a small one for counts and keys; hierarchy comes from
   `text` / `dim` / `faint`, not from sizes.
-- Section headings in Settings: a title and one dim line under it.
+- **Settings** (settings.rs, settings_page.rs; the "jot: Settings" canvas):
+  seven pages and a field that finds a setting in any of them. One line a
+  setting: a plain name of a word or three, its control at the right, no
+  sentence under it; two or three choices in view, more in a list. Group
+  names small and dim. A small arrow only on what was changed. A list's row
+  opens where it is. What needs more words has them under the pointer.
   Groups inside lists: small capitals, faint.
 
 ## Parts
@@ -173,7 +178,7 @@ time, and the reader always knows what it means.
   a time (2026-12-07T22:45:00Z, 23:47:05), a colour (#3E63DD); a
   click copies one; their strip is Copy and Insert (a hash's the ⌄ too). A
   colour (#3E63DD, #fff8, rgb(), rgba(), hsl(), hsla()) is shown as itself
-  in the pane as Settings › Colors in output has it ("jot: colors in
+  in the pane as Settings › Terminal, Color previews has it ("jot: colors in
   output" canvas): Background (the default: its colour behind it in a
   rounded box, its text black or white, a faint edge when it is close to
   the pane's own, a checkerboard under a see-through one), Soft background,
@@ -193,14 +198,14 @@ time, and the reader always knows what it means.
   step (Name, Port, Login, jot), why in words and the fix when it is
   yours ("Check the key in a pane"). A red dot on the chip while any
   machine cannot be reached. The arrows move, Enter goes, Esc shuts.
-- **Startup** (login.rs; Settings › Startup): "Open jot at login" is a file
+- **Startup** (login.rs; Settings › General): "Open at login" is a file
   in the desktop's startup folder that runs `jot --login`, which brings the
   last session back unasked, its agents resumed (resume.rs). No root, no
   service: a user's systemd has no word of when there is a screen on every
   desktop (XFCE), and starts its own before one.
 - **Themes** (themes.rs): a few of jot's own (Default, Default Light, the
   well known); the thousand and more of iTerm2-Color-Schemes not in jot but
-  asked for once, in the picker (Ctrl K, Theme; Settings' and a pane's More
+  asked for once, in the picker (Ctrl K, Theme; Settings › Appearance, and a pane's More
   themes…), from then on searched there as typed, each shown as it is moved
   over. One taken is written to the themes folder beside config.toml, as
   Ghostty writes one; any Ghostty theme put there is listed (Yours).
@@ -330,7 +335,7 @@ time, and the reader always knows what it means.
 
 - **Machines** are config.toml's [[machine]] blocks (host, name, downloads,
   connect); Settings › Machines shows each, connected or not and why,
-  with Edit… for its own settings, and writes them in place.
+  its ⋮ with Edit, Test and Remove, and writes them in place.
 - **Sending a file to another machine**: a path's menu, Send to › one
   level of machines, saved in that machine's Downloads folder (a name
   there kept, the new one name-2.ext). Moved with rsync over ssh, not

@@ -1,5 +1,5 @@
 //! How jot in the browser stands, as the one giving it says (webhost.rs)
-//! and Settings › Browser shows: a line in a file beside the session's
+//! and Settings › Machines shows: a line in a file beside the session's
 //! socket, so that any window can tell, in a browser or not.
 
 use std::path::PathBuf;

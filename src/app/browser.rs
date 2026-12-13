@@ -1,7 +1,7 @@
-//! Settings › Browser: jot in the browser on or off, its port, and how it
+//! Settings › Machines, Browser access: jot in the browser on or off, its port, and how it
 //! stands (webstate.rs), its page opened from there.
 
-use super::settings::{Hit, BROWSER};
+use super::settings::{Hit, MACHINES};
 use super::*;
 use crate::webstate::{self, State};
 
@@ -20,7 +20,7 @@ impl App {
                 s.web_port = Some(f);
             }
             Hit::WebCopy if !url.is_empty() => {
-                s.web_copied = true;
+                s.copied = Some(hit);
                 self.clip_set(url, false);
             }
             #[cfg(target_arch = "wasm32")]
@@ -68,7 +68,7 @@ impl App {
     /// with it: to the new port, or it says that it is off.
     pub(super) fn web_moved(&mut self) {
         if let Some(s) = &mut self.settings {
-            s.web_copied = false;
+            s.copied = None;
         }
         #[cfg(target_arch = "wasm32")]
         std::link::page(&format!("{{\"moved\":{}}}", if self.config.web { self.config.web_port } else { 0 }));
@@ -77,7 +77,7 @@ impl App {
     /// While its page of Settings is open: drawn again when how it stands
     /// changes. When to look next.
     pub(super) fn web_tick(&mut self) -> Option<Duration> {
-        let s = self.settings.as_ref().filter(|s| s.section == BROWSER)?;
+        let s = self.settings.as_ref().filter(|s| s.section == MACHINES)?;
         if webstate::read() != s.web_state {
             self.full = true;
             self.redraw();

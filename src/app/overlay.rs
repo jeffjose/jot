@@ -190,6 +190,7 @@ impl App {
     pub(super) fn open_palette_with(&mut self, typed: &str) {
         self.menu = None;
         self.settings = None;
+        self.settings_after = false;
         let mut p = Palette::new();
         // `>` (Ctrl P) and the like: the chip, not the character.
         match typed.chars().next().and_then(palette::Scope::of) {

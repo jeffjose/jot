@@ -59,6 +59,7 @@ mod popout;
 mod restore;
 mod roamer;
 mod settings;
+mod settings_page;
 mod slash;
 mod sidebar;
 mod sidelist;
@@ -560,6 +561,8 @@ pub struct App {
     /// drawn again over whatever changed, not the window drawn whole.
     pub(super) floats_under: Vec<(Rect, Vec<u32>)>,
     settings: Option<settings::Settings>,
+    /// Settings opened again once the theme picker it opened is done.
+    settings_after: bool,
     find: Option<find::Find>,
     /// The link lit under the pointer: a chip behind it.
     link: Option<links::Link>,
@@ -1044,6 +1047,7 @@ impl App {
             replaced: Vec::new(),
             tip_shown: None,
             tip_wait: None,
+            settings_after: false,
             tip_last: None,
             tip_quiet: None,
             tip_quiet_at: None,
@@ -5259,7 +5263,7 @@ impl App {
         }
         if let Some((pr, differs)) = project {
             // A pane with a look of its own (not its project's): a dot of
-            // its color at the badge's end, as Settings › Projects says.
+            // its color at the badge's end, as Settings › Workspaces says.
             if differs {
                 let (d, end) = (self.px(5.0), x - self.px(6.0));
                 let bh = self.fonts.ui.height - self.px(1.0);
@@ -6040,7 +6044,7 @@ impl App {
         };
         // Keys typed and never answered (guess.rs).
         let soon = self.guess_tick().map_or(soon, |at| soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)));
-        // Settings › Browser, as it starts or cannot (browser.rs).
+        // Settings › Machines, as it starts or cannot (browser.rs).
         let soon = self.web_tick().map_or(soon, |d| d.min(soon));
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + soon));
         // The window has kept its size: its programs told it, each drawing

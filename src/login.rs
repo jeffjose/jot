@@ -21,7 +21,7 @@ fn exe() -> String {
 fn entry(exe: &str) -> String {
     // As the desktop entry format quotes an argument.
     let quoted: String = exe.chars().flat_map(|c| if "\"`$\\".contains(c) { vec!['\\', '\\', c] } else if c == '%' { vec!['%', '%'] } else { vec![c] }).collect();
-    format!("[Desktop Entry]\nType=Application\nName=jot\nComment=Opened at login with everything as it was (Settings › Startup in jot)\nExec=\"{quoted}\" --login\nIcon=jot\nTerminal=false\nStartupWMClass=jot\nX-GNOME-Autostart-enabled=true\n")
+    format!("[Desktop Entry]\nType=Application\nName=jot\nComment=Opened at login with everything as it was (Settings › General in jot)\nExec=\"{quoted}\" --login\nIcon=jot\nTerminal=false\nStartupWMClass=jot\nX-GNOME-Autostart-enabled=true\n")
 }
 
 /// Whether it is to. One turned off in the desktop's own settings is kept
