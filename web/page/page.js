@@ -6,7 +6,7 @@
 // and listens to it as to its own.
 
 const note = document.getElementById('note')
-// As tools/web.sh links the wasm: what it starts with, and may grow to.
+// As build.rs links the wasm: what it starts with, and may grow to.
 const PAGES = { initial: 1024, maximum: 32768 }
 
 const say = (text, over = false) => {

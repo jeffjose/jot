@@ -68,13 +68,9 @@ every terminal of a machine: pick one and the pane you are in shows it.
 `http://localhost:5680` is jot too: the same terminals, beside the window or
 without one, in Chrome on the same machine. It is jot itself, built for wasm;
 what it asks of files and programs, the session answers. Maximize puts it over
-the whole screen, where Chrome leaves it `Ctrl W`, `Ctrl T` and `Ctrl N`. To
-build it in, before `cargo build`:
-
-```sh
-rustup target add wasm32-wasip1-threads
-tools/web.sh
-```
+the whole screen, where Chrome leaves it `Ctrl W`, `Ctrl T` and `Ctrl N`. It
+is built in with jot, by the same `cargo build --release`; `JOT_WEB=0` leaves
+it out.
 
 Off in Settings, or with `web = false`; another port with `web-port`.
 

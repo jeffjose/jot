@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime};
 
 use jot_web_wire::{self as wire, In, Out, Stat};
 
-/// What the page is made of. The wasm is there when it was built before
-/// jot was (tools/web.sh); JOT_WEB_DIR, for working on them, has them read
+/// What the page is made of. The wasm is built by
+/// build.rs; JOT_WEB_DIR, for working on them, has them read
 /// anew each time.
 const PAGE: &str = include_str!("../web/page/index.html");
 const SCRIPTS: [(&str, &str); 3] = [("/page.js", include_str!("../web/page/page.js")), ("/link.js", include_str!("../web/page/link.js")), ("/thread.js", include_str!("../web/page/thread.js"))];
@@ -203,7 +203,7 @@ fn serve(s: TcpStream, port: u16) -> io::Result<()> {
                 let read = dir.as_ref().and_then(|d| std::fs::read(d.join("jot.wasm.gz")).ok());
                 let wasm = read.as_deref().unwrap_or(WASM);
                 if wasm.is_empty() {
-                    answer(&mut w, "404 Not Found", "text/plain", "", b"This jot was built without its browser half: run tools/web.sh, then build it again.")?;
+                    answer(&mut w, "404 Not Found", "text/plain", "", b"This jot was built without its browser half: its build said why.")?;
                 } else {
                     answer(&mut w, "200 OK", "application/wasm", "Content-Encoding: gzip\r\n", wasm)?;
                 }

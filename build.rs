@@ -25,11 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
-    // jot for a browser, as tools/web.sh last built it: given by webhost.rs.
-    // Empty when it was not; the page then says so.
-    let wasm = root.join("target/web/jot.wasm.gz");
-    println!("cargo:rerun-if-changed={}", wasm.display());
-    std::fs::write(PathBuf::from(std::env::var("OUT_DIR")?).join("jot.wasm.gz"), std::fs::read(&wasm).unwrap_or_default())?;
+    if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a != "wasm32") {
+        browser(&root)?;
+    }
     let ghostty = root.join("vendor/ghostty");
     if !ghostty.join("build.zig").exists() {
         panic!("vendor/ghostty is empty: run `git submodule update --init`");
@@ -152,4 +150,79 @@ fn bindings(prefix: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> 
     let out = PathBuf::from(std::env::var("OUT_DIR")?);
     bindings.write_to_file(out.join("ghostty.rs"))?;
     Ok(())
+}
+
+const WEB: &str = "wasm32-wasip1-threads";
+
+/// jot for a browser, built into this one, which gives it (webhost.rs):
+/// the same source built by the same Cargo for wasm (web/), packed, as
+/// jot.wasm.gz. Built again at each commit and when web/ changes, not at
+/// every edit of src/: it takes as long as jot does. A debug build takes
+/// the last one built, if any; JOT_WEB=0 leaves it out, JOT_WEB=1 builds
+/// it whatever the build. When it cannot be built, jot is, without it.
+fn browser(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let out = PathBuf::from(std::env::var("OUT_DIR")?);
+    let packed = out.join("jot.wasm.gz");
+    println!("cargo:rerun-if-changed=web");
+    println!("cargo:rerun-if-env-changed=JOT_WEB");
+    let asked = std::env::var("JOT_WEB").ok();
+    // Its own target folder: Cargo holds the one this build is in. From
+    // somewhere else (cargo install), one kept, so that the crates are
+    // built once and not at every update.
+    let dir = match std::env::var_os("HOME").filter(|_| !out.starts_with(root.join("target"))) {
+        Some(home) => std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(home).join(".cache")).join("jot/web-build"),
+        None => root.join("target/web-build"),
+    };
+    let wasm = dir.join(WEB).join("release/jot.wasm");
+    let build = match asked.as_deref() {
+        Some("0") => {
+            std::fs::write(packed, [])?;
+            return Ok(());
+        }
+        Some(_) => true,
+        None => std::env::var("PROFILE")? == "release",
+    };
+    let made = if build { wasm_jot(root, &dir) } else { Ok(()) };
+    if let Err(e) = &made {
+        println!("cargo:warning=jot is built without its browser half: {e}");
+    }
+    let bytes = match made.is_ok() && wasm.exists() {
+        true => Command::new("gzip").args(["-9", "-n", "-c"]).arg(&wasm).output().ok().filter(|o| o.status.success()).map(|o| o.stdout).unwrap_or_default(),
+        false => Vec::new(),
+    };
+    std::fs::write(packed, bytes)?;
+    Ok(())
+}
+
+fn wasm_jot(root: &Path, dir: &Path) -> Result<(), String> {
+    // Rust's library for it, had from rustup when it is not there.
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let there = Command::new(&rustc).args(["--print", "target-libdir", "--target", WEB]).output().is_ok_and(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).is_dir());
+    if !there && !Command::new("rustup").args(["target", "add", WEB]).status().is_ok_and(|s| s.success()) {
+        return Err(format!("Rust's {WEB} is not installed (rustup target add {WEB})"));
+    }
+    let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    // This build's own settings are not that one's.
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        let kept = ["CARGO_HOME", "CARGO_NET_OFFLINE", "CARGO_HTTP_PROXY"].contains(&k.as_str());
+        if !kept && (k.starts_with("CARGO_") || ["RUSTFLAGS", "RUSTC_WORKSPACE_WRAPPER", "TARGET", "HOST", "PROFILE", "OPT_LEVEL", "DEBUG", "OUT_DIR", "NUM_JOBS", "MAKEFLAGS", "MFLAGS"].contains(&k.as_str())) {
+            c.env_remove(k);
+        }
+    }
+    // Its memory: as web/page/page.js makes it, in pages of 64 KB.
+    let flags = "-Ctarget-feature=+simd128 -Clink-arg=--initial-memory=67108864 -Clink-arg=--max-memory=2147483648 -Clink-arg=-zstack-size=4194304 -Cstrip=symbols";
+    let o = c
+        .args(["build", "--release", "--bin", "jot", "--target", WEB, "--target-dir"])
+        .arg(dir)
+        .env("CARGO_TARGET_WASM32_WASIP1_THREADS_RUSTFLAGS", flags)
+        .current_dir(root)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if o.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    eprintln!("{said}");
+    Err(said.lines().find(|l| l.starts_with("error")).unwrap_or("its build failed").to_string())
 }
