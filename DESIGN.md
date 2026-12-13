@@ -139,7 +139,7 @@ time, and the reader always knows what it means.
   localhost:5173, [::1]:8080: opened over http), a file or a folder puts
   a chip (the text color, faint) behind
   it at once and shows the hand. One click copies it (the URL, the path
-  with its line, the hash as it reads), "✓ Copied" over the pointer a
+  with its line, the hash as it reads), its strip's Copy saying ✓ Copied a
   moment; a double click or a Ctrl click opens it (the "jot: link
   affordance" canvas, D); a drag from it carries it (below). In a program
   that takes the mouse (Claude Code, vim) too: a click on a link is the
@@ -147,21 +147,24 @@ time, and the reader always knows what it means.
   of buttons right over the pointer ("B" on the "jot: link card rework"
   canvas; placed as its "B, placed" board: its first button over where
   the pointer was, above the link's first row, under its last with no
-  room above; only the window's edges slide it): Open (↗; no Copy, as a
-  click copies), with its tooltip (Open in browser, Open at line N,
-  Open in jog, Open a pane here), and the eye (Preview, Show its lines,
-  Show what is in it; over the strip where under it is the peek) for
-  a file, a folder, a picture or a video. Its goals are two: copy
-  it, or see it. On the eye, or rested a second longer, the peek, on top
+  room above; only the window's edges slide it; what is on it H5 on the
+  "jot: not built yet" canvas), each an icon and a word, a line between:
+  Copy always, first; a ⌄ with the other ways to copy it (the menu's Copy
+  as ›); Insert (at the prompt); Open (its tooltip where: Open in browser,
+  at line N, in jog); Peek for a file, a folder, a picture or a video; and
+  a ⋮ with its whole menu. A folder has cd here and In a pane for Insert
+  and Open, a picture Copy image for Insert, a video Play for Open; on
+  another machine no Open of a file. Too narrow a window keeps the word on
+  Copy alone. Copied, by the button or a click on the link, Copy says ✓
+  Copied a moment, in its own width. On Peek, or rested a second longer, the peek, on top
   of the strip from its left edge (its right edge near the window's): a
   picture or a video (jog's picture, a video's play mark and length, a
   picture's size in its corner), a file's lines, a folder's names; a URL
-  has none. No names, details or words on
-  any of it. Things to copy, not links, get the chip
+  has none. Things to copy, not links, get the chip
   and the hand too: a size (5.7GiB, 6.7 GB, ls -h's 4.0K), a commit's hash,
   a UUID, an email address, a version (v0.30.5), a duration (3.4s, 2m30s),
   a time (2026-12-07T22:45:00Z, 23:47:05), a colour (#3E63DD); a
-  click copies one; they have no strip. A
+  click copies one; their strip is Copy and Insert (a hash's the ⌄ too). A
   colour (#3E63DD, #fff8, rgb(), rgba(), hsl(), hsla()) is shown as itself
   in the pane as Settings › Colors in output has it ("jot: colors in
   output" canvas): Background (the default: its colour behind it in a

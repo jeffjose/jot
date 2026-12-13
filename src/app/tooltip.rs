@@ -53,20 +53,19 @@ impl App {
             if let Some((r, act)) = card.hits.iter().find(|(r, _)| r.contains(x, y)) {
                 use super::card::Do;
                 use super::links::Target;
+                // (A button's word says it, but for where Open opens it.)
                 let words = match (act, &card.link.target) {
-                    (Do::Copy(_), Target::Url(_)) => "Copy link".to_string(),
-                    (Do::Copy(_), Target::Text(_, kind)) => format!("Copy {}", kind.name()),
+                    (Do::Copy(_) | Do::Chip(_), _) => return None,
+                    (Do::As, _) => "Copy as".to_string(),
+                    (Do::More, _) => "More".to_string(),
                     (Do::Open, Target::Text(..)) => return None,
-                    (Do::Copy(_), _) => "Copy path".to_string(),
                     (Do::Open, Target::Url(_)) => "Open in browser".to_string(),
                     (Do::Open, Target::Folder(_)) => "Open a pane here".to_string(),
                     (Do::Open, Target::File(..)) if card.media.is_some() => if super::card::jog() { "Open in jog" } else { "Open" }.to_string(),
                     (Do::Open, Target::File(_, Some(n))) => format!("Open at line {n}"),
                     (Do::Open, Target::File(..)) => "Open in editor".to_string(),
                     (Do::Insert, _) => "Insert at prompt".to_string(),
-                    (Do::Peek, Target::Folder(_)) => "Show what is in it".to_string(),
-                    (Do::Peek, Target::File(..)) if card.media.is_some() => "Preview".to_string(),
-                    (Do::Peek, _) => "Show its lines".to_string(),
+                    (Do::Peek, _) => return None,
                 };
                 return Some((*r, words));
             }

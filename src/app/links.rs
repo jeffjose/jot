@@ -978,15 +978,16 @@ impl App {
         let text = link.target.text();
         self.clip_set(text.clone(), false);
         self.link = Some(link);
-        self.copied_flash = Some((self.pointer, Instant::now()));
         // Its card as it was (the press, starting a selection, put it out):
         // a colour's, its row ticked.
         if self.card.is_none() {
             self.card_due = None;
             self.card = self.make_card();
         }
-        if let Some(c) = self.card.as_mut() {
-            c.copied = Some((super::card::Do::Copy(text), Instant::now()));
+        // Its strip's Copy says so; over the pointer where there is none.
+        match self.card.as_mut() {
+            Some(c) => c.copied = Some((super::card::Do::Copy(text), Instant::now())),
+            None => self.copied_flash = Some((self.pointer, Instant::now())),
         }
         self.full = true;
         self.redraw();
