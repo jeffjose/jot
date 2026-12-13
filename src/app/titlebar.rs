@@ -57,17 +57,26 @@ pub struct TitleBar {
     drag: Option<(u64, i32, bool, i32)>,
     /// A tab closed with the pointer, as Chrome does: the tabs kept as
     /// wide as they were while the pointer stays on the bar, so the next
-    /// one's × comes under it (close, close, close); let go when the
-    /// pointer leaves, the tabs then growing into the room.
-    frozen: Option<i32>,
-    /// How wide the tabs were last drawn, to hold when one closes.
-    even_was: i32,
+    /// one's × comes under it (close, close, close), or after the last one
+    /// wider, so the × of the one before it does; one added with the +, as
+    /// narrow as keeps the + under the pointer (Row). Let go when the
+    /// pointer leaves, the tabs then as wide as they would be.
+    frozen: Option<Widths>,
+    /// Held so by the +, which stays where it is for every click after.
+    pinned: bool,
+    /// The tabs as last laid out, to work out what to hold them at.
+    row: Row,
     /// Each tab's place as last laid out and as last drawn, by workspace
     /// (TabKey), and a slide under way from where they were drawn: a tab
     /// closed or opened, or the tabs let go, they move to their new places.
     targets_was: Vec<(TabKey, Rect)>,
     drawn_was: Vec<(TabKey, Rect)>,
-    anim: Option<(Instant, Vec<(TabKey, Rect)>)>,
+    anim: Option<Slide>,
+    /// What each tab looked like and where the + was, as last drawn, and
+    /// those closed still narrowing away: for the next slide to start from.
+    faces_was: Vec<Face>,
+    gone_was: Vec<Gone>,
+    plus_was: i32,
     width_was: i32,
     /// The tabs scrolled sideways, more of them than fit (as Chrome's are,
     /// with the wheel): how far, how far they can go, where they are drawn,
@@ -85,6 +94,103 @@ pub struct TitleBar {
 pub(super) enum TabKey {
     Here(u64),
     There(usize, usize),
+}
+
+/// A tab's looks, kept to draw it as it goes once its workspace is closed.
+#[derive(Clone)]
+struct Face {
+    key: TabKey,
+    name: String,
+    color: u32,
+    mark: Option<char>,
+    here: bool,
+}
+
+/// A tab closed, narrowing away: from where it was, to nothing at `to`.
+#[derive(Clone)]
+struct Gone {
+    face: Face,
+    from: Rect,
+    to: i32,
+}
+
+/// The tabs on their way: since when, from where, those going, and where
+/// the + was.
+struct Slide {
+    at: Instant,
+    from: Vec<(TabKey, Rect)>,
+    gone: Vec<Gone>,
+    plus: i32,
+}
+
+/// How wide the tabs are: each, and how many of the first are a pixel wider,
+/// so that all of them end just where they should (rounded off alone, a few
+/// pixels went at each click, and the + or the × from under the pointer).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Widths {
+    each: i32,
+    more: i32,
+}
+
+impl Widths {
+    fn of(&self, i: i32) -> i32 {
+        self.each + i32::from(i < self.more)
+    }
+
+    /// Where tab `i` begins, from the first.
+    fn at(&self, i: i32, gap: i32) -> i32 {
+        i * (self.each + gap) + i.min(self.more)
+    }
+}
+
+/// The tabs in a row: how many, how wide each, how wide all of them are
+/// and have room for, and the bounds on a tab's width.
+#[derive(Clone, Copy, Default)]
+struct Row {
+    n: i32,
+    even: Widths,
+    total: i32,
+    room: i32,
+    gap: i32,
+    widest: i32,
+    least: i32,
+}
+
+impl Row {
+    /// How wide `n` tabs are to fill what these take up.
+    fn fill(&self, n: i32) -> Widths {
+        let all = self.total.min(self.room) + self.gap;
+        Widths { each: all / n.max(1) - self.gap, more: all % n.max(1) }
+    }
+
+    /// How wide to hold the tabs once one is closed with the pointer: as
+    /// they are, the next one's × coming under it; after the last, so the
+    /// rest end where it did and the × of the one before it does (C1 on the
+    /// "jot: not built yet" canvas). With one left there is no × to bring.
+    fn closed(&self, last: bool) -> Widths {
+        let fill = self.fill(self.n - 1);
+        if last && self.n > 2 && fill.each >= self.least { fill } else { self.even }
+    }
+
+    /// How wide to hold the tabs once the + is clicked: where the new tab
+    /// has no room of its own and the rest must narrow, so that the + stays
+    /// under the pointer (it moved a little, and the new tab's × came where
+    /// it was: the next click closed the tab). Widths `held` already, after a
+    /// close, are kept while there is room. None: as wide as they would be.
+    /// Once the + is `pinned` there it stays, as long as they can narrow.
+    fn added(&self, held: bool, pinned: bool) -> Option<Widths> {
+        if held && self.total + self.gap + self.even.each <= self.room {
+            return Some(self.even);
+        }
+        let n = self.n + 1;
+        let free = ((self.room + self.gap) / n - self.gap).min(self.widest);
+        if free < self.least {
+            return None;
+        }
+        let shift = (n * (free + self.gap) - self.gap).min(self.room) - self.total.min(self.room);
+        let fill = self.fill(n);
+        ((pinned || shift < free) && fill.each >= self.least).then_some(fill)
+    }
 }
 
 /// How long tabs take to slide to their new places: jot's motion (ease.rs).
@@ -133,7 +239,7 @@ impl App {
             let typing = self.inline.as_ref().map(|i| (i.target, i.field.string(), i.field.selection()));
             let waiting: Vec<bool> = (0..self.workspaces.len()).map(|wi| self.ws_waiting(wi)).collect();
             // A slide under way: drawn every frame until it is done.
-            let sliding = self.title.anim.as_ref().filter(|(at, _)| at.elapsed() < TAB_SLIDE).map(|(at, _)| at.elapsed().as_millis());
+            let sliding = self.title.anim.as_ref().filter(|s| s.at.elapsed() < TAB_SLIDE).map(|s| s.at.elapsed().as_millis());
             format!("{set:?}{drafts:?}{typing:?}{}{}{waiting:?}{}{:?}{sliding:?}", self.current, self.machine_name(self.foot_machine()), self.waiting_count(), self.title.frozen)
         } else {
             String::new()
@@ -378,11 +484,18 @@ impl App {
             Some(TitleHit::TabClose(super::foot::FootDot::Here(wi))) => {
                 // The tabs held as wide as they are, so the next × comes
                 // under the pointer (TitleBar::frozen).
-                self.title.frozen = Some(self.title.even_was);
+                self.title.frozen = Some(self.title.row.closed(self.last_tab(wi)));
+                self.title.pinned = false;
                 self.delete_workspace(wi, event_loop);
             }
             Some(TitleHit::TabClose(_)) => {}
-            Some(TitleHit::NewWorkspace) => self.new_workspace(),
+            Some(TitleHit::NewWorkspace) => {
+                let t = &mut self.title;
+                let kept = t.frozen.is_some() && !t.pinned;
+                t.frozen = t.row.added(kept, t.frozen.is_some() && t.pinned);
+                t.pinned = t.frozen.is_some() && !(kept && t.frozen == Some(t.row.even));
+                self.new_workspace();
+            }
             Some(TitleHit::Find) => self.open_palette(),
             Some(TitleHit::Activity) => {
                 let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Activity).map(|(r, _)| *r).unwrap_or_default();
@@ -493,28 +606,27 @@ impl App {
         // scrollbar, no "+N", a fade at either end where there are more.
         let n = set.len().max(1) as i32;
         let (widest, least) = (px(180.0), px(6.0) + ts + px(8.0) + px(40.0));
-        let even = ((room + gap) / n - gap).min(widest);
-        // A tab just closed with the pointer: as wide as they were, until
-        // the pointer leaves the bar (never wider than fits).
-        let even = self.title.frozen.map_or(even, |f| f.min(even)).max(least);
-        self.title.even_was = even;
+        let fits = (room + gap) / n - gap;
+        // A tab just closed or added with the pointer: held as wide as that
+        // asks, until the pointer leaves the bar (never wider than fits).
+        let widths = self.title.frozen.filter(|f| f.each >= least && f.at(n, gap) - gap <= room).unwrap_or(Widths { each: fits.min(widest).max(least), more: 0 });
+        let even = widths.each;
         let named = |_: usize| true;
         // At their narrowest, the one you are in wider, its name readable
         // beside its ×.
         let here_at = set.iter().position(|(d, ..)| *d == FootDot::Here(self.current));
         let wide = if even <= least { px(150.0).max(even) } else { even };
-        let width = |i: usize| if Some(i) == here_at { wide } else { even };
-        let total = (n * (even + gap) - gap + if here_at.is_some() { wide - even } else { 0 }).max(0);
+        let width = |i: usize| if Some(i) == here_at && wide > even { wide } else { widths.of(i as i32) };
+        let total = (widths.at(n, gap) - gap + if here_at.is_some() { wide - even } else { 0 }).max(0);
         let seen = total.min(room);
-        let strip = Rect { x: start, y: 0, w: seen, h };
-        self.title.strip = strip;
+        self.title.row = Row { n: set.len() as i32, even: widths, total, room, gap, widest, least };
         self.title.scroll_max = (total - room).max(0);
         // The one you are in brought into view as it changes (a click, Ctrl
         // Tab, a new one), the wheel free to take it out of sight after.
         let cur_id = self.workspaces.get(self.current).map(|w| w.id);
         if let Some(at) = here_at {
             if self.title.shown != cur_id || self.title.width_was != x1 {
-                let (l, r) = (at as i32 * (even + gap), at as i32 * (even + gap) + wide);
+                let (l, r) = (widths.at(at as i32, gap), widths.at(at as i32, gap) + wide);
                 let edge = px(24.0).min((room - wide).max(0) / 2);
                 if l - edge < self.title.scroll {
                     self.title.scroll = l - edge;
@@ -535,10 +647,13 @@ impl App {
             slots.push((i, Rect { x, y: (h - th) / 2, w: width(i), h: th }));
             x += width(i) + gap;
         }
-        let x = start + seen + gap;
+        let mut end_x = start + seen + gap;
         // Moved since last laid out (a tab closed or opened, the tabs let
         // go): each slides from where it was drawn to its new place, eased
-        // out. Not for a window resized, nor while a tab is dragged.
+        // out, the + with them. A new one grows from nothing beside the tab
+        // before it (A1 on the "jot: not built yet" canvas); one closed
+        // narrows away. Not for a window resized, nor while a tab is
+        // dragged.
         let key = |app: &App, d: &FootDot| match d {
             FootDot::Here(wi) => TabKey::Here(app.workspaces.get(*wi).map_or(0, |w| w.id)),
             FootDot::There(k, i) => TabKey::There(*k, *i),
@@ -547,39 +662,83 @@ impl App {
         let dragging = self.title.drag.is_some_and(|d| d.2);
         if targets != self.title.targets_was {
             let resized = self.title.width_was != x1;
-            self.title.anim = (!resized && !dragging && !self.title.drawn_was.is_empty()).then(|| (Instant::now(), std::mem::take(&mut self.title.drawn_was)));
+            let mut from = std::mem::take(&mut self.title.drawn_was);
+            let mut gone = std::mem::take(&mut self.title.gone_was);
+            // (Another machine's tabs in their place: nothing to follow.)
+            let same = targets.iter().any(|(k, _)| from.iter().any(|(f, _)| f == k));
+            self.title.anim = (!resized && !dragging && same).then(|| {
+                let mut to = start - scroll;
+                for (k, _) in &self.title.targets_was {
+                    if let Some((_, r)) = targets.iter().find(|(t, _)| t == k) {
+                        to = r.x + r.w + gap;
+                    } else if let (Some((_, r)), Some(face)) = (from.iter().find(|(f, _)| f == k), self.title.faces_was.iter().find(|f| f.key == *k)) {
+                        gone.push(Gone { face: face.clone(), from: *r, to });
+                    }
+                }
+                let mut x = start - scroll;
+                for (k, r) in &targets {
+                    match from.iter().find(|(f, _)| f == k) {
+                        Some((_, f)) => x = f.x + f.w + gap,
+                        None => from.push((*k, Rect { x, w: 0, ..*r })),
+                    }
+                }
+                Slide { at: Instant::now(), from, gone, plus: self.title.plus_was }
+            });
             self.title.targets_was = targets.clone();
             self.title.width_was = x1;
         }
-        let slide = self.title.anim.as_ref().filter(|(at, _)| at.elapsed() < TAB_SLIDE).map(|(at, from)| {
-            let t = (at.elapsed().as_secs_f32() / TAB_SLIDE.as_secs_f32()).min(1.0);
-            (super::ease::SNAP.at(t), from.clone())
-        });
-        if let Some((e, from)) = &slide {
+        // (FADE, not SNAP: a whole row moved with SNAP's jump and its hair
+        // past the end is too much.)
+        let slide = self.title.anim.take().filter(|s| s.at.elapsed() < TAB_SLIDE);
+        let sliding = slide.is_some();
+        if let Some(s) = slide {
+            let e = super::ease::FADE.at(super::ease::through(s.at.elapsed()));
+            let lerp = |a: i32, b: i32| a + ((b - a) as f32 * e).round() as i32;
             for (n, (_, r)) in slots.iter_mut().enumerate() {
-                if let Some((_, f)) = from.iter().find(|(k, _)| *k == targets[n].0) {
-                    let lerp = |a: i32, b: i32| a + ((b - a) as f32 * e).round() as i32;
+                if let Some((_, f)) = s.from.iter().find(|(k, _)| *k == targets[n].0) {
                     *r = Rect { x: lerp(f.x, r.x), w: lerp(f.w, r.w), ..*r };
                 }
             }
+            end_x = lerp(s.plus, end_x);
+            self.title.gone_was = s.gone.iter().map(|g| Gone { from: Rect { x: lerp(g.from.x, g.to), w: lerp(g.from.w, 0), ..g.from }, ..g.clone() }).collect();
+            self.title.anim = Some(s);
             self.redraw();
         } else {
-            self.title.anim = None;
+            self.title.gone_was.clear();
         }
+        self.title.plus_was = end_x;
+        // Where the tabs are seen: to the +, wherever that is by now.
+        let strip = Rect { x: start, y: 0, w: (end_x - gap - start).clamp(0, room), h };
+        self.title.strip = strip;
         self.title.drawn_was = slots.iter().zip(&targets).map(|((_, r), (k, _))| (*k, *r)).collect();
+        self.title.faces_was = set.iter().enumerate().map(|(i, (d, name, color))| Face { key: key(self, d), name: name.clone(), color: *color, mark: marks.get(i).copied(), here: Some(i) == here_at }).collect();
         let held = self.title.drag.filter(|d| d.2).and_then(|(id, _, _, grab)| self.workspaces.iter().position(|w| w.id == id).map(|wi| (wi, grab)));
         let held_slot = held.and_then(|(wi, _)| slots.iter().position(|(i, _)| set[*i].0 == FootDot::Here(wi)));
         if let Some(s) = held_slot {
             let last = slots.remove(s);
             slots.push(last);
         }
-        // (The + after the last tab, sliding with it.)
-        let end_x = x;
         let clip_was = self.canvas.clip.replace(strip);
         let seen_part = |r: Rect| {
             let (a, b) = (r.x.max(strip.x), (r.x + r.w).min(strip.x + strip.w));
             Rect { x: a, w: (b - a).max(0), ..r }
         };
+        // Those closed, under the rest, fading into the bar as they narrow.
+        if sliding {
+            let faded = self.title.anim.as_ref().map_or(255, |s| (255.0 * super::ease::FADE.at(super::ease::through(s.at.elapsed()))) as u32);
+            for Gone { face, from: tab, .. } in self.title.gone_was.clone() {
+                let clip = seen_part(tab);
+                if clip.w <= 0 {
+                    continue;
+                }
+                self.canvas.clip = Some(clip);
+                self.canvas.round_fill(tab, px(7.0), mix(mix(c.side, c.text, if face.here { 36 } else { 9 }), c.side, faded), 255);
+                self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, mix(face.color, c.side, faded), face.mark);
+                let nx = tab.x + px(6.0) + ts + px(8.0);
+                self.canvas.text_fit(&mut self.fonts.ui, &face.name, nx, ty, (tab.x + tab.w - nx - px(10.0)).max(0), mix(c.dim, c.side, faded), tab);
+            }
+            self.canvas.clip = Some(strip);
+        }
         for (n, &(i, slot)) in slots.iter().enumerate() {
             let (d, name, color) = (&set[i].0, &set[i].1, set[i].2);
             let here = *d == FootDot::Here(self.current);
@@ -588,12 +747,20 @@ impl App {
                 Some((_, grab)) if floating => Rect { x: (self.pointer.0 - grab).clamp(start, (end_x - gap - slot.w).max(start)), ..slot },
                 _ => slot,
             };
+            // On its way and narrow still: nothing of it past its own edge.
+            if sliding {
+                let seen = seen_part(tab);
+                if seen.w <= 0 {
+                    continue;
+                }
+                self.canvas.clip = Some(seen);
+            }
             let hit = TitleHit::Tab(*d);
             let on_tab = !floating && (lit == Some(hit) || lit == Some(TitleHit::TabClose(*d)));
             if floating {
                 // Its own ground under it, over the tabs it passes.
-                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if here { 18 } else { 12 }), 255);
-                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 34));
+                self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if here { 36 } else { 18 }), 255);
+                self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, if here { 62 } else { 34 }));
             } else if here {
                 // The one you are in (P1 on the "jot: not built yet" canvas):
                 // lighter, edged; the others a faint fill, no edge.
@@ -624,7 +791,7 @@ impl App {
                     }
                 }
             }
-            let close = (closes(d) && named(i) && renaming(self, d).is_none()).then(|| Rect { x: tab.x + tab.w - xpad - xs, y: tab.y + (th - xs) / 2, w: xs, h: xs });
+            let close = (closes(d) && named(i) && renaming(self, d).is_none() && tab.w > px(6.0) + ts + xs + 2 * xpad).then(|| Rect { x: tab.x + tab.w - xpad - xs, y: tab.y + (th - xs) / 2, w: xs, h: xs });
             // One of its panes waiting on you: a ring at its right (the ×
             // there in its place while the pointer is on the tab).
             if !here && !(on_tab && close.is_some()) && matches!(d, FootDot::Here(wi) if self.ws_waiting(*wi)) {
@@ -687,6 +854,12 @@ impl App {
         self.title.hits.push((plus, TitleHit::NewWorkspace));
     }
 
+    /// Whether workspace `wi`'s tab is the last of them.
+    fn last_tab(&self, wi: usize) -> bool {
+        let id = self.workspaces.get(wi).map(|w| w.id);
+        self.title.targets_was.last().is_some_and(|(k, _)| id.is_some_and(|id| *k == TabKey::Here(id)))
+    }
+
     /// The wheel over the tabs, more of them than fit: they scroll sideways
     /// (down to the right, up to the left), as Chrome's do. True when it
     /// was theirs.
@@ -729,7 +902,8 @@ impl App {
         }
         match self.title.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h) {
             Some(TitleHit::Tab(super::foot::FootDot::Here(wi)) | TitleHit::TabClose(super::foot::FootDot::Here(wi))) => {
-                self.title.frozen = Some(self.title.even_was);
+                self.title.frozen = Some(self.title.row.closed(self.last_tab(wi)));
+                self.title.pinned = false;
                 self.delete_workspace(wi, event_loop);
                 true
             }
@@ -842,5 +1016,86 @@ impl App {
         }
         self.title.hits.push((tr, TitleHit::Transfers));
         tr.x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Row, Widths};
+
+    fn laid(n: i32, even: Widths, room: i32) -> Row {
+        Row { n, even, total: even.at(n, 6) - 6, room, gap: 6, widest: 180, least: 70 }
+    }
+
+    /// `n` tabs, nothing held.
+    fn row(n: i32, room: i32) -> Row {
+        laid(n, Widths { each: ((room + 6) / n - 6).min(180).max(70), more: 0 }, room)
+    }
+
+    /// Where tab `i`'s right edge is.
+    fn right(r: &Row, i: i32) -> i32 {
+        r.even.at(i, r.gap) + r.even.of(i)
+    }
+
+    #[test]
+    fn the_last_tab_closed_again_and_again_at_one_spot() {
+        for room in (400..1600).step_by(7) {
+            let mut r = row((room / 100).max(3), room);
+            let spot = right(&r, r.n - 1);
+            while r.n > 2 {
+                r = laid(r.n - 1, r.closed(true), room);
+                assert_eq!(right(&r, r.n - 1), spot, "room {room}, {} tabs", r.n);
+            }
+            // One left has no × to bring.
+            assert_eq!(r.closed(true), r.even);
+        }
+    }
+
+    #[test]
+    fn a_tab_closed_in_the_middle_brings_the_next_under_the_pointer() {
+        let r = row(8, 766);
+        let after = laid(7, r.closed(false), 766);
+        assert_eq!(right(&after, 3), right(&r, 3));
+    }
+
+    #[test]
+    fn the_plus_clicked_again_and_again_at_one_spot() {
+        // In a bar of any width: from the first click it does not move on,
+        // it does not for any after, until the tabs scroll. (It went a tab
+        // over once they were narrow enough for one more, and a few pixels
+        // at each click.)
+        for room in (400..1600).step_by(7) {
+            let mut r = row(1, room);
+            let (mut spot, mut pins) = (0, 0);
+            loop {
+                match r.added(false, pins > 0) {
+                    Some(w) => {
+                        if pins == 0 {
+                            spot = r.total;
+                        }
+                        pins += 1;
+                        r = laid(r.n + 1, w, room);
+                        assert_eq!(r.total, spot, "room {room}, {} tabs", r.n);
+                    }
+                    // Room for one more: it goes a whole tab over.
+                    None if pins == 0 && (room + 6) / (r.n + 1) - 6 >= 70 => {
+                        let next = row(r.n + 1, room);
+                        assert!(next.total - r.total >= next.even.each, "room {room}");
+                        r = next;
+                    }
+                    None => {
+                        assert!((r.total + 6) / (r.n + 1) - 6 < 70, "room {room}, {} tabs: let go", r.n);
+                        break;
+                    }
+                }
+            }
+            assert!(pins > 0, "room {room}");
+        }
+    }
+
+    #[test]
+    fn the_plus_after_a_close_keeps_the_tabs_as_they_are() {
+        let held = laid(5, Widths { each: 91, more: 0 }, 766);
+        assert_eq!(held.added(true, false), Some(held.even));
     }
 }
