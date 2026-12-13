@@ -571,9 +571,11 @@ fn is_sep_byte(b: u8) -> bool {
 }
 
 /// Fast zero-alloc ASCII fzf alignment & score. `q_lower` must be pre-lowercased
-/// ASCII with whitespace removed. Writes hit indices into `hits_out` if `Some`.
+/// ASCII with whitespace removed, and `q_mask[i] = if q_lower[i].is_ascii_lowercase() { 0x20 } else { 0 }`.
+/// When `already_matched` is true, skips the initial forward subsequence rejection pass.
+/// Writes hit indices into `hits_out` if `Some`.
 #[inline]
-fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>) -> Option<i32> {
+fn fz_ascii_impl(q_lower: &[u8], q_mask: &[u8], s: &[u8], already_matched: bool, mut hits_out: Option<&mut Vec<usize>>) -> Option<i32> {
     let qn = q_lower.len();
     let sn = s.len();
     if qn == 0 {
@@ -582,20 +584,20 @@ fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>
     if qn > sn {
         return None;
     }
-    // Fast forward subsequence rejection (rejects ~95%+ of paths in ~15 ns, zero alloc).
-    let mut qi = 0usize;
-    let mut first_end = 0usize;
-    for (i, &b) in s.iter().enumerate() {
-        if b.to_ascii_lowercase() == q_lower[qi] {
-            qi += 1;
-            if qi == qn {
-                first_end = i;
-                break;
+    if !already_matched {
+        // Fast forward subsequence rejection (rejects ~95%+ of paths in ~15 ns, zero alloc).
+        let mut qi = 0usize;
+        for &b in s {
+            if (b | q_mask[qi]) == q_lower[qi] {
+                qi += 1;
+                if qi == qn {
+                    break;
+                }
             }
         }
-    }
-    if qi < qn {
-        return None;
+        if qi < qn {
+            return None;
+        }
     }
     // Single reverse pass computes rightmost valid index for each query char (O(1) rest_ok!).
     let mut last_pos = [0usize; 64];
@@ -608,7 +610,7 @@ fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>
     };
     let mut rqi = qn;
     for i in (0..sn).rev() {
-        if s[i].to_ascii_lowercase() == q_lower[rqi - 1] {
+        if (s[i] | q_mask[rqi - 1]) == q_lower[rqi - 1] {
             rqi -= 1;
             last_slice[rqi] = i;
             if rqi == 0 {
@@ -616,7 +618,6 @@ fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>
             }
         }
     }
-    let _ = first_end;
     if let Some(out) = hits_out.as_deref_mut() {
         out.clear();
         out.reserve(qn);
@@ -636,11 +637,12 @@ fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>
     let mut pos = 0usize;
     for qi in 0..qn {
         let c = q_lower[qi];
+        let cm = q_mask[qi];
         // Largest index j allowed so that q_lower[qi+1..] still fits in s[j+1..].
         let max_j = if qi + 1 < qn { last_slice[qi + 1] } else { sn };
         let at = if let Some(l) = last {
             let nxt = l + 1;
-            if nxt < max_j && s[nxt].to_ascii_lowercase() == c {
+            if nxt < max_j && (s[nxt] | cm) == c {
                 Some(nxt)
             } else {
                 None
@@ -650,11 +652,11 @@ fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>
         }
         .or_else(|| {
             (pos..max_j).find(|&j| {
-                s[j].to_ascii_lowercase() == c
+                (s[j] | cm) == c
                     && (j == 0 || is_sep_byte(s[j - 1]) || (s[j].is_ascii_uppercase() && s[j - 1].is_ascii_lowercase()))
             })
         })
-        .or_else(|| (pos..max_j).find(|&j| s[j].to_ascii_lowercase() == c))?;
+        .or_else(|| (pos..max_j).find(|&j| (s[j] | cm) == c))?;
 
         if let Some(out) = hits_out.as_deref_mut() {
             out.push(at);
@@ -677,6 +679,23 @@ fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>
     Some(score - sn as i32 / 8)
 }
 
+#[inline]
+fn prepare_ascii_query(q: &str, qbuf: &mut [u8; 64], mbuf: &mut [u8; 64]) -> Option<usize> {
+    if q.len() > 64 {
+        return None;
+    }
+    let mut n = 0;
+    for &b in q.as_bytes() {
+        if !b.is_ascii_whitespace() {
+            let lo = b.to_ascii_lowercase();
+            qbuf[n] = lo;
+            mbuf[n] = if lo.is_ascii_lowercase() { 0x20 } else { 0x00 };
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
 /// Where `q`'s letters fall in `s`, fzf's way: in order, case not
 /// minded; each where it runs on from the last, else where a part starts
 /// (after / . - _ or a space, or a capital after a small letter), else
@@ -685,22 +704,17 @@ fn fz_ascii_impl(q_lower: &[u8], s: &[u8], mut hits_out: Option<&mut Vec<usize>>
 pub fn fz_align(q: &str, s: &str) -> Option<Vec<usize>> {
     if q.is_ascii() && s.is_ascii() {
         let mut qbuf = [0u8; 64];
-        let qheap;
-        let q_lower: &[u8] = if q.len() <= 64 {
-            let mut n = 0;
-            for &b in q.as_bytes() {
-                if !b.is_ascii_whitespace() {
-                    qbuf[n] = b.to_ascii_lowercase();
-                    n += 1;
-                }
-            }
-            &qbuf[..n]
+        let mut mbuf = [0u8; 64];
+        let (qheap, mheap);
+        let (q_lower, q_mask): (&[u8], &[u8]) = if let Some(n) = prepare_ascii_query(q, &mut qbuf, &mut mbuf) {
+            (&qbuf[..n], &mbuf[..n])
         } else {
             qheap = q.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_lowercase()).collect::<Vec<_>>();
-            &qheap
+            mheap = qheap.iter().map(|&b| if b.is_ascii_lowercase() { 0x20 } else { 0x00 }).collect::<Vec<_>>();
+            (&qheap, &mheap)
         };
         let mut out = Vec::new();
-        fz_ascii_impl(q_lower, s.as_bytes(), Some(&mut out))?;
+        fz_ascii_impl(q_lower, q_mask, s.as_bytes(), false, Some(&mut out))?;
         return Some(out);
     }
     let q: Vec<char> = q.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
@@ -734,21 +748,16 @@ pub fn fz_align(q: &str, s: &str) -> Option<Vec<usize>> {
 pub fn fz(q: &str, s: &str) -> Option<i32> {
     if q.is_ascii() && s.is_ascii() {
         let mut qbuf = [0u8; 64];
-        let qheap;
-        let q_lower: &[u8] = if q.len() <= 64 {
-            let mut n = 0;
-            for &b in q.as_bytes() {
-                if !b.is_ascii_whitespace() {
-                    qbuf[n] = b.to_ascii_lowercase();
-                    n += 1;
-                }
-            }
-            &qbuf[..n]
+        let mut mbuf = [0u8; 64];
+        let (qheap, mheap);
+        let (q_lower, q_mask): (&[u8], &[u8]) = if let Some(n) = prepare_ascii_query(q, &mut qbuf, &mut mbuf) {
+            (&qbuf[..n], &mbuf[..n])
         } else {
             qheap = q.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_lowercase()).collect::<Vec<_>>();
-            &qheap
+            mheap = qheap.iter().map(|&b| if b.is_ascii_lowercase() { 0x20 } else { 0x00 }).collect::<Vec<_>>();
+            (&qheap, &mheap)
         };
-        return fz_ascii_impl(q_lower, s.as_bytes(), None);
+        return fz_ascii_impl(q_lower, q_mask, s.as_bytes(), false, None);
     }
     let hits = fz_align(q, s)?;
     let t: Vec<char> = s.to_lowercase().chars().collect();
@@ -816,6 +825,163 @@ pub fn walk_below(base: &Path) -> Vec<(String, bool)> {
     out
 }
 
+/// Single-entry AVX2/SSE2 subsequence filter for `deep_offers`: pre-broadcasts
+/// all query chars once, scans each path at 32B/16B per op with overlapping tail loads,
+/// and only checks `/` + `is_ascii()` + `fz_ascii_impl(..., true, None)` on the ~2-5%
+/// of paths that pass the subsequence test.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn deep_offers_filter_avx2<'a>(
+    typed: &str,
+    q_lower: &[u8],
+    q_mask: &[u8],
+    below: &'a [(String, bool)],
+) -> Vec<(i32, usize, &'a (String, bool))> {
+    use std::arch::x86_64::*;
+    let qn = q_lower.len();
+    let mut vq256 = [_mm256_setzero_si256(); 16];
+    let mut vm256 = [_mm256_setzero_si256(); 16];
+    let mut vq128 = [_mm_setzero_si128(); 16];
+    let mut vm128 = [_mm_setzero_si128(); 16];
+    let pre = qn.min(16);
+    for k in 0..pre {
+        vq256[k] = _mm256_set1_epi8(q_lower[k] as i8);
+        vm256[k] = _mm256_set1_epi8(q_mask[k] as i8);
+        vq128[k] = _mm_set1_epi8(q_lower[k] as i8);
+        vm128[k] = _mm_set1_epi8(q_mask[k] as i8);
+    }
+
+    #[inline(always)]
+    unsafe fn find_ci_32(ptr: *const u8, len: usize, mut pos: usize, vq: __m256i, vm: __m256i) -> Option<usize> {
+        while pos + 32 <= len {
+            let v = _mm256_loadu_si256(ptr.add(pos) as *const __m256i);
+            let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(v, vm), vq)) as u32;
+            if m != 0 {
+                return Some(pos + m.trailing_zeros() as usize);
+            }
+            pos += 32;
+        }
+        if pos < len {
+            let tail = len - 32;
+            let off = pos - tail;
+            let v = _mm256_loadu_si256(ptr.add(tail) as *const __m256i);
+            let m = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(v, vm), vq)) as u32) >> off;
+            if m != 0 {
+                return Some(pos + m.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    unsafe fn find_ci_16(ptr: *const u8, len: usize, mut pos: usize, vq: __m128i, vm: __m128i) -> Option<usize> {
+        while pos + 16 <= len {
+            let v = _mm_loadu_si128(ptr.add(pos) as *const __m128i);
+            let m = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(v, vm), vq)) as u32;
+            if m != 0 {
+                return Some(pos + m.trailing_zeros() as usize);
+            }
+            pos += 16;
+        }
+        if pos < len {
+            let tail = len - 16;
+            let off = pos - tail;
+            let v = _mm_loadu_si128(ptr.add(tail) as *const __m128i);
+            let m = (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(v, vm), vq)) as u32) >> off;
+            if m != 0 {
+                return Some(pos + m.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    let mut out = Vec::with_capacity(64);
+    for e in below {
+        let bytes = e.0.as_bytes();
+        let len = bytes.len();
+        if len < qn {
+            continue;
+        }
+        let ptr = bytes.as_ptr();
+        let mut pos = 0usize;
+        let mut ok = true;
+        if len >= 32 {
+            for k in 0..pre {
+                let Some(at) = find_ci_32(ptr, len, pos, vq256[k], vm256[k]) else {
+                    ok = false;
+                    break;
+                };
+                pos = at + 1;
+            }
+        } else if len >= 16 {
+            for k in 0..pre {
+                let Some(at) = find_ci_16(ptr, len, pos, vq128[k], vm128[k]) else {
+                    ok = false;
+                    break;
+                };
+                pos = at + 1;
+            }
+        } else {
+            for k in 0..pre {
+                let qk = q_lower[k];
+                let mk = q_mask[k];
+                let mut found = false;
+                while pos < len {
+                    if (*ptr.add(pos) | mk) == qk {
+                        pos += 1;
+                        found = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !found {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if qn > pre {
+            for k in pre..qn {
+                let qk = q_lower[k];
+                let mk = q_mask[k];
+                let mut found = false;
+                while pos < len {
+                    if (*ptr.add(pos) | mk) == qk {
+                        pos += 1;
+                        found = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !found {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+        }
+        // Check '/' only on paths that passed the subsequence match!
+        let trim_n = if bytes[len - 1] == b'/' { len - 1 } else { len };
+        if !bytes[..trim_n].contains(&b'/') {
+            continue;
+        }
+        let s = if e.0.is_ascii() {
+            fz_ascii_impl(q_lower, q_mask, bytes, true, None)
+        } else {
+            fz(typed, &e.0)
+        };
+        if let Some(score) = s {
+            out.push((score, len, e));
+        }
+    }
+    out
+}
+
 /// Those below that match `typed` (two letters or more), the best first,
 /// fzf's way: not those in the folder itself (Here has them).
 pub fn deep_offers(typed: &str, below: &[(String, bool)]) -> Vec<Offer> {
@@ -823,44 +989,81 @@ pub fn deep_offers(typed: &str, below: &[(String, bool)]) -> Vec<Offer> {
         return Vec::new();
     }
     let mut v: Vec<(i32, usize, &(String, bool))> = if typed.is_ascii() {
-        let q_lower: Vec<u8> = typed.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_lowercase()).collect();
-        let q0 = q_lower[0];
-        let q0_alpha = q0.is_ascii_lowercase();
-        below
-            .iter()
-            .filter_map(|e| {
-                let bytes = e.0.as_bytes();
-                // Must contain '/' before trailing '/' (not top-level Here file).
-                let trim_n = if bytes.last() == Some(&b'/') { bytes.len() - 1 } else { bytes.len() };
-                if !bytes[..trim_n].contains(&b'/') {
-                    return None;
-                }
-                // Ultra-fast single-pass byte reject (valid on UTF-8 since q_lower is ASCII).
-                let first_match = if q0_alpha {
-                    bytes.iter().position(|&b| (b | 0x20) == q0)
-                } else {
-                    bytes.iter().position(|&b| b == q0)
-                }?;
-                let mut qi = 1usize;
-                if qi < q_lower.len() {
+        let mut qbuf = [0u8; 64];
+        let mut mbuf = [0u8; 64];
+        let (qheap, mheap);
+        let (q_lower, q_mask): (&[u8], &[u8]) = if let Some(n) = prepare_ascii_query(typed, &mut qbuf, &mut mbuf) {
+            (&qbuf[..n], &mbuf[..n])
+        } else {
+            qheap = typed.bytes().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_lowercase()).collect::<Vec<_>>();
+            mheap = qheap.iter().map(|&b| if b.is_ascii_lowercase() { 0x20 } else { 0x00 }).collect::<Vec<_>>();
+            (&qheap, &mheap)
+        };
+        if q_lower.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            unsafe { deep_offers_filter_avx2(typed, q_lower, q_mask, below) }
+        } else {
+            let q0 = q_lower[0];
+            let m0 = q_mask[0];
+            below
+                .iter()
+                .filter_map(|e| {
+                    let bytes = e.0.as_bytes();
+                    let first_match = bytes.iter().position(|&b| (b | m0) == q0)?;
+                    let mut qi = 1usize;
                     let mut bi = first_match + 1;
-                    while bi < bytes.len() {
-                        if bytes[bi].to_ascii_lowercase() == q_lower[qi] {
-                            qi += 1;
-                            if qi == q_lower.len() {
-                                break;
-                            }
+                    while qi < q_lower.len() {
+                        while bi < bytes.len() && (bytes[bi] | q_mask[qi]) != q_lower[qi] {
+                            bi += 1;
+                        }
+                        if bi >= bytes.len() {
+                            return None;
                         }
                         bi += 1;
+                        qi += 1;
                     }
-                    if qi < q_lower.len() {
+                    let trim_n = if bytes.last() == Some(&b'/') { bytes.len() - 1 } else { bytes.len() };
+                    if !bytes[..trim_n].contains(&b'/') {
                         return None;
                     }
-                }
-                let s = if e.0.is_ascii() { fz_ascii_impl(&q_lower, bytes, None) } else { fz(typed, &e.0) }?;
-                Some((s, e.0.len(), e))
-            })
-            .collect()
+                    let s = if e.0.is_ascii() { fz_ascii_impl(q_lower, q_mask, bytes, true, None) } else { fz(typed, &e.0) }?;
+                    Some((s, e.0.len(), e))
+                })
+                .collect()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let q0 = q_lower[0];
+            let m0 = q_mask[0];
+            below
+                .iter()
+                .filter_map(|e| {
+                    let bytes = e.0.as_bytes();
+                    let first_match = bytes.iter().position(|&b| (b | m0) == q0)?;
+                    let mut qi = 1usize;
+                    let mut bi = first_match + 1;
+                    while qi < q_lower.len() {
+                        while bi < bytes.len() && (bytes[bi] | q_mask[qi]) != q_lower[qi] {
+                            bi += 1;
+                        }
+                        if bi >= bytes.len() {
+                            return None;
+                        }
+                        bi += 1;
+                        qi += 1;
+                    }
+                    let trim_n = if bytes.last() == Some(&b'/') { bytes.len() - 1 } else { bytes.len() };
+                    if !bytes[..trim_n].contains(&b'/') {
+                        return None;
+                    }
+                    let s = if e.0.is_ascii() { fz_ascii_impl(q_lower, q_mask, bytes, true, None) } else { fz(typed, &e.0) }?;
+                    Some((s, e.0.len(), e))
+                })
+                .collect()
+        }
     } else {
         below.iter().filter(|(p, _)| p.trim_end_matches('/').contains('/')).filter_map(|e| fz(typed, &e.0).map(|s| (s, e.0.len(), e))).collect()
     };

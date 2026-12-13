@@ -482,26 +482,7 @@ impl Palette {
 
 #[inline]
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let nlen = needle.len();
-    if nlen == 0 {
-        return Some(0);
-    }
-    if haystack.len() < nlen {
-        return None;
-    }
-    let first = needle[0].to_ascii_lowercase();
-    let first_alpha = first.is_ascii_lowercase();
-    let end = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= end {
-        let b = haystack[i];
-        let matched = if first_alpha { (b | 0x20) == first } else { b == first };
-        if matched && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..]) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    crate::app::finder::find_ascii_ci(haystack, needle)
 }
 
 /// How well `name` matches `query`, or None: whole words first, then the

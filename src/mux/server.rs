@@ -178,7 +178,7 @@ impl Tee {
 }
 
 /// Fast subslice search: for OSC prefixes starting with `\x1b]`, anchor on `]`
-/// (which skips millions of `\x1b[` CSI color sequences via vectorized 1-byte scan).
+/// using AVX2 `find_byte_fast` (skips millions of `\x1b[` CSI sequences at 32B/cycle).
 fn find(bytes: &[u8], which: &[u8]) -> Option<usize> {
     let wlen = which.len();
     if wlen == 0 {
@@ -189,7 +189,7 @@ fn find(bytes: &[u8], which: &[u8]) -> Option<usize> {
     }
     if wlen >= 2 && which[0] == 0x1b && which[1] == b']' {
         let mut i = 1;
-        while let Some(rel) = bytes[i..].iter().position(|&b| b == b']') {
+        while let Some(rel) = crate::app::finder::find_byte_fast(&bytes[i..], b']') {
             let pos = i + rel - 1;
             if bytes[pos] == 0x1b && pos + wlen <= bytes.len() && &bytes[pos..pos + wlen] == which {
                 return Some(pos);
@@ -202,7 +202,7 @@ fn find(bytes: &[u8], which: &[u8]) -> Option<usize> {
     let mut i = 0;
     let limit = bytes.len() - wlen + 1;
     while i < limit {
-        let Some(rel) = bytes[i..limit].iter().position(|&b| b == first) else {
+        let Some(rel) = crate::app::finder::find_byte_fast(&bytes[i..limit], first) else {
             return None;
         };
         let pos = i + rel;
@@ -1216,8 +1216,29 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                 s.conns.insert(c, stream);
                 let tx = tx.clone();
                 std::thread::spawn(move || {
+                    use std::io::BufRead;
                     let mut r = io::BufReader::with_capacity(64 * 1024, r);
-                    while let Ok(f) = read_frame(&mut r) {
+                    loop {
+                        // Fast zero-intermediate-alloc path for ToServer::Input (tag 2)
+                        // when the complete frame is already in BufReader (every keystroke!).
+                        let buf = match r.fill_buf() {
+                            Ok([]) | Err(_) => break,
+                            Ok(b) => b,
+                        };
+                        if buf.len() >= 17 && buf[4] == 2 {
+                            let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+                            let pane = u64::from_le_bytes(buf[5..13].try_into().unwrap());
+                            let blen = u32::from_le_bytes(buf[13..17].try_into().unwrap()) as usize;
+                            if len >= 13 && 1 + 12 + blen == len && 17 + blen <= buf.len() {
+                                let bytes = buf[17..17 + blen].to_vec();
+                                r.consume(17 + blen);
+                                if tx.send(Ev::Said(c, ToServer::Input { pane, bytes })).is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
+                        let Ok(f) = read_frame(&mut r) else { break };
                         match ToServer::decode(&f) {
                             Ok(m) => {
                                 if tx.send(Ev::Said(c, m)).is_err() {

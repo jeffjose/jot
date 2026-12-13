@@ -54,9 +54,15 @@ fn mounts() -> &'static Mutex<Mounts> {
     M.get_or_init(|| Mutex::new(Mounts { at: Instant::now() - Duration::from_secs(3600), remote: Vec::new() }))
 }
 
-/// The network shares mounted, read again every few seconds.
+#[cfg(test)]
 fn remote_mounts() -> Vec<PathBuf> {
-    let Ok(mut m) = mounts().lock() else { return Vec::new() };
+    let Ok(m) = mounts().lock() else { return Vec::new() };
+    m.remote.clone()
+}
+
+/// Whether `path` is on a network share (zero allocation on steady-state lookups).
+pub fn is_remote(path: &Path) -> bool {
+    let Ok(mut m) = mounts().lock() else { return false };
     if m.at.elapsed() > Duration::from_secs(10) {
         m.at = Instant::now();
         m.remote = std::fs::read_to_string("/proc/mounts")
@@ -69,12 +75,7 @@ fn remote_mounts() -> Vec<PathBuf> {
             })
             .collect();
     }
-    m.remote.clone()
-}
-
-/// Whether `path` is on a network share.
-pub fn is_remote(path: &Path) -> bool {
-    remote_mounts().iter().any(|m| path.starts_with(m))
+    m.remote.iter().any(|r| path.starts_with(r))
 }
 
 struct Cache {

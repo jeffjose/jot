@@ -677,7 +677,9 @@ unsafe fn blend_ui_glyph_avx2<const PREFER_LIFTED: bool>(
     let has_pad = cov.len() >= gy1 * w * 4 + 32 && cov_lifted.len() >= gy1 * w * 4 + 32;
 
     // Ultra-fast 1-vector (`1..=8` px) and 2-vector (`9..=16` px) masked paths for
-    // UI glyphs: blends every row in 1 or 2 straight-line AVX2 passes with zero tail loops!
+    // UI/terminal glyphs: hoists uniform background `vbg0/vdiff/vbase` per glyph
+    // (skipping `d8` unpack/scale + monotonic min/max checks on >99% of rows),
+    // with exact arbitrary-background fallback.
     if count <= 16 && x_off + (if count <= 8 { 8 } else { 16 }) <= width && has_pad {
         const LANE_MASKS: [[i32; 8]; 9] = [
             [0, 0, 0, 0, 0, 0, 0, 0],
@@ -690,107 +692,222 @@ unsafe fn blend_ui_glyph_avx2<const PREFER_LIFTED: bool>(
             [-1, -1, -1, -1, -1, -1, -1, 0],
             [-1, -1, -1, -1, -1, -1, -1, -1],
         ];
+        let bg0 = *base_dst.add((gy + gy0 as i32) as usize * width + x_off) & 0x00FF_FFFF;
+        let (dr0, dg0, db0) = ((bg0 >> 16) & 0xFF, (bg0 >> 8) & 0xFF, bg0 & 0xFF);
+        let is_light0 = if dr0 <= sr && dg0 <= sg && db0 <= sb {
+            true
+        } else if dr0 >= sr && dg0 >= sg && db0 >= sb {
+            false
+        } else {
+            text_l > luminance_fast(lin, bg0)
+        };
+        let vbg0 = _mm256_set1_epi32(bg0 as i32);
+        let vbg16 = _mm256_unpacklo_epi8(vbg0, zero256);
+        let vdiff = _mm256_sub_epi16(vsrc16_256, vbg16);
+        let vbase = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(vbg16, 8), vbg16), v128_256);
+        let fast_cov = if is_light0 { base_lcov } else { base_rcov };
+
         if count <= 8 {
             let lane_mask = _mm256_loadu_si256(LANE_MASKS[count].as_ptr() as *const __m256i);
             let inv_mask = _mm256_xor_si256(lane_mask, _mm256_set1_epi32(-1));
-            for row in gy0..gy1 {
-                let dst_ptr = base_dst.add((gy + row as i32) as usize * width + x_off);
-                let row_off = (row * w + gx0) * 4;
+            let row_step = w * 4;
+            let mut dst_ptr = base_dst.add((gy + gy0 as i32) as usize * width + x_off);
+            let mut row_off = (gy0 * w + gx0) * 4;
+            let mut rem = gy1 - gy0;
+            while rem >= 2 {
+                let dst_ptr1 = dst_ptr.add(width);
+                let d0 = _mm256_loadu_si256(dst_ptr as *const __m256i);
+                let d1 = _mm256_loadu_si256(dst_ptr1 as *const __m256i);
+                let u_diff = _mm256_or_si256(_mm256_xor_si256(d0, vbg0), _mm256_xor_si256(d1, vbg0));
+                if _mm256_testz_si256(u_diff, lane_mask) != 0 {
+                    let a0 = _mm256_loadu_si256(fast_cov.add(row_off) as *const __m256i);
+                    let a1 = _mm256_loadu_si256(fast_cov.add(row_off + row_step) as *const __m256i);
+                    let a0_lo = _mm256_unpacklo_epi8(a0, zero256);
+                    let a0_hi = _mm256_unpackhi_epi8(a0, zero256);
+                    let a1_lo = _mm256_unpacklo_epi8(a1, zero256);
+                    let a1_hi = _mm256_unpackhi_epi8(a1, zero256);
+                    let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a0_lo)), v257_256);
+                    let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a0_hi)), v257_256);
+                    let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a1_lo)), v257_256);
+                    let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a1_hi)), v257_256);
+                    _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_blendv_epi8(d0, _mm256_packus_epi16(r0_lo, r0_hi), lane_mask));
+                    _mm256_storeu_si256(dst_ptr1 as *mut __m256i, _mm256_blendv_epi8(d1, _mm256_packus_epi16(r1_lo, r1_hi), lane_mask));
+                } else {
+                    for (dp, ro) in [(dst_ptr, row_off), (dst_ptr1, row_off + row_step)] {
+                        let rcov_ptr = base_rcov.add(ro);
+                        let lcov_ptr = base_lcov.add(ro);
+                        let d8 = _mm256_loadu_si256(dp as *const __m256i);
+                        if _mm256_testz_si256(_mm256_xor_si256(d8, vbg0), lane_mask) != 0 {
+                            let a8 = _mm256_loadu_si256(fast_cov.add(ro) as *const __m256i);
+                            let r_lo = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(a8, zero256))), v257_256);
+                            let r_hi = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(a8, zero256))), v257_256);
+                            _mm256_storeu_si256(dp as *mut __m256i, _mm256_blendv_epi8(d8, _mm256_packus_epi16(r_lo, r_hi), lane_mask));
+                        } else {
+                            let d_le = _mm256_and_si256(d8, lane_mask);
+                            let a8 = if PREFER_LIFTED {
+                                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
+                                    Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
+                                } else {
+                                    let d_ge = _mm256_or_si256(d8, inv_mask);
+                                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d_ge, vsrc_ge256), vsrc_ge256)) == -1 {
+                                        Some(_mm256_and_si256(_mm256_loadu_si256(rcov_ptr as *const __m256i), lane_mask))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            } else {
+                                let d_ge = _mm256_or_si256(d8, inv_mask);
+                                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d_ge, vsrc_ge256), vsrc_ge256)) == -1 {
+                                    Some(_mm256_and_si256(_mm256_loadu_si256(rcov_ptr as *const __m256i), lane_mask))
+                                } else if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
+                                    Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(a8) = a8 {
+                                let d_lo = _mm256_unpacklo_epi8(d8, zero256);
+                                let d_hi = _mm256_unpackhi_epi8(d8, zero256);
+                                let a_lo = _mm256_unpacklo_epi8(a8, zero256);
+                                let a_hi = _mm256_unpackhi_epi8(a8, zero256);
+                                let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
+                                let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
+                                let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
+                                let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
+                                let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                                let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
+                                _mm256_storeu_si256(dp as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+                            } else {
+                                for k in 0..count {
+                                    blend_lcd_scalar_pixel(dp.add(k), rcov_ptr.add(k * 4), color, sr, sg, sb, text_l, lin, lift);
+                                }
+                            }
+                        }
+                    }
+                }
+                dst_ptr = dst_ptr.add(width * 2);
+                row_off += row_step * 2;
+                rem -= 2;
+            }
+            if rem == 1 {
                 let rcov_ptr = base_rcov.add(row_off);
                 let lcov_ptr = base_lcov.add(row_off);
                 let d8 = _mm256_loadu_si256(dst_ptr as *const __m256i);
-                let d_le = _mm256_and_si256(d8, lane_mask);
-                let a8 = if PREFER_LIFTED {
-                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
-                        Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
+                if _mm256_testz_si256(_mm256_xor_si256(d8, vbg0), lane_mask) != 0 {
+                    let a8 = _mm256_loadu_si256(fast_cov.add(row_off) as *const __m256i);
+                    let r_lo = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(a8, zero256))), v257_256);
+                    let r_hi = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(a8, zero256))), v257_256);
+                    _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_blendv_epi8(d8, _mm256_packus_epi16(r_lo, r_hi), lane_mask));
+                } else {
+                    let d_le = _mm256_and_si256(d8, lane_mask);
+                    let a8 = if PREFER_LIFTED {
+                        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
+                            Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
+                        } else {
+                            let d_ge = _mm256_or_si256(d8, inv_mask);
+                            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d_ge, vsrc_ge256), vsrc_ge256)) == -1 {
+                                Some(_mm256_and_si256(_mm256_loadu_si256(rcov_ptr as *const __m256i), lane_mask))
+                            } else {
+                                None
+                            }
+                        }
                     } else {
                         let d_ge = _mm256_or_si256(d8, inv_mask);
                         if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d_ge, vsrc_ge256), vsrc_ge256)) == -1 {
                             Some(_mm256_and_si256(_mm256_loadu_si256(rcov_ptr as *const __m256i), lane_mask))
+                        } else if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
+                            Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
                         } else {
                             None
                         }
-                    }
-                } else {
-                    let d_ge = _mm256_or_si256(d8, inv_mask);
-                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d_ge, vsrc_ge256), vsrc_ge256)) == -1 {
-                        Some(_mm256_and_si256(_mm256_loadu_si256(rcov_ptr as *const __m256i), lane_mask))
-                    } else if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
-                        Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
+                    };
+                    if let Some(a8) = a8 {
+                        let d_lo = _mm256_unpacklo_epi8(d8, zero256);
+                        let d_hi = _mm256_unpackhi_epi8(d8, zero256);
+                        let a_lo = _mm256_unpacklo_epi8(a8, zero256);
+                        let a_hi = _mm256_unpackhi_epi8(a8, zero256);
+                        let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
+                        let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
+                        let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
+                        let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
+                        let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                        let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
+                        _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
                     } else {
-                        None
+                        for k in 0..count {
+                            blend_lcd_scalar_pixel(dst_ptr.add(k), rcov_ptr.add(k * 4), color, sr, sg, sb, text_l, lin, lift);
+                        }
                     }
-                };
-                if let Some(a8) = a8 {
-                    let d_lo = _mm256_unpacklo_epi8(d8, zero256);
-                    let d_hi = _mm256_unpackhi_epi8(d8, zero256);
-                    let a_lo = _mm256_unpacklo_epi8(a8, zero256);
-                    let a_hi = _mm256_unpackhi_epi8(a8, zero256);
-                    let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
-                    let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
-                    let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
-                    let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                    let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
-                    let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
-                    _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+                }
+            }
+            return;
+        }
+        // `9..=16` px wide (4K HiDPI glyphs): 1 full 8-px vector + 1 masked 8-px vector, uniform-bg fast path.
+        let lane_mask = _mm256_loadu_si256(LANE_MASKS[count - 8].as_ptr() as *const __m256i);
+        let inv_mask = _mm256_xor_si256(lane_mask, _mm256_set1_epi32(-1));
+        let row_step = w * 4;
+        let mut dst_ptr = base_dst.add((gy + gy0 as i32) as usize * width + x_off);
+        let mut row_off = (gy0 * w + gx0) * 4;
+        for _ in gy0..gy1 {
+            let d0 = _mm256_loadu_si256(dst_ptr as *const __m256i);
+            let d1 = _mm256_loadu_si256(dst_ptr.add(8) as *const __m256i);
+            let u_diff = _mm256_or_si256(_mm256_xor_si256(d0, vbg0), _mm256_and_si256(_mm256_xor_si256(d1, vbg0), lane_mask));
+            if _mm256_testz_si256(u_diff, u_diff) != 0 {
+                let fptr = fast_cov.add(row_off);
+                let a0 = _mm256_loadu_si256(fptr as *const __m256i);
+                let a1 = _mm256_loadu_si256(fptr.add(32) as *const __m256i);
+                let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(a0, zero256))), v257_256);
+                let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(a0, zero256))), v257_256);
+                let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(a1, zero256))), v257_256);
+                let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(a1, zero256))), v257_256);
+                _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r0_lo, r0_hi));
+                _mm256_storeu_si256(dst_ptr.add(8) as *mut __m256i, _mm256_blendv_epi8(d1, _mm256_packus_epi16(r1_lo, r1_hi), lane_mask));
+            } else {
+                let rcov_ptr = base_rcov.add(row_off);
+                let lcov_ptr = base_lcov.add(row_off);
+                let d1_le = _mm256_and_si256(d1, lane_mask);
+                let ok_le = PREFER_LIFTED
+                    && _mm256_movemask_epi8(_mm256_and_si256(
+                        _mm256_cmpeq_epi8(_mm256_max_epu8(d0, vsrc_le256), vsrc_le256),
+                        _mm256_cmpeq_epi8(_mm256_max_epu8(d1_le, vsrc_le256), vsrc_le256),
+                    )) == -1;
+                let ok_ge = !ok_le
+                    && _mm256_movemask_epi8(_mm256_and_si256(
+                        _mm256_cmpeq_epi8(_mm256_min_epu8(d0, vsrc_ge256), vsrc_ge256),
+                        _mm256_cmpeq_epi8(_mm256_min_epu8(_mm256_or_si256(d1, inv_mask), vsrc_ge256), vsrc_ge256),
+                    )) == -1;
+                let ok_le2 = !ok_le
+                    && !ok_ge
+                    && !PREFER_LIFTED
+                    && _mm256_movemask_epi8(_mm256_and_si256(
+                        _mm256_cmpeq_epi8(_mm256_max_epu8(d0, vsrc_le256), vsrc_le256),
+                        _mm256_cmpeq_epi8(_mm256_max_epu8(d1_le, vsrc_le256), vsrc_le256),
+                    )) == -1;
+                if ok_le || ok_ge || ok_le2 {
+                    let src_cov = if ok_le || ok_le2 { lcov_ptr } else { rcov_ptr };
+                    let a0 = _mm256_loadu_si256(src_cov as *const __m256i);
+                    let a1 = _mm256_and_si256(_mm256_loadu_si256(src_cov.add(32) as *const __m256i), lane_mask);
+                    for (d8, a8, off) in [(d0, a0, 0usize), (d1, a1, 8usize)] {
+                        let d_lo = _mm256_unpacklo_epi8(d8, zero256);
+                        let d_hi = _mm256_unpackhi_epi8(d8, zero256);
+                        let a_lo = _mm256_unpacklo_epi8(a8, zero256);
+                        let a_hi = _mm256_unpackhi_epi8(a8, zero256);
+                        let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
+                        let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
+                        let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
+                        let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
+                        let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                        let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
+                        _mm256_storeu_si256(dst_ptr.add(off) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+                    }
                 } else {
                     for k in 0..count {
                         blend_lcd_scalar_pixel(dst_ptr.add(k), rcov_ptr.add(k * 4), color, sr, sg, sb, text_l, lin, lift);
                     }
                 }
             }
-            return;
-        }
-        // `9..=16` px wide: 1 full 8-px vector + 1 masked 8-px vector.
-        let lane_mask = _mm256_loadu_si256(LANE_MASKS[count - 8].as_ptr() as *const __m256i);
-        let inv_mask = _mm256_xor_si256(lane_mask, _mm256_set1_epi32(-1));
-        for row in gy0..gy1 {
-            let dst_ptr = base_dst.add((gy + row as i32) as usize * width + x_off);
-            let row_off = (row * w + gx0) * 4;
-            let rcov_ptr = base_rcov.add(row_off);
-            let lcov_ptr = base_lcov.add(row_off);
-            let d0 = _mm256_loadu_si256(dst_ptr as *const __m256i);
-            let d1 = _mm256_loadu_si256(dst_ptr.add(8) as *const __m256i);
-            let d1_le = _mm256_and_si256(d1, lane_mask);
-            let ok_le = PREFER_LIFTED
-                && _mm256_movemask_epi8(_mm256_and_si256(
-                    _mm256_cmpeq_epi8(_mm256_max_epu8(d0, vsrc_le256), vsrc_le256),
-                    _mm256_cmpeq_epi8(_mm256_max_epu8(d1_le, vsrc_le256), vsrc_le256),
-                )) == -1;
-            let ok_ge = !ok_le
-                && _mm256_movemask_epi8(_mm256_and_si256(
-                    _mm256_cmpeq_epi8(_mm256_min_epu8(d0, vsrc_ge256), vsrc_ge256),
-                    _mm256_cmpeq_epi8(_mm256_min_epu8(_mm256_or_si256(d1, inv_mask), vsrc_ge256), vsrc_ge256),
-                )) == -1;
-            let ok_le2 = !ok_le
-                && !ok_ge
-                && !PREFER_LIFTED
-                && _mm256_movemask_epi8(_mm256_and_si256(
-                    _mm256_cmpeq_epi8(_mm256_max_epu8(d0, vsrc_le256), vsrc_le256),
-                    _mm256_cmpeq_epi8(_mm256_max_epu8(d1_le, vsrc_le256), vsrc_le256),
-                )) == -1;
-            if ok_le || ok_ge || ok_le2 {
-                let src_cov = if ok_le || ok_le2 { lcov_ptr } else { rcov_ptr };
-                let a0 = _mm256_loadu_si256(src_cov as *const __m256i);
-                let a1 = _mm256_and_si256(_mm256_loadu_si256(src_cov.add(32) as *const __m256i), lane_mask);
-                for (d8, a8, off) in [(d0, a0, 0usize), (d1, a1, 8usize)] {
-                    let d_lo = _mm256_unpacklo_epi8(d8, zero256);
-                    let d_hi = _mm256_unpackhi_epi8(d8, zero256);
-                    let a_lo = _mm256_unpacklo_epi8(a8, zero256);
-                    let a_hi = _mm256_unpackhi_epi8(a8, zero256);
-                    let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
-                    let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
-                    let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
-                    let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                    let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
-                    let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
-                    _mm256_storeu_si256(dst_ptr.add(off) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
-                }
-            } else {
-                for k in 0..count {
-                    blend_lcd_scalar_pixel(dst_ptr.add(k), rcov_ptr.add(k * 4), color, sr, sg, sb, text_l, lin, lift);
-                }
-            }
+            dst_ptr = dst_ptr.add(width);
+            row_off += row_step;
         }
         return;
     }
@@ -834,8 +951,8 @@ unsafe fn blend_ui_glyph_avx2<const PREFER_LIFTED: bool>(
                 let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
                 let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
                 let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-                let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
                 _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
             } else {
                 for k in 0..8 {
@@ -978,6 +1095,7 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
     ];
     let zero256 = _mm256_setzero_si256();
     let v128_256 = _mm256_set1_epi16(128);
+    let v257_256 = _mm256_set1_epi16(257);
     let vsrc_ge256 = _mm256_set1_epi32(color as i32);
     let vsrc_le256 = _mm256_set1_epi32((color | 0xFF00_0000) as i32);
     let vsrc16_256 = _mm256_unpacklo_epi8(vsrc_ge256, zero256);
@@ -1008,7 +1126,93 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
                     let mut dst_ptr = base_dst.add((gy + gy0 as i32) as usize * width + x_off);
                     let mut row_off = (gy0 * w + gx0) * 4;
                     let row_step = w * 4;
-                    for _ in gy0..gy1 {
+                    let mut rem = gy1 - gy0;
+                    while rem >= 2 {
+                        let dst_ptr1 = dst_ptr.add(width);
+                        let d0 = _mm256_loadu_si256(dst_ptr as *const __m256i);
+                        let d1 = _mm256_loadu_si256(dst_ptr1 as *const __m256i);
+                        let fast_pair = if PREFER_LIFTED {
+                            let c0 = _mm256_cmpeq_epi8(_mm256_max_epu8(_mm256_and_si256(d0, lane_mask), vsrc_le256), vsrc_le256);
+                            let c1 = _mm256_cmpeq_epi8(_mm256_max_epu8(_mm256_and_si256(d1, lane_mask), vsrc_le256), vsrc_le256);
+                            _mm256_movemask_epi8(_mm256_and_si256(c0, c1)) == -1
+                        } else {
+                            let c0 = _mm256_cmpeq_epi8(_mm256_min_epu8(_mm256_or_si256(d0, inv_mask), vsrc_ge256), vsrc_ge256);
+                            let c1 = _mm256_cmpeq_epi8(_mm256_min_epu8(_mm256_or_si256(d1, inv_mask), vsrc_ge256), vsrc_ge256);
+                            _mm256_movemask_epi8(_mm256_and_si256(c0, c1)) == -1
+                        };
+                        if fast_pair {
+                            let cptr = if PREFER_LIFTED { base_lcov } else { base_rcov };
+                            let a0 = _mm256_and_si256(_mm256_loadu_si256(cptr.add(row_off) as *const __m256i), lane_mask);
+                            let a1 = _mm256_and_si256(_mm256_loadu_si256(cptr.add(row_off + row_step) as *const __m256i), lane_mask);
+                            let d0_lo = _mm256_unpacklo_epi8(d0, zero256);
+                            let d0_hi = _mm256_unpackhi_epi8(d0, zero256);
+                            let a0_lo = _mm256_unpacklo_epi8(a0, zero256);
+                            let a0_hi = _mm256_unpackhi_epi8(a0, zero256);
+                            let d1_lo = _mm256_unpacklo_epi8(d1, zero256);
+                            let d1_hi = _mm256_unpackhi_epi8(d1, zero256);
+                            let a1_lo = _mm256_unpacklo_epi8(a1, zero256);
+                            let a1_hi = _mm256_unpackhi_epi8(a1, zero256);
+                            let b0_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_lo, 8), d0_lo), v128_256);
+                            let b0_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_hi, 8), d0_hi), v128_256);
+                            let b1_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d1_lo, 8), d1_lo), v128_256);
+                            let b1_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d1_hi, 8), d1_hi), v128_256);
+                            let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b0_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d0_lo), a0_lo)), v257_256);
+                            let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b0_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d0_hi), a0_hi)), v257_256);
+                            let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b1_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d1_lo), a1_lo)), v257_256);
+                            let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b1_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d1_hi), a1_hi)), v257_256);
+                            _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r0_lo, r0_hi));
+                            _mm256_storeu_si256(dst_ptr1 as *mut __m256i, _mm256_packus_epi16(r1_lo, r1_hi));
+                        } else {
+                            for (dp, ro) in [(dst_ptr, row_off), (dst_ptr1, row_off + row_step)] {
+                                let rcov_ptr = base_rcov.add(ro);
+                                let lcov_ptr = base_lcov.add(ro);
+                                let d8 = _mm256_loadu_si256(dp as *const __m256i);
+                                let d_le = _mm256_and_si256(d8, lane_mask);
+                                let a8 = if PREFER_LIFTED {
+                                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
+                                        Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
+                                    } else {
+                                        let d_ge = _mm256_or_si256(d8, inv_mask);
+                                        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d_ge, vsrc_ge256), vsrc_ge256)) == -1 {
+                                            Some(_mm256_and_si256(_mm256_loadu_si256(rcov_ptr as *const __m256i), lane_mask))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    let d_ge = _mm256_or_si256(d8, inv_mask);
+                                    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d_ge, vsrc_ge256), vsrc_ge256)) == -1 {
+                                        Some(_mm256_and_si256(_mm256_loadu_si256(rcov_ptr as *const __m256i), lane_mask))
+                                    } else if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
+                                        Some(_mm256_and_si256(_mm256_loadu_si256(lcov_ptr as *const __m256i), lane_mask))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(a8) = a8 {
+                                    let d_lo = _mm256_unpacklo_epi8(d8, zero256);
+                                    let d_hi = _mm256_unpackhi_epi8(d8, zero256);
+                                    let a_lo = _mm256_unpacklo_epi8(a8, zero256);
+                                    let a_hi = _mm256_unpackhi_epi8(a8, zero256);
+                                    let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
+                                    let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
+                                    let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
+                                    let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
+                                    let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                                    let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
+                                    _mm256_storeu_si256(dp as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+                                } else {
+                                    for k in 0..count {
+                                        blend_lcd_scalar_pixel(dp.add(k), rcov_ptr.add(k * 4), color, sr, sg, sb, text_l, lin, lift);
+                                    }
+                                }
+                            }
+                        }
+                        dst_ptr = dst_ptr.add(width * 2);
+                        row_off += row_step * 2;
+                        rem -= 2;
+                    }
+                    if rem == 1 {
                         let rcov_ptr = base_rcov.add(row_off);
                         let lcov_ptr = base_lcov.add(row_off);
                         let d8 = _mm256_loadu_si256(dst_ptr as *const __m256i);
@@ -1043,16 +1247,14 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
                             let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
                             let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
                             let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                            let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-                            let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                            let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
+                            let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
                             _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
                         } else {
                             for k in 0..count {
                                 blend_lcd_scalar_pixel(dst_ptr.add(k), rcov_ptr.add(k * 4), color, sr, sg, sb, text_l, lin, lift);
                             }
                         }
-                        dst_ptr = dst_ptr.add(width);
-                        row_off += row_step;
                     }
                 } else {
                     blend_ui_glyph_avx2::<PREFER_LIFTED>(pixels, width, &g.coverage, &g.lifted, w, gx, gy, gx0, gy0, gy1, count, color, text_l, lin, lift);
@@ -1318,26 +1520,42 @@ fn blend_span_alpha(dst: &mut [u32], color: u32, alpha: u32) {
 #[target_feature(enable = "avx2")]
 unsafe fn blend_span_alpha_avx2(dst: &mut [u32], color: u32, alpha: u32) {
     use std::arch::x86_64::*;
-    let zero = _mm256_setzero_si256();
-    let vsrc = _mm256_set1_epi32((color & 0x00FF_FFFF) as i32);
-    let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
-    let va = _mm256_set1_epi16(alpha as i16);
+    let color = color & 0x00FF_FFFF;
     let vinv = _mm256_set1_epi16((255 - alpha) as i16);
+    let v257 = _mm256_set1_epi16(257);
+    let mask_rb = _mm256_set1_epi16(0x00FF);
+    let mask_g = _mm256_set1_epi32(0x0000_00FF);
+    let vsrc_rb = _mm256_set1_epi32((color & 0x00FF_00FF) as i32);
+    let vsrc_g = _mm256_set1_epi32(((color >> 8) & 0xFF) as i32);
+    let va = _mm256_set1_epi16(alpha as i16);
     let v128 = _mm256_set1_epi16(128);
-    let vsrc_mul_a = _mm256_add_epi16(_mm256_mullo_epi16(vsrc16, va), v128);
+    let vadd_rb = _mm256_add_epi16(_mm256_mullo_epi16(vsrc_rb, va), v128);
+    let vadd_g = _mm256_add_epi16(_mm256_mullo_epi16(vsrc_g, va), v128);
     let len = dst.len();
     let ptr = dst.as_mut_ptr();
     let mut i = 0usize;
+    while i + 16 <= len {
+        let d0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let d1 = _mm256_loadu_si256(ptr.add(i + 8) as *const __m256i);
+        let d0_rb = _mm256_and_si256(d0, mask_rb);
+        let d0_g = _mm256_and_si256(_mm256_srli_epi16(d0, 8), mask_g);
+        let d1_rb = _mm256_and_si256(d1, mask_rb);
+        let d1_g = _mm256_and_si256(_mm256_srli_epi16(d1, 8), mask_g);
+        let r0_rb = _mm256_mulhi_epu16(_mm256_add_epi16(vadd_rb, _mm256_mullo_epi16(d0_rb, vinv)), v257);
+        let r0_g = _mm256_slli_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(vadd_g, _mm256_mullo_epi16(d0_g, vinv)), v257), 8);
+        let r1_rb = _mm256_mulhi_epu16(_mm256_add_epi16(vadd_rb, _mm256_mullo_epi16(d1_rb, vinv)), v257);
+        let r1_g = _mm256_slli_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(vadd_g, _mm256_mullo_epi16(d1_g, vinv)), v257), 8);
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, _mm256_or_si256(r0_rb, r0_g));
+        _mm256_storeu_si256(ptr.add(i + 8) as *mut __m256i, _mm256_or_si256(r1_rb, r1_g));
+        i += 16;
+    }
     while i + 8 <= len {
-        let d8 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-        let d_lo = _mm256_unpacklo_epi8(d8, zero);
-        let d_hi = _mm256_unpackhi_epi8(d8, zero);
-        let p_lo = _mm256_add_epi16(vsrc_mul_a, _mm256_mullo_epi16(d_lo, vinv));
-        let p_hi = _mm256_add_epi16(vsrc_mul_a, _mm256_mullo_epi16(d_hi, vinv));
-        let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-        let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
-        let out = _mm256_packus_epi16(r_lo, r_hi);
-        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, out);
+        let d0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let d0_rb = _mm256_and_si256(d0, mask_rb);
+        let d0_g = _mm256_and_si256(_mm256_srli_epi16(d0, 8), mask_g);
+        let r0_rb = _mm256_mulhi_epu16(_mm256_add_epi16(vadd_rb, _mm256_mullo_epi16(d0_rb, vinv)), v257);
+        let r0_g = _mm256_slli_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(vadd_g, _mm256_mullo_epi16(d0_g, vinv)), v257), 8);
+        _mm256_storeu_si256(ptr.add(i) as *mut __m256i, _mm256_or_si256(r0_rb, r0_g));
         i += 8;
     }
     while i < len {
@@ -1432,10 +1650,11 @@ impl Canvas {
         let moved_px = wu * (h - shift) as usize;
         // Parallel column-striped AVX2 scroll for large panes (>= 500k px):
         // every thread owns a disjoint vertical column band, so in-place vertical
-        // shifts are 100% race-free for any `dy` and saturate memory bandwidth.
+        // shifts are 100% race-free for any `dy`. Temporal stores (`stream = false`)
+        // keep rows warm in L3 across consecutive scroll frames instead of evicting
+        // them to DRAM via WC buffers.
         if moved_px >= 500_000 && wu >= 128 && self.pixels.len() >= y1 as usize * stride {
-            let stream = moved_px >= 4_000_000;
-            FillPool::global().scroll(&mut self.pixels, stride, x0u, wu, y0 as usize, y1 as usize, dy, stream);
+            FillPool::global().scroll(&mut self.pixels, stride, x0u, wu, y0 as usize, y1 as usize, dy, false);
             return;
         }
         if x0 == 0 && x1 == self.width {
@@ -1530,6 +1749,16 @@ impl Canvas {
         let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
         let rad = radius as f32;
         let (x0, y0, x1, y1) = self.bounds(r);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if alpha < 255 && has_avx2() {
+            unsafe {
+                round_fill_except_avx2(&mut self.pixels, self.width as usize, r, radius, color, alpha, hole, x0, y0, x1, y1);
+            }
+            return;
+        }
         // Where the hole covers a row whole: inside it, and clear of its
         // corners' curves.
         let covered = |y: i32| -> Option<(i32, i32)> {
@@ -1970,38 +2199,49 @@ impl Canvas {
         }
         let sx_lut = &sx_lut[..valid_w];
 
-        // Single-pass AVX2 scaled gather+blend path (zero intermediate row buffer!).
+        // Single-pass AVX2 scaled blit path (single AVX2 entry for the entire image,
+        // precomputed `vpermd` relative shuffle indices for upscaling, 2x-unrolled).
         #[cfg(target_arch = "x86_64")]
         if valid_w >= 8 && has_avx2() {
-            let mut prev_sy = usize::MAX;
-            let mut prev_all_opaque = false;
-            let mut prev_drow = 0usize;
-            for y in y0..y1 {
-                let sy = (src.1 as i64 + (y - dest.y) as i64 * sh / dh) as usize;
-                let srow = sy * pw_usize;
-                if srow >= pixels.len() {
-                    continue;
-                }
-                let src_slice = &pixels[srow..pixels.len().min(srow + pw_usize)];
-                let row_valid = if src_slice.len() == pw_usize {
-                    valid_w
+            let mut stack_rel = [0i32; 4096];
+            let mut heap_rel: Vec<i32> = Vec::new();
+            let upscaling = sw <= dw;
+            let rel_lut: &[i32] = if upscaling {
+                let rel_buf: &mut [i32] = if valid_w <= stack_rel.len() {
+                    &mut stack_rel[..valid_w]
                 } else {
-                    sx_lut.partition_point(|&sx| (sx as usize) < src_slice.len())
+                    heap_rel.resize(valid_w, 0);
+                    &mut heap_rel
                 };
-                if row_valid == 0 {
-                    continue;
+                let mut i = 0usize;
+                while i + 8 <= valid_w {
+                    let b = sx_lut[i];
+                    for k in 0..8 {
+                        rel_buf[i + k] = sx_lut[i + k] - b;
+                    }
+                    i += 8;
                 }
-                let drow = y as usize * width + x0 as usize;
-                if sy == prev_sy && prev_all_opaque && row_valid == valid_w {
-                    self.pixels.copy_within(prev_drow..prev_drow + row_valid, drow);
-                    continue;
-                }
-                let all_opaque = unsafe {
-                    picture_scaled_row_avx2(self.pixels.as_mut_ptr().add(drow), src_slice.as_ptr(), sx_lut.as_ptr(), row_valid)
-                };
-                prev_sy = sy;
-                prev_all_opaque = all_opaque;
-                prev_drow = drow;
+                rel_buf
+            } else {
+                &[]
+            };
+            unsafe {
+                picture_scaled_avx2(
+                    &mut self.pixels,
+                    width,
+                    pixels,
+                    pw_usize,
+                    src,
+                    dest,
+                    sh,
+                    dh,
+                    x0,
+                    y0,
+                    y1,
+                    sx_lut,
+                    rel_lut,
+                    upscaling,
+                );
             }
             return;
         }
@@ -2057,8 +2297,13 @@ impl Canvas {
             // Not under the panel itself, which covers it whole.
             self.round_fill_except(s, radius + i, 0x000000, (28 * (spread - i + 1) / spread) as u32, Some((r, radius)));
         }
-        self.round_fill(r, radius, edge, 255);
-        self.round_fill(Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 }, radius - 1, fill, 255);
+        let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
+        if inner.w > 0 && inner.h > 0 && radius > 1 {
+            self.round_fill_except(r, radius, edge, 255, Some((inner, radius - 1)));
+        } else {
+            self.round_fill(r, radius, edge, 255);
+        }
+        self.round_fill(inner, radius - 1, fill, 255);
         self.round_fill(Rect { x: r.x + radius, y: r.y + 1, w: r.w - 2 * radius, h: 1 }, 0, 0xFFFFFF, 18);
     }
 
@@ -2288,7 +2533,7 @@ impl Canvas {
                 }
                 return;
             }
-            if count >= 4 {
+            if count >= 1 {
                 let fast_cov = if is_light0 { cov_lifted } else { cov };
                 let ctx = AvxGlyphCtx {
                     width,
@@ -2585,12 +2830,168 @@ unsafe fn snapshot_gather_avx2(src_base: *const u32, stride: usize, dst_base: *m
     }
 }
 
-/// Single-pass AVX2 scaled gather + opaque/alpha row blender for `Canvas::picture`.
-/// Returns `true` iff every pixel in the row had `alpha == 255` (enabling direct
-/// `copy_within` on repeated upscaled rows).
+/// Single-entry AVX2 `round_fill_except` for translucent fills and panel shadows:
+/// eliminates per-row AVX2 entry/`vzeroupper`, handles 16-px, 8-px, AND 4-px
+/// spans with RB/G `mulhi_epu16`, and skips corner sqrt on interior shadow strips.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn picture_scaled_row_avx2(dst: *mut u32, src: *const u32, sx_lut: *const i32, len: usize) -> bool {
+#[allow(clippy::too_many_arguments)]
+unsafe fn round_fill_except_avx2(
+    pixels: &mut [u32],
+    width: usize,
+    r: Rect,
+    radius: i32,
+    color: u32,
+    alpha: u32,
+    hole: Option<(Rect, i32)>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    use std::arch::x86_64::*;
+    let color = color & 0x00FF_FFFF;
+    let rad = radius as f32;
+    let outer2 = (rad + 0.5) * (rad + 0.5);
+    let inner2 = (rad - 0.5).max(0.0) * (rad - 0.5).max(0.0);
+
+    let vinv = _mm256_set1_epi16((255 - alpha) as i16);
+    let v257 = _mm256_set1_epi16(257);
+    let mask_rb = _mm256_set1_epi16(0x00FF);
+    let mask_g = _mm256_set1_epi32(0x0000_00FF);
+    let vsrc_rb = _mm256_set1_epi32((color & 0x00FF_00FF) as i32);
+    let vsrc_g = _mm256_set1_epi32(((color >> 8) & 0xFF) as i32);
+    let va = _mm256_set1_epi16(alpha as i16);
+    let v128 = _mm256_set1_epi16(128);
+    let vadd_rb = _mm256_add_epi16(_mm256_mullo_epi16(vsrc_rb, va), v128);
+    let vadd_g = _mm256_add_epi16(_mm256_mullo_epi16(vsrc_g, va), v128);
+
+    let vinv128 = _mm256_castsi256_si128(vinv);
+    let v257_128 = _mm256_castsi256_si128(v257);
+    let mask_rb128 = _mm256_castsi256_si128(mask_rb);
+    let mask_g128 = _mm256_castsi256_si128(mask_g);
+    let vadd_rb128 = _mm256_castsi256_si128(vadd_rb);
+    let vadd_g128 = _mm256_castsi256_si128(vadd_g);
+
+    let base_ptr = pixels.as_mut_ptr();
+    let blend_span = |row_ptr: *mut u32, a: i32, b: i32| {
+        if a >= b {
+            return;
+        }
+        let len = (b - a) as usize;
+        let ptr = row_ptr.add(a as usize);
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let d0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let d1 = _mm256_loadu_si256(ptr.add(i + 8) as *const __m256i);
+            let r0_rb = _mm256_mulhi_epu16(_mm256_add_epi16(vadd_rb, _mm256_mullo_epi16(_mm256_and_si256(d0, mask_rb), vinv)), v257);
+            let r0_g = _mm256_slli_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(vadd_g, _mm256_mullo_epi16(_mm256_and_si256(_mm256_srli_epi16(d0, 8), mask_g), vinv)), v257), 8);
+            let r1_rb = _mm256_mulhi_epu16(_mm256_add_epi16(vadd_rb, _mm256_mullo_epi16(_mm256_and_si256(d1, mask_rb), vinv)), v257);
+            let r1_g = _mm256_slli_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(vadd_g, _mm256_mullo_epi16(_mm256_and_si256(_mm256_srli_epi16(d1, 8), mask_g), vinv)), v257), 8);
+            _mm256_storeu_si256(ptr.add(i) as *mut __m256i, _mm256_or_si256(r0_rb, r0_g));
+            _mm256_storeu_si256(ptr.add(i + 8) as *mut __m256i, _mm256_or_si256(r1_rb, r1_g));
+            i += 16;
+        }
+        if i + 8 <= len {
+            let d0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let r0_rb = _mm256_mulhi_epu16(_mm256_add_epi16(vadd_rb, _mm256_mullo_epi16(_mm256_and_si256(d0, mask_rb), vinv)), v257);
+            let r0_g = _mm256_slli_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(vadd_g, _mm256_mullo_epi16(_mm256_and_si256(_mm256_srli_epi16(d0, 8), mask_g), vinv)), v257), 8);
+            _mm256_storeu_si256(ptr.add(i) as *mut __m256i, _mm256_or_si256(r0_rb, r0_g));
+            i += 8;
+        }
+        if i + 4 <= len {
+            let d0 = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+            let r0_rb = _mm_mulhi_epu16(_mm_add_epi16(vadd_rb128, _mm_mullo_epi16(_mm_and_si128(d0, mask_rb128), vinv128)), v257_128);
+            let r0_g = _mm_slli_epi16(_mm_mulhi_epu16(_mm_add_epi16(vadd_g128, _mm_mullo_epi16(_mm_and_si128(_mm_srli_epi16(d0, 8), mask_g128), vinv128)), v257_128), 8);
+            _mm_storeu_si128(ptr.add(i) as *mut __m128i, _mm_or_si128(r0_rb, r0_g));
+            i += 4;
+        }
+        while i < len {
+            let p = ptr.add(i);
+            *p = blend(*p, color, alpha);
+            i += 1;
+        }
+    };
+
+    for y in y0..y1 {
+        let row_ptr = base_ptr.add(y as usize * width);
+        let cov_y = hole.and_then(|(h, hr)| {
+            if y < h.y || y >= h.y + h.h {
+                return None;
+            }
+            let inset = if y < h.y + hr || y >= h.y + h.h - hr { hr } else { 0 };
+            Some((h.x + inset, h.x + h.w - inset))
+        });
+        let dy = if y < r.y + radius {
+            (r.y + radius) as f32 - (y as f32 + 0.5)
+        } else if y >= r.y + r.h - radius {
+            (y as f32 + 0.5) - (r.y + r.h - radius) as f32
+        } else {
+            0.0
+        };
+        let (left, right) = if dy > 0.0 {
+            let left = (r.x + radius).clamp(x0, x1);
+            let right = (r.x + r.w - radius).clamp(x0, x1);
+            let dy2 = dy * dy;
+            for x in (x0..left).chain(right..x1) {
+                if cov_y.is_some_and(|(a0, b0)| x >= a0 && x < b0) {
+                    continue;
+                }
+                let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 };
+                let cover = if dx > 0.0 {
+                    let d2 = dx * dx + dy2;
+                    if d2 >= outer2 {
+                        continue;
+                    } else if d2 <= inner2 {
+                        1.0
+                    } else {
+                        (rad + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
+                    }
+                } else {
+                    1.0
+                };
+                let a = (cover * alpha as f32) as u32;
+                if a > 0 {
+                    let p = row_ptr.add(x as usize);
+                    *p = blend(*p, color, a);
+                }
+            }
+            (left, right)
+        } else {
+            (x0, x1)
+        };
+        match cov_y {
+            Some((a0, b0)) => {
+                blend_span(row_ptr, left, a0.clamp(left, right));
+                blend_span(row_ptr, b0.clamp(left, right), right);
+            }
+            None => blend_span(row_ptr, left, right),
+        }
+    }
+}
+
+/// Whole-image AVX2 scaled picture blit: enters AVX2 once for all rows, uses
+/// branchless 2x-unrolled `vmovdqu + vpermd` when upscaling (`sw <= dw`) and
+/// 2x-unrolled `vpgatherdd` when downscaling, plus opaque row-repeat `copy_within`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn picture_scaled_avx2(
+    dst_pixels: &mut [u32],
+    width: usize,
+    pixels: &[u32],
+    pw_usize: usize,
+    src: (u32, u32, u32, u32),
+    dest: Rect,
+    sh: i64,
+    dh: i64,
+    x0: i32,
+    y0: i32,
+    y1: i32,
+    sx_lut: &[i32],
+    rel_lut: &[i32],
+    upscaling: bool,
+) {
     use std::arch::x86_64::*;
     let zero = _mm256_setzero_si256();
     let v128 = _mm256_set1_epi16(128);
@@ -2601,58 +3002,147 @@ unsafe fn picture_scaled_row_avx2(dst: *mut u32, src: *const u32, sx_lut: *const
         3, 3, 3, -1, 7, 7, 7, -1, 11, 11, 11, -1, 15, 15, 15, -1,
         3, 3, 3, -1, 7, 7, 7, -1, 11, 11, 11, -1, 15, 15, 15, -1,
     );
-    let src_i32 = src as *const i32;
-    let mut all_opaque = true;
-    let mut i = 0usize;
-    while i + 8 <= len {
-        let idx = _mm256_loadu_si256(sx_lut.add(i) as *const __m256i);
-        let s8 = _mm256_i32gather_epi32::<4>(src_i32, idx);
-        let a_bytes = _mm256_and_si256(s8, alpha_mask);
-        if _mm256_movemask_epi8(_mm256_cmpeq_epi32(a_bytes, alpha_mask)) == -1 {
-            _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_and_si256(s8, rgb_mask));
+    let valid_w = sx_lut.len();
+    let sx_ptr = sx_lut.as_ptr();
+    let rel_ptr = rel_lut.as_ptr();
+    let dst_base = dst_pixels.as_mut_ptr();
+    let mut prev_sy = usize::MAX;
+    let mut prev_all_opaque = false;
+    let mut prev_drow = 0usize;
+
+    for y in y0..y1 {
+        let sy = (src.1 as i64 + (y - dest.y) as i64 * sh / dh) as usize;
+        let srow = sy * pw_usize;
+        if srow >= pixels.len() {
+            continue;
+        }
+        let src_slice = &pixels[srow..pixels.len().min(srow + pw_usize)];
+        let row_valid = if src_slice.len() == pw_usize {
+            valid_w
         } else {
-            all_opaque = false;
-            if _mm256_testz_si256(a_bytes, a_bytes) == 0 {
-                let d8 = _mm256_and_si256(_mm256_loadu_si256(dst.add(i) as *const __m256i), rgb_mask);
-                let s_rgb = _mm256_and_si256(s8, rgb_mask);
-                let a8 = _mm256_shuffle_epi8(s8, shuf_alpha);
-                let d_lo = _mm256_unpacklo_epi8(d8, zero);
-                let d_hi = _mm256_unpackhi_epi8(d8, zero);
-                let s_lo = _mm256_unpacklo_epi8(s_rgb, zero);
-                let s_hi = _mm256_unpackhi_epi8(s_rgb, zero);
-                let a_lo = _mm256_unpacklo_epi8(a8, zero);
-                let a_hi = _mm256_unpackhi_epi8(a8, zero);
-                let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128);
-                let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128);
-                let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(s_lo, d_lo), a_lo));
-                let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(s_hi, d_hi), a_hi));
-                let r_lo = _mm256_mulhi_epu16(p_lo, v257);
-                let r_hi = _mm256_mulhi_epu16(p_hi, v257);
-                _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+            sx_lut.partition_point(|&sx| (sx as usize) < src_slice.len())
+        };
+        if row_valid == 0 {
+            continue;
+        }
+        let drow = y as usize * width + x0 as usize;
+        if sy == prev_sy && prev_all_opaque && row_valid == valid_w {
+            copy_u32_span_avx2(dst_base.add(prev_drow), dst_base.add(drow), row_valid, false);
+            continue;
+        }
+        let dst = dst_base.add(drow);
+        let src_p = src_slice.as_ptr();
+        let src_i32 = src_p as *const i32;
+        let src_len = src_slice.len();
+        let mut all_opaque = true;
+        let mut i = 0usize;
+
+        if upscaling {
+            // Compute safe limit where `sx_lut[i] + 8 <= src_len` so `vmovdqu` never reads OOB.
+            let mut fast_end = row_valid & !7;
+            while fast_end > 0 && (*sx_ptr.add(fast_end - 8) as usize) + 8 > src_len {
+                fast_end -= 8;
+            }
+            while i + 16 <= fast_end {
+                let b0 = *sx_ptr.add(i) as usize;
+                let b1 = *sx_ptr.add(i + 8) as usize;
+                let s0 = _mm256_permutevar8x32_epi32(
+                    _mm256_loadu_si256(src_p.add(b0) as *const __m256i),
+                    _mm256_loadu_si256(rel_ptr.add(i) as *const __m256i),
+                );
+                let s1 = _mm256_permutevar8x32_epi32(
+                    _mm256_loadu_si256(src_p.add(b1) as *const __m256i),
+                    _mm256_loadu_si256(rel_ptr.add(i + 8) as *const __m256i),
+                );
+                let a0_b = _mm256_and_si256(s0, alpha_mask);
+                let a1_b = _mm256_and_si256(s1, alpha_mask);
+                let both_op = _mm256_and_si256(_mm256_cmpeq_epi32(a0_b, alpha_mask), _mm256_cmpeq_epi32(a1_b, alpha_mask));
+                if _mm256_movemask_epi8(both_op) == -1 {
+                    _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_and_si256(s0, rgb_mask));
+                    _mm256_storeu_si256(dst.add(i + 8) as *mut __m256i, _mm256_and_si256(s1, rgb_mask));
+                } else {
+                    for (s8, a_bytes, off) in [(s0, a0_b, i), (s1, a1_b, i + 8)] {
+                        if _mm256_movemask_epi8(_mm256_cmpeq_epi32(a_bytes, alpha_mask)) == -1 {
+                            _mm256_storeu_si256(dst.add(off) as *mut __m256i, _mm256_and_si256(s8, rgb_mask));
+                        } else {
+                            all_opaque = false;
+                            if _mm256_testz_si256(a_bytes, a_bytes) == 0 {
+                                let d8 = _mm256_and_si256(_mm256_loadu_si256(dst.add(off) as *const __m256i), rgb_mask);
+                                let s_rgb = _mm256_and_si256(s8, rgb_mask);
+                                let a8 = _mm256_shuffle_epi8(s8, shuf_alpha);
+                                let d_lo = _mm256_unpacklo_epi8(d8, zero);
+                                let d_hi = _mm256_unpackhi_epi8(d8, zero);
+                                let s_lo = _mm256_unpacklo_epi8(s_rgb, zero);
+                                let s_hi = _mm256_unpackhi_epi8(s_rgb, zero);
+                                let a_lo = _mm256_unpacklo_epi8(a8, zero);
+                                let a_hi = _mm256_unpackhi_epi8(a8, zero);
+                                let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128);
+                                let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128);
+                                let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(s_lo, d_lo), a_lo));
+                                let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(s_hi, d_hi), a_hi));
+                                let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+                                let r_hi = _mm256_mulhi_epu16(p_hi, v257);
+                                _mm256_storeu_si256(dst.add(off) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+                            }
+                        }
+                    }
+                }
+                i += 16;
             }
         }
-        i += 8;
-    }
-    while i < len {
-        let s = *src.add(*sx_lut.add(i) as usize);
-        let a = s >> 24;
-        if a >= 255 {
-            *dst.add(i) = s & 0x00FF_FFFF;
-        } else {
-            all_opaque = false;
-            if a > 0 {
-                *dst.add(i) = blend(*dst.add(i), s & 0x00FF_FFFF, a);
+
+        while i + 8 <= row_valid {
+            let idx = _mm256_loadu_si256(sx_ptr.add(i) as *const __m256i);
+            let s8 = _mm256_i32gather_epi32::<4>(src_i32, idx);
+            let a_bytes = _mm256_and_si256(s8, alpha_mask);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi32(a_bytes, alpha_mask)) == -1 {
+                _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_and_si256(s8, rgb_mask));
+            } else {
+                all_opaque = false;
+                if _mm256_testz_si256(a_bytes, a_bytes) == 0 {
+                    let d8 = _mm256_and_si256(_mm256_loadu_si256(dst.add(i) as *const __m256i), rgb_mask);
+                    let s_rgb = _mm256_and_si256(s8, rgb_mask);
+                    let a8 = _mm256_shuffle_epi8(s8, shuf_alpha);
+                    let d_lo = _mm256_unpacklo_epi8(d8, zero);
+                    let d_hi = _mm256_unpackhi_epi8(d8, zero);
+                    let s_lo = _mm256_unpacklo_epi8(s_rgb, zero);
+                    let s_hi = _mm256_unpackhi_epi8(s_rgb, zero);
+                    let a_lo = _mm256_unpacklo_epi8(a8, zero);
+                    let a_hi = _mm256_unpackhi_epi8(a8, zero);
+                    let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128);
+                    let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128);
+                    let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(s_lo, d_lo), a_lo));
+                    let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(s_hi, d_hi), a_hi));
+                    let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+                    let r_hi = _mm256_mulhi_epu16(p_hi, v257);
+                    _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+                }
             }
+            i += 8;
         }
-        i += 1;
+        while i < row_valid {
+            let s = *src_p.add(*sx_ptr.add(i) as usize);
+            let a = s >> 24;
+            if a >= 255 {
+                *dst.add(i) = s & 0x00FF_FFFF;
+            } else {
+                all_opaque = false;
+                if a > 0 {
+                    *dst.add(i) = blend(*dst.add(i), s & 0x00FF_FFFF, a);
+                }
+            }
+            i += 1;
+        }
+        prev_sy = sy;
+        prev_all_opaque = all_opaque;
+        prev_drow = drow;
     }
-    all_opaque
 }
 
 /// AVX2 2x-unrolled constant-alpha 2D rectangle blender (`0 < alpha < 255`),
-/// bit-for-bit identical to `blend(dst, src, alpha)`. Splits RB / G channels
-/// directly without cross-lane `packus` and uses exact `mulhi_epu16(p, 257)`
-/// (`(p * 257) >> 16 == (p + (p >> 8)) >> 8` for all `p in 0..=65280`).
+/// bit-for-bit identical to `blend(dst, src, alpha)`. Uses parallel dual-port
+/// `vpmullw` RB/G split with exact `mulhi_epu16(p, 257)` (zero `packus` and
+/// zero output mask since `mulhi_epu16(128, 257) == 0`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn blend_blit_rect_avx2(mut d: *mut u32, dst_stride: usize, mut s: *const u32, src_stride: usize, span: usize, rows: usize, alpha: u32) {
@@ -2687,9 +3177,9 @@ unsafe fn blend_blit_rect_avx2(mut d: *mut u32, dst_stride: usize, mut s: *const
             let p1_g = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(s1_g, va), _mm256_mullo_epi16(d1_g, vinv)), v128);
 
             let r0_rb = _mm256_mulhi_epu16(p0_rb, v257);
-            let r0_g = _mm256_slli_epi16(_mm256_and_si256(_mm256_mulhi_epu16(p0_g, v257), mask_g), 8);
+            let r0_g = _mm256_slli_epi16(_mm256_mulhi_epu16(p0_g, v257), 8);
             let r1_rb = _mm256_mulhi_epu16(p1_rb, v257);
-            let r1_g = _mm256_slli_epi16(_mm256_and_si256(_mm256_mulhi_epu16(p1_g, v257), mask_g), 8);
+            let r1_g = _mm256_slli_epi16(_mm256_mulhi_epu16(p1_g, v257), 8);
 
             _mm256_storeu_si256(d.add(i) as *mut __m256i, _mm256_or_si256(r0_rb, r0_g));
             _mm256_storeu_si256(d.add(i + 8) as *mut __m256i, _mm256_or_si256(r1_rb, r1_g));
@@ -2705,7 +3195,7 @@ unsafe fn blend_blit_rect_avx2(mut d: *mut u32, dst_stride: usize, mut s: *const
             let p0_rb = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(s0_rb, va), _mm256_mullo_epi16(d0_rb, vinv)), v128);
             let p0_g = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(s0_g, va), _mm256_mullo_epi16(d0_g, vinv)), v128);
             let r0_rb = _mm256_mulhi_epu16(p0_rb, v257);
-            let r0_g = _mm256_slli_epi16(_mm256_and_si256(_mm256_mulhi_epu16(p0_g, v257), mask_g), 8);
+            let r0_g = _mm256_slli_epi16(_mm256_mulhi_epu16(p0_g, v257), 8);
             _mm256_storeu_si256(d.add(i) as *mut __m256i, _mm256_or_si256(r0_rb, r0_g));
             i += 8;
         }
@@ -2934,6 +3424,7 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
     let zero = _mm256_setzero_si256();
     let v255 = _mm256_set1_epi16(255);
     let v128 = _mm256_set1_epi16(128);
+    let v257 = _mm256_set1_epi16(257);
     let vsrc = _mm256_set1_epi32(c.color as i32);
     let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
     let vbg0 = _mm256_set1_epi32(c.bg0 as i32);
@@ -2942,7 +3433,7 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
     let vdiff = _mm256_sub_epi16(vsrc16, vbg16);
     let vbase = _mm256_add_epi16(_mm256_mullo_epi16(vbg16, v255), v128);
     let shuf_gray_128 = _mm_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1);
-    let shuf_gray_256 = _mm256_broadcastsi128_si256(shuf_gray_128);
+    let shuf_lo = _mm256_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1, 4, 4, 4, -1, 5, 5, 5, -1, 6, 6, 6, -1, 7, 7, 7, -1);
     let mut ground = (c.bg0, c.is_light0);
 
     let base_dst = pixels.as_mut_ptr();
@@ -2953,6 +3444,132 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
     let gx0 = c.gx0;
     let width = c.width;
     let x_off = (c.x + gx0 as i32) as usize;
+    let has_pad = fast_cov.len() >= c.gy1 * w + 16;
+
+    // Ultra-fast 1-vector (`1..=8` px) and 2-vector (`9..=16` px) masked AVX2 path
+    // for grayscale glyphs: blends every row in 1 or 2 straight-line passes with zero tail loops!
+    if count <= 16 && x_off + (if count <= 8 { 8 } else { 16 }) <= width && has_pad {
+        const LANE_MASKS: [[i32; 8]; 9] = [
+            [0, 0, 0, 0, 0, 0, 0, 0],
+            [-1, 0, 0, 0, 0, 0, 0, 0],
+            [-1, -1, 0, 0, 0, 0, 0, 0],
+            [-1, -1, -1, 0, 0, 0, 0, 0],
+            [-1, -1, -1, -1, 0, 0, 0, 0],
+            [-1, -1, -1, -1, -1, 0, 0, 0],
+            [-1, -1, -1, -1, -1, -1, 0, 0],
+            [-1, -1, -1, -1, -1, -1, -1, 0],
+            [-1, -1, -1, -1, -1, -1, -1, -1],
+        ];
+        if count <= 8 {
+            let lane_mask = _mm256_loadu_si256(LANE_MASKS[count].as_ptr() as *const __m256i);
+            let mut dst_ptr = base_dst.add((c.y + c.gy0 as i32) as usize * width + x_off);
+            let mut row_off = c.gy0 * w + gx0;
+            let mut rem = c.gy1 - c.gy0;
+            while rem >= 2 {
+                let dst_ptr1 = dst_ptr.add(width);
+                let d0 = _mm256_loadu_si256(dst_ptr as *const __m256i);
+                let d1 = _mm256_loadu_si256(dst_ptr1 as *const __m256i);
+                let u_diff = _mm256_or_si256(_mm256_xor_si256(d0, vbg0), _mm256_xor_si256(d1, vbg0));
+                if _mm256_testz_si256(u_diff, lane_mask) != 0 {
+                    let raw0 = std::ptr::read_unaligned(base_fcov.add(row_off) as *const i64);
+                    let raw1 = std::ptr::read_unaligned(base_fcov.add(row_off + w) as *const i64);
+                    let c0 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw0), shuf_lo);
+                    let c1 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw1), shuf_lo);
+                    let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c0, zero)), vbase), v257);
+                    let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c0, zero)), vbase), v257);
+                    let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c1, zero)), vbase), v257);
+                    let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c1, zero)), vbase), v257);
+                    _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_blendv_epi8(d0, _mm256_packus_epi16(r0_lo, r0_hi), lane_mask));
+                    _mm256_storeu_si256(dst_ptr1 as *mut __m256i, _mm256_blendv_epi8(d1, _mm256_packus_epi16(r1_lo, r1_hi), lane_mask));
+                } else {
+                    for (dp, ro) in [(dst_ptr, row_off), (dst_ptr1, row_off + w)] {
+                        let d8 = _mm256_loadu_si256(dp as *const __m256i);
+                        if _mm256_testz_si256(_mm256_xor_si256(d8, vbg0), lane_mask) != 0 {
+                            let raw8 = std::ptr::read_unaligned(base_fcov.add(ro) as *const i64);
+                            let c8 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw8), shuf_lo);
+                            let r_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c8, zero)), vbase), v257);
+                            let r_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c8, zero)), vbase), v257);
+                            _mm256_storeu_si256(dp as *mut __m256i, _mm256_blendv_epi8(d8, _mm256_packus_epi16(r_lo, r_hi), lane_mask));
+                        } else {
+                            let rcov_ptr = base_rcov.add(ro);
+                            for k in 0..count {
+                                let a = *rcov_ptr.add(k);
+                                if a == 0 { continue; }
+                                let p = dp.add(k);
+                                if a == 255 { *p = c.color; continue; }
+                                let d = *p;
+                                if ground.0 != d { ground = (d, c.text_l > luminance_fast(c.lin, d)); }
+                                let val = if ground.1 { c.lift[a as usize] as u32 } else { a as u32 };
+                                *p = blend(d, c.color, val);
+                            }
+                        }
+                    }
+                }
+                dst_ptr = dst_ptr.add(width * 2);
+                row_off += w * 2;
+                rem -= 2;
+            }
+            if rem == 1 {
+                let d8 = _mm256_loadu_si256(dst_ptr as *const __m256i);
+                if _mm256_testz_si256(_mm256_xor_si256(d8, vbg0), lane_mask) != 0 {
+                    let raw8 = std::ptr::read_unaligned(base_fcov.add(row_off) as *const i64);
+                    let c8 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw8), shuf_lo);
+                    let r_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c8, zero)), vbase), v257);
+                    let r_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c8, zero)), vbase), v257);
+                    _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_blendv_epi8(d8, _mm256_packus_epi16(r_lo, r_hi), lane_mask));
+                } else {
+                    let rcov_ptr = base_rcov.add(row_off);
+                    for k in 0..count {
+                        let a = *rcov_ptr.add(k);
+                        if a == 0 { continue; }
+                        let p = dst_ptr.add(k);
+                        if a == 255 { *p = c.color; continue; }
+                        let d = *p;
+                        if ground.0 != d { ground = (d, c.text_l > luminance_fast(c.lin, d)); }
+                        let val = if ground.1 { c.lift[a as usize] as u32 } else { a as u32 };
+                        *p = blend(d, c.color, val);
+                    }
+                }
+            }
+            return;
+        }
+        // `9..=16` px wide grayscale glyph (4K HiDPI): 1 full + 1 masked 8-px vector.
+        let lane_mask = _mm256_loadu_si256(LANE_MASKS[count - 8].as_ptr() as *const __m256i);
+        let mut dst_ptr = base_dst.add((c.y + c.gy0 as i32) as usize * width + x_off);
+        let mut row_off = c.gy0 * w + gx0;
+        for _ in c.gy0..c.gy1 {
+            let d0 = _mm256_loadu_si256(dst_ptr as *const __m256i);
+            let d1 = _mm256_loadu_si256(dst_ptr.add(8) as *const __m256i);
+            let u_diff = _mm256_or_si256(_mm256_xor_si256(d0, vbg0), _mm256_and_si256(_mm256_xor_si256(d1, vbg0), lane_mask));
+            if _mm256_testz_si256(u_diff, u_diff) != 0 {
+                let raw0 = std::ptr::read_unaligned(base_fcov.add(row_off) as *const i64);
+                let raw1 = std::ptr::read_unaligned(base_fcov.add(row_off + 8) as *const i64);
+                let c0 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw0), shuf_lo);
+                let c1 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw1), shuf_lo);
+                let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c0, zero)), vbase), v257);
+                let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c0, zero)), vbase), v257);
+                let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c1, zero)), vbase), v257);
+                let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c1, zero)), vbase), v257);
+                _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r0_lo, r0_hi));
+                _mm256_storeu_si256(dst_ptr.add(8) as *mut __m256i, _mm256_blendv_epi8(d1, _mm256_packus_epi16(r1_lo, r1_hi), lane_mask));
+            } else {
+                let rcov_ptr = base_rcov.add(row_off);
+                for k in 0..count {
+                    let a = *rcov_ptr.add(k);
+                    if a == 0 { continue; }
+                    let p = dst_ptr.add(k);
+                    if a == 255 { *p = c.color; continue; }
+                    let d = *p;
+                    if ground.0 != d { ground = (d, c.text_l > luminance_fast(c.lin, d)); }
+                    let val = if ground.1 { c.lift[a as usize] as u32 } else { a as u32 };
+                    *p = blend(d, c.color, val);
+                }
+            }
+            dst_ptr = dst_ptr.add(width);
+            row_off += w;
+        }
+        return;
+    }
 
     for gy in c.gy0..c.gy1 {
         let dst_ptr = base_dst.add((c.y + gy as i32) as usize * width + x_off);
@@ -2967,15 +3584,13 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
             if same {
                 let raw8 = std::ptr::read_unaligned(fcov_ptr.add(i) as *const u64);
                 if raw8 != 0 {
-                    let lo = _mm_cvtsi32_si128(raw8 as i32);
-                    let hi = _mm_cvtsi32_si128((raw8 >> 32) as i32);
-                    let c8 = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), shuf_gray_256);
+                    let c8 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw8 as i64), shuf_lo);
                     let a_lo = _mm256_unpacklo_epi8(c8, zero);
                     let a_hi = _mm256_unpackhi_epi8(c8, zero);
                     let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_lo), vbase);
                     let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_hi), vbase);
-                    let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-                    let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                    let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+                    let r_hi = _mm256_mulhi_epu16(p_hi, v257);
                     let out = _mm256_packus_epi16(r_lo, r_hi);
                     _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, out);
                 }
@@ -3011,7 +3626,7 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
                     let c4 = _mm_shuffle_epi8(_mm_cvtsi32_si128(raw4 as i32), shuf_gray_128);
                     let a16 = _mm256_cvtepu8_epi16(c4);
                     let p = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a16), vbase);
-                    let r = _mm256_srli_epi16(_mm256_add_epi16(p, _mm256_srli_epi16(p, 8)), 8);
+                    let r = _mm256_mulhi_epu16(p, v257);
                     let lo = _mm256_castsi256_si128(r);
                     let hi = _mm256_extracti128_si256(r, 1);
                     _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
@@ -3082,20 +3697,17 @@ pub fn readable(fg: u32, bg: u32, min: f32) -> u32 {
     if min <= 1.0 {
         return fg;
     }
-    let key = ((fg as u64 & 0x00FF_FFFF) | ((bg as u64 & 0x00FF_FFFF) << 24) | ((min.to_bits() as u64 & 0xFFFF) << 48)) ^ (min.to_bits() as u64).rotate_left(32);
+    let fg_bg = ((fg as u64) << 32) | (bg as u64);
+    let min_bits = min.to_bits();
+    let key = fg_bg ^ (min_bits as u64).rotate_left(17);
     let slot = (((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize) & 63;
     thread_local! {
-        static CACHE: std::cell::Cell<[(u64, u32, u32, u32); 64]> = const { std::cell::Cell::new([(u64::MAX, 0, 0, 0); 64]) };
+        static CACHE: std::cell::UnsafeCell<[(u64, u32, u32); 64]> = const { std::cell::UnsafeCell::new([(u64::MAX, 0, 0); 64]) };
     }
-    let min_bits = min.to_bits();
     let hit = CACHE.with(|c| {
-        let tbl = c.get();
-        let e = tbl[slot];
-        if e.0 == ((fg as u64) << 32 | bg as u64) && e.1 == min_bits {
-            Some(e.2)
-        } else {
-            None
-        }
+        // SAFETY: thread-local, non-reentrant single-slot read (avoids copying the 1 KB table).
+        let e = unsafe { (*c.get())[slot] };
+        if e.0 == fg_bg && e.1 == min_bits { Some(e.2) } else { None }
     });
     if let Some(res) = hit {
         return res;
@@ -3122,9 +3734,8 @@ pub fn readable(fg: u32, bg: u32, min: f32) -> u32 {
         out
     };
     CACHE.with(|c| {
-        let mut tbl = c.get();
-        tbl[slot] = (((fg as u64) << 32 | bg as u64), min_bits, res, 0);
-        c.set(tbl);
+        // SAFETY: thread-local, non-reentrant single-slot write.
+        unsafe { (*c.get())[slot] = (fg_bg, min_bits, res) };
     });
     res
 }

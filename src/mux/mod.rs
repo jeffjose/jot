@@ -189,32 +189,39 @@ struct Out(Vec<u8>);
 impl Out {
     /// Reserves 4 leading bytes for the length prefix so `frame()` patches
     /// them in place with zero extra allocation or memcpy.
+    #[inline(always)]
     fn framed(cap: usize) -> Self {
         let mut v = Vec::with_capacity(cap + 4);
         v.extend_from_slice(&[0u8; 4]);
         Out(v)
     }
+    #[inline(always)]
     fn u8(&mut self, v: u8) -> &mut Self {
         self.0.push(v);
         self
     }
+    #[inline(always)]
     fn u16(&mut self, v: u16) -> &mut Self {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    #[inline(always)]
     fn u32(&mut self, v: u32) -> &mut Self {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    #[inline(always)]
     fn u64(&mut self, v: u64) -> &mut Self {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    #[inline(always)]
     fn bytes(&mut self, v: &[u8]) -> &mut Self {
         self.u32(v.len() as u32);
         self.0.extend_from_slice(v);
         self
     }
+    #[inline(always)]
     fn str(&mut self, v: &str) -> &mut Self {
         self.bytes(v.as_bytes())
     }
@@ -249,6 +256,7 @@ impl Out {
 struct In<'a>(&'a [u8]);
 
 impl In<'_> {
+    #[inline(always)]
     fn take(&mut self, n: usize) -> io::Result<&[u8]> {
         if self.0.len() < n {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "short frame"));
@@ -257,22 +265,28 @@ impl In<'_> {
         self.0 = b;
         Ok(a)
     }
+    #[inline(always)]
     fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])
     }
+    #[inline(always)]
     fn u16(&mut self) -> io::Result<u16> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
+    #[inline(always)]
     fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    #[inline(always)]
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+    #[inline(always)]
     fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())
     }
+    #[inline(always)]
     fn str(&mut self) -> io::Result<String> {
         let n = self.u32()? as usize;
         let raw = self.take(n)?;
@@ -327,8 +341,18 @@ pub(crate) fn tune_socket(s: &UnixStream) {
     }
 }
 
-/// Write a header + payload slice using vectored I/O (zero allocation, zero copy).
+/// Write a header + payload slice: coalesces small frames (<= 512 B) on the
+/// stack into a single contiguous `write()` syscall (faster than `writev()` for
+/// interactive keystrokes and small echoes), and uses zero-copy `write_vectored()`
+/// for larger payloads.
 pub(crate) fn write_all_pair(w: &mut impl Write, hdr: &[u8], body: &[u8]) -> io::Result<()> {
+    let total = hdr.len() + body.len();
+    if total <= 512 {
+        let mut stack = [0u8; 512];
+        stack[..hdr.len()].copy_from_slice(hdr);
+        stack[hdr.len()..total].copy_from_slice(body);
+        return w.write_all(&stack[..total]);
+    }
     let mut h = hdr;
     let mut b = body;
     while !h.is_empty() || !b.is_empty() {
@@ -450,6 +474,20 @@ impl ToServer {
 
 impl ToClient {
     pub(crate) fn encode(&self) -> Vec<u8> {
+        // Hot-path fast encode for `ToClient::Output` (single allocation, direct header write).
+        if let ToClient::Output { pane, bytes } = self {
+            let blen = bytes.len();
+            let frame_len = (1 + 8 + 4 + blen) as u32;
+            let mut v = Vec::with_capacity(17 + blen);
+            let mut hdr = [0u8; 17];
+            hdr[0..4].copy_from_slice(&frame_len.to_le_bytes());
+            hdr[4] = 3;
+            hdr[5..13].copy_from_slice(&pane.to_le_bytes());
+            hdr[13..17].copy_from_slice(&(blen as u32).to_le_bytes());
+            v.extend_from_slice(&hdr);
+            v.extend_from_slice(bytes);
+            return v;
+        }
         let held_size = |panes: &[Held]| -> usize {
             let mut sz = 4;
             for p in panes {
@@ -569,6 +607,15 @@ impl ToClient {
     }
 
     pub(crate) fn decode(f: &[u8]) -> io::Result<ToClient> {
+        // Hot-path fast decode for `ToClient::Output` (tag 3): single bounds check.
+        if f.len() >= 13 && f[0] == 3 {
+            let pane = u64::from_le_bytes(f[1..9].try_into().unwrap());
+            let blen = u32::from_le_bytes(f[9..13].try_into().unwrap()) as usize;
+            if f.len() >= 13 + blen {
+                return Ok(ToClient::Output { pane, bytes: f[13..13 + blen].to_vec() });
+            }
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short frame"));
+        }
         let mut i = In(f);
         Ok(match i.u8()? {
             0 => {
@@ -964,8 +1011,55 @@ impl Client {
 }
 
 fn listen(r: Box<dyn Read + Send>, spawned: Sender<(u64, i32)>, hear: Arc<dyn Fn(Heard) + Send + Sync>) {
+    use std::io::BufRead;
     let mut r = io::BufReader::with_capacity(256 * 1024, r);
+    const COALESCE_CAP: usize = 256 * 1024;
     loop {
+        // Fast zero-syscall-per-field path when a complete Output frame is already in BufReader:
+        // avoids 3x read_exact, avoids zero-filling the payload Vec, and coalesces any
+        // back-to-back buffered Output frames for the same pane (zero added latency when idle).
+        let buf = match r.fill_buf() {
+            Ok([]) | Err(_) => break,
+            Ok(b) => b,
+        };
+        if buf.len() >= 17 && buf[4] == 3 {
+            let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+            let pane = u64::from_le_bytes(buf[5..13].try_into().unwrap());
+            let blen = u32::from_le_bytes(buf[13..17].try_into().unwrap()) as usize;
+            if len >= 13 && 1 + 12 + blen == len && 17 + blen <= buf.len() {
+                // Pre-scan `buf` for any back-to-back Output frames for the same pane
+                // already sitting in `BufReader` so we allocate `Vec::with_capacity(total)`
+                // ONCE with zero reallocations, zero extra memcpys, and zero added latency.
+                let mut total = blen;
+                let mut off = 17 + blen;
+                let mut frames = 1usize;
+                while total < COALESCE_CAP && buf.len() - off >= 17 && buf[off + 4] == 3 {
+                    let nlen = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                    let npane = u64::from_le_bytes(buf[off + 5..off + 13].try_into().unwrap());
+                    let nblen = u32::from_le_bytes(buf[off + 13..off + 17].try_into().unwrap()) as usize;
+                    if npane != pane || nlen < 13 || 1 + 12 + nblen != nlen || off + 17 + nblen > buf.len() {
+                        break;
+                    }
+                    total += nblen;
+                    off += 17 + nblen;
+                    frames += 1;
+                }
+                let mut bytes = Vec::with_capacity(total);
+                if frames == 1 {
+                    bytes.extend_from_slice(&buf[17..17 + blen]);
+                } else {
+                    let mut p = 0usize;
+                    for _ in 0..frames {
+                        let fblen = u32::from_le_bytes(buf[p + 13..p + 17].try_into().unwrap()) as usize;
+                        bytes.extend_from_slice(&buf[p + 17..p + 17 + fblen]);
+                        p += 17 + fblen;
+                    }
+                }
+                r.consume(off);
+                hear(Heard::Output(pane, bytes));
+                continue;
+            }
+        }
         let mut len_buf = [0u8; 4];
         if r.read_exact(&mut len_buf).is_err() {
             break;
@@ -978,8 +1072,7 @@ fn listen(r: Box<dyn Read + Send>, spawned: Sender<(u64, i32)>, hear: Arc<dyn Fn
         if r.read_exact(&mut tag).is_err() {
             break;
         }
-        // Fast zero-copy path for ToClient::Output (tag 3): read payload directly
-        // into its final Vec<u8> without allocating an intermediate frame buffer.
+        // Fast zero-copy path for ToClient::Output (tag 3) that spans BufReader refills.
         if tag[0] == 3 && len >= 13 {
             let mut hdr = [0u8; 12];
             if r.read_exact(&mut hdr).is_err() {

@@ -52,14 +52,15 @@ pub struct Token {
 pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
     // The text as one run of characters, each with its place; a line's
     // end is a space between words.
-    let mut chars: Vec<(char, usize, usize)> = Vec::new();
+    let total_chars: usize = lines.iter().map(|l| l.len() + 1).sum();
+    let mut chars: Vec<(char, usize, usize)> = Vec::with_capacity(total_chars);
     for (r, line) in lines.iter().enumerate() {
         for (c, ch) in line.iter().enumerate() {
             chars.push((*ch, r, c));
         }
         chars.push(('\n', r, line.len()));
     }
-    let mut out: Vec<Vec<Token>> = vec![Vec::new(); lines.len()];
+    let mut out: Vec<Vec<Token>> = lines.iter().map(|l| Vec::with_capacity((l.len() / 8).max(4))).collect();
     // A run of characters [a, b) of one kind, split at line ends.
     let push = |a: usize, b: usize, kind: Kind, out: &mut Vec<Vec<Token>>| {
         let mut i = a;
@@ -82,6 +83,7 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
     let mut i = 0;
     // The next word is a command: at the start, and after an operator.
     let mut command = true;
+    let mut parts: Vec<(usize, usize, Kind)> = Vec::with_capacity(8);
     while i < n {
         let c = chars[i].0;
         if c.is_whitespace() {
@@ -126,7 +128,7 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
         // A word: up to whitespace or an operator not in quotes, its
         // strings, variables and escapes colored apart within it.
         let start = i;
-        let mut parts: Vec<(usize, usize, Kind)> = Vec::new();
+        parts.clear();
         let mut plain_from = i;
         while i < n {
             let c = chars[i].0;
@@ -192,7 +194,7 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
         } else {
             Kind::Arg
         };
-        for (a, b, k) in parts {
+        for &(a, b, k) in &parts {
             push(a, b, if k == Kind::Arg { kind } else { k }, &mut out);
         }
     }

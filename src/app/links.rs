@@ -92,13 +92,92 @@ fn token_ends(line: &[char], j: usize) -> bool {
     }
 }
 
-#[inline]
+const TOK_ALNUM_HASH: u8 = 1;
+const TOK_EMAIL_EXTRA: u8 = 2;
+const TOK_NON_FRESH: u8 = 4;
+
+const TOK_LUT: [u8; 128] = {
+    let mut t = [0u8; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let b = i as u8;
+        let mut f = 0u8;
+        if b.is_ascii_alphanumeric() {
+            f |= TOK_ALNUM_HASH | TOK_NON_FRESH;
+        }
+        if b == b'#' {
+            f |= TOK_ALNUM_HASH | TOK_NON_FRESH;
+        }
+        if matches!(b, b'.' | b'_' | b'%' | b'+' | b'-') {
+            f |= TOK_EMAIL_EXTRA;
+        }
+        if matches!(b, b'.' | b'_' | b'-' | b'/' | b'@' | b'#') {
+            f |= TOK_NON_FRESH;
+        }
+        t[i] = f;
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
 fn is_non_fresh_prev(c: char) -> bool {
-    if c.is_ascii() {
-        c.is_ascii_alphanumeric() || matches!(c as u8, b'.' | b'_' | b'-' | b'/' | b'@' | b'#')
+    let u = c as u32;
+    if u < 128 {
+        (TOK_LUT[u as usize] & TOK_NON_FRESH) != 0
     } else {
         c.is_alphanumeric()
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn contains_char_avx2(line: &[char], target: char) -> bool {
+    use std::arch::x86_64::*;
+    let n = line.len();
+    let ptr = line.as_ptr() as *const i32;
+    let vt = _mm256_set1_epi32(target as u32 as i32);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let eq = _mm256_cmpeq_epi32(v, vt);
+        if _mm256_testz_si256(eq, eq) == 0 {
+            return true;
+        }
+        i += 8;
+    }
+    while i < n {
+        if *line.get_unchecked(i) == target {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = is_x86_feature_detected!("avx2");
+            CACHED.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+#[inline]
+fn contains_char_fast(line: &[char], target: char) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if line.len() >= 16 && has_avx2() {
+        return unsafe { contains_char_avx2(line, target) };
+    }
+    line.contains(&target)
 }
 
 pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
@@ -107,17 +186,13 @@ pub fn tokens(line: &[char]) -> Vec<(usize, usize, Token)> {
     if n == 0 {
         return out;
     }
-    let has_at = line.contains(&'@');
+    let has_at = contains_char_fast(line, '@');
+    let start_mask = if has_at { TOK_ALNUM_HASH | TOK_EMAIL_EXTRA } else { TOK_ALNUM_HASH };
     let mut i = 0;
     while i < n {
         let c = line[i];
-        // Fast skip characters that can never start any token.
-        let can_start = if c.is_ascii() {
-            c.is_ascii_alphanumeric() || c == '#' || (has_at && matches!(c as u8, b'.' | b'_' | b'%' | b'+' | b'-'))
-        } else {
-            false
-        };
-        if !can_start {
+        let u = c as u32;
+        if u >= 128 || (TOK_LUT[u as usize] & start_mask) == 0 {
             i += 1;
             continue;
         }
@@ -186,63 +261,80 @@ pub fn color_of(text: &str) -> Option<(u32, u8)> {
         };
         return Some((rgb, a as u8));
     }
-    let lower = t.to_ascii_lowercase();
-    let open = lower.find('(')?;
-    let name = &lower[..open];
-    let inner = lower[open + 1..].strip_suffix(')')?;
-    // Its numbers, by commas, spaces or a slash before the alpha.
-    let parts: Vec<&str> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
-    if parts.len() != 3 && parts.len() != 4 {
+    let open = t.find('(')?;
+    let name = &t[..open];
+    let is_rgb = name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba");
+    let is_hsl = !is_rgb && (name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla"));
+    if !is_rgb && !is_hsl {
+        return None;
+    }
+    let inner = t[open + 1..].strip_suffix(')')?;
+    // Its numbers, by commas, spaces or a slash before the alpha (zero heap allocation).
+    let mut parts = [""; 4];
+    let mut nparts = 0usize;
+    for p in inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()) {
+        if !p.is_empty() {
+            if nparts >= 4 {
+                return None;
+            }
+            parts[nparts] = p;
+            nparts += 1;
+        }
+    }
+    if nparts != 3 && nparts != 4 {
         return None;
     }
     let num = |p: &str| -> Option<(f32, bool)> {
         let (v, pct) = match p.strip_suffix('%') {
             Some(v) => (v, true),
-            None => (p.strip_suffix("deg").unwrap_or(p), false),
+            None => {
+                let pb = p.as_bytes();
+                let stripped = if pb.len() >= 3 && pb[pb.len() - 3..].eq_ignore_ascii_case(b"deg") {
+                    &p[..p.len() - 3]
+                } else {
+                    p
+                };
+                (stripped, false)
+            }
         };
         v.parse::<f32>().ok().filter(|f| f.is_finite()).map(|f| (f, pct))
     };
-    let alpha = match parts.get(3) {
-        Some(p) => {
-            let (v, pct) = num(p)?;
-            let a = if pct { v / 100.0 } else { v };
-            (0.0..=1.0).contains(&a).then_some((a * 255.0).round() as u8)?
-        }
-        None => 255,
+    let alpha = if nparts == 4 {
+        let (v, pct) = num(parts[3])?;
+        let a = if pct { v / 100.0 } else { v };
+        (0.0..=1.0).contains(&a).then_some((a * 255.0).round() as u8)?
+    } else {
+        255
     };
-    let rgb = match name {
-        "rgb" | "rgba" => {
-            let mut out = 0u32;
-            for p in &parts[..3] {
-                let (v, pct) = num(p)?;
-                let v = if pct { v * 2.55 } else { v };
-                (0.0..=255.0).contains(&v).then_some(())?;
-                out = (out << 8) | v.round() as u32;
-            }
-            out
+    let rgb = if is_rgb {
+        let mut out = 0u32;
+        for &p in &parts[..3] {
+            let (v, pct) = num(p)?;
+            let v = if pct { v * 2.55 } else { v };
+            (0.0..=255.0).contains(&v).then_some(())?;
+            out = (out << 8) | v.round() as u32;
         }
-        "hsl" | "hsla" => {
-            let (h, _) = num(parts[0])?;
-            let (s, sp) = num(parts[1])?;
-            let (l, lp) = num(parts[2])?;
-            let (s, l) = (if sp { s / 100.0 } else { s }, if lp { l / 100.0 } else { l });
-            ((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&l)).then_some(())?;
-            let h = h.rem_euclid(360.0) / 60.0;
-            let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-            let x = c * (1.0 - (h % 2.0 - 1.0).abs());
-            let (r, g, b) = match h as u32 {
-                0 => (c, x, 0.0),
-                1 => (x, c, 0.0),
-                2 => (0.0, c, x),
-                3 => (0.0, x, c),
-                4 => (x, 0.0, c),
-                _ => (c, 0.0, x),
-            };
-            let m = l - c / 2.0;
-            let to = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32;
-            (to(r) << 16) | (to(g) << 8) | to(b)
-        }
-        _ => return None,
+        out
+    } else {
+        let (h, _) = num(parts[0])?;
+        let (s, sp) = num(parts[1])?;
+        let (l, lp) = num(parts[2])?;
+        let (s, l) = (if sp { s / 100.0 } else { s }, if lp { l / 100.0 } else { l });
+        ((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&l)).then_some(())?;
+        let h = h.rem_euclid(360.0) / 60.0;
+        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+        let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+        let (r, g, b) = match h as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let m = l - c / 2.0;
+        let to = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+        (to(r) << 16) | (to(g) << 8) | to(b)
     };
     Some((rgb, alpha))
 }
@@ -283,6 +375,38 @@ impl From<&str> for ColorMarks {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn next_color_trigger_avx2(line: &[char], mut i: usize) -> usize {
+    use std::arch::x86_64::*;
+    let n = line.len();
+    let ptr = line.as_ptr() as *const i32;
+    let v_hash = _mm256_set1_epi32(b'#' as i32);
+    let v_r = _mm256_set1_epi32(b'r' as i32);
+    let v_h = _mm256_set1_epi32(b'h' as i32);
+    let v_20 = _mm256_set1_epi32(0x20);
+    while i + 8 <= n {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let lo = _mm256_or_si256(v, v_20);
+        let hit = _mm256_or_si256(
+            _mm256_cmpeq_epi32(v, v_hash),
+            _mm256_or_si256(_mm256_cmpeq_epi32(lo, v_r), _mm256_cmpeq_epi32(lo, v_h)),
+        );
+        if _mm256_testz_si256(hit, hit) == 0 {
+            let m = _mm256_movemask_ps(_mm256_castsi256_ps(hit)) as u32;
+            return i + m.trailing_zeros() as usize;
+        }
+        i += 8;
+    }
+    while i < n {
+        if matches!(*line.get_unchecked(i), '#' | 'r' | 'R' | 'h' | 'H') {
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
 /// The colours written in a row: where each starts and ends (end not
 /// included), its colour and its alpha.
 /// Fast direct scan for `#hex`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)`
@@ -290,8 +414,17 @@ impl From<&str> for ColorMarks {
 pub fn color_spans(line: &[char]) -> Vec<(usize, usize, u32, u8)> {
     let mut out = Vec::new();
     let n = line.len();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = n >= 16 && has_avx2();
     let mut i = 0;
     while i < n {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            i = unsafe { next_color_trigger_avx2(line, i) };
+            if i >= n {
+                break;
+            }
+        }
         match line[i] {
             '#' => {
                 if color_fresh(line, i) {
@@ -669,12 +802,94 @@ pub fn urls(line: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
+const HOST_NON_FRESH_LUT: [bool; 128] = {
+    let mut t = [false; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@' | b'[');
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn is_host_non_fresh(c: char) -> bool {
+    let u = c as u32;
+    if u < 128 {
+        HOST_NON_FRESH_LUT[u as usize]
+    } else {
+        c.is_alphanumeric()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hosts_avx2(line: &[char]) -> Vec<(usize, usize, String)> {
+    use std::arch::x86_64::*;
+    let mut taken: Option<Vec<(usize, usize)>> = None;
+    let mut out = Vec::new();
+    let n = line.len();
+    let ptr = line.as_ptr() as *const i32;
+    let v_l = _mm256_set1_epi32(b'l' as i32);
+    let v_lb = _mm256_set1_epi32(b'[' as i32);
+    let v_lo = _mm256_set1_epi32((b'0' - 1) as i32);
+    let v_hi = _mm256_set1_epi32((b'9' + 1) as i32);
+    let mut i = 0usize;
+    let mut min_i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let is_dig = _mm256_and_si256(_mm256_cmpgt_epi32(v, v_lo), _mm256_cmpgt_epi32(v_hi, v));
+        let hit = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi32(v, v_l), _mm256_cmpeq_epi32(v, v_lb)), is_dig);
+        if _mm256_testz_si256(hit, hit) == 0 {
+            let mut m = _mm256_movemask_ps(_mm256_castsi256_ps(hit)) as u32;
+            while m != 0 {
+                let at = i + m.trailing_zeros() as usize;
+                m &= m - 1;
+                if at < min_i {
+                    continue;
+                }
+                if at == 0 || !is_host_non_fresh(*line.get_unchecked(at - 1)) {
+                    if let Some(end) = host_at(line, at) {
+                        let urls_taken = taken.get_or_insert_with(|| urls(line));
+                        if !urls_taken.iter().any(|(s, e)| at >= *s && at < *e) {
+                            let text: String = line[at..end].iter().collect();
+                            out.push((at, end, format!("http://{text}")));
+                            min_i = end;
+                        }
+                    }
+                }
+            }
+        }
+        i = (i + 8).max(min_i);
+    }
+    while i < n {
+        if i >= min_i && matches!(*line.get_unchecked(i), 'l' | '[' | '0'..='9') && (i == 0 || !is_host_non_fresh(*line.get_unchecked(i - 1))) {
+            if let Some(end) = host_at(line, i) {
+                let urls_taken = taken.get_or_insert_with(|| urls(line));
+                if !urls_taken.iter().any(|(s, e)| i >= *s && i < *e) {
+                    let text: String = line[i..end].iter().collect();
+                    out.push((i, end, format!("http://{text}")));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Addresses with no scheme a server prints ("listening on
 /// 192.168.1.20:8080"): an IPv4 address (with a port or not), localhost or
 /// an IPv6 one in brackets with a port, and a path after either: where
 /// each starts and ends, and the URL it opens (http://). Not one inside a
 /// URL `urls` found, nor a version (v1.2.3.4, 10.0.19041.1).
 pub fn hosts(line: &[char]) -> Vec<(usize, usize, String)> {
+    #[cfg(target_arch = "x86_64")]
+    if line.len() >= 16 && has_avx2() {
+        return unsafe { hosts_avx2(line) };
+    }
     let mut taken: Option<Vec<(usize, usize)>> = None;
     let mut out = Vec::new();
     let n = line.len();
@@ -686,15 +901,7 @@ pub fn hosts(line: &[char]) -> Vec<(usize, usize, String)> {
             continue;
         }
         // Begins a word: nothing of a name, a number or a path before it.
-        let fresh = i == 0 || {
-            let prev = line[i - 1];
-            !(if prev.is_ascii() {
-                prev.is_ascii_alphanumeric() || matches!(prev as u8, b'.' | b'_' | b'-' | b'/' | b':' | b'@' | b'[')
-            } else {
-                prev.is_alphanumeric()
-            })
-        };
-        if fresh {
+        if i == 0 || !is_host_non_fresh(line[i - 1]) {
             if let Some(end) = host_at(line, i) {
                 let urls_taken = taken.get_or_insert_with(|| urls(line));
                 if !urls_taken.iter().any(|(s, e)| i >= *s && i < *e) {

@@ -34,6 +34,25 @@ pub(super) enum Media {
     Video,
 }
 
+/// Zero-alloc media classification directly from raw filename bytes.
+#[inline]
+fn media_of_bytes(name: &[u8]) -> Option<Media> {
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    let ext = &name[dot + 1..];
+    if ext.is_empty() || ext.len() > 4 {
+        return None;
+    }
+    const PICS: &[&[u8]] = &[b"png", b"jpg", b"jpeg", b"gif", b"webp", b"bmp", b"tif", b"tiff", b"heic", b"heif", b"avif", b"jxl", b"ico", b"tga", b"qoi", b"exr", b"hdr", b"dng", b"cr2", b"nef", b"arw"];
+    if PICS.iter().any(|p| ext.eq_ignore_ascii_case(p)) {
+        return Some(Media::Picture);
+    }
+    const VIDS: &[&[u8]] = &[b"mp4", b"mkv", b"webm", b"mov", b"avi", b"m4v", b"wmv", b"flv", b"mpg", b"mpeg", b"ts", b"3gp", b"ogv"];
+    if VIDS.iter().any(|v| ext.eq_ignore_ascii_case(v)) {
+        return Some(Media::Video);
+    }
+    None
+}
+
 /// A picture or a video, by its name (zero allocation).
 pub(super) fn media_of(path: &Path) -> Option<Media> {
     let ext = path.extension()?.to_str()?;
@@ -226,147 +245,388 @@ const PEEK_AFTER: Duration = Duration::from_millis(1000);
 const BIG: (f32, f32) = (300.0, 300.0);
 const GRID: (f32, f32) = (150.0, 90.0);
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_newlines_avx2(buf: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let len = buf.len();
+    let ptr = buf.as_ptr();
+    let v_nl = _mm256_set1_epi8(b'\n' as i8);
+    let zero = _mm256_setzero_si256();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let mut acc = _mm256_setzero_si256();
+        let block_end = (i + 255 * 32).min(len & !31);
+        while i < block_end {
+            let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+            let eq = _mm256_cmpeq_epi8(v, v_nl);
+            acc = _mm256_sub_epi8(acc, eq);
+            i += 32;
+        }
+        let sad = _mm256_sad_epu8(acc, zero);
+        let lo = _mm256_castsi256_si128(sad);
+        let hi = _mm256_extracti128_si256(sad, 1);
+        let sum = _mm_add_epi64(lo, hi);
+        let s0 = _mm_cvtsi128_si64(sum) as usize;
+        let s1 = _mm_cvtsi128_si64(_mm_srli_si128(sum, 8)) as usize;
+        total += s0 + s1;
+    }
+    while i < len {
+        total += (*ptr.add(i) == b'\n') as usize;
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_nth_newline_avx2(buf: &[u8], need: usize) -> usize {
+    use std::arch::x86_64::*;
+    let len = buf.len();
+    let ptr = buf.as_ptr();
+    let v_nl = _mm256_set1_epi8(b'\n' as i8);
+    let mut seen = 0usize;
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let mut m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl)) as u32;
+        if m != 0 {
+            let c = m.count_ones() as usize;
+            if seen + c >= need {
+                while m != 0 {
+                    seen += 1;
+                    if seen == need {
+                        return i + m.trailing_zeros() as usize + 1;
+                    }
+                    m &= m - 1;
+                }
+            }
+            seen += c;
+        }
+        i += 32;
+    }
+    while i < len {
+        if *ptr.add(i) == b'\n' {
+            seen += 1;
+            if seen == need {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    len
+}
+
+#[inline]
+fn count_newlines(buf: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if buf.len() >= 32 && is_x86_feature_detected!("avx2") {
+        return unsafe { count_newlines_avx2(buf) };
+    }
+    buf.iter().filter(|&&b| b == b'\n').count()
+}
+
+#[inline]
+fn find_nth_newline(buf: &[u8], need: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if buf.len() >= 32 && is_x86_feature_detected!("avx2") {
+        return unsafe { find_nth_newline_avx2(buf, need) };
+    }
+    let mut seen = 0usize;
+    for (idx, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == need {
+                return idx + 1;
+            }
+        }
+    }
+    buf.len()
+}
+
 /// The lines a file's card shows: round line `at` (two before, two after)
 /// or its first six; None for one that is not text.
-/// Single-open zero-copy buffered newline skip + single reused line buffer.
+/// Single-open reused 64 KB buffer + explicit AVX2 newline counting/skipping.
 pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, String)>> {
-    use std::io::BufRead;
+    use std::cell::RefCell;
+    use std::io::Read;
     // Not a network share's file from the window's thread (fsprobe.rs).
     if crate::fsprobe::is_remote(path) {
         return None;
     }
-    let file = crate::fsprobe::timed("open", path, || std::fs::File::open(path)).ok()?;
-    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    let head = reader.fill_buf().ok()?;
-    if head[..head.len().min(8192)].contains(&0) {
-        return None;
+    let mut file = crate::fsprobe::timed("open", path, || std::fs::File::open(path)).ok()?;
+    thread_local! {
+        static READ_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
     }
-    let (from, to) = match at {
-        Some(n) => (n.saturating_sub(2).max(1), n + 2),
-        None => (1, 6),
-    };
-    const MAX_LINE: u32 = 200_001;
-    let mut out = Vec::with_capacity((to.saturating_sub(from) + 1) as usize);
-    if from > MAX_LINE {
-        return Some(out);
-    }
-    // Fast-skip lines 1..from directly in the BufReader's buffer with zero copies.
-    // Counting newlines per 64 KB chunk lets LLVM auto-vectorize (vpcmpeqb) when
-    // the target line isn't in this chunk, falling back to exact offset only once.
-    let mut cur_line = 1u32;
-    while cur_line < from {
-        let buf = match reader.fill_buf() {
-            Ok([]) | Err(_) => return Some(out),
-            Ok(b) => b,
+    READ_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let mut filled = file.read(&mut buf).ok()?;
+        let mut pos = 0usize;
+        if super::finder::find_byte_fast(&buf[..filled.min(8192)], 0).is_some() {
+            return None;
+        }
+        let (from, to) = match at {
+            Some(n) => (n.saturating_sub(2).max(1), n + 2),
+            None => (1, 6),
         };
-        let need = (from - cur_line) as usize;
-        let nl = buf.iter().filter(|&&b| b == b'\n').count();
-        if nl < need {
-            cur_line += nl as u32;
-            let n = buf.len();
-            reader.consume(n);
-        } else {
-            let mut seen = 0usize;
-            let mut consumed = buf.len();
-            for (idx, &b) in buf.iter().enumerate() {
-                if b == b'\n' {
-                    seen += 1;
-                    if seen == need {
-                        consumed = idx + 1;
-                        break;
-                    }
-                }
+        const MAX_LINE: u32 = 200_001;
+        let mut out = Vec::with_capacity((to.saturating_sub(from) + 1) as usize);
+        if from > MAX_LINE {
+            return Some(out);
+        }
+        let mut cur_line = 1u32;
+        while cur_line < from {
+            if pos >= filled {
+                filled = match file.read(&mut buf) {
+                    Ok(0) | Err(_) => return Some(out),
+                    Ok(n) => n,
+                };
+                pos = 0;
             }
-            cur_line = from;
-            reader.consume(consumed);
-        }
-    }
-    let mut line = Vec::with_capacity(256);
-    let end = to.min(MAX_LINE);
-    while cur_line <= end {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-        }
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        let text = String::from_utf8_lossy(&line);
-        let mut s = String::with_capacity(text.len().min(160));
-        let mut count = 0usize;
-        for ch in text.chars() {
-            if ch == '\t' {
-                for _ in 0..4.min(160 - count) {
-                    s.push(' ');
-                    count += 1;
-                }
+            let slice = &buf[pos..filled];
+            let need = (from - cur_line) as usize;
+            let nl = count_newlines(slice);
+            if nl < need {
+                cur_line += nl as u32;
+                pos = filled;
             } else {
-                s.push(ch);
-                count += 1;
+                pos += find_nth_newline(slice, need);
+                cur_line = from;
             }
-            if count >= 160 {
+        }
+        let mut line = Vec::with_capacity(256);
+        let end = to.min(MAX_LINE);
+        while cur_line <= end {
+            line.clear();
+            let mut got_any = false;
+            loop {
+                if pos >= filled {
+                    filled = match file.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    pos = 0;
+                }
+                let slice = &buf[pos..filled];
+                got_any = true;
+                if let Some(rel) = super::finder::find_byte_fast(slice, b'\n') {
+                    line.extend_from_slice(&slice[..rel]);
+                    pos += rel + 1;
+                    break;
+                }
+                line.extend_from_slice(slice);
+                pos = filled;
+            }
+            if !got_any {
                 break;
             }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let text = String::from_utf8_lossy(&line);
+            let mut s = String::with_capacity(text.len().min(160));
+            let mut count = 0usize;
+            for ch in text.chars() {
+                if ch == '\t' {
+                    for _ in 0..4.min(160 - count) {
+                        s.push(' ');
+                        count += 1;
+                    }
+                } else {
+                    s.push(ch);
+                    count += 1;
+                }
+                if count >= 160 {
+                    break;
+                }
+            }
+            out.push((cur_line, s));
+            cur_line += 1;
         }
-        out.push((cur_line, s));
-        cur_line += 1;
+        Some(out)
+    })
+}
+
+/// Case-insensitive name comparison matching `folder_items` sort order.
+#[inline]
+fn cmp_name_str(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
     }
-    Some(out)
+}
+
+/// Zero-alloc comparison of raw filename bytes against an already-kept `&str` name.
+#[inline]
+fn cmp_raw_vs_str(raw: &[u8], b: &str) -> std::cmp::Ordering {
+    if raw.is_ascii() && b.is_ascii() {
+        raw.iter().map(|&c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        let a = String::from_utf8_lossy(raw);
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
 }
 
 /// What is in a folder, folders first, each by name (hidden ones left
 /// out): the first `keep`, how many there are, and the pictures and
 /// videos among them.
+/// On Linux reads `dirent` entries directly from `opendir`/`readdir` so
+/// skipped entries incur zero `OsString`/`String` heap allocations; falls
+/// back to `std::fs::read_dir` on other targets.
 pub(crate) fn folder_items(dir: &Path, keep: usize) -> (Vec<(String, bool)>, usize, Vec<PathBuf>) {
-    let mut all: Vec<(String, bool)> = Vec::with_capacity(64);
+    use std::cmp::Ordering;
+    let mut top: Vec<(String, bool)> = Vec::with_capacity(keep);
     let mut media_names: Vec<String> = Vec::new();
-    for e in crate::fsprobe::local_dir(dir).into_iter().flatten().flatten().take(5000) {
-        let name = match e.file_name().into_string() {
-            Ok(s) => s,
-            Err(os) => os.to_string_lossy().into_owned(),
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        // Only stat symlinks (or unknown d_type); regular files don't need stat().
-        let is_dir = match e.file_type() {
-            Ok(ft) if ft.is_dir() => true,
-            Ok(ft) if ft.is_symlink() => e.path().is_dir(),
-            Ok(_) => false,
-            Err(_) => e.path().is_dir(),
-        };
-        if !is_dir && media_of(Path::new(&name)).is_some() {
+    let mut count = 0usize;
+
+    let cmp_entry = |a: &(String, bool), b: &(String, bool)| b.1.cmp(&a.1).then_with(|| cmp_name_str(&a.0, &b.0));
+
+    let push_entry = |top: &mut Vec<(String, bool)>, media_names: &mut Vec<String>, raw: &[u8], is_dir: bool, is_media: bool, wants_top: bool| {
+        let name = String::from_utf8_lossy(raw).into_owned();
+        if is_media {
+            if !wants_top {
+                media_names.push(name);
+                return;
+            }
             media_names.push(name.clone());
         }
-        all.push((name, is_dir));
-    }
-    let cmp_name = |a: &str, b: &str| {
-        if a.is_ascii() && b.is_ascii() {
-            a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+        let entry = (name, is_dir);
+        if top.len() < keep {
+            let idx = top.partition_point(|x| cmp_entry(x, &entry) != Ordering::Greater);
+            top.insert(idx, entry);
         } else {
-            a.to_lowercase().cmp(&b.to_lowercase())
+            top[keep - 1] = entry;
+            let mut i = keep - 1;
+            while i > 0 && cmp_entry(&top[i], &top[i - 1]) == Ordering::Less {
+                top.swap(i, i - 1);
+                i -= 1;
+            }
         }
     };
-    let cmp_entry = |a: &(String, bool), b: &(String, bool)| b.1.cmp(&a.1).then_with(|| cmp_name(&a.0, &b.0));
-    let count = all.len();
-    if keep == 0 {
-        all.clear();
-    } else if all.len() > keep {
-        all.select_nth_unstable_by(keep - 1, cmp_entry);
-        all.truncate(keep);
-        all.sort_by(cmp_entry);
-    } else {
-        all.sort_by(cmp_entry);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+        if !crate::fsprobe::is_remote(dir) {
+            let dir_bytes = dir.as_os_str().as_bytes();
+            let mut stack_path = [0u8; 512];
+            let heap_path;
+            let cptr = if !dir_bytes.contains(&0) {
+                if dir_bytes.len() < stack_path.len() {
+                    stack_path[..dir_bytes.len()].copy_from_slice(dir_bytes);
+                    stack_path[dir_bytes.len()] = 0;
+                    Some(stack_path.as_ptr() as *const libc::c_char)
+                } else {
+                    let mut v = Vec::with_capacity(dir_bytes.len() + 1);
+                    v.extend_from_slice(dir_bytes);
+                    v.push(0);
+                    heap_path = v;
+                    Some(heap_path.as_ptr() as *const libc::c_char)
+                }
+            } else {
+                None
+            };
+            if let Some(cptr) = cptr {
+                let dp = crate::fsprobe::timed("read_dir", dir, || unsafe { libc::opendir(cptr) });
+                if !dp.is_null() {
+                    let dfd = unsafe { libc::dirfd(dp) };
+                    let mut seen = 0usize;
+                    while seen < 5000 {
+                        let ent = unsafe { libc::readdir(dp) };
+                        if ent.is_null() {
+                            break;
+                        }
+                        let name_ptr = unsafe { (*ent).d_name.as_ptr() };
+                        let raw = unsafe { CStr::from_ptr(name_ptr).to_bytes() };
+                        if raw == b"." || raw == b".." {
+                            continue;
+                        }
+                        seen += 1;
+                        if raw.first() == Some(&b'.') {
+                            continue;
+                        }
+                        count += 1;
+                        let dtype = unsafe { (*ent).d_type };
+                        let is_dir = match dtype {
+                            libc::DT_DIR => true,
+                            libc::DT_REG => false,
+                            libc::DT_LNK | libc::DT_UNKNOWN => unsafe {
+                                let mut st: libc::stat = std::mem::zeroed();
+                                libc::fstatat(dfd, name_ptr, &mut st, 0) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                            },
+                            _ => false,
+                        };
+                        let is_media = !is_dir && media_of_bytes(raw).is_some();
+                        let wants_top = if keep == 0 {
+                            false
+                        } else if top.len() < keep {
+                            true
+                        } else {
+                            let worst = &top[keep - 1];
+                            match worst.1.cmp(&is_dir) {
+                                Ordering::Less => true,
+                                Ordering::Greater => false,
+                                Ordering::Equal => cmp_raw_vs_str(raw, &worst.0) == Ordering::Less,
+                            }
+                        };
+                        if wants_top || is_media {
+                            push_entry(&mut top, &mut media_names, raw, is_dir, is_media, wants_top);
+                        }
+                    }
+                    unsafe { libc::closedir(dp) };
+                    if media_names.len() > 1 {
+                        media_names.sort_by(|a, b| cmp_name_str(a, b));
+                    }
+                    let media: Vec<PathBuf> = media_names.into_iter().map(|n| dir.join(n)).collect();
+                    return (top, count, media);
+                }
+            }
+            return (top, count, Vec::new());
+        }
+        return (top, count, Vec::new());
     }
-    if media_names.len() > 1 {
-        media_names.sort_by(|a, b| cmp_name(a, b));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        for e in crate::fsprobe::local_dir(dir).into_iter().flatten().flatten().take(5000) {
+            let os = e.file_name();
+            let raw = os.as_encoded_bytes();
+            if raw.starts_with(b".") {
+                continue;
+            }
+            count += 1;
+            let is_dir = match e.file_type() {
+                Ok(ft) if ft.is_dir() => true,
+                Ok(ft) if ft.is_symlink() => e.path().is_dir(),
+                Ok(_) => false,
+                Err(_) => e.path().is_dir(),
+            };
+            let is_media = !is_dir && media_of_bytes(raw).is_some();
+            let wants_top = if keep == 0 {
+                false
+            } else if top.len() < keep {
+                true
+            } else {
+                let worst = &top[keep - 1];
+                match worst.1.cmp(&is_dir) {
+                    Ordering::Less => true,
+                    Ordering::Greater => false,
+                    Ordering::Equal => cmp_raw_vs_str(raw, &worst.0) == Ordering::Less,
+                }
+            };
+            if wants_top || is_media {
+                push_entry(&mut top, &mut media_names, raw, is_dir, is_media, wants_top);
+            }
+        }
+        if media_names.len() > 1 {
+            media_names.sort_by(|a, b| cmp_name_str(a, b));
+        }
+        let media: Vec<PathBuf> = media_names.into_iter().map(|n| dir.join(n)).collect();
+        (top, count, media)
     }
-    let media: Vec<PathBuf> = media_names.into_iter().map(|n| dir.join(n)).collect();
-    (all, count, media)
 }
 
 /// A PNG's pixels, opaque (see over), shrunk to fit `fit` if it is larger.

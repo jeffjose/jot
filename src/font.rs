@@ -58,12 +58,49 @@ pub struct Glyph {
 const SHAPE_SETS: usize = 2048;
 const SHAPE_SLOTS: usize = SHAPE_SETS * 2; // 2-way set-associative (4096 slots, eliminates direct-mapped ping-pong)
 
-/// Direct-mapped cache slot for shaped ligature runs (4096 slots, single FxHash
-/// lookup, zero enum dispatch branches).
+/// Inline small-byte key for `ShapeSlot` (24 bytes total — exact same size as
+/// `String` — eliminates heap allocation on miss and pointer chasing on hit for
+/// all ligature runs up to 22 bytes).
+#[derive(Clone)]
+enum ShapeKey {
+    Inline([u8; 22], u8),
+    Heap(Box<[u8]>),
+}
+
+impl Default for ShapeKey {
+    #[inline(always)]
+    fn default() -> Self {
+        ShapeKey::Inline([0u8; 22], 0)
+    }
+}
+
+impl ShapeKey {
+    #[inline(always)]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            ShapeKey::Inline(buf, len) => unsafe { buf.get_unchecked(..*len as usize) },
+            ShapeKey::Heap(b) => b,
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, bytes: &[u8]) {
+        if bytes.len() <= 22 {
+            let mut buf = [0u8; 22];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            *self = ShapeKey::Inline(buf, bytes.len() as u8);
+        } else {
+            *self = ShapeKey::Heap(bytes.into());
+        }
+    }
+}
+
+/// 2-way set-associative cache slot for shaped ligature runs (4096 slots, single
+/// FxHash lookup, inline small-key storage).
 #[derive(Clone, Default)]
 struct ShapeSlot {
     hash: u64,
-    key: String,
+    key: ShapeKey,
     diffs: Option<Rc<[(u16, u16)]>>,
 }
 
@@ -884,8 +921,8 @@ impl Fonts {
             self.shaped[slot].resize(SHAPE_SLOTS, ShapeSlot::default());
         }
         let bytes = text.as_bytes();
-        let face = if bold { self.bold.clone() } else { self.regular.clone() };
         let shared = {
+            let face = if bold { &self.bold } else { &self.regular };
             let mut fcache = face.shaped.borrow_mut();
             if fcache.is_empty() {
                 fcache.resize(SHAPE_SLOTS, ShapeSlot::default());
@@ -902,6 +939,7 @@ impl Fonts {
             Some(d) => d,
             None => {
                 let d = self.shape_uncached(text, bold);
+                let face = if bold { &self.bold } else { &self.regular };
                 let mut fcache = face.shaped.borrow_mut();
                 let victim = if fcache[base].hash == 0 {
                     base
@@ -912,8 +950,7 @@ impl Fonts {
                 };
                 let fe = &mut fcache[victim];
                 fe.hash = h;
-                fe.key.clear();
-                fe.key.push_str(text);
+                fe.key.set(bytes);
                 fe.diffs = d.clone();
                 d
             }
@@ -928,15 +965,13 @@ impl Fonts {
         };
         let entry = &mut table[victim];
         entry.hash = h;
-        entry.key.clear();
-        entry.key.push_str(text);
+        entry.key.set(bytes);
         entry.diffs = result;
         entry.diffs.as_deref()
     }
 
-    /// Scans a slice of row characters for ASCII symbol runs (reusing `run_buf`
-    /// with zero per-run heap allocations) and calls `on_diff(col, glyph_id)` for
-    /// each ligature substitution.
+    /// Scans a slice of row characters for ASCII symbol runs (zero heap alloc via
+    /// stack byte buffer) and calls `on_diff(col, glyph_id)` for each ligature substitution.
     #[cfg(test)]
     #[inline]
     pub fn shape_chars_row(&mut self, row: &[char], bold: bool, run_buf: &mut String, mut on_diff: impl FnMut(usize, u16)) {
@@ -944,6 +979,7 @@ impl Fonts {
             return;
         }
         let n = row.len();
+        let mut stack = [0u8; 256];
         let mut i = 0usize;
         while i < n {
             if !row[i].is_ascii_graphic() {
@@ -967,12 +1003,22 @@ impl Fonts {
                 }
                 j += 1;
             }
-            if j - i >= 2 && has_sym {
-                run_buf.clear();
-                for &c in &row[i..j] {
-                    run_buf.push(c);
-                }
-                if let Some(diffs) = self.shape(run_buf, bold) {
+            let rlen = j - i;
+            if rlen >= 2 && has_sym {
+                let run_str: &str = if rlen <= stack.len() {
+                    for k in 0..rlen {
+                        stack[k] = row[i + k] as u8;
+                    }
+                    // SAFETY: every char in `row[i..j]` passed `is_ascii_graphic()`.
+                    unsafe { std::str::from_utf8_unchecked(&stack[..rlen]) }
+                } else {
+                    run_buf.clear();
+                    for &c in &row[i..j] {
+                        run_buf.push(c);
+                    }
+                    run_buf.as_str()
+                };
+                if let Some(diffs) = self.shape(run_str, bold) {
                     for &(k, id) in diffs {
                         on_diff(i + k as usize, id);
                     }

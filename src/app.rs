@@ -94,10 +94,7 @@ mod places;
 mod agent;
 mod ports;
 mod clips;
-#[cfg(test)]
 pub(crate) mod finder;
-#[cfg(not(test))]
-mod finder;
 mod hosts;
 mod looks;
 mod chip;
@@ -4437,6 +4434,7 @@ impl App {
             ligs_buf.clear();
             let mut any_lig = false;
             if fonts.ligatures && active_len >= 2 {
+                let mut stack_run = [0u8; 256];
                 let mut i = 0;
                 while i < active_len {
                     if !cells[i].ch.is_ascii_graphic() {
@@ -4462,12 +4460,22 @@ impl App {
                         j += 1;
                     }
                     // Shaped only when there are symbols (or "ww") in it to join.
-                    if j - i >= 2 && has_sym {
-                        run_buf.clear();
-                        for c in &cells[i..j] {
-                            run_buf.push(c.ch);
-                        }
-                        if let Some(diffs) = fonts.shape(&run_buf, bold) {
+                    let rlen = j - i;
+                    if rlen >= 2 && has_sym {
+                        let run_str: &str = if rlen <= stack_run.len() {
+                            for k in 0..rlen {
+                                stack_run[k] = cells[i + k].ch as u8;
+                            }
+                            // SAFETY: every char in `cells[i..j]` passed `is_ascii_graphic()`.
+                            unsafe { std::str::from_utf8_unchecked(&stack_run[..rlen]) }
+                        } else {
+                            run_buf.clear();
+                            for c in &cells[i..j] {
+                                run_buf.push(c.ch);
+                            }
+                            run_buf.as_str()
+                        };
+                        if let Some(diffs) = fonts.shape(run_str, bold) {
                             if !any_lig {
                                 ligs_buf.resize(cells.len(), 0);
                                 any_lig = true;
