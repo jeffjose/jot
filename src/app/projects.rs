@@ -36,7 +36,19 @@ fn repo_root(dir: &Path) -> Option<PathBuf> {
         return r;
     }
     let home = pty::home();
-    let found = dir.ancestors().take_while(|d| *d != home && d.parent().is_some()).find(|d| crate::fsprobe::exists(&d.join(".git"))).map(Path::to_path_buf);
+    let mut found = None;
+    for d in dir.ancestors().take_while(|d| *d != home && d.parent().is_some()) {
+        match crate::fsprobe::meta(&d.join(".git")) {
+            crate::fsprobe::Meta::Dir | crate::fsprobe::Meta::File => {
+                found = Some(d.to_path_buf());
+                break;
+            }
+            crate::fsprobe::Meta::Missing => {}
+            // Not known yet (a network share; in a browser, every path):
+            // none for now, and not kept, so asked again once it is.
+            crate::fsprobe::Meta::Unknown => return None,
+        }
+    }
     ROOTS.with(|m| m.borrow_mut().insert(dir.to_path_buf(), found.clone()));
     found
 }
