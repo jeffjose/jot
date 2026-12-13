@@ -102,14 +102,20 @@ time, and the reader always knows what it means.
   for each of the machine's workspaces (the one you are in ringed), and at
   the right the machine as a button and the clock. One machine's set at a
   time.
-- **The sidebar**: with the workspaces as tabs, the terminals alone: the
-  ones of the workspace you are in first (each row's mark that of the
-  program it runs, gray, when jot carries one: Claude, Rust, git, Neovim,
-  Vim, pytest, Python, Node, Docker, Go, codex, Gemini, agy), under its mark in
-  Glass and its name
-  ("this workspace"), then the rest under Elsewhere, each with its
-  workspace's mark at its right before its number (another machine's under
-  its name there). Else
+- **The sidebar**: with the workspaces as tabs, one view of every terminal
+  ("my pick" on the Terminals boards of the "jot: not built yet" canvas;
+  src/app/sidelist.rs), so that thirty of them read: a field to find one
+  (by its name, its folder or its workspace; the arrows, Enter goes, Esc);
+  Needs you, those waiting on you, there only while there are any; then a
+  row for each workspace in the tabs' order, the one you are in open,
+  another opened by a click, its terminals' marks at its right while
+  folded (an agent's bright, a shell's dim); then Not in a window, folded,
+  the same shells one row, Close N idle shells (asked first). A terminal is
+  named by what it is on: its given name, else its program's title without
+  the machine, the folder and the project in front, else the program
+  ("Claude 1", "Claude 2"), else "shell"; its folder dim where it is not
+  its workspace's. A click goes to it where it is; one in no window opens
+  beside the pane you are in; Ctrl click, beside, either. Without the tabs,
   the workspaces first (the machine the foot bar shows),
   a row each: its mark on its color, its name, its folder dim, its Alt key
   at the right; the one you are in a neutral step lighter. Under a line,
@@ -120,9 +126,7 @@ time, and the reader always knows what it means.
   the sidebar each shows a thin rounded scrollbar at its right edge, its
   thumb dragged (a press on its track brings it there). Each scrolls by
   the pixel, as any list; a row only partly in view at either edge is
-  drawn cut there, never left out. The
-  terminals as List (machine by machine), Recent (the one you were last
-  in first, kept across restarts) or Projects. A terminal's card shows beside its row only once
+  drawn cut there, never left out. A terminal's card shows beside its row only once
   the pointer rests there, not as it passes.
 - **Workspaces are saved as you build them; a look is not.** A split, a
   pane closed, Alt N, a terminal dragged onto a pane: saved at once. A

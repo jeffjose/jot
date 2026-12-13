@@ -45,6 +45,8 @@ pub enum Action {
     /// A terminal shown in a new jot window too, as a link opened in one.
     OpenInNewWindow(usize, u64),
     KillFree(usize, u64),
+    /// The shells in no window with nothing running, ended.
+    CloseIdle,
     /// A terminal ended wherever it is shown (by machine and its name there).
     KillTerm(u64, u64),
     /// A terminal renamed, by machine and its name there.

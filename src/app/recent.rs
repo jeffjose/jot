@@ -1,4 +1,4 @@
-//! The sidebar's Recent kept across restarts: when you last went into each
+//! Ctrl K's Recent kept across restarts: when you last went into each
 //! terminal, in state/jot/recent, shared by every window here.
 //!
 //! A terminal of this machine is known by its pane's name for good (its
@@ -100,9 +100,17 @@ impl App {
         self.term_recent.ids.get(&(k, sid)).cloned()
     }
 
-    /// When terminal (`k`, `sid`) was last gone into, seconds since 1970.
-    pub(super) fn recent_at(&mut self, k: usize, sid: u64) -> Option<u64> {
-        let id = self.recent_id(k, sid)?;
+    /// When terminal (`k`, `sid`) was last gone into, seconds since 1970:
+    /// Ctrl K's Recent, for those not gone into since the window opened.
+    pub(super) fn recent_at(&self, k: usize, sid: u64) -> Option<u64> {
+        let id = match self.term_recent.ids.get(&(k, sid)) {
+            Some(id) => id.clone(),
+            None if k > 0 => format!("{}:{sid}", self.machines.get(k)?.host.clone()?),
+            None => {
+                let v = *self.views(crate::mux::app_id(k, sid)).first()?;
+                key_of(self.panes.get(&v)?.pty.pid)?
+            }
+        };
         self.term_recent.at.get(&id).copied()
     }
 

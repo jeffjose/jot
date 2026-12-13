@@ -29,8 +29,13 @@ pub enum SideHit {
     /// The × on a terminal's row under the pointer: ended (by machine and
     /// its name there).
     Kill(usize, u64),
-    /// How the terminals are shown: 0 the list, 1 recent first, 2 by project.
-    View(u8),
+    /// The list's own (sidelist.rs): the field; a workspace folded or
+    /// opened, by its id; those in no window (0) and in others' alone (1);
+    /// the idle shells among them closed.
+    Find,
+    FoldWs(u64),
+    FoldLoose(u8),
+    CloseIdle,
     Settings,
     /// A workspace's row in the list at the top (its menu on a right
     /// click); its draft's Save and Revert; + for a new one.
@@ -317,30 +322,12 @@ impl App {
             button(self, Rect { x: pad - px(2.0), y: top, w: b, h: b }, SideHit::Toggle, icons::SIDEBAR, true);
             pad - px(2.0) + b + px(8.0)
         };
-        // List | Recent | Projects: the terminals machine by machine, by
-        // when you were last in each, or by project.
-        let view = super::projects::sidebar_view();
-        let by_project = view == 2;
-        {
-            let mut sx = mx - px(4.0);
-            // As the rows' size, in the dim ink; the one shown underlined,
-            // as the Tools tabs are (SB2 on the "jot: not built yet" canvas).
-            let nh = self.fonts.side.height;
-            for (word, on) in [("List", 0u8), ("Recent", 1), ("Projects", 2)] {
-                let sw = self.fonts.side.width(word) + px(16.0);
-                let r = Rect { x: sx, y: top, w: sw, h: b };
-                let picked = view == on;
-                let near = lit == Some(SideHit::View(on));
-                self.canvas.text(&mut self.fonts.side, word, (r.x + px(8.0)) as f32, top + (b - nh) / 2, if picked || near { c.text } else { c.dim }, clip);
-                if picked {
-                    let u = px(2.0).max(2);
-                    self.canvas.fill(Rect { x: r.x + px(6.0), y: top + b - u, w: sw - px(12.0), h: u }, c.text);
-                }
-                self.side_hits.push((r, SideHit::View(on)));
-                sx += sw;
-            }
+        if !self.ws_on_top() {
+            self.canvas.text(&mut self.fonts.side, "Terminals", (mx + px(4.0)) as f32, top + (b - nh) / 2, c.dim, clip);
         }
-        button(self, Rect { x: w - pad - b, y: top, w: b, h: b }, SideHit::AddMachine, icons::PLUS, true);
+        if !self.ws_on_top() {
+            button(self, Rect { x: w - pad - b, y: top, w: b, h: b }, SideHit::AddMachine, icons::PLUS, true);
+        }
         // The foot: Settings, alone.
         self.canvas.fill(Rect { x: 0, y: foot.y - px(6.0), w: w - 1, h: 1 }, c.edge);
         if lit == Some(SideHit::Settings) {
@@ -352,7 +339,13 @@ impl App {
         let kw = self.fonts.side_small.width("Ctrl ,");
         self.canvas.text(&mut self.fonts.side_small, "Ctrl ,", (foot.x + foot.w - px(8.0) - kw) as f32, foot.y + (row_h - dh) / 2, c.faint, clip);
         self.side_hits.push((foot, SideHit::Settings));
-        // The terminals scroll, between the List | Projects row and the
+        // With the workspaces as tabs, one view of all of it (sidelist.rs).
+        if self.ws_on_top() {
+            self.draw_side_list(top + px(2.0), bottom, w, clip, focus_fill, hover);
+            self.damage.push(area);
+            return;
+        }
+        // The terminals scroll, between their heading and the
         // foot, by the pixel: a row cut at either edge is drawn cut.
         let list_top = top + b + px(10.0);
         let mut y = list_top - self.side_scroll;
@@ -367,226 +360,6 @@ impl App {
         self.tell_apart(&mut terms);
         let focus = self.focused();
         let srow = nh + px(10.0);
-        // By project: each project a heading (its mark, its name, its
-        // folder), its terminals under it on every machine, by their own
-        // names; those in none last, as elsewhere.
-        if by_project {
-            let mut groups: Vec<(Option<super::projects::Project>, Vec<&SideTerm>)> = Vec::new();
-            for t in &terms {
-                let name = t.project.as_ref().map(|p| p.name.clone());
-                match groups.iter_mut().find(|(p, _)| p.as_ref().map(|p| p.name.clone()) == name) {
-                    Some((_, ts)) => ts.push(t),
-                    None => groups.push((t.project.clone(), vec![t])),
-                }
-            }
-            groups.sort_by_key(|(p, _)| p.as_ref().map_or((1, String::new()), |p| (0, p.name.to_lowercase())));
-            let rows = self.project_rows();
-            for (project, ts) in groups {
-
-                let head = Rect { x: pad, y, w: inner_w, h: row_h - px(4.0) };
-                if shows(head.y, head.h) {
-                let mut x = head.x + px(4.0);
-                let (name, folder) = match &project {
-                    Some(p) => {
-                        let tone = if !p.colored { c.dim } else if self.cur_theme.dark { mix(p.color, 0xFFFFFF, 64) } else { mix(p.color, 0x000000, 30) };
-                        self.canvas.icon_in(p.icon, Rect { x, y: head.y + (head.h - ih) / 2, w: ih, h: ih }, ih, tone);
-                        let folder = rows.iter().find(|r| r.project.name == p.name).and_then(|r| r.configured.first().or(r.folders.first()).cloned()).unwrap_or_default();
-                        (p.name.clone(), folder)
-                    }
-                    None => {
-                        self.canvas.text(&mut self.fonts.side_small, "~", x as f32, head.y + (head.h - dh) / 2, c.faint, clip);
-                        ("elsewhere".to_string(), String::new())
-                    }
-                };
-                x += ih + px(9.0);
-                x = self.canvas.text(&mut self.fonts.side_small, &name, x as f32, head.y + (head.h - dh) / 2, c.dim, clip) + px(8.0);
-                if !folder.is_empty() {
-                    self.canvas.text_fit(&mut self.fonts.side_small, &folder, x, head.y + (head.h - dh) / 2, (head.x + head.w - x).max(0), c.faint, clip);
-                }
-                }
-                y += head.h;
-                for t in ts {
-
-                    if !shows(y, srow) {
-                        y += srow;
-                        continue;
-                    }
-                    // Under its project's heading, by its own name: no mark,
-                    // the project's name not said again.
-                    let mut own = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: None, ws: t.ws, mark: None, prog: t.prog, when: None };
-                    if let Some(p) = &project {
-                        own.label = super::projects::without_project(&t.label, &p.name).to_string();
-                    }
-                    let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
-                    y = self.side_term_row(&own, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
-                }
-                y += px(8.0);
-            }
-            self.side_clip_end(clip_rows);
-            self.side_scrolled_to(y, bottom);
-            self.side_scrollbar(false, list_top, bottom - list_top, w);
-            self.damage.push(area);
-            return;
-        }
-        // Recent (SB4 on the "jot: not built yet" canvas): every terminal on
-        // every machine, in groups by when you were last in it (On screen,
-        // Last hour, Today, Earlier), the newest first inside each; held
-        // while the pointer is on the sidebar, so nothing moves under it;
-        // when, at its right. Kept across restarts (recent.rs).
-        if view == 1 {
-            let now = super::clips::now_secs();
-            let today = super::clips::local(now).0;
-            let numbers = self.term_numbers.clone();
-            // While the pointer is on the sidebar, each terminal stays in the
-            // group it was in as it came (a click putting one on screen moves
-            // it when the pointer leaves, not under it).
-            let (px_, py_) = self.pointer;
-            let inside = px_ >= 0 && px_ < self.sidebar_w() && py_ >= 0;
-            if !inside {
-                self.recent_held = None;
-            }
-            let mut fresh: HashMap<(usize, u64), usize> = HashMap::new();
-            let mut grouped: [Vec<SideTerm>; 4] = Default::default();
-            let mut times: HashMap<(usize, u64), Option<u64>> = HashMap::new();
-            for t in &terms {
-                let at = self.recent_at(t.k, t.sid);
-                let on_screen = t.here && t.pane.is_some();
-                let g = match at {
-                    _ if on_screen => 0,
-                    Some(a) if now.saturating_sub(a) < 3600 => 1,
-                    Some(a) if super::clips::local(a).0 == today => 2,
-                    _ => 3,
-                };
-                fresh.insert((t.k, t.sid), g);
-                let g = self.recent_held.as_ref().and_then(|h| h.get(&(t.k, t.sid)).copied()).unwrap_or(g);
-                let mut t = t.clone();
-                t.when = at.filter(|_| !on_screen).map(|a| {
-                    let s = now.saturating_sub(a);
-                    match s {
-                        0..=59 => "now".to_string(),
-                        60..=3599 => format!("{}m", s / 60),
-                        3600..=86_399 => format!("{}h", s / 3600),
-                        _ => format!("{}d", s / 86_400),
-                    }
-                });
-                times.insert((t.k, t.sid), at);
-                grouped[g].push(t);
-            }
-            if inside && self.recent_held.is_none() {
-                self.recent_held = Some(fresh);
-            }
-            for (g, list) in grouped.iter_mut().enumerate() {
-                if list.is_empty() {
-                    continue;
-                }
-                // The newest first; one never gone into by its number.
-                list.sort_by_key(|t| (std::cmp::Reverse(times.get(&(t.k, t.sid)).copied().flatten()), numbers.get(&(t.k, t.sid)).copied().unwrap_or(usize::MAX), t.k, t.sid));
-                let head = Rect { x: pad, y, w: inner_w, h: row_h - px(6.0) };
-                if shows(head.y, head.h) {
-                    let name = ["On screen", "Last hour", "Today", "Earlier"][g];
-                    self.canvas.text(&mut self.fonts.side_small, name, (head.x + px(4.0)) as f32, head.y + head.h - dh - px(3.0), c.faint, clip);
-                }
-                y += head.h;
-                for t in list.iter() {
-                    if !shows(y, srow) {
-                        y += srow;
-                        continue;
-                    }
-                    let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
-                    y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
-                }
-            }
-            self.side_clip_end(clip_rows);
-            self.side_scrolled_to(y, bottom);
-            self.side_scrollbar(false, list_top, bottom - list_top, w);
-            self.damage.push(area);
-            return;
-        }
-        // With the workspaces as tabs: the terminals of the one you are in
-        // first, under its mark and name; then the rest under Elsewhere,
-        // each with its workspace's mark ("P5a + this workspace first" on
-        // the "jot: refresh, with Rex" canvas). Another machine's under its
-        // own heading there, as before.
-        let grouped = self.ws_on_top();
-        if grouped {
-            // Each workspace's color and mark, as its tab has them.
-            let mut look: HashMap<usize, (u32, Option<char>)> = HashMap::new();
-            for k in 0..self.machines.len() {
-                let set = self.machine_set(k);
-                let marks = self.set_marks(&set);
-                for (i, (d, _, color)) in set.iter().enumerate() {
-                    if let super::foot::FootDot::Here(wi) = d {
-                        look.insert(*wi, (*color, marks.get(i).copied()));
-                    }
-                }
-            }
-            let here_k = self.ws_machine(self.current);
-            let head = Rect { x: pad, y, w: inner_w, h: row_h - px(4.0) };
-            if shows(head.y, head.h) {
-                let (color, mark) = look.get(&self.current).copied().unwrap_or((self.cur_accent, None));
-                let s = px(14.0);
-                self.glass_tile(Rect { x: head.x + px(4.0), y: head.y + (head.h - s) / 2, w: s, h: s }, color, mark);
-                let name = self.ws().name.clone();
-                let x = self.canvas.text(&mut self.fonts.side_small, &name, (head.x + px(4.0) + s + px(9.0)) as f32, head.y + (head.h - dh) / 2, c.dim, clip) + px(8.0);
-                self.canvas.text(&mut self.fonts.side_small, "this workspace", x as f32, head.y + (head.h - dh) / 2, c.faint, clip);
-                let plus = Rect { x: head.x + head.w - px(26.0), y: head.y + (head.h - px(24.0)) / 2, w: px(24.0), h: px(24.0) };
-                let near = self.side_heading == Some(here_k);
-                button(self, plus, SideHit::NewTerminal(here_k), icons::PLUS, near);
-                self.side_hits.push((head, SideHit::Machine(here_k)));
-            }
-            y += head.h;
-            for t in terms.iter().filter(|t| t.here) {
-                if !shows(y, srow) {
-                    y += srow;
-                    continue;
-                }
-                let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
-                y = self.side_term_row(t, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
-            }
-            let rest: Vec<&SideTerm> = terms.iter().filter(|t| !t.here).collect();
-            if !rest.is_empty() {
-                y += px(10.0);
-                let head = Rect { x: pad, y, w: inner_w, h: row_h - px(4.0) };
-                if shows(head.y, head.h) {
-                    self.canvas.text(&mut self.fonts.side_small, "Elsewhere", (head.x + px(4.0)) as f32, head.y + (head.h - dh) / 2, c.faint, clip);
-                }
-                y += head.h;
-                for k in 0..self.machines.len() {
-                    let mine: Vec<&&SideTerm> = rest.iter().filter(|t| t.k == k).collect();
-                    if mine.is_empty() {
-                        continue;
-                    }
-                    // Another machine's under its name.
-                    if k > 0 {
-                        let head = Rect { x: pad, y, w: inner_w, h: row_h - px(6.0) };
-                        if shows(head.y, head.h) {
-                            let up = self.machines[k].client.connected();
-                            self.canvas.icon_in(icons::MONITOR, Rect { x: head.x + px(4.0), y: head.y + (head.h - ih) / 2, w: ih, h: ih }, ih, c.faint);
-                            let x = self.canvas.text(&mut self.fonts.side_small, &self.machines[k].host.clone().unwrap_or_default(), (head.x + px(4.0) + ih + px(9.0)) as f32, head.y + (head.h - dh) / 2, c.faint, clip) + px(8.0);
-                            let s = px(7.0);
-                            self.canvas.round_fill(Rect { x, y: head.y + (head.h - s) / 2, w: s, h: s }, s / 2, if up { 0x3DBB7E } else { 0xF0B43C }, 255);
-                            self.side_hits.push((head, SideHit::Machine(k)));
-                        }
-                        y += head.h;
-                    }
-                    for t in mine {
-                        if !shows(y, srow) {
-                            y += srow;
-                            continue;
-                        }
-                        let mut t2 = SideTerm { k: t.k, sid: t.sid, pane: t.pane, label: t.label.clone(), cmd: t.cmd.clone(), status: t.status, here: t.here, project: t.project.clone(), ws: t.ws, mark: None, prog: t.prog, when: None };
-                        t2.mark = t.ws.and_then(|wi| look.get(&wi).copied());
-                        let focused = t.pane.zip(focus).is_some_and(|(p, f)| crate::mux::base_id(p) == crate::mux::base_id(f));
-                        y = self.side_term_row(&t2, y, srow, pad, inner_w, focused, clip, focus_fill, hover);
-                    }
-                }
-            }
-            self.side_clip_end(clip_rows);
-            self.side_scrolled_to(y, bottom);
-            self.side_scrollbar(false, list_top, bottom - list_top, w);
-            self.damage.push(area);
-            return;
-        }
         for k in 0..self.machines.len() {
             let mine: Vec<&SideTerm> = terms.iter().filter(|t| t.k == k).collect();
             // A machine is listed once added, or while it holds a terminal.
@@ -661,7 +434,7 @@ impl App {
     /// The terminals drawn, ending at `end` (scrolled): how far they can
     /// scroll now, the list taller than its room down to `bottom`; scrolled
     /// back that far if the list got shorter.
-    fn side_scrolled_to(&mut self, end: i32, bottom: i32) {
+    pub(super) fn side_scrolled_to(&mut self, end: i32, bottom: i32) {
         self.side_scroll_max = (end + self.side_scroll - bottom).max(0);
         if self.side_scroll > self.side_scroll_max {
             self.side_scroll = self.side_scroll_max;
@@ -723,11 +496,7 @@ impl App {
             // where it was, a click.
             Some(hit @ (SideHit::Free(..) | SideHit::Pane(_))) => self.drag = Some(Drag::Side(SideCarry { hit, from: (x, y), moving: false, over: None, slot: None })),
             Some(SideHit::Settings) => self.open_settings(),
-            Some(SideHit::View(by)) => {
-                super::projects::set_sidebar_view(by);
-                self.side_dirty = true;
-                self.redraw();
-            }
+            Some(hit @ (SideHit::Find | SideHit::FoldWs(_) | SideHit::FoldLoose(_) | SideHit::CloseIdle)) => self.side_list_click(hit),
             // A machine's heading: its terminals folded away, or back; its
             // menu is on a right click.
             Some(SideHit::Machine(k)) => self.fold_machine(k),
@@ -998,7 +767,7 @@ impl App {
     /// `scroll` of `max`): while the pointer is over the sidebar, a thin
     /// rounded thumb at its right edge saying where in it you are and how
     /// much of it shows. Nothing when it all fits.
-    fn side_scrollbar(&mut self, ws: bool, top: i32, h: i32, w: i32) {
+    pub(super) fn side_scrollbar(&mut self, ws: bool, top: i32, h: i32, w: i32) {
         let (scroll, max) = if ws { (self.side_ws_scroll, self.side_ws_scroll_max) } else { (self.side_scroll, self.side_scroll_max) };
         if max <= 0 || h <= 0 {
             return;
@@ -1051,7 +820,7 @@ impl App {
     /// what is just above and below it kept, for side_clip_end to put back,
     /// so that a row only partly in it shows cut at its edge (not left out)
     /// without drawing over what is round it.
-    fn side_clip_begin(&mut self, region: Rect) -> SideClip {
+    pub(super) fn side_clip_begin(&mut self, region: Rect) -> SideClip {
         let spill = self.px(48.0);
         let above = self.canvas.save(Rect { x: 0, y: region.y - spill, w: region.x + region.w + 1, h: spill });
         let below = self.canvas.save(Rect { x: 0, y: region.y + region.h, w: region.x + region.w + 1, h: spill });
@@ -1060,7 +829,7 @@ impl App {
 
     /// After: what was round the part put back, and the rows' hits only
     /// where they show.
-    fn side_clip_end(&mut self, c: SideClip) {
+    pub(super) fn side_clip_end(&mut self, c: SideClip) {
         self.canvas.restore(&c.above);
         self.canvas.restore(&c.below);
         let r = c.region;
@@ -1229,14 +998,9 @@ pub(super) struct SideTerm {
     pub project: Option<super::projects::Project>,
     /// The workspace a pane of which shows it (the one you are in first).
     pub ws: Option<usize>,
-    /// Its workspace's color and mark, drawn at its row's right, before its
-    /// number (under Elsewhere, with the workspaces as tabs).
-    pub mark: Option<(u32, Option<char>)>,
     /// The mark of the program it runs, when jot carries one: in its dot's
     /// place, gray.
     pub prog: Option<char>,
-    /// When you were last in it ("4m", "2h"), at its row's right: Recent's.
-    pub when: Option<String>,
 }
 
 impl App {
@@ -1269,7 +1033,7 @@ impl App {
                 let cmd = running.filter(|r| r.split_whitespace().next() != Some(label.as_str()) || r.contains(' '));
                 let project = self.badge_of(*id).map(|(p, _)| p);
                 super::projects::remember(k, sid, project.clone());
-                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: Some(wi), mark: None, prog, when: None });
+                out.push(SideTerm { k, sid, pane: Some(*id), label, cmd, status, here, project, ws: Some(wi), prog });
             }
         }
         for f in self.free_terminals() {
@@ -1282,7 +1046,7 @@ impl App {
                 None => (f.label, None, u8::from(f.running)),
             };
             let seen_prog = if status == 1 { cmd.as_deref().or(Some(label.as_str())).and_then(crate::canvas::icons::program_mark) } else { None };
-            out.push(SideTerm { k: f.k, sid: f.sid, pane: None, label: self.given_name(f.k, f.sid).unwrap_or(label), cmd, status, here: false, project: super::projects::remembered(f.k, f.sid), ws: None, mark: None, prog: seen_prog, when: None });
+            out.push(SideTerm { k: f.k, sid: f.sid, pane: None, label: self.given_name(f.k, f.sid).unwrap_or(label), cmd, status, here: false, project: super::projects::remembered(f.k, f.sid), ws: None, prog: seen_prog });
         }
         // One on its way into a pane, in no list for the moment: its row
         // stays where it is, as it was.
@@ -1292,7 +1056,7 @@ impl App {
                     continue;
                 }
                 let Some((l, c, s)) = self.term_seen.get(&(*k, sid)) else { continue };
-                out.push(SideTerm { k: *k, sid, pane: None, label: self.given_name(*k, sid).unwrap_or_else(|| l.clone()), cmd: c.clone(), status: *s, here: false, project: super::projects::remembered(*k, sid), ws: None, mark: None, prog: c.as_deref().and_then(crate::canvas::icons::program_mark), when: None });
+                out.push(SideTerm { k: *k, sid, pane: None, label: self.given_name(*k, sid).unwrap_or_else(|| l.clone()), cmd: c.clone(), status: *s, here: false, project: super::projects::remembered(*k, sid), ws: None, prog: c.as_deref().and_then(crate::canvas::icons::program_mark) });
             }
         }
         // By machine, then by number (one new since numbers were last given
@@ -1371,19 +1135,6 @@ impl App {
             self.canvas.text(&mut self.fonts.side_small, &badge, (chip.x + (bw - tw) / 2) as f32, chip.y + px(2.0), color, clip);
             right = chip.x - px(6.0);
         }
-        // When you were last in it (Recent's).
-        if let Some(when) = &t.when {
-            let dh = self.fonts.side_small.height;
-            let ww = self.fonts.side_small.width(when);
-            self.canvas.text(&mut self.fonts.side_small, when, (right - ww) as f32, y + (h - dh) / 2, c.faint, clip);
-            right -= ww + px(8.0);
-        }
-        // Its workspace's mark, under Elsewhere: whose it is.
-        if let Some((color, mark)) = t.mark {
-            let s = px(12.0);
-            self.glass_tile(Rect { x: right - s, y: y + (h - s) / 2, w: s, h: s }, color, mark);
-            right -= s + px(8.0);
-        }
         let nh = self.fonts.side.height;
         // Being renamed: the field where its name is.
         if self.draw_inline(super::inline::Target::Terminal(t.k, t.sid), x, y + (h - nh) / 2, (right - x - self.px(6.0)).max(0), true, clip).is_some() {
@@ -1428,6 +1179,12 @@ impl App {
         match self.side_hit_at(x, y) {
             Some(hit @ (SideHit::Free(..) | SideHit::Pane(_))) => {
                 self.terminal_menu(hit);
+                true
+            }
+            Some(SideHit::FoldWs(id)) => {
+                if let Some(wi) = self.workspaces.iter().position(|w| w.id == id) {
+                    self.workspace_menu(wi);
+                }
                 true
             }
             Some(SideHit::Workspace(super::foot::FootDot::Here(wi)) | SideHit::WsSave(wi) | SideHit::WsRevert(wi)) => {
@@ -1561,7 +1318,7 @@ impl App {
         let own = if let SideHit::Pane(id) = c.hit { Some(id) } else { None };
         c.over = self.pane_at(x, y).map(|(id, _)| id).or_else(|| self.space_at(x, y)).filter(|id| Some(*id) != own).and_then(|id| self.panes.get(&id).map(|p| (id, dnd::zone(p.rect, x, y))));
         // Over the list: a place among the rows, to move it to; not a pane.
-        c.slot = if self.side_shown() && x < self.sidebar_w() { self.side_slot(c.hit, y) } else { None };
+        c.slot = if self.side_shown() && x < self.sidebar_w() && !self.ws_on_top() { self.side_slot(c.hit, y) } else { None };
         if c.slot.is_some() {
             c.over = None;
         }
@@ -1586,7 +1343,10 @@ impl App {
             return self.redraw();
         }
         let Some((target, z)) = c.over.filter(|_| c.moving) else {
-            if !c.moving {
+            // (With the workspaces as tabs, gone to where it is: sidelist.rs.)
+            if !c.moving && self.ws_on_top() {
+                self.side_list_go(c.hit);
+            } else if !c.moving {
                 self.side_row_click(c.hit);
             }
             self.full = true;

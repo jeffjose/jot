@@ -902,20 +902,6 @@ mod workspace_marks_tests {
     }
 }
 
-/// How the sidebar shows its terminals: 0 as a list, machine by machine;
-/// 1 by when you were last in each; 2 by project.
-pub fn sidebar_view() -> u8 {
-    with_by_hand(|b| if b.by_project { 2 } else if b.by_recent { 1 } else { 0 })
-}
-
-/// The sidebar's terminals shown as `view` says (see sidebar_view).
-pub fn set_sidebar_view(view: u8) {
-    change(|b| {
-        b.by_project = view == 2;
-        b.by_recent = view == 1;
-    });
-}
-
 /// On another machine, the project a folder is in: the nearest folder on
 /// its way down named as a project known here (~/src/jot/tools is jot).
 pub fn named_on_path(dir: &Path, names: &[String]) -> Option<String> {

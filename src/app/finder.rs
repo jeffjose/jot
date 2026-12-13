@@ -667,8 +667,15 @@ impl App {
                 all.push((wi, id));
             }
         }
-        let rank = |id: &PaneId| self.pane_recent.iter().position(|r| r == id).unwrap_or(usize::MAX);
-        all.sort_by_key(|(_, id)| rank(id));
+        // (Since the window opened; before that, as kept: recent.rs.)
+        let rank = |id: &PaneId| match self.pane_recent.iter().position(|r| r == id) {
+            Some(i) => (i, 0),
+            None => {
+                let (k, sid) = crate::mux::split_id(crate::mux::base_id(*id));
+                (usize::MAX, u64::MAX - self.recent_at(k, sid).unwrap_or(0))
+            }
+        };
+        all.sort_by_cached_key(|(_, id)| rank(id));
         all
     }
 

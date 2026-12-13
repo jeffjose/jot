@@ -3831,7 +3831,7 @@ pub mod icons {
         let word = command.split_whitespace().find(|w| !w.contains('=') && *w != "env" && *w != "sudo" && *w != "exec")?;
         let name = word.rsplit('/').next().unwrap_or(word);
         Some(match name {
-            "claude" => PROG_CLAUDE,
+            "claude" | "opus" | "sonnet" | "haiku" => PROG_CLAUDE,
             "cargo" | "rustc" | "rustup" | "bacon" => PROG_RUST,
             "git" | "lazygit" | "tig" | "gitui" => PROG_GIT,
             "nvim" => PROG_NVIM,
