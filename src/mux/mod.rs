@@ -1047,6 +1047,50 @@ pub fn peek() -> io::Result<ToClient> {
     ToClient::decode(&read_frame(&mut s)?)
 }
 
+/// A jot's commit, of what it says it is: "jot 0.1.0 (1550c84)".
+fn short(v: &str) -> String {
+    v.split_once('(').and_then(|(_, r)| r.split_once(')')).map(|(s, _)| s.to_string()).unwrap_or_else(|| v.trim_start_matches("jot ").to_string())
+}
+
+/// What `jot restart` lists: the terminals, the windows here, the quake
+/// window, then another machine's windows by its name; each how many, and a
+/// few words only where one is not the jot `me`.
+fn restarted(panes: u32, list: &[(String, String, u32)], me: &str, host: &str) -> Vec<(String, u32, String)> {
+    let mut rows: Vec<(String, u32, Vec<String>)> = Vec::new();
+    for (about, _, _) in list {
+        let mut parts = about.split(" · ");
+        let (v, on, quake) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next() == Some("quake"));
+        let away = !on.is_empty() && on != host;
+        let name = if away { on } else if quake { "quake" } else { "windows" };
+        let at = rows.iter().position(|r| r.0 == name).unwrap_or_else(|| {
+            rows.push((name.to_string(), 0, Vec::new()));
+            rows.len() - 1
+        });
+        rows[at].1 += 1;
+        if v != me {
+            rows[at].2.push(if v.is_empty() { "an older jot".to_string() } else { short(v) });
+        }
+    }
+    rows.sort_by_key(|r| match r.0.as_str() {
+        "windows" => 0,
+        "quake" => 1,
+        _ => 2,
+    });
+    let mut out = vec![("terminals".to_string(), panes, String::new())];
+    out.extend(rows.into_iter().map(|(name, n, old)| {
+        let here = name == "windows" || name == "quake";
+        let which = old.first().cloned().unwrap_or_default();
+        let note = match (old.len() as u32, here) {
+            (0, _) => String::new(),
+            (k, true) if k == n => format!("still {which}, reopen to update"),
+            (k, true) => format!("{k} still {which}, reopen to update"),
+            (_, false) => format!("{which}, update it there"),
+        };
+        (name, n, note)
+    }));
+    out
+}
+
 /// `jot restart`: the session's server swapped for this jot (the one
 /// installed now), every pane running on as it was, the windows reaching
 /// it again by themselves; then the windows and the quake window too, each
@@ -1060,9 +1104,9 @@ fn restart() -> i32 {
         return 0;
     };
     let before = server_pid(&path);
-    let had = match peek() {
-        Ok(ToClient::Info { windows, .. }) => windows,
-        _ => 0,
+    let (had, was) = match peek() {
+        Ok(ToClient::Info { windows, version, .. }) => (windows, version),
+        _ => (0, String::new()),
     };
     let exe = match std::env::current_exe() {
         Ok(e) => e.to_string_lossy().trim_end_matches(" (deleted)").to_string(),
@@ -1073,27 +1117,48 @@ fn restart() -> i32 {
     };
     let asked = s.set_read_timeout(Some(Duration::from_secs(5))).and_then(|_| s.write_all(&ToServer::Restart { exe: exe.clone() }.encode())).and_then(|_| read_frame(&mut s));
     if !matches!(asked.as_ref().map(|f| ToClient::decode(f)), Ok(Ok(ToClient::Restarting))) {
-        println!("The session's server is from a jot older than jot restart, so it cannot hand its terminals over.");
-        println!("Once more, jot kill (its shells end) then jot; from then on jot restart keeps them running.");
+        println!("This session is too old to restart in place.");
+        println!("Once: jot kill (its shells end), then jot.");
         return 1;
     }
     // The new server answering, in the same process.
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(50));
-        if let Ok(ToClient::Info { panes, .. }) = peek() {
-            let same = before.is_some() && server_pid(&path) == before;
-            let panes = if panes == 1 { "1 pane".to_string() } else { format!("{panes} panes") };
-            println!("The session's server is now {}: {panes} running on{}.", crate::version(), if same { "" } else { " (in a new process)" });
+        if matches!(peek(), Ok(ToClient::Info { .. })) {
+            let me = crate::version();
+            let (bold, dim, warn, off) = if unsafe { libc::isatty(1) } == 1 { ("\x1b[1m", "\x1b[2m", "\x1b[33m", "\x1b[0m") } else { ("", "", "", "") };
+            let from = if was.is_empty() || was == me { String::new() } else { format!("{dim}{} →{off} ", short(&was)) };
+            println!("jot {from}{bold}{}{off}", short(&me));
             if had > 0 {
                 reopen_windows(&exe, had);
             }
-            if crate::remote::quake_restart(&exe) {
-                println!("The quake window: started again as this jot, its terminals kept.");
+            crate::remote::quake_restart(&exe);
+            // Said as it is, not as it should be: once every window here is
+            // back as this jot, or has had its time to be.
+            let host = hostname();
+            let mut rows = Vec::new();
+            for _ in 0..40 {
+                let Ok(ToClient::Info { panes, list, .. }) = peek() else { continue };
+                rows = restarted(panes, &list, &me, host);
+                let back = list.len() as u32 >= had && rows.iter().all(|(name, _, note)| note.is_empty() || !matches!(name.as_str(), "windows" | "quake"));
+                if back {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            println!();
+            let (w, d) = (rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0), rows.iter().map(|r| r.1.to_string().len()).max().unwrap_or(1));
+            for (name, n, note) in &rows {
+                let note = if note.is_empty() { String::new() } else { format!("   {warn}{note}{off}") };
+                println!("  {dim}{name:w$}{off}   {n:>d$}{note}");
+            }
+            if before.is_none() || server_pid(&path) != before {
+                crate::debuglog::log("jot restart: the server is a new process".to_string());
             }
             return 0;
         }
     }
-    eprintln!("jot restart: the new server did not answer; ~/.local/state/jot/serve.log may say why.");
+    eprintln!("The new session did not answer. See ~/.local/state/jot/serve.log");
     1
 }
 
@@ -1107,9 +1172,8 @@ fn reopen_windows(exe: &str, had: u32) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let told = UnixStream::connect(socket()).and_then(|mut s| s.write_all(&ToServer::Reopen { exe: exe.to_string() }.encode()));
-    match told {
-        Ok(()) => println!("The windows: opening again as this jot (one older than this opens again only after you reopen it)."),
-        Err(e) => eprintln!("jot restart: the windows could not be told to open again: {e}"),
+    if let Err(e) = told {
+        eprintln!("The windows could not be reopened: {e}");
     }
 }
 
@@ -1124,9 +1188,8 @@ pub fn command(args: &[String]) -> i32 {
             // (a window says which when it connects; one from before windows
             // did says nothing: older); and the session's jot.
             Ok(ToClient::Info { panes, version, windows, free, list, detail, .. }) if !list.is_empty() || windows == 0 && !version.is_empty() => {
-                let short = |v: &str| v.split_once('(').and_then(|(_, r)| r.split_once(')')).map(|(s, _)| s.to_string()).unwrap_or_else(|| v.trim_start_matches("jot ").to_string());
                 let me = crate::version();
-                let host = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
+                let host = hostname();
                 let exe = std::env::current_exe().map(|p| crate::persist::shorten(&p)).unwrap_or_default();
                 let (bold, dim, warn, off) = if unsafe { libc::isatty(1) } == 1 { ("\x1b[1m", "\x1b[2m", "\x1b[33m", "\x1b[0m") } else { ("", "", "", "") };
                 let plural = |n: u32, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
@@ -1673,5 +1736,26 @@ mod quake_tests {
         assert!(is_quake(a) && is_quake(b) && is_quake(QUAKE_WINDOW));
         assert!(a & 1 == 1 && b & 1 == 1);
         assert!(!is_quake(0x1234_5678_9abc_def1));
+    }
+}
+
+#[cfg(test)]
+mod restart_words {
+    use super::restarted;
+
+    fn said(list: &[&str]) -> Vec<String> {
+        let list: Vec<(String, String, u32)> = list.iter().map(|a| (a.to_string(), String::new(), 1)).collect();
+        restarted(7, &list, "jot 0.1.0 (new)", "woodwind").into_iter().map(|(a, n, note)| format!("{a} {n} {note}").trim_end().to_string()).collect()
+    }
+
+    /// Counts alone when all is well; a few words where something is not.
+    #[test]
+    fn restart_says_little_unless_something_is_left_behind() {
+        let (new, old) = ("jot 0.1.0 (new)", "jot 0.1.0 (old)");
+        assert_eq!(said(&[&format!("{new} · woodwind · quake"), &format!("{new} · woodwind"), new]), ["terminals 7", "windows 2", "quake 1"]);
+        assert_eq!(said(&[]), ["terminals 7"]);
+        assert_eq!(said(&[new, old]), ["terminals 7", "windows 2 1 still old, reopen to update"]);
+        assert_eq!(said(&[""]), ["terminals 7", "windows 1 still an older jot, reopen to update"]);
+        assert_eq!(said(&[new, &format!("{old} · skyfall")]), ["terminals 7", "windows 1", "skyfall 1 old, update it there"]);
     }
 }

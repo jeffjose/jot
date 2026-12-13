@@ -398,7 +398,7 @@ fn shared_workspaces_go_over_jot_restart() {
     a.says(&ws("w1", 10, 0, &one(t)));
     a.settles(A_WHILE);
     let out = s.jot(&["restart"]);
-    assert!(out.contains("now"), "{out}");
+    assert!(out.contains("terminals"), "{out}");
     // Reached again, as a window does after a restart.
     let mut again = Window::hello(&s.socket(), a.name, true, CAN_SHARE);
     let specs = again.settles(A_WHILE).expect("told again");
@@ -571,7 +571,7 @@ fn restart_opens_the_windows_again_with_no_flag() {
             let mut again = Window::hello(&s.socket(), name, true, CAN_SHARE | CAN_REOPEN);
             assert!(again.expect(REOPEN, Duration::from_secs(5)).is_some(), "{args:?}: told to open again");
             let out = out.join().unwrap();
-            assert!(out.contains("The windows: opening again"), "{args:?}: {out}");
+            assert!(out.contains("terminals"), "{args:?}: {out}");
         });
     }
 }
@@ -861,7 +861,7 @@ fn a_pane_s_key_goes_over_jot_restart() {
     s.saved_with("fedcba9876543210").expect("saved");
     std::fs::remove_file(s.dir.join("state").join("jot").join("session.toml")).unwrap();
     let out = s.jot(&["restart"]);
-    assert!(out.contains("now"), "{out}");
+    assert!(out.contains("terminals"), "{out}");
     let mut again = Window::hello(&s.socket(), a.name, true, CAN_SHARE);
     again.says(&ws("w1", 10, 1, &one(t)));
     assert!(s.saved_with("fedcba9876543210").is_some(), "the key read back from the shell after the restart");
