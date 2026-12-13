@@ -253,7 +253,7 @@ impl App {
             Some(Hit::Settings(_)) => {
                 self.open_settings();
                 if let Some(s) = &mut self.settings {
-                    s.section = 1;
+                    s.section = super::settings::WORKSPACES;
                 }
             }
             Some(Hit::New) => self.new_workspace(),

@@ -472,7 +472,7 @@ impl App {
                 self.go_to(wi);
                 self.open_settings();
                 if let Some(s) = &mut self.settings {
-                    s.section = 1;
+                    s.section = super::settings::WORKSPACES;
                 }
             }
             Action::Roam => self.toggle_roam(),

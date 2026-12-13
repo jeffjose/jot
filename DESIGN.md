@@ -193,6 +193,11 @@ time, and the reader always knows what it means.
   step (Name, Port, Login, jot), why in words and the fix when it is
   yours ("Check the key in a pane"). A red dot on the chip while any
   machine cannot be reached. The arrows move, Enter goes, Esc shuts.
+- **Startup** (login.rs; Settings › Startup): "Open jot at login" is a file
+  in the desktop's startup folder that runs `jot --login`, which brings the
+  last session back unasked, its agents resumed (resume.rs). No root, no
+  service: a user's systemd has no word of when there is a screen on every
+  desktop (XFCE), and starts its own before one.
 - **Themes** (themes.rs): a few of jot's own (Default, Default Light, the
   well known); the thousand and more of iTerm2-Color-Schemes not in jot but
   asked for once, in the picker (Ctrl K, Theme; Settings' and a pane's More

@@ -1442,7 +1442,14 @@ impl App {
         }
         // The pane you were in (spec.focus, by its terminal), else the first
         // that is not empty space.
-        let was = spec.focus.and_then(|sid| ids.iter().copied().find(|i| crate::mux::split_id(crate::mux::base_id(*i)).1 == sid && !spaces.contains(i)));
+        // By its place in the layout: brought back after a restart, the terminals
+        // have other names, some of them another's of before.
+        let at = spec.focus.and_then(|sid| {
+            let saved = spec.layout.as_ref().map(persist::ids_in_order).unwrap_or_default();
+            (saved.len() == ids.len()).then(|| saved.iter().position(|s| *s == sid)).flatten()
+        });
+        let named = || spec.focus.and_then(|sid| ids.iter().copied().find(|i| crate::mux::split_id(crate::mux::base_id(*i)).1 == sid));
+        let was = at.and_then(|i| ids.get(i).copied()).or_else(named).filter(|i| !spaces.contains(i));
         let focus = was.or_else(|| ids.iter().copied().find(|i| !spaces.contains(i))).unwrap_or(ids[0]);
         // Named as written, else two words picked at random.
         let name = match (spec.name.is_empty(), &spec.host) {
@@ -1472,6 +1479,7 @@ impl App {
         // settings say to bring it back always, or never.
         if std::mem::take(&mut self.may_offer) {
             match self.config.restore.as_str() {
+                _ if crate::at_login() => {}
                 "always" => {}
                 "never" => self.session = None,
                 _ => {

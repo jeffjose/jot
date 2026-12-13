@@ -699,7 +699,7 @@ pub struct TriggerSpec {
     pub command: Option<String>,
 }
 
-fn default_restore() -> String {
+pub fn default_restore() -> String {
     "always".into()
 }
 

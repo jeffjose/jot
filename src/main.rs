@@ -25,6 +25,7 @@ mod gpu;
 mod keys;
 mod debuglog;
 mod layout;
+mod login;
 mod mux;
 mod persist;
 mod palette;
@@ -82,6 +83,13 @@ pub fn restored() -> bool {
     RESTORED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Opened by the desktop at login (login.rs): the last session brought back
+/// at once.
+pub fn at_login() -> bool {
+    LOGIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static LOGIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static QUAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static QUAKE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -247,6 +255,7 @@ fn main() {
             "-d" | "--bg" => bg = true,
             "--quake-window" => QUAKE.store(true, std::sync::atomic::Ordering::Relaxed),
             "--quake-hidden" => QUAKE_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--login" => LOGIN.store(true, std::sync::atomic::Ordering::Relaxed),
             "--debug" => DEBUG.store(true, std::sync::atomic::Ordering::Relaxed),
             "--restored" => RESTORED.store(true, std::sync::atomic::Ordering::Relaxed),
             "--again" => {
@@ -278,6 +287,9 @@ fn main() {
     // `jot &` would, without the job), the shell given back at once.
     if bg && std::env::var_os("JOT_DETACHED").is_none() {
         detach();
+    }
+    if !quake_mode() {
+        login::mend();
     }
     let config = persist::load_config();
     // The quake window has its own panes; the last session saved is the main

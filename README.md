@@ -39,7 +39,9 @@ matter, see the ports it listens on.
 
 Every terminal runs in a session that outlives the window. Close the window
 and the shells, builds and logs carry on; run `jot` and they are back where
-you left them. After a reboot, jot offers your layout and scrollback again.
+you left them. After a reboot, jot brings your layout and scrollback back, and resumes
+Claude Code, agy and Codex where they were; Settings › Startup opens it by
+itself as you log in.
 
 <p align="center"><img src="docs/restore.png" width="520" alt="jot offering to restore the last session"></p>
 

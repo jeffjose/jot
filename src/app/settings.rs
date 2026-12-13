@@ -13,13 +13,16 @@ use crate::theme::ACCENTS;
 use crate::themes;
 
 
-const SECTIONS: [&str; 10] = ["Appearance", "Workspaces", "Projects", "Machines", "Browser", "Fonts", "Quake", "Keys", "Debug", "About"];
+const SECTIONS: [&str; 11] = ["Appearance", "Startup", "Workspaces", "Projects", "Machines", "Browser", "Fonts", "Quake", "Keys", "Debug", "About"];
 /// The Projects page's place among them.
-pub const PROJECTS: usize = 2;
+pub const PROJECTS: usize = 3;
 /// The Machines page's place.
-pub const MACHINES: usize = 3;
+pub const MACHINES: usize = 4;
 /// The Browser page's.
-pub const BROWSER: usize = 4;
+pub const BROWSER: usize = 5;
+/// The Startup page's, and the Workspaces page's.
+const STARTUP: usize = 1;
+pub const WORKSPACES: usize = 2;
 
 /// A setting, for Reset.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -40,6 +43,10 @@ pub enum Key {
     Ligatures,
     CommandBars,
     PromptChips,
+    /// Opened at login (login.rs), no setting of the config's; the last
+    /// session brought back without asking.
+    Login,
+    Restore,
     Web,
     WebPort,
     WsColors,
@@ -62,7 +69,7 @@ pub enum Key {
     Debug,
 }
 
-const ALL_KEYS: [Key; 27] = [Key::WebSize, Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Web, Key::WebPort, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
+const ALL_KEYS: [Key; 28] = [Key::Restore, Key::WebSize, Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Web, Key::WebPort, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -276,6 +283,8 @@ fn config_key(key: Key) -> &'static str {
         Key::CommandBars => "command-bars",
         Key::PromptChips => "prompt-chips",
         Key::Web => "web",
+        Key::Restore => "restore",
+        Key::Login => "",
         Key::WebPort => "web-port",
         Key::WsColors => "workspace-colors",
         Key::Bold => "bold-text",
@@ -379,6 +388,8 @@ impl App {
             Key::CommandBars => c.command_bars,
             Key::PromptChips => !c.prompt_chips,
             Key::Web => !c.web,
+            Key::Restore => c.restore != persist::default_restore(),
+            Key::Login => false,
             Key::WebPort => c.web_port != persist::default_web_port(),
             Key::WsColors => !c.workspace_colors,
             Key::Bold => c.bold_text,
@@ -478,6 +489,8 @@ impl App {
                 self.refresh_panes();
             }
             // The session's server sees them in the config (webhost.rs).
+            Key::Login => {}
+            Key::Restore => self.config.restore = persist::default_restore(),
             Key::Web => self.config.web = true,
             Key::WebPort => {
                 self.config.web_port = persist::default_web_port();
@@ -622,6 +635,19 @@ impl App {
                 self.accent = color;
                 self.config.accent = name.to_string();
                 persist::set_config_value("accent", &format!("{name:?}"));
+            }
+            Hit::Toggle(Key::Login) => {
+                if let Err(e) = crate::login::set(!crate::login::on()) {
+                    self.toast("Open at login", &e.to_string(), None, None);
+                }
+                self.full = true;
+                self.redraw();
+            }
+            Hit::Toggle(Key::Restore) => {
+                self.config.restore = if self.config.restore == "always" { "ask" } else { "always" }.into();
+                persist::set_config_value("restore", &format!("{:?}", self.config.restore));
+                self.full = true;
+                self.redraw();
             }
             // The switch every jot here looks for, not a setting.
             Hit::Toggle(Key::Debug) => {
@@ -1175,6 +1201,7 @@ impl App {
         let command_bars = self.config.command_bars;
         let prompt_chips = self.config.prompt_chips;
         let web_size = self.config.web_font_size.unwrap_or(self.config.font_size);
+        let startup = if st.section == STARTUP { (crate::login::on(), self.config.restore == "always") } else { (false, false) };
         let web = (self.config.web, self.config.web_port, if st.section == BROWSER { crate::webstate::read() } else { None });
         st.web_state = web.2.clone();
         let q = &self.config;
@@ -1447,7 +1474,27 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 1 {
+        if section == STARTUP {
+        // ---- Startup (login.rs) ----
+        heading(canvas, fonts, &mut y, &mut tops, "Startup");
+        for (key, on_, name, what) in [
+            (Key::Login, startup.0, "Open jot at login", "Everything as it was: workspaces, folders, and Claude, agy and Codex resumed."),
+            (Key::Restore, startup.1, "Restore the last session", "When jot starts afresh, as after a reboot. Off, it asks first."),
+        ] {
+            let mid = title(canvas, fonts, &mut page, y, name, what, key);
+            let (sw, sh) = (px(40.0), px(22.0));
+            let pill = Rect { x: right - sw, y: mid - sh / 2, w: sw, h: sh };
+            canvas.round_fill(pill, sh / 2, if on_ { accent } else { c.hover }, 255);
+            let k = sh - px(6.0);
+            let kx = if on_ { pill.x + sw - k - px(3.0) } else { pill.x + px(3.0) };
+            canvas.round_fill(Rect { x: kx, y: pill.y + px(3.0), w: k, h: k }, k / 2, 0xFFFFFF, 255);
+            page.push((Rect { x: pill.x - px(4.0), y: pill.y - px(4.0), w: sw + px(8.0), h: sh + px(8.0) }, Hit::Toggle(key)));
+            y += row_h;
+            canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
+        }
+        y += px(32.0);
+        }
+        if section == WORKSPACES {
         heading(canvas, fonts, &mut y, &mut tops, "Workspaces");
         canvas.text(&mut fonts.small, "Click a name to rename it. Default uses the theme and accent from Appearance.", body.x as f32, y - px(8.0), c.dim, view);
         y += sh_ + px(12.0);
@@ -2093,7 +2140,7 @@ impl App {
         }
         y += px(32.0);
         }
-        if section == 5 {
+        if section == 6 {
         // ---- Fonts ----
         heading(canvas, fonts, &mut y, &mut tops, "Fonts");
         let field_w = px(260.0).min(body.w / 2);
@@ -2139,7 +2186,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 6 {
+        if section == 7 {
         // ---- Quake ----
         heading(canvas, fonts, &mut y, &mut tops, "Quake");
         canvas.text(&mut fonts.small, "jot --quake shows a terminal over everything, and hides it again: bind a key to it in", body.x as f32, y - px(8.0), c.dim, view);
@@ -2177,7 +2224,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 7 {
+        if section == 8 {
         // ---- Keys ----
         heading(canvas, fonts, &mut y, &mut tops, "Keys");
         let key_h = sh_ + px(10.0);
@@ -2197,7 +2244,7 @@ impl App {
         y += px(32.0);
 
         }
-        if section == 8 {
+        if section == 9 {
         // ---- Debug ----
         heading(canvas, fonts, &mut y, &mut tops, "Debug");
         {
@@ -2222,7 +2269,7 @@ impl App {
             }
         }
         }
-        if section == 9 {
+        if section == 10 {
         // ---- About ----
         heading(canvas, fonts, &mut y, &mut tops, "About");
         for (k, v) in [
