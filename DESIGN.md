@@ -161,14 +161,13 @@ time, and the reader always knows what it means.
   and Open, a picture Copy image for Insert, a video Play for Open; on
   another machine no Open of a file. Too narrow a window keeps the word on
   Copy alone. Copied, by the button or a click on the link, Copy says ✓
-  (The pointer on its way from the link to the strip is followed, over
-  whatever lies between: the strip goes only once it turns back or stops
-  for 300 ms. A selection's Copy is the same strip.)
   Copied a moment, in its own width. On Peek, or rested a second longer, the peek, on top
   of the strip from its left edge (its right edge near the window's): a
   picture or a video (jog's picture, a video's play mark and length, a
   picture's size in its corner), a file's lines, a folder's names; a URL
-  has none. Things to copy, not links, get the chip
+  has none. The pointer on its way from the link to the strip is followed,
+  whatever lies between: the strip goes once it turns back or stops for
+  300 ms. A selection's Copy is the same strip. Things to copy, not links, get the chip
   and the hand too: a size (5.7GiB, 6.7 GB, ls -h's 4.0K), a commit's hash,
   a UUID, an email address, a version (v0.30.5), a duration (3.4s, 2m30s),
   a time (2026-12-07T22:45:00Z, 23:47:05), a colour (#3E63DD); a
