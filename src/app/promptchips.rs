@@ -1097,7 +1097,7 @@ impl App {
                     if row < offset || row >= offset + len {
                         continue;
                     }
-                    let y = (row - offset) as u16;
+                    let y = (row - offset) as i32;
                     match spans.last_mut() {
                         Some(s) if s.y == y && s.x1 + 1 == x => s.x1 = x,
                         _ => spans.push(Span { y, x0: x, x1: x }),

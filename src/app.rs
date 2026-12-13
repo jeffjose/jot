@@ -173,6 +173,8 @@ pub struct Pane {
     untold: Option<(u16, u16)>,
     /// The characters of each row as last drawn, to find links in.
     lines: Vec<Vec<char>>,
+    /// And of those drawn over its terminal's top, from the scrollback.
+    above: Vec<Vec<char>>,
     /// What the shell's marks have told of its commands.
     shell: commands::Shell,
     /// A picture has been sent to it (kitty graphics): only then are its
@@ -564,7 +566,7 @@ pub struct App {
     /// The link lit under the pointer: a chip behind it.
     link: Option<links::Link>,
     /// The cell the link under the pointer was last looked for at.
-    link_cell: Option<(PaneId, (u16, u16))>,
+    link_cell: Option<(PaneId, (u16, u64))>,
     /// Where a plain click on a link was pressed: let go there, it opens
     /// the link; dragged away, it selects, as any press does.
     link_press: Option<((i32, i32), links::Link)>,
@@ -1345,7 +1347,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
+            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), pins: Vec::new(), pins_scroll: 0, program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -3328,7 +3330,7 @@ impl App {
                 }
                 // The link under the pointer looked for again only as the
                 // pointer goes to another cell (a path is looked for on disk).
-                let cell = self.pane_at(x, y).map(|(id, c)| (id, c));
+                let cell = self.text_at((x, y));
                 if cell != self.link_cell {
                     self.link_cell = cell;
                     self.update_link();
@@ -4237,9 +4239,7 @@ impl App {
         }
         use crate::font::LIG_SYM;
         // A row drawn with its top at `top`: row `y` of the grid, or one
-        // from the scrollback over it (y NOT_GRID: no cursor, link or match
-        // is on it).
-        const NOT_GRID: u16 = u16::MAX;
+        // from the scrollback over it (below 0, as vt::Span has it).
         let has_hl = !hl_all.is_empty() || !hl_pick.is_empty();
         let mut chars_buf: Vec<char> = Vec::with_capacity(cols_n);
         let mut joined_buf: Vec<char> = Vec::new();
@@ -4247,7 +4247,7 @@ impl App {
         let mut hide_buf: Vec<bool> = Vec::new();
         let mut ligs_buf: Vec<u16> = Vec::with_capacity(cols_n);
         let mut run_buf: String = String::with_capacity(cols_n);
-        let mut paint = |canvas: &mut Canvas, top: i32, y: u16, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
+        let mut paint = |canvas: &mut Canvas, top: i32, y: i32, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
             if top < view.y || top + ch > view.y + view.h.max(ch) || top + ch > rect.y + rect.h {
                 return;
             }
@@ -4262,7 +4262,7 @@ impl App {
             let left_edge = if content.x < view.x { view.x } else { rect.x };
             let right_edge = rect.x + rect.w;
             let clip = Rect { x: left_edge, y: top, w: right_edge - left_edge, h: ch };
-            let raw_colors = |c: &Cell, x: u16, y: u16| -> (u32, u32) {
+            let raw_colors = |c: &Cell, x: u16, y: i32| -> (u32, u32) {
                 let (mut fg, mut bg) = (c.fg.unwrap_or(dfg), c.bg.unwrap_or(dbg));
                 if c.flags & vt::INVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
@@ -4509,7 +4509,7 @@ impl App {
             }
             let on_dbg = if row_has_chips { crate::canvas::on(dbg) } else { 0 };
             let mut last_pair: (u32, u32, u32) = (u32::MAX, u32::MAX, 0);
-            let cursor_block_y = cursor.visible && focused && cursor.y == y && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
+            let cursor_block_y = cursor.visible && focused && cursor.y as i32 == y && cursor.style == sys::GHOSTTY_CURSOR_STYLE_BLOCK;
             let draw_len = if cursor_block_y { active_len.max((cursor.x as usize + 1).min(cells.len())) } else { active_len };
             let row_solid_ok = !row_has_chips && over_buf.is_empty();
             let font_gen = fonts.cache_gen;
@@ -4585,14 +4585,14 @@ impl App {
                     prev_right = prev_right.max(left + cw);
                 }
             }
-            if let Some((cx, _)) = copy_cur.filter(|(_, cy)| *cy == y) {
+            if let Some((cx, _)) = copy_cur.filter(|(_, cy)| *cy as i32 == y) {
                 let left = content.x + cx as i32 * cw;
                 canvas.fill(Rect { x: left, y: top, w: cw, h: 2 }, link_color);
                 canvas.fill(Rect { x: left, y: top + ch - 2, w: cw, h: 2 }, link_color);
                 canvas.fill(Rect { x: left, y: top, w: 2, h: ch }, link_color);
                 canvas.fill(Rect { x: left + cw - 2, y: top, w: 2, h: ch }, link_color);
             }
-            if cursor.visible && cursor.y == y && copy_cur.is_none() {
+            if cursor.visible && cursor.y as i32 == y && copy_cur.is_none() {
                 let left = content.x + cursor.x as i32 * cw;
                 let color = cursor.color.unwrap_or(tfg);
                 let t = (cw / 8).max(1);
@@ -4705,7 +4705,7 @@ impl App {
                 // The rows it is one line with, as the terminal wrapped it.
                 let prev = (goes_on && y > 0).then(|| rows_now.get(y as usize - 1)).flatten().map(|r| r.as_slice());
                 let next = wraps.then(|| rows_now.get(y as usize + 1)).flatten().map(|r| r.as_slice());
-                paint(canvas, content.y + y as i32 * ch, y, cells, prev, next, &mut wrapped);
+                paint(canvas, content.y + y as i32 * ch, y as i32, cells, prev, next, &mut wrapped);
             }
         });
         if scrolled_gpu_only {
@@ -4713,14 +4713,19 @@ impl App {
         }
         // The pane taller than its terminal (another window's size): the
         // rows from over its top, from the scrollback, fill it above.
+        if above == 0 {
+            p.above.clear();
+        }
         if above > 0 && (full || dirty != 0) {
             let (_, offset, _) = p.term.scrollbar();
             let mut hist = Vec::new();
+            p.above.clear();
             for i in 0..above {
                 let y = offset - (above - i) as u64;
                 p.term.screen_row(y, p.cols, &mut hist);
                 p.term.mark_selected(y, &mut hist);
-                paint(canvas, view.y + i * ch, NOT_GRID, &hist, None, None, &mut wrapped);
+                p.above.push(hist.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect());
+                paint(canvas, view.y + i * ch, i - above, &hist, None, None, &mut wrapped);
             }
         }
         // A wrapped colour drawn in part of the rows: all of them again next

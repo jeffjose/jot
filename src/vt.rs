@@ -914,8 +914,8 @@ impl Terminal {
 
     /// The hyperlink a program put on a cell of the view (OSC 8: "Click here",
     /// its URL hidden), if it has one.
-    pub fn hyperlink(&self, x: u16, y: u16) -> Option<String> {
-        let r = self.grid_ref(x, y)?;
+    pub fn hyperlink(&self, at: (u16, u64)) -> Option<String> {
+        let r = self.screen_ref(at)?;
         unsafe {
             let mut len = 0usize;
             let rc = ghostty_grid_ref_hyperlink_uri(&r, std::ptr::null_mut(), 0, &mut len);
@@ -1098,10 +1098,12 @@ pub struct Search {
     term: GhosttyTerminal,
 }
 
-/// A match on screen: its row, and the columns it covers, end included.
+/// A match or a link on screen: its row, and the columns it covers, end
+/// included. Rows are the terminal's from its top, 0; those over it, from
+/// the scrollback (a pane taller than its terminal), -1 and up.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Span {
-    pub y: u16,
+    pub y: i32,
     pub x0: u16,
     pub x1: u16,
 }
@@ -1161,7 +1163,7 @@ impl Search {
             for y in a.y..=b.y.min(rows as u32 - 1) {
                 let x0 = if y == a.y { a.x } else { 0 };
                 let x1 = if y == b.y { b.x } else { cols.saturating_sub(1) };
-                out.push(Span { y: y as u16, x0, x1 });
+                out.push(Span { y: y as i32, x0, x1 });
             }
         }
     }
