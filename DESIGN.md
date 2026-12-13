@@ -68,7 +68,7 @@ time, and the reader always knows what it means.
 
 - **The title bar** (P5a on the "jot: refresh, with Rex" canvas): the
   sidebar's button, then the machine as a chip (its icon, its name, a
-  chevron: its panel, below), a line,
+  chevron: its panel, below), Go to anything (Ctrl K) as its icon, a line,
   and the machine's
   workspaces as tabs: each its mark in Glass, no square under it (its color a shade
   lighter at the top to a shade darker at the foot, a sheen across the top
@@ -95,12 +95,35 @@ time, and the reader always knows what it means.
   (BEL) or sends a desktop notice (OSC 9, OSC 777: Claude Code's notices)
   while you are not in its pane waits on you; one that speaks Rex's
   program status (OSC 7501) says working, done, waiting or failed, and
-  why. The title bar's bell says "N needs you" on a lighter step and opens
-  the list (waiting, failed, done, working: ○ ✗ ✓ ◐, its workspace, its
-  program, what it said, how long ago), a row going to its pane; a tab
-  whose workspace has a pane waiting has a ring at its right. Being in the
-  pane puts away what it said, but for working. Beside the bell, "Go to
-  anything · Ctrl K", the palette.
+  why. A tab whose workspace has a pane waiting has a ring at its right.
+  Being in the
+  pane puts away what it said, but for working. (The title bar had a bell
+  with a list of them; it went, unused: the sidebar's Needs you, the tab's
+  ring and Ctrl K's Waiting say the same.)
+- **jot's own panels** (panel.rs, the "Side panels" boards): at the title
+  bar's right, before the window's buttons and a line, four buttons: the
+  roamer, Notes, Clipboard, To-do. The last three open a panel at the
+  window's right, over every workspace, the panes and the roamer making
+  room as for the sidebar; one at a time, the same button puts it away, its
+  inner edge is dragged (never more than half the room). Which is up and how
+  wide is every window's and browser tab's (state/panel.toml). A dot on the
+  roamer's button while it is put away: amber, something in it waits on you;
+  red, failed; green, done.
+- **Whose a note or a to-do is** (tools/scope.rs): there is one list of
+  each, and each thing in it is a pane's or global. A pane's Tools shows its
+  own and what is added there is its; jot's panel shows all, the global ones
+  first, then each pane's under its name, and what is added there is global.
+  The chip in To-do's field (Tab) has it otherwise once; the chip on a row,
+  under the pointer, says whose it is and is the menu that changes it. A
+  pane is its terminal: shown in no pane it keeps what is its, ended, that
+  is global; after a reboot what is brought back under another name is
+  followed (an entry says which run of the session its name is of).
+- **To-do** (tools/todo.rs): a tick, a line through it, under the rest until
+  Clear done. A row clicked is changed in place; dragged, put elsewhere,
+  under another pane's name that pane's. Start opens a Claude beside (its
+  pane, or the one you are in), the words its prompt; its mark is on the row
+  while it works (a click goes there), amber when it waits on you, and once
+  it is at its prompt again (✳ in its title) the row asks "Done?".
 - **The foot bar** (off by default since the workspaces are tabs in the
   title bar; `project-bar = true` brings it): the workspace's square with its number (one day an
   icon you choose), its name, the folder of the pane you are in (dim), a dot
@@ -222,9 +245,10 @@ time, and the reader always knows what it means.
   to a wide one. A pane's header carried onto it moves the pane in, out of
   it back into the workspace, to the window's edge docks it there. Its
   first header starts with a pin, a button: its sides, Float, Put away (not in
-  the ⋮). Put away with something running, a slim
-  tab keeps its place: what runs, amber when it waits on you, ✓ when done;
-  the pointer on it looks, a click brings it up. In the sidebar it is over
+  the ⋮). Put away, its button in the title bar says how it is (with the
+  desktop's title bar, which has none, a slim
+  tab keeps its place while something runs: amber when it waits, ✓ when done;
+  the pointer on it looks, a click brings it up). In the sidebar it is over
   the workspaces; kept by the session (WorkspaceSpec.roamer), its place too,
   but for which window has the keys in it.
   Alt Shift R (Move to roamer, in the ⋮) takes the pane you are in there,
@@ -339,7 +363,7 @@ time, and the reader always knows what it means.
 - **Sending a file to another machine**: a path's menu, Send to › one
   level of machines, saved in that machine's Downloads folder (a name
   there kept, the new one name-2.ext). Moved with rsync over ssh, not
-  jot's session. While it goes, the title bar says so beside the bell (↑
+  jot's session. While it goes, the title bar says so before its panels (↑
   sending, ↓ coming in, how far, how many); a click lists them: Stop on
   the line of one going, a thin bar under it; Open, Show in folder, Copy
   path on one done; why, and Try again, on one that failed. A path on

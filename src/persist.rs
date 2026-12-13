@@ -1006,11 +1006,23 @@ mod machine_tests {
     }
 }
 
+/// `path` as it is asked for when what is there now is wanted: a browser's
+/// jot answers for its own files with what it last heard (web/std's
+/// known.rs), which after another window's write is the file before it. Under
+/// this name, which is the same file, it asks, and waits.
+pub fn now(path: &Path) -> PathBuf {
+    PathBuf::from(format!("/{}", path.display()))
+}
+
 /// Names given to terminals (/rename, or the sidebar's Rename), one a line:
 /// the machine (empty for this one), its terminal's name in that machine's
 /// session, and the name, split by tabs.
 pub fn load_term_names() -> Vec<(String, u64, String)> {
-    std::fs::read_to_string(state_dir().join("names"))
+    names_in(&state_dir().join("names"))
+}
+
+fn names_in(path: &Path) -> Vec<(String, u64, String)> {
+    std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -1032,7 +1044,7 @@ pub fn load_term_names_if_changed(last_mtime: &mut Option<std::time::SystemTime>
         return None;
     }
     *last_mtime = mtime;
-    Some(load_term_names())
+    Some(names_in(&now(&path)))
 }
 
 pub fn save_term_names(names: &[(String, u64, String)]) {

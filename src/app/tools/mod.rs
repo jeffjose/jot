@@ -1,6 +1,6 @@
 //! Tools: a pane's own panel, DevTools' way (18 on the "jot: not built
 //! yet" canvas, PC00–PC11). Docked at the pane's right (or bottom, left,
-//! top, from its ⋮), its tabs: Find, Outline, Background, Timers, Notes,
+//! top, from its ⋮), its tabs: Find, Outline, Background, Timers, Notes, To-do,
 //! Clipboard. Each pane has its own, open or shut, on its own side; the
 //! last tab used is the one it opens at. The pane gives up part of its
 //! room for it (lay_out): the panel is a card of its own beside it, its
@@ -15,7 +15,10 @@ mod clip;
 mod find;
 mod notes;
 mod outline;
+mod scope;
+mod todo;
 
+use super::panel::PANEL;
 use super::*;
 use crate::canvas::{icons, mix};
 use crate::field::{Outcome, TextField};
@@ -24,6 +27,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 
 pub(super) use background::{Run, Timer};
 pub(super) use notes::NoteStore;
+pub(super) use scope::Kept;
+pub(super) use todo::{TodoDrag, TodoStore};
 pub(in crate::app) use find::is_error;
 
 /// Where the panel sits in the pane's room.
@@ -57,10 +62,14 @@ pub enum Tab {
     Timers,
     Notes,
     Clipboard,
+    Todo,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Find, Tab::Outline, Tab::Background, Tab::Timers, Tab::Notes, Tab::Clipboard];
+    /// By number, as they are kept (state/tools): a new one last.
+    pub const ALL: [Tab; 7] = [Tab::Find, Tab::Outline, Tab::Background, Tab::Timers, Tab::Notes, Tab::Clipboard, Tab::Todo];
+    /// As they are shown.
+    const SHOWN: [Tab; 7] = [Tab::Find, Tab::Outline, Tab::Background, Tab::Timers, Tab::Notes, Tab::Todo, Tab::Clipboard];
     pub fn name(self) -> &'static str {
         match self {
             Tab::Find => "Find",
@@ -69,6 +78,7 @@ impl Tab {
             Tab::Timers => "Timers",
             Tab::Notes => "Notes",
             Tab::Clipboard => "Clipboard",
+            Tab::Todo => "To-do",
         }
     }
     fn index(self) -> usize {
@@ -127,7 +137,7 @@ pub struct ToolsView {
     /// dragged; 0: as it comes.
     pub size: i32,
     /// How far each tab's list is scrolled, in rows.
-    pub scroll: [usize; 6],
+    pub scroll: [usize; 7],
     pub lit: Option<Hit>,
     /// ⋮ pressed: the sides it can dock at shown in a row beside it, since when (they slide out).
     pub docking: Option<std::time::Instant>,
@@ -139,6 +149,7 @@ pub struct ToolsView {
     pub notes: notes::NotesTab,
     pub outline: outline::OutlineTab,
     pub clip: clip::ClipTab,
+    pub todo: todo::TodoTab,
 }
 
 impl ToolsView {
@@ -151,6 +162,7 @@ impl ToolsView {
             Tab::Notes => Some(&mut self.notes.field),
             Tab::Outline => Some(&mut self.outline.field),
             Tab::Clipboard => None,
+            Tab::Todo => Some(self.todo.edit.as_mut().map(|(_, f)| f).unwrap_or(&mut self.todo.field)),
         }
     }
 }
@@ -249,6 +261,10 @@ impl App {
     /// where they meet (None without Tools shown).
     pub(in crate::app) fn tools_card(&self, id: PaneId) -> Option<(Rect, Rect)> {
         let panel = *self.tools_rects.get(&id)?;
+        if id == PANEL {
+            // A card of its own, its left edge the line to drag.
+            return Some((panel, Rect { w: 1, ..panel }));
+        }
         let pane = self.panes.get(&id)?.rect;
         let x0 = pane.x.min(panel.x);
         let y0 = pane.y.min(panel.y);
@@ -339,6 +355,12 @@ impl App {
         }
     }
 
+    /// One list changed, that more than one panel may show.
+    pub(super) fn tools_touch_all(&mut self) {
+        self.tools_dirty = true;
+        self.redraw();
+    }
+
     /// The panel the point is on, if any.
     pub(super) fn tools_at(&self, x: i32, y: i32) -> Option<PaneId> {
         self.tools_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(id, _)| *id)
@@ -352,6 +374,9 @@ impl App {
         }
         self.tools_dirty = false;
         self.tools_hits.clear();
+        if self.tools_rects.keys().any(|id| self.tools.get(id).is_some_and(|v| matches!(v.tab, Tab::Notes | Tab::Todo))) {
+            self.names_fresh();
+        }
         let shown: Vec<(PaneId, Rect)> = self.tools_rects.iter().map(|(id, r)| (*id, *r)).collect();
         let ink = self.tools_ink();
         for (id, r) in shown {
@@ -378,7 +403,9 @@ impl App {
         let mut right = r.x + r.w - px(self, 4.0);
         let mut dots = Rect::default();
         let docking = self.tools.get(&id).is_some_and(|v| v.docking.is_some());
-        for (hit, glyph) in [(Hit::Close, icons::CLOSE), (Hit::Dock, '\u{0}')] {
+        // (jot's own has no sides to choose from.)
+        let buttons = [(Hit::Close, icons::CLOSE), (Hit::Dock, '\u{0}')];
+        for (hit, glyph) in buttons.into_iter().take(if id == PANEL { 1 } else { 2 }) {
             let br = Rect { x: right - b, y: r.y + (strip_h - b) / 2, w: b, h: b };
             let on = lit == Some(hit) || (hit == Hit::Dock && docking);
             if on {
@@ -400,25 +427,38 @@ impl App {
             hits.push((br, hit));
             right = br.x - px(self, 2.0);
         }
+        let uh = self.fonts.ui.height;
+        if id == PANEL {
+            // Its mark and its name: one thing, no tabs.
+            let icon = match tab {
+                Tab::Notes => icons::NOTES,
+                Tab::Clipboard => icons::CLIPBOARD,
+                _ => icons::TODO,
+            };
+            let s = px(self, 14.0);
+            self.canvas.icon_in(icon, Rect { x: r.x + px(self, 11.0), y: r.y, w: s, h: strip_h }, s, ink.dim);
+            let x = (r.x + px(self, 33.0)) as f32;
+            self.canvas.text(&mut self.fonts.ui, tab.name(), x, r.y + (strip_h - uh) / 2, ink.text, strip);
+        } else {
         // The tabs, by name as DevTools' are (no icons); those that do not
         // fit behind », the one shown always in sight (in the last place
         // when it would be behind it).
         let counts = self.tools_counts(id);
         let uh = self.fonts.ui.height;
         let pad = px(self, 10.0);
-        let (c5, mut widths) = (px(self, 5.0), [0i32; 6]);
-        for t in Tab::ALL {
+        let (c5, mut widths) = (px(self, 5.0), [0i32; 7]);
+        for t in Tab::SHOWN {
             let count_w = counts[t.index()].as_ref().map_or(0, |n| c5 + self.fonts.small.width(n) + px(self, 12.0));
             widths[t.index()] = self.fonts.ui.width(t.name()) + count_w + 2 * pad;
         }
         let width = |t: Tab| widths[t.index()];
         let start = r.x + px(self, 4.0);
-        let all: i32 = Tab::ALL.iter().map(|t| width(*t)).sum();
+        let all: i32 = Tab::SHOWN.iter().map(|t| width(*t)).sum();
         let more_w = b;
         let room = right - start - if all > right - start { more_w + px(self, 2.0) } else { 0 };
         let mut shown: Vec<Tab> = Vec::new();
         let mut used = 0;
-        for t in Tab::ALL {
+        for t in Tab::SHOWN {
             let w = width(t);
             if used + w > room {
                 break;
@@ -434,7 +474,7 @@ impl App {
             }
             shown.push(tab);
         }
-        let hidden: Vec<Tab> = Tab::ALL.iter().copied().filter(|t| !shown.contains(t)).collect();
+        let hidden: Vec<Tab> = Tab::SHOWN.iter().copied().filter(|t| !shown.contains(t)).collect();
         if let Some(v) = self.tools.get_mut(&id) {
             v.hidden = hidden.clone();
         }
@@ -478,6 +518,7 @@ impl App {
             self.canvas.icon_in(icons::CHEVRON_RIGHT, mr, px(self, 12.0), if on { ink.text } else { ink.dim });
             hits.push((mr, Hit::More));
         }
+        }
         // The tab's body.
         let body = Rect { x: r.x, y: r.y + strip_h + 1, w: r.w, h: r.h - strip_h - 1 };
         let mut body_hits = Vec::new();
@@ -487,7 +528,14 @@ impl App {
             Tab::Background => self.draw_bg_tab(id, body, ink, &mut body_hits),
             Tab::Timers => self.draw_timers_tab(id, body, ink, &mut body_hits),
             Tab::Notes => self.draw_notes_tab(id, body, ink, &mut body_hits),
-            Tab::Clipboard => self.draw_clip_tab(id, body, ink, &mut body_hits),
+            Tab::Clipboard => {
+                self.draw_clip_tab(id, body, ink, &mut body_hits);
+                // The one last clicked in or typed to is the one the keys and
+                // its menus are of, whichever was drawn last.
+                self.clip_use(self.clips_used);
+                self.clip_panel_ensure();
+            }
+            Tab::Todo => self.draw_todo_tab(id, body, ink, &mut body_hits),
         }
         // ⋮'s menu, under the strip at its right, as DevTools' is (never
         // over the strip): "Dock side" with the four sides as icons in a
@@ -544,13 +592,15 @@ impl App {
             self.canvas.clip = clip_was;
         }
         // One card round the pane and its Tools, a line where they meet.
-        let focused = self.focused() == Some(id);
+        let focused = if id == PANEL { self.tools_focus == Some(PANEL) } else { self.focused() == Some(id) };
         let t = self.cur_theme;
         let lift = if t.dark { 0xFFFFFF } else { 0x000000 };
         let edge = mix(t.bg, lift, if focused { 36 } else { 16 });
         let (card, seam) = self.tools_card(id).unwrap_or((r, Rect::default()));
         self.canvas.card(card, radius, ink.ground, edge);
-        self.canvas.fill(seam, mix(t.bg, lift, 16));
+        if id != PANEL {
+            self.canvas.fill(seam, mix(t.bg, lift, 16));
+        }
         self.damage.push(card);
         // Later pushes win (the body's buttons over its rows, the menu over all).
         self.tools_hits.push((body, id, Hit::Body));
@@ -561,11 +611,12 @@ impl App {
 
     /// The counts after the tabs' names, only where they matter: what runs
     /// in the background now, the timers set.
-    fn tools_counts(&self, id: PaneId) -> [Option<String>; 6] {
+    fn tools_counts(&self, id: PaneId) -> [Option<String>; 7] {
         let running = self.bg_runs.get(&id).map_or(0, |r| r.iter().filter(|r| r.running()).count());
         let timers = self.timers.iter().filter(|t| t.pane == id).count();
         let n = |v: usize| (v > 0).then(|| v.to_string());
-        [None, None, n(running), n(timers), None, None]
+        let todo = self.todos.v.todos.iter().filter(|t| t.done == 0 && self.owner(&t.of) == Some(crate::mux::base_id(id))).count();
+        [None, None, n(running), n(timers), None, None, n(todo)]
     }
 
     /// A side to dock at, as DevTools draws it: a small pane, a line where
@@ -641,7 +692,7 @@ impl App {
         }
         let Some(id) = self.tools_at(x, y) else { return false };
         // The pane is the one you are in from here on.
-        if self.focused() != Some(id) {
+        if id != PANEL && self.focused() != Some(id) {
             self.set_focus(id);
         }
         let hit = self.tools_hits.iter().rev().find(|(r, i, _)| *i == id && r.contains(x, y)).map(|(r, _, h)| (*r, *h));
@@ -649,10 +700,17 @@ impl App {
         if right {
             // A Find result: its menu (copy, go to, pin).
             let tab = self.tools.get(&id).map(|v| v.tab).unwrap_or_default();
+            if let (Tab::Todo, Hit::Row(k) | Hit::Act(k, _)) = (tab, hit) {
+                self.todo_row_menu(id, k);
+            }
             if let (Tab::Find, Hit::Row(k)) = (tab, hit) {
                 self.find_row_menu(id, k);
             }
             return true;
+        }
+        // One being changed: its words kept, but for a press in them.
+        if hit != Hit::Field {
+            self.todo_edit_end(id);
         }
         match hit {
             Hit::Tab(t) => {
@@ -668,7 +726,11 @@ impl App {
                 }
             }
             Hit::Close => {
-                self.tools_toggle(id, None, false);
+                if id == PANEL {
+                    self.panel_away();
+                } else {
+                    self.tools_toggle(id, None, false);
+                }
                 return true;
             }
             Hit::Dock => {
@@ -688,7 +750,11 @@ impl App {
                 if let Some(v) = self.tools.get_mut(&id) {
                     v.docking = None;
                 }
-                self.tools_toggle(id, None, false);
+                if id == PANEL {
+                    self.panel_away();
+                } else {
+                    self.tools_toggle(id, None, false);
+                }
                 return true;
             }
             Hit::More => {
@@ -710,6 +776,7 @@ impl App {
                     Tab::Timers => self.timers_tab_click(id, h),
                     Tab::Notes => self.notes_tab_click(id, h),
                     Tab::Clipboard => self.clip_tab_click(id, h),
+                    Tab::Todo => self.todo_tab_click(id, h),
                 }
             }
         }
@@ -770,11 +837,16 @@ impl App {
         // Clipboard: the history's own keys (its search, ↑ ↓, Enter copies,
         // Shift Enter pastes, Del, Ctrl Z, Ctrl A, Ctrl S, Tab groups); Esc
         // it has no more use for comes here.
-        if self.tools.get(&id).is_some_and(|v| v.tab == Tab::Clipboard) && self.clips_key(event) {
+        if self.tools.get(&id).is_some_and(|v| v.tab == Tab::Clipboard) && { self.clip_use(id); self.clips_used = id; self.clips_key(event) } {
             self.tools_touch(id);
             return true;
         }
         if code == KeyCode::Escape {
+            // One being changed, left as it was; again, back to the pane.
+            if self.tools.get_mut(&id).is_some_and(|v| v.todo.edit.take().is_some()) || self.note_edit_off(id) {
+                self.tools_touch(id);
+                return true;
+            }
             self.tools_focus = None;
             self.tools_touch(id);
             return true;
@@ -785,6 +857,7 @@ impl App {
             Tab::Background => self.bg_tab_key(id, code),
             Tab::Timers => self.timers_tab_key(id, code),
             Tab::Notes => self.notes_tab_key(id, code),
+            Tab::Todo => self.todo_tab_key(id, code),
             _ => false,
         };
         if taken {
@@ -833,36 +906,15 @@ impl App {
     /// A list's rows drawn in `area` from its scroll: which rows show, and
     /// the row height; the scroll kept within the list.
     pub(super) fn tools_window(&mut self, id: PaneId, area: Rect, n: usize) -> (usize, usize, i32) {
-        let rh = row_h(self);
+        // (To-dos are read one by one, not as output is: more air.)
+        let airy = self.tools.get(&id).is_some_and(|v| v.tab == Tab::Todo);
+        let rh = row_h(self) + if airy { self.px(5.0) } else { 0 };
         let fit = (area.h / rh).max(1) as usize;
         let Some(v) = self.tools.get_mut(&id) else { return (0, 0, rh) };
         let i = v.tab.index();
         v.scroll[i] = v.scroll[i].min(n.saturating_sub(fit));
         let top = v.scroll[i];
         (top, (top + fit).min(n), rh)
-    }
-
-    /// A row of choices (a scope, a kind), as a segmented control; the
-    /// one chosen lit. Its right edge.
-    pub(super) fn tools_choices(&mut self, x: i32, y: i32, labels: &[&str], chosen: usize, ink: Ink, hits: &mut Vec<(Rect, Hit)>) -> i32 {
-        let h = self.fonts.ui.height + self.px(10.0);
-        let pad = self.px(9.0);
-        let widths: Vec<i32> = labels.iter().map(|l| self.fonts.ui.width(l) + 2 * pad).collect();
-        let total: i32 = widths.iter().sum::<i32>() + self.px(4.0);
-        let frame = Rect { x, y, w: total, h };
-        self.canvas.round_fill(frame, self.px(6.0), ink.field, 255);
-        let mut cx = x + self.px(2.0);
-        for (i, l) in labels.iter().enumerate() {
-            let r = Rect { x: cx, y: y + self.px(2.0), w: widths[i], h: h - self.px(4.0) };
-            if i == chosen {
-                self.canvas.round_fill(r, self.px(4.0), ink.lit_row, 255);
-            }
-            let small = self.fonts.ui.height;
-            self.canvas.text(&mut self.fonts.ui, l, (r.x + pad) as f32, r.y + (r.h - small) / 2, if i == chosen { ink.text } else { ink.dim }, r);
-            hits.push((r, Hit::Choice(i as u8)));
-            cx += widths[i];
-        }
-        x + total
     }
 
     /// A tab's text field: its box, its words or what it is for, lit while
@@ -958,18 +1010,26 @@ impl App {
         let tab = self.tools.get(id)?.tab;
         let words = match h {
             Hit::DockTo(k) => format!("Dock {}", Dock::ALL.get(*k as usize).copied().unwrap_or_default().name().to_lowercase()),
+            Hit::Choice(0) if tab == Tab::Todo => "Whose it is  ·  Tab".to_string(),
             Hit::Choice(1) if tab == Tab::Find => "Last command only".to_string(),
             Hit::Choice(2) if tab == Tab::Find => "Background runs too".to_string(),
             Hit::Choice(3) if tab == Tab::Find => "Errors only".to_string(),
             Hit::Bar(2) => "Pin".to_string(),
             Hit::Bar(3) => "Save as set  ·  Ctrl S".to_string(),
             Hit::Bar(4) => "Delete  ·  Del".to_string(),
+            Hit::Close if *id == PANEL => "Put away".to_string(),
             Hit::Close => "Close Tools  ·  Ctrl Shift I".to_string(),
             Hit::Act(_, a) => match (tab, a) {
                 (Tab::Background, 0) => "Open in pane".into(),
                 (Tab::Background, 1) => "Stop".into(),
                 (Tab::Background, _) => "Rerun".into(),
                 (Tab::Notes, 0) => "Run in background".into(),
+                (Tab::Notes, 3) => "Change whose it is".into(),
+                (Tab::Todo, 0) => return None,
+                (Tab::Todo, 1) => "Change whose it is".into(),
+                (Tab::Todo, 2) => "Start with Claude".into(),
+                (Tab::Todo, 3) => "Go to its Claude".into(),
+                (Tab::Todo, _) => "Claude is done: tick it".into(),
                 (Tab::Notes, 1) => "Go to".into(),
                 (Tab::Notes, _) => "Remove".into(),
                 (Tab::Clipboard, 0) => "Insert".into(),
@@ -998,7 +1058,7 @@ impl App {
     /// "terminal\topen\tdock\ttab\tsize"; and the tab used last.
     pub(in crate::app) fn save_tools(&self) {
         let mut text = format!("last\t{}\n", self.tools_last.index());
-        for (id, v) in &self.tools {
+        for (id, v) in self.tools.iter().filter(|(id, _)| **id != PANEL) {
             text.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", crate::mux::base_id(*id), v.open as u8, v.dock as u8, v.tab.index(), v.size));
         }
         let _ = std::fs::create_dir_all(crate::persist::state_dir());
@@ -1058,6 +1118,13 @@ impl App {
     /// tall) as that leaves it; not held, the resize pointer over the line.
     /// True when the move was the line's.
     pub(super) fn tools_drag_move(&mut self, x: i32, y: i32) -> bool {
+        if self.todo_drag_move(x, y) {
+            return true;
+        }
+        if self.tools_drag == Some(PANEL) {
+            self.panel_drag(x);
+            return true;
+        }
         let Some(id) = self.tools_drag else {
             let on = self.tools_seam_at(x, y);
             if let (Some((_, across)), Some(w)) = (on, &self.window) {
@@ -1094,6 +1161,14 @@ impl App {
 
     /// The line let go: the size kept.
     pub(super) fn tools_drag_end(&mut self) -> bool {
+        if self.todo_drag_end() {
+            return true;
+        }
+        if self.tools_drag == Some(PANEL) {
+            self.tools_drag = None;
+            self.panel_drag_end();
+            return true;
+        }
         if self.tools_drag.take().is_none() {
             return false;
         }

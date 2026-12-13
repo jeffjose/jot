@@ -96,7 +96,7 @@ fn command_group(a: &Action) -> &'static str {
     match a {
         Action::Split(_) | Action::SplitBefore(_) | Action::NewPane | Action::Close | Action::EndPane | Action::PickTerminal | Action::NewTerminalHere | Action::NextTerminal | Action::PrevTerminal | Action::PopOut | Action::Promote | Action::Reopen | Action::Zoom | Action::Minimize | Action::Equalize | Action::Only | Action::Clear | Action::CommandLine | Action::Broadcast => "Panes",
         Action::NewWorkspace | Action::Rename | Action::WorkspaceSave(_) | Action::WorkspaceRevert(_) | Action::WorkspaceUndo(_) | Action::CloseWorkspace | Action::ReopenWorkspace | Action::Roam => "Workspace",
-        Action::NewWindow | Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::StatusLine | Action::Sidebar | Action::Settings | Action::Copy | Action::Paste | Action::ClipboardHistory | Action::Palette => "Window",
+        Action::NewWindow | Action::FontLarger | Action::FontSmaller | Action::FontReset | Action::StatusLine | Action::Sidebar | Action::Panel(_) | Action::Settings | Action::Copy | Action::Paste | Action::ClipboardHistory | Action::Palette => "Window",
         _ => "Session",
     }
 }

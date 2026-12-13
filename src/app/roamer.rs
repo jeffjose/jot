@@ -3,8 +3,9 @@
 //! canvas). Docked at a side of the window, the panes making room, with
 //! splits of its own; or floaty, over the panes: in from its edge as the
 //! sidebar is, away as the pointer leaves, but for while you are in it. Put
-//! away with something running, a slim tab stays in its place. Each window
-//! has its own, kept with the window's layout.
+//! away, its button in the title bar says how it is (panel.rs); with the
+//! desktop's title bar, a slim tab stays in its place. One for every window
+//! of the session.
 
 use super::tools::Dock;
 use super::*;
@@ -183,9 +184,10 @@ impl App {
         self.roam_drawer().contains(x, y)
     }
 
-    /// Where its tab is, when it has one.
+    /// Where its tab is, when it has one: without a title bar of jot's own,
+    /// whose button says it (panel.rs).
     pub(super) fn roam_tab(&self) -> Option<Rect> {
-        (self.roamer.ws.is_some() && self.roamer.tab && !self.roamer.up && !self.roamer.floaty).then(|| cut(self.whole_panes_area(), self.roamer.dock, self.roam_tab_w(), self.card_gap()).0)
+        (self.title_h() == 0 && self.roamer.ws.is_some() && self.roamer.tab && !self.roamer.up && !self.roamer.floaty).then(|| cut(self.whole_panes_area(), self.roamer.dock, self.roam_tab_w(), self.card_gap()).0)
     }
 
     /// What of the panes' room it leaves the workspace.

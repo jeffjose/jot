@@ -165,8 +165,6 @@ pub enum Action {
     TeeCopyPath(u64),
     FilterStop(u64),
     NotifyOff(u64),
-    /// A row of Activity: its pane, in its workspace.
-    GoPane(u64),
     /// The machines menu's Add a machine…: the box asking for its name.
     AddMachinePrompt,
     /// The text field of a pane's command line: its menu.
@@ -219,6 +217,15 @@ pub enum Action {
     ClipGroup(u8),
     ClipScope(u64, u8),
     NoteLine(u64, String),
+    /// Whose a note (the n-th a view shows) or a to-do is: a pane's, or 0,
+    /// global; a to-do started with Claude, changed, deleted.
+    NoteScope(u64, usize, u64),
+    TodoScope(u64, u64, u64),
+    TodoStart(u64),
+    TodoEdit(u64, u64),
+    TodoDelete(u64),
+    /// One of jot's own panels (app/panel.rs), by its place among PANELS.
+    Panel(u8),
     /// The quick bar (app/quickbar.rs): shown or hidden in a pane; a
     /// command run there (in the background or not), kept on it or not.
     QuickBar(u64),
@@ -599,6 +606,9 @@ pub fn commands() -> Vec<Item> {
         c("Close workspace", "Ctrl W", Action::CloseWorkspace),
         c("Reopen closed workspace", "Ctrl Shift T", Action::ReopenWorkspace),
         c("Roamer", "Alt `", Action::Roam),
+        c("To-do", "", Action::Panel(2)),
+        c("Notes", "", Action::Panel(0)),
+        c("Clipboard", "", Action::Panel(1)),
         c("Clear terminal", "", Action::Clear),
         c("Copy", "Ctrl Shift C", Action::Copy),
         c("Paste", "Ctrl Shift V", Action::Paste),
@@ -666,6 +676,9 @@ pub fn command_mark(a: &Action) -> Mark {
         Action::Close | Action::EndPane | Action::CloseWorkspace => Mark::Icon(icons::CLOSE),
         Action::NewPane | Action::NewWorkspace | Action::NewWindow | Action::NewTerminalHere => Mark::Icon(icons::PLUS),
         Action::PickTerminal | Action::NextTerminal | Action::PrevTerminal | Action::Roam | Action::CommandLine => Mark::Icon(icons::TERMINAL),
+        Action::Panel(0) => Mark::Icon(icons::NOTES),
+        Action::Panel(1) => Mark::Icon(icons::CLIPBOARD),
+        Action::Panel(_) => Mark::Icon(icons::TODO),
         Action::PopOut => Mark::Icon(icons::OPEN),
         Action::Promote => Mark::Icon(icons::PIN),
         Action::Reopen | Action::ReopenWorkspace | Action::RestartAll | Action::RestoreLast | Action::WorkspaceRevert(_) | Action::WorkspaceUndo(_) => Mark::Icon(icons::RESTART),

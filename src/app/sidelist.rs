@@ -132,6 +132,17 @@ impl App {
         cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()
     }
 
+    /// Every terminal's mark, its name as the sidebar says it ("Claude 2"),
+    /// and its workspace's, by its base id: for the heads and the chips of
+    /// Notes and To-do (tools/scope.rs).
+    pub(super) fn names_fresh(&mut self) {
+        let of = |n: &Named| {
+            let ws = n.t.ws.and_then(|wi| self.workspaces.get(wi)).map(|w| w.name.clone());
+            ws.unwrap_or_else(|| if n.t.pane.is_some() { "Roamer".into() } else { String::new() })
+        };
+        self.owner_names = self.side_named().iter().map(|n| (crate::mux::app_id(n.t.k, n.t.sid), (n.icon(), n.name.clone(), of(n)))).collect();
+    }
+
     /// Every terminal, named by what it is on.
     fn side_named(&self) -> Vec<Named> {
         let waiting: Vec<PaneId> = self.activity().iter().filter(|d| d.state == 3).map(|d| d.id).collect();

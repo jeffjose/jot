@@ -1,19 +1,21 @@
 //! Tools' Notes (PC06): what you write about a pane, output you pinned
 //! (with where it was), and lines that are commands ("$ make test"), each
 //! with a button that runs it in the background: the runbook is notes
-//! whose steps run. Each note belongs to the pane it was written in and
-//! that pane's workspace; the list shows this pane's, the workspace's, or
-//! all. Kept in the state folder (notes.toml).
+//! whose steps run. One list, each note a pane's or global (scope.rs): a
+//! pane's Tools shows its own, jot's panel all of them, the global ones
+//! first, then each pane's under its name; a note's chip says whose it is
+//! and changes it. Kept in the state folder (notes.toml).
 
+use super::scope::Of;
 use super::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Note {
     pub text: String,
-    /// The pane's terminal and its workspace, when it was written.
-    #[serde(default)]
-    pub pane: u64,
+    /// The pane's terminal, and its workspace when it was written.
+    #[serde(flatten)]
+    pub of: Of,
     #[serde(default)]
     pub ws: u64,
     /// Pinned output, not words written.
@@ -30,25 +32,17 @@ pub struct NoteStore {
     pub notes: Vec<Note>,
 }
 
-impl NoteStore {
-    fn path() -> std::path::PathBuf {
-        crate::persist::state_dir().join("notes.toml")
-    }
-    pub fn load() -> NoteStore {
-        std::fs::read_to_string(Self::path()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
-    }
-    fn save(&self) {
-        let _ = std::fs::create_dir_all(crate::persist::state_dir());
-        if let Ok(t) = toml::to_string(self) {
-            let _ = std::fs::write(Self::path(), t);
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct NotesTab {
     pub field: TextField,
-    pub scope: Scope,
+    /// The one whose words are in the field, to change.
+    edit: Option<Note>,
+}
+
+/// A note by what it is, as its place in the list may have changed (another
+/// window's): its words and when they were written.
+fn same(a: &Note, b: &Note) -> bool {
+    a.at == b.at && a.text == b.text
 }
 
 /// The command a note's line is, if it is one: "$ make test".
@@ -67,33 +61,40 @@ impl App {
         self.workspaces.iter().find(|w| w.root.contains(id)).map_or(0, |w| w.id)
     }
 
-    /// The notes pane `id`'s tab shows, with their places in the store.
-    fn notes_shown(&self, id: PaneId) -> Vec<(usize, Note)> {
-        let scope = self.tools.get(&id).map(|v| v.notes.scope).unwrap_or_default();
-        let (pane, ws) = (crate::mux::base_id(id), self.ws_of(id));
-        self.pane_notes
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| match scope {
-                Scope::Pane => n.pane == pane,
-                Scope::Workspace => n.ws == ws || n.pane == pane,
-                Scope::All => true,
-            })
-            .map(|(i, n)| (i, n.clone()))
-            .collect()
+    /// The notes view `id` shows, a head before the first of each pane's in
+    /// jot's panel.
+    fn notes_shown(&self, id: PaneId) -> Vec<(Option<PaneId>, Note)> {
+        let view = (id != PANEL).then(|| crate::mux::base_id(id));
+        let mut groups: Vec<(Option<PaneId>, Vec<&Note>)> = vec![(view, Vec::new())];
+        for n in &self.pane_notes.v.notes {
+            let o = self.owner(&n.of);
+            match groups.iter_mut().find(|(g, _)| *g == o) {
+                Some((_, v)) => v.push(n),
+                None if view.is_none() => groups.push((o, vec![n])),
+                None => {}
+            }
+        }
+        groups.into_iter().flat_map(|(g, v)| v.into_iter().enumerate().map(move |(i, n)| (g.filter(|_| i == 0 && view.is_none()), n.clone()))).collect()
     }
 
-    /// Words, or pinned output, kept for pane `id`.
+    /// Words, or pinned output, kept for pane `id` (jot's panel: global).
     pub(in crate::app) fn add_note(&mut self, id: PaneId, text: &str, pin: bool) {
         let text = text.trim_end().to_string();
         if text.trim().is_empty() {
             return;
         }
-        let (pane, ws) = (crate::mux::base_id(id), self.ws_of(id));
-        self.pane_notes.notes.push(Note { text, pane, ws, pin, at: now() });
-        self.pane_notes.save();
-        self.tools_touch(id);
+        let note = Note { text, of: self.of_view(id), ws: self.ws_of(id), pin, at: now() };
+        self.pane_notes.edit(|s| s.notes.push(note));
+        self.tools_touch_all();
+    }
+
+    /// From its chip's menu: the `k`-th view `view` shows pane `p`'s from
+    /// now on (0: global).
+    pub(in crate::app) fn note_scope(&mut self, view: PaneId, k: usize, p: PaneId) {
+        let Some((_, n)) = self.notes_shown(view).get(k).cloned() else { return };
+        let of = self.of_view(p);
+        self.pane_notes.edit(|s| s.notes.iter_mut().filter(|x| same(x, &n)).for_each(|x| x.of = of.clone()));
+        self.tools_touch_all();
     }
 
     /// The selection pinned to the pane's notes, the Notes tab shown.
@@ -130,34 +131,39 @@ impl App {
     pub(super) fn draw_notes_tab(&mut self, id: PaneId, r: Rect, ink: Ink, hits: &mut Vec<(Rect, Hit)>) {
         let px = self.pxer();
         let pad = px(6.0);
-        let scope = self.tools.get(&id).map(|v| v.notes.scope).unwrap_or_default();
-        let chosen = match scope {
-            Scope::Pane => 0,
-            Scope::Workspace => 1,
-            Scope::All => 2,
-        };
-        let cy = r.y + pad;
-        self.tools_choices(r.x + pad, cy, &["This pane", "Workspace", "All"], chosen, ink, hits);
         let small = self.fonts.ui.height;
-        let fh = self.fonts.ui.height + px(8.0);
-        // The field at the foot: a note, or "$ a command".
-        let field = Rect { x: r.x + pad, y: r.y + r.h - pad - fh, w: r.w - 2 * pad, h: fh };
-        self.tools_field(id, field, "Note, or $ command", ink, hits);
+        let fh = self.fonts.ui.height + px(10.0);
+        // The field: a note, or "$ a command".
+        let field = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
+        self.tools_field(id, field, "Write a note, or $ a command…", ink, hits);
         let notes = self.notes_shown(id);
-        let mut y = cy + small + px(10.0) + px(10.0);
-        let bottom = field.y - px(8.0);
+        let mut y = field.y + fh + px(8.0);
+        let bottom = r.y + r.h - px(4.0);
         if notes.is_empty() {
-            self.canvas.text(&mut self.fonts.ui, "No notes", (r.x + pad + px(2.0)) as f32, y + px(4.0), ink.faint, r);
+            self.canvas.text(&mut self.fonts.ui, "No notes", (r.x + pad + px(6.0)) as f32, y + px(4.0), ink.faint, r);
             return;
         }
         let (uh, mono) = (self.fonts.ui.height, self.fonts.mono.height);
         let room = r.w - 2 * pad - px(40.0);
+        let clip_was = self.canvas.clip.replace(Rect { y, h: (bottom - y).max(0), ..r });
         let skip = self.tools.get(&id).map_or(0, |v| v.scroll[Tab::Notes.index()]).min(notes.len().saturating_sub(1));
         for (k, (_, n)) in notes.iter().enumerate().skip(skip) {
             if y >= bottom {
                 break;
             }
-            let lit = self.tools_lit(id, Hit::Row(k)) || (0..3).any(|a| self.tools_lit(id, Hit::Act(k, a)));
+            // The pane these are, in jot's panel.
+            if let Some(p) = notes[k].0 {
+                let hh = row_h(self) + px(2.0);
+                let hr = Rect { x: r.x, y, w: r.w, h: hh };
+                let on = self.tools_lit(id, Hit::Act(k, 4));
+                self.tools_head(p, hr, on, ink);
+                hits.push((hr, Hit::Act(k, 4)));
+                y += hh + px(2.0);
+                if y >= bottom {
+                    break;
+                }
+            }
+            let lit = self.tools_lit(id, Hit::Row(k)) || (0..4).any(|a| self.tools_lit(id, Hit::Act(k, a)));
             let x0 = r.x + pad;
             let h;
             if n.pin {
@@ -193,6 +199,7 @@ impl App {
                 let rh = row_h(self);
                 let rr = Rect { x: r.x + px(6.0), y, w: r.w - px(12.0), h: rh };
                 self.tools_row_ground(rr, lit, ink);
+                hits.push((rr, Hit::Row(k)));
                 let b = Rect { x: rr.x + px(4.0), y: y + (rh - px(24.0)) / 2, w: px(24.0), h: px(24.0) };
                 if self.tools_lit(id, Hit::Act(k, 0)) {
                     self.canvas.round_fill(b, px(5.0), mix(ink.body, ink.bgrun, 60), 255);
@@ -216,7 +223,6 @@ impl App {
                 }
                 let tx = b.x + b.w + px(6.0);
                 self.canvas.text_fit(&mut self.fonts.mono, cmd, tx, y + (rh - mono) / 2, rr.x + rr.w - px(12.0) - right_w - tx, ink.text, rr);
-                hits.push((rr, Hit::Row(k)));
                 h = rh;
             } else {
                 let lines = self.wrap_small(&n.text, room, 4);
@@ -226,65 +232,74 @@ impl App {
                 self.tools_row_ground(rr, lit, ink);
                 let mut ly = y + px(4.0);
                 for l in &lines {
-                    self.canvas.text(&mut self.fonts.ui, l, (x0 + px(2.0)) as f32, ly, ink.text, rr);
+                    self.canvas.text(&mut self.fonts.ui, l, (x0 + px(6.0)) as f32, ly, ink.text, rr);
                     ly += lh;
                 }
                 hits.push((rr, Hit::Row(k)));
                 h = bh;
             }
-            // Its × at the right, under the pointer (pins have Remove).
-            if lit && !n.pin {
-                let xr = Rect { x: r.x + r.w - pad - px(24.0), y: y + px(4.0), w: px(24.0), h: px(24.0) };
-                self.canvas.icon_in(icons::CLOSE, xr, px(12.0), if self.tools_lit(id, Hit::Act(k, 2)) { ink.text } else { ink.dim });
-                hits.push((xr, Hit::Act(k, 2)));
+            // Whose it is and its × at the right, under the pointer, over
+            // the end of a long one (pins have Remove).
+            if lit {
+                let rh = row_h(self);
+                let top = Rect { x: r.x + px(6.0), y, w: r.w - px(12.0), h: if n.pin { small + px(2.0) } else if command_of(&n.text).is_some() { rh } else { uh + px(12.0) } };
+                let mut right = top.x + top.w - px(4.0);
+                let whose = self.todo_whose(id, &n.of);
+                let cover = self.fonts.ui.width(&whose).min(top.w * 2 / 5) + px(36.0) + if n.pin { 0 } else { px(22.0) };
+                self.canvas.fill(Rect { x: right - cover, y: top.y + 1, w: cover, h: top.h - 2 }, if n.pin { ink.body } else { ink.lit_row });
+                if !n.pin {
+                    let xr = Rect { x: right - px(20.0), y: top.y, w: px(20.0), h: top.h };
+                    self.canvas.icon_in(icons::CLOSE, xr, px(12.0), if self.tools_lit(id, Hit::Act(k, 2)) { ink.text } else { ink.dim });
+                    hits.push((xr, Hit::Act(k, 2)));
+                    right = xr.x - px(2.0);
+                }
+                let on = self.tools_lit(id, Hit::Act(k, 3));
+                self.tools_chip(right, top, &whose, None, true, on, Hit::Act(k, 3), ink, hits);
             }
             y += h + px(4.0);
         }
+        self.canvas.clip = clip_was;
     }
 
     pub(super) fn notes_tab_click(&mut self, id: PaneId, h: Hit) {
         let shown = self.notes_shown(id);
+        let (Hit::Act(k, _) | Hit::Row(k)) = h else { return };
+        let Some((head, n)) = shown.get(k).cloned() else { return };
+        // The pane it is about: its own, or, global, the one you are in.
+        let pane = if id != PANEL { Some(id) } else { self.owner(&n.of).and_then(|p| self.views(p).into_iter().next()).or_else(|| self.focused()) };
         match h {
-            Hit::Choice(i) => {
-                if let Some(v) = self.tools.get_mut(&id) {
-                    v.notes.scope = [Scope::Pane, Scope::Workspace, Scope::All][(i as usize).min(2)];
-                    v.scroll[Tab::Notes.index()] = 0;
+            Hit::Act(_, 0) => {
+                if let (Some(p), Some(cmd)) = (pane, command_of(&n.text)) {
+                    self.bg_start(p, cmd);
                 }
             }
-            Hit::Act(k, 0) => {
-                if let Some(cmd) = shown.get(k).and_then(|(_, n)| command_of(&n.text).map(str::to_string)) {
-                    self.bg_start(id, &cmd);
-                }
-            }
-            Hit::Act(k, 1) => {
+            Hit::Act(_, 1) => {
                 // Where it was: its first line looked for in the pane, from
                 // the end.
-                let Some(first) = shown.get(k).and_then(|(_, n)| n.text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string())) else { return };
-                let total = self.panes.get(&id).map_or(0, |p| p.term.scrollbar().0);
-                let found = (0..total).rev().take(50_000).find(|r| self.row_text(id, *r).contains(&first));
+                let (Some(p), Some(first)) = (pane, n.text.lines().map(str::trim).find(|l| !l.is_empty())) else { return };
+                let total = self.panes.get(&p).map_or(0, |p| p.term.scrollbar().0);
+                let found = (0..total).rev().take(50_000).find(|r| self.row_text(p, *r).contains(first));
                 match found {
-                    Some(row) => self.go_to_row(id, row),
+                    Some(row) => {
+                        self.go_pane(p);
+                        self.go_to_row(p, row);
+                    }
                     None => self.toast("Gone from output", "", None, None),
                 }
             }
-            Hit::Act(k, 2) => {
-                if let Some((i, _)) = shown.get(k) {
-                    self.pane_notes.notes.remove(*i);
-                    self.pane_notes.save();
-                }
+            Hit::Act(_, 2) => self.pane_notes.edit(|s| s.notes.retain(|x| !same(x, &n))),
+            Hit::Act(_, 3) => {
+                let (now, used) = (self.owner(&n.of), self.pane_notes.v.notes.iter().filter_map(|n| self.owner(&n.of)).collect());
+                self.scope_menu(id, now, used, &|p| crate::palette::Action::NoteScope(id, k, p));
             }
-            Hit::Row(k) => {
-                // A note clicked: back into the field to change.
-                if let Some((i, n)) = shown.get(k).cloned() {
-                    if !n.pin {
-                        self.pane_notes.notes.remove(i);
-                        self.pane_notes.save();
-                        if let Some(v) = self.tools.get_mut(&id) {
-                            v.notes.field = TextField::new(&n.text);
-                        }
-                        self.tools_focus = Some(id);
-                    }
+            Hit::Act(_, 4) => head.into_iter().for_each(|p| self.go_owner(p)),
+            // Its words in the field, to change; Enter puts them in its place.
+            Hit::Row(_) if !n.pin => {
+                if let Some(v) = self.tools.get_mut(&id) {
+                    v.notes.field = TextField::new(&n.text);
+                    v.notes.edit = Some(n);
                 }
+                self.tools_focus = Some(id);
             }
             _ => {}
         }
@@ -297,7 +312,26 @@ impl App {
         let Some(v) = self.tools.get_mut(&id) else { return false };
         let text = v.notes.field.string();
         v.notes.field = TextField::default();
-        self.add_note(id, &text, false);
+        match v.notes.edit.take() {
+            Some(n) => self.pane_notes.edit(|s| {
+                if text.trim().is_empty() {
+                    s.notes.retain(|x| !same(x, &n));
+                } else {
+                    s.notes.iter_mut().filter(|x| same(x, &n)).for_each(|x| x.text = text.trim_end().to_string());
+                }
+            }),
+            None => self.add_note(id, &text, false),
+        }
         true
+    }
+
+    /// Esc: the one being changed left as it was. True when one was.
+    pub(super) fn note_edit_off(&mut self, id: PaneId) -> bool {
+        let Some(v) = self.tools.get_mut(&id) else { return false };
+        let was = v.notes.edit.take().is_some();
+        if was {
+            v.notes.field = TextField::default();
+        }
+        was
     }
 }

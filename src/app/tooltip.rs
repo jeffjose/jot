@@ -38,6 +38,10 @@ impl App {
         if let Some(tip) = self.split_pop_tip().or_else(|| self.tools_tip()).or_else(|| self.qbar_tip()) {
             return Some(tip);
         }
+        // The title bar's buttons that are an icon alone.
+        if let Some(tip) = self.title_tip() {
+            return Some(tip);
+        }
         // A machine's cog in the machines panel (hosts.rs).
         if let Some(tip) = self.hosts_tip() {
             return Some(tip);

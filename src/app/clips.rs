@@ -115,7 +115,11 @@ fn store_path() -> std::path::PathBuf {
 
 impl Store {
     pub fn load() -> Store {
-        std::fs::read_to_string(store_path()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+        Store::load_from(&store_path())
+    }
+
+    fn load_from(path: &std::path::Path) -> Store {
+        std::fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
     }
 
     pub(in crate::app) fn save(&self) {
@@ -349,9 +353,41 @@ impl App {
         let from = self.focused().and_then(|f| self.panes.get(&f)).map(|p| p.caption.clone()).unwrap_or_default();
         let pane = self.focused().map(crate::mux::base_id).unwrap_or(0);
         let ws = self.workspaces.get(self.current).map_or(0, |w| w.id);
+        self.clips_fresh_at(&persist::now(&store_path()));
         let store = self.clips.get_or_insert_with(Store::load);
         store.record(text.to_string(), from, now_secs(), pane, ws);
         store.save();
+    }
+
+    /// The history read again if another window has written it.
+    pub(in crate::app) fn clips_fresh(&mut self) -> bool {
+        self.clips_fresh_at(&store_path())
+    }
+
+    fn clips_fresh_at(&mut self, path: &std::path::Path) -> bool {
+        if self.clips.is_none() {
+            return false;
+        }
+        let at = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if at.is_none() || at == self.clips_seen {
+            return false;
+        }
+        self.clips_seen = at;
+        self.clips = Some(Store::load_from(&persist::now(&store_path())));
+        true
+    }
+
+    /// The history as view `id` has it: what is picked and searched is each
+    /// view's own (a pane's Tools, jot's panel), both on screen at once.
+    pub(in crate::app) fn clip_use(&mut self, id: PaneId) {
+        if self.clips_of == id {
+            return;
+        }
+        if let Some(p) = self.clips_panel.take() {
+            self.clips_others.insert(self.clips_of, p);
+        }
+        self.clips_of = id;
+        self.clips_panel = self.clips_others.remove(&id);
     }
 
     /// Ctrl Shift H (or Clipboard history in the palette): the pane's
@@ -362,6 +398,8 @@ impl App {
         self.menu = None;
         self.palette = None;
         self.tools_show(id, super::tools::Tab::Clipboard);
+        self.clip_use(id);
+        self.clips_used = id;
         self.tools_focus = Some(id);
         self.clip_panel_ensure();
         self.full = true;

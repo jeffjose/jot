@@ -27,8 +27,10 @@ pub enum TitleHit {
     TabClose(super::foot::FootDot),
     /// Files going to or coming from other machines (transfers.rs).
     Transfers,
-    /// The bell: Activity, what the programs said.
-    Activity,
+    /// The roamer, brought up or put away.
+    Roamer,
+    /// One of jot's own panels (panel.rs), by its place among PANELS.
+    Panel(u8),
     /// A newer jot installed: restart (update.rs).
     Update,
     /// Go to anything: the palette.
@@ -240,11 +242,12 @@ impl App {
             let waiting: Vec<bool> = (0..self.workspaces.len()).map(|wi| self.ws_waiting(wi)).collect();
             // A slide under way: drawn every frame until it is done.
             let sliding = self.title.anim.as_ref().filter(|s| s.at.elapsed() < TAB_SLIDE).map(|s| s.at.elapsed().as_millis());
-            format!("{set:?}{drafts:?}{typing:?}{}{}{waiting:?}{}{:?}{sliding:?}", self.current, self.machine_name(self.foot_machine()), self.waiting_count(), self.title.frozen)
+            format!("{set:?}{drafts:?}{typing:?}{}{}{waiting:?}{}{:?}{sliding:?}", self.current, self.machine_name(self.foot_machine()), self.title.scroll, self.title.frozen)
         } else {
             String::new()
         };
         let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}\0{:?}\0{:?}{}\0{:?}{}", self.title.lit, self.canvas.width, self.cur_theme.bg, self.title.drag.filter(|d| d.2).map(|_| self.pointer.0), self.transfers_said(), self.transfers.open, self.update.ready, self.update.restarting);
+        let said = format!("{said}\0{}{:?}{}", self.panel.v.up, self.roamer_dot(), self.roam_beside() || self.roam_over());
         if !full && said == self.title.said {
             return;
         }
@@ -289,10 +292,11 @@ impl App {
         }
         self.canvas.icon_in(icons::SIDEBAR, side, px(16.0), if side_lit { c.text } else { c.dim });
         self.title.hits.push((side, TitleHit::Sidebar));
+        let right = self.draw_title_panels(bar, right);
         let uh = self.fonts.ui.height;
         let ty = (h - uh) / 2;
         if tabs {
-            let right = self.draw_title_right(bar, right - px(6.0));
+            let right = self.draw_title_right(bar, right);
             self.draw_title_tabs(bar, side.x + side.w + px(6.0), right - px(12.0));
             self.damage.push(bar);
             return;
@@ -497,11 +501,8 @@ impl App {
                 self.new_workspace();
             }
             Some(TitleHit::Find) => self.open_palette(),
-            Some(TitleHit::Activity) => {
-                let r = self.title.hits.iter().find(|(_, h)| *h == TitleHit::Activity).map(|(r, _)| *r).unwrap_or_default();
-                self.activity_menu(r);
-                return true;
-            }
+            Some(TitleHit::Roamer) => self.toggle_roam(),
+            Some(TitleHit::Panel(i)) => self.panel_toggle(super::panel::PANELS[(i as usize).min(2)]),
             Some(TitleHit::Update) => {
                 self.update_card_toggle();
                 return true;
@@ -577,7 +578,15 @@ impl App {
             self.canvas.round_fill(Rect { x: chip.x + chip.w - d - px(3.0), y: chip.y + px(3.0), w: d, h: d }, d / 2, 0xE5484D, 255);
         }
         self.title.hits.push((chip, TitleHit::Machine));
-        let line_x = chip.x + chip.w + px(10.0);
+        // Go to anything (Ctrl K), beside it.
+        let find = Rect { x: chip.x + chip.w + px(4.0), y: (h - px(24.0)) / 2, w: px(28.0), h: px(24.0) };
+        let on = lit == Some(TitleHit::Find);
+        if on {
+            self.canvas.round_fill(find, px(5.0), mix(c.side, c.text, 14), 255);
+        }
+        self.canvas.icon_in(icons::SEARCH, find, ih, if on { c.text } else { c.dim });
+        self.title.hits.push((find, TitleHit::Find));
+        let line_x = find.x + find.w + px(6.0);
         self.canvas.fill(Rect { x: line_x, y: (h - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
         // The tabs.
         let set = self.machine_set(k);
@@ -913,69 +922,70 @@ impl App {
 }
 
 impl App {
-    /// At the bar's right, before the window's buttons, ending at `x1`:
-    /// Activity (the bell, and how many wait on you) and Go to anything
-    /// (the palette, Ctrl K). Where they begin, returned.
-    fn draw_title_right(&mut self, bar: Rect, x1: i32) -> i32 {
+    /// At the bar's right, before the window's buttons, ending at `x1`: the
+    /// roamer, Notes, Clipboard, To-do, each lit while it is up (T2 on the
+    /// "Side panels" boards). A dot on the roamer's while it is put away:
+    /// something in it waits on you, failed, or is done. Where they begin.
+    fn draw_title_panels(&mut self, bar: Rect, x1: i32) -> i32 {
         let c = self.cur_theme.chrome();
-        let scale = self.scale;
-        let px = move |v: f32| (v * scale).round() as i32;
+        let px = self.pxer();
         let h = bar.h;
-        let lit = self.title.lit;
-        let (uh, sh) = (self.fonts.ui.height, self.fonts.side_small.height);
-        let bh = px(24.0).min(h - px(6.0));
-        let ih = px(16.0);
-        // Go to anything.
-        let words = "Go to anything";
-        let key = "Ctrl K";
-        let fw = px(9.0) + ih + px(7.0) + self.fonts.ui.width(words) + px(8.0) + self.fonts.side_small.width(key) + px(9.0);
-        let find = Rect { x: x1 - fw, y: (h - bh) / 2, w: fw, h: bh };
-        let on = lit == Some(TitleHit::Find);
-        if on {
-            self.canvas.round_fill(find, px(6.0), mix(c.side, c.text, 10), 255);
+        let (bw, bh) = (px(28.0), px(24.0).min(h - px(6.0)));
+        // A line between them and the window's buttons.
+        let line = x1 - px(5.0);
+        self.canvas.fill(Rect { x: line, y: (h - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
+        let mut right = line - px(5.0);
+        let up = self.panel_tab();
+        let roam = self.roam_beside() || (self.roam_over() && self.in_roamer());
+        let panel = |i: usize| up == Some(super::panel::PANELS[i]);
+        for (hit, glyph, on) in [(TitleHit::Panel(2), icons::TODO, panel(2)), (TitleHit::Panel(1), icons::CLIPBOARD, panel(1)), (TitleHit::Panel(0), icons::NOTES, panel(0)), (TitleHit::Roamer, icons::TERMINAL, roam)] {
+            let r = Rect { x: right - bw, y: (h - bh) / 2, w: bw, h: bh };
+            let lit = self.title.lit == Some(hit);
+            if on || lit {
+                self.canvas.round_fill(r, px(5.0), mix(c.side, c.text, if on { 30 } else { 14 }), 255);
+            }
+            self.canvas.icon_in(glyph, r, px(16.0), if on || lit { c.text } else { c.dim });
+            if let (TitleHit::Roamer, Some(dot)) = (hit, self.roamer_dot()) {
+                let d = px(6.0);
+                self.canvas.round_fill(Rect { x: r.x + r.w - d - px(3.0), y: r.y + px(2.0), w: d, h: d }, d / 2, dot, 255);
+            }
+            self.title.hits.push((r, hit));
+            right = r.x - px(2.0);
         }
-        self.canvas.ring(find, px(6.0), 1, mix(c.side, c.text, if on { 30 } else { 16 }));
-        self.canvas.icon_in(icons::SEARCH, Rect { x: find.x + px(9.0), y: find.y + (bh - ih) / 2, w: ih, h: ih }, ih, c.dim);
-        let tx = find.x + px(9.0) + ih + px(7.0);
-        let after = self.canvas.text(&mut self.fonts.ui, words, tx as f32, (h - uh) / 2, if on { c.text } else { c.dim }, bar);
-        self.canvas.text(&mut self.fonts.side_small, key, (after + px(8.0)) as f32, (h - sh) / 2, c.faint, bar);
-        self.title.hits.push((find, TitleHit::Find));
-        // Activity: the bell; with how many wait on you, said beside it, on
-        // a lighter step.
-        let n = self.waiting_count();
-        // A newer jot installed (update.rs): "Restart to update" in the
-        // bell's place, a quiet green; the bell back after (and kept beside
-        // it while something waits on you).
-        let mut left = find.x;
+        right
+    }
+
+    /// Before those, ending at `x1`, what is there only at times: Restart to
+    /// update (update.rs), files on their way. Where they begin.
+    fn draw_title_right(&mut self, bar: Rect, x1: i32) -> i32 {
+        let px = self.pxer();
+        let bh = px(24.0).min(bar.h - px(6.0));
+        let mut left = x1;
         if self.update.ready.is_some() {
             // Nothing more said, as asked: a click restarts, the pill dimmed meanwhile.
             // A very narrow window: its icon alone (R2), the card on hover
             // saying the rest.
             let words = if self.canvas.width < px(1000.0) { "" } else { "Restart to update" };
             let uw = self.update_pill_w(words);
-            let ur = Rect { x: left - px(8.0) - uw, y: (h - bh) / 2, w: uw, h: bh };
-            self.draw_update_pill(ur, words, lit == Some(TitleHit::Update));
+            let ur = Rect { x: left - px(8.0) - uw, y: (bar.h - bh) / 2, w: uw, h: bh };
+            self.draw_update_pill(ur, words, self.title.lit == Some(TitleHit::Update));
             self.title.hits.push((ur, TitleHit::Update));
             left = ur.x;
-            if n == 0 {
-                return self.title_transfers(bar, left);
-            }
         }
-        let say = if n > 0 { format!("{n} needs you") } else { String::new() };
-        let aw = if n > 0 { px(9.0) + ih + px(7.0) + self.fonts.ui.width(&say) + px(10.0) } else { px(30.0) };
-        let act = Rect { x: left - px(8.0) - aw, y: (h - bh) / 2, w: aw, h: bh };
-        let on = lit == Some(TitleHit::Activity);
-        if n > 0 || on {
-            self.canvas.round_fill(act, px(6.0), mix(c.side, c.text, if on { 24 } else { 16 }), 255);
-        }
-        if n > 0 {
-            self.canvas.icon_in(icons::BELL, Rect { x: act.x + px(9.0), y: act.y + (bh - ih) / 2, w: ih, h: ih }, ih, c.text);
-            self.canvas.text(&mut self.fonts.ui, &say, (act.x + px(9.0) + ih + px(7.0)) as f32, (h - uh) / 2, c.text, bar);
-        } else {
-            self.canvas.icon_in(icons::BELL, act, ih, if on { c.text } else { c.dim });
-        }
-        self.title.hits.push((act, TitleHit::Activity));
-        self.title_transfers(bar, act.x)
+        self.title_transfers(bar, left)
+    }
+
+    /// What the button under the pointer is.
+    pub(super) fn title_tip(&self) -> Option<(Rect, String)> {
+        let (x, y) = self.pointer;
+        let (r, hit) = self.title.hits.iter().find(|(r, _)| r.contains(x, y))?;
+        let words = match hit {
+            TitleHit::Find => "Go to anything  ·  Ctrl K",
+            TitleHit::Roamer => "Roamer  ·  Alt `",
+            TitleHit::Panel(i) => super::panel::PANELS[(*i as usize).min(2)].name(),
+            _ => return None,
+        };
+        Some((*r, words.to_string()))
     }
 
     /// Files going or come (transfers.rs), before `left`: ↑ or ↓, how far,

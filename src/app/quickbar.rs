@@ -232,7 +232,7 @@ impl App {
         let running = self.bg_runs.get(&id).map_or(0, |r| r.iter().filter(|r| r.running()).count());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let next = self.timers.iter().filter(|t| t.pane == id).map(|t| t.next.saturating_sub(now)).min();
-        let notes = self.pane_notes.notes.iter().any(|n| n.pane == crate::mux::base_id(id));
+        let notes = self.pane_notes.v.notes.iter().any(|n| self.owner(&n.of) == Some(crate::mux::base_id(id)));
         let errors = self.panes.get(&id).and_then(|p| p.shell.blocks.last().map(|b| (b.out, b.end))).map_or(0, |(from, to)| (from..=to.min(from + 4000)).filter(|r| tools::is_error(&self.row_text(id, *r))).count());
         let mut right = area.x + area.w - px(8.0);
         let mut summary: Vec<(QHit, char, String, u32)> = Vec::new();

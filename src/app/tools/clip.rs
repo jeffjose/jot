@@ -30,7 +30,9 @@ fn mark_of(kind: &str) -> char {
 impl App {
     /// The history's scope set from pane `id`'s tab.
     fn clip_scope_set(&mut self, id: PaneId) {
-        let scope = self.tools.get(&id).map(|v| v.clip.scope).unwrap_or_default();
+        self.clip_use(id);
+        // (jot's panel has all of it.)
+        let scope = if id == PANEL { Scope::All } else { self.tools.get(&id).map(|v| v.clip.scope).unwrap_or_default() };
         let n = match scope {
             Scope::Pane => 0,
             Scope::Workspace => 1,
@@ -65,7 +67,8 @@ impl App {
         self.clip_scope_set(id);
         let pad = px(6.0);
         let (uh, sh, mh) = (self.fonts.ui.height, self.fonts.small.height, self.fonts.mono.height);
-        let scope = self.tools.get(&id).map(|v| v.clip.scope).unwrap_or_default();
+        // (jot's panel has all of it.)
+        let scope = if id == PANEL { Scope::All } else { self.tools.get(&id).map(|v| v.clip.scope).unwrap_or_default() };
         let chosen = match scope {
             Scope::Pane => 0,
             Scope::Workspace => 1,
@@ -78,7 +81,10 @@ impl App {
         let fh = uh + px(8.0);
         let sf = Rect { x: r.x + pad, y: r.y + pad, w: r.w - 2 * pad, h: fh };
         let scope_l = ["This pane", "Workspace", "All"][chosen];
-        let chips = [(Hit::Choice(0), scope_l.to_string()), (Hit::Group, group.name().to_string())];
+        let mut chips = vec![(Hit::Choice(0), scope_l.to_string()), (Hit::Group, group.name().to_string())];
+        if id == PANEL {
+            chips.remove(0);
+        }
         let tb = fh - px(6.0);
         let widths: Vec<i32> = chips.iter().map(|(_, l)| self.fonts.ui.width(l) + px(26.0)).collect();
         let reserve = widths.iter().sum::<i32>() + px(2.0) * chips.len() as i32 + px(4.0);
@@ -406,6 +412,8 @@ impl App {
     }
 
     pub(super) fn clip_tab_click(&mut self, id: PaneId, h: Hit) {
+        self.clip_use(id);
+        self.clips_used = id;
         let (ctrl, shift) = (self.mods.control_key(), self.mods.shift_key());
         match h {
             Hit::Choice(_) => {

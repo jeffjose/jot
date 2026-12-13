@@ -88,6 +88,10 @@ Off in Settings › Machines, or with `web = false`; another port with `web-port
   workspace, docked at any side (`` Alt Shift ` `` for the next) or floating
   in from the edge, with splits of their own. `Alt Shift R` moves a pane into
   it, and back; or drag it by its header.
+- Buttons at the title bar's right open Notes, Clipboard and To-do beside any
+  workspace. A to-do or a note is a pane's or global: each pane's Tools
+  (`Ctrl Shift I`) has its own, the panel all of them. Start on a to-do opens
+  a Claude on it, and the to-do asks to be ticked when it is done.
 - `Ctrl K`, Theme: 1,200 and more to search, each shown as you move over it. A Ghostty theme in `~/.config/jot/themes` is listed too.
 
 Keys are listed in Settings (`Ctrl ,`); `jot --help` lists the rest.

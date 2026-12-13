@@ -58,6 +58,7 @@ mod mouse;
 mod popout;
 mod restore;
 mod roamer;
+mod panel;
 mod settings;
 mod settings_page;
 mod slash;
@@ -361,6 +362,12 @@ pub struct App {
     /// The clipboard history, and its panel when it is up (clips.rs).
     clips: Option<clips::Store>,
     clips_panel: Option<clips::Panel>,
+    /// Whose that is, those of the other views, the view last used, and the
+    /// history's file as last read.
+    clips_of: PaneId,
+    clips_others: HashMap<PaneId, clips::Panel>,
+    clips_used: PaneId,
+    clips_seen: Option<std::time::SystemTime>,
     /// The history under a pane header's ⌄ (histpop.rs).
     histpop: Option<histpop::HistPop>,
     /// A running command's card, and when one is due: the pane, its chip
@@ -394,7 +401,23 @@ pub struct App {
     bg_runs: HashMap<PaneId, Vec<tools::Run>>,
     timers: Vec<tools::Timer>,
     timers_loaded: bool,
-    pane_notes: tools::NoteStore,
+    pane_notes: tools::Kept<tools::NoteStore>,
+    /// The to-dos, one held to be moved, how those started with Claude were
+    /// when last drawn (tools/todo.rs); which of jot's own panels is up
+    /// (panel.rs).
+    todos: tools::Kept<tools::TodoStore>,
+    todo_drag: Option<tools::TodoDrag>,
+    todo_said: Vec<(u64, u8)>,
+    panel: tools::Kept<panel::Place>,
+    /// When those lists were last looked at, which run of the session this
+    /// is, the terminals brought back under new names (tools/scope.rs).
+    lists_at: Instant,
+    era: u64,
+    /// What each terminal is called, as the sidebar says it (names_fresh).
+    owner_names: HashMap<PaneId, (char, String, String)>,
+    brought_back: Vec<(u64, u64)>,
+    /// What the next pane made runs first, once: its shell after it.
+    run_once: Option<String>,
     /// The quick bar (quickbar.rs): where it is shown and what is kept; the
     /// scripts found in folders, now and then; what can be pressed on the
     /// bars drawn, the one under the pointer.
@@ -969,6 +992,10 @@ impl App {
             switcher: None,
             clips: None,
             clips_panel: None,
+            clips_of: panel::PANEL,
+            clips_others: HashMap::new(),
+            clips_used: panel::PANEL,
+            clips_seen: None,
             histpop: None,
             job_card: None,
             job_card_due: None,
@@ -988,7 +1015,16 @@ impl App {
             bg_runs: HashMap::new(),
             timers: Vec::new(),
             timers_loaded: false,
-            pane_notes: tools::NoteStore::load(),
+            pane_notes: tools::Kept::load("notes.toml"),
+            todos: tools::Kept::load("todo.toml"),
+            todo_drag: None,
+            todo_said: Vec::new(),
+            panel: panel::load(),
+            lists_at: Instant::now() - Duration::from_secs(5),
+            era: 0,
+            owner_names: HashMap::new(),
+            brought_back: Vec::new(),
+            run_once: None,
             qbar: quickbar::QuickStore::load(),
             qbar_found: HashMap::new(),
             qbar_hits: Vec::new(),
@@ -1288,12 +1324,19 @@ impl App {
                 // The shell after it says it was resumed (JOT_RESUMED), so that
                 // a shell hook that resumes sessions itself (claude-sessions
                 // claim) leaves it be.
-                let run = match &resume {
+                let once = self.run_once.take();
+                let run = match resume.as_ref().or(once.as_ref()) {
                     Some(r) => format!("{r}; exec env JOT_RESUMED=1 \"$SHELL\""),
                     None => start.cmd.clone(),
                 };
                 match client.spawn(&run, &start.cwd, cols, rows, (0, 0), start.key.as_deref().unwrap_or("")) {
-                    Ok((pane, pid)) => (pane, pid, start.cmd),
+                    Ok((pane, pid)) => {
+                        // What was its, under its old name, follows it.
+                        if let Some(old) = start.pane.filter(|_| m == 0) {
+                            self.brought_back.push((old, pane));
+                        }
+                        (pane, pid, start.cmd)
+                    }
                     // Another machine failing: the shell here instead.
                     Err(e) if m > 0 => {
                         let host = self.machines[m].host.clone().unwrap_or_default();
@@ -1631,7 +1674,8 @@ impl App {
         // The quake window's bar along its open edge.
         let bar = self.quake_bar_h();
         let top = (if self.quake_bar_on_top() { bar } else { 0 }) + self.title_h();
-        Rect { x: side, y: top, w: self.canvas.width - side, h: self.canvas.height - self.bottom_h() - bar - self.title_h() }
+        // jot's own panel at the right (panel.rs).
+        Rect { x: side, y: top, w: (self.canvas.width - side - self.panel_w()).max(0), h: self.canvas.height - self.bottom_h() - bar - self.title_h() }
     }
 
     /// The room between and around the panes, which are cards on the
@@ -1746,6 +1790,9 @@ impl App {
         // A pane's Tools take part of its room (tools/): the pane the rest,
         // the panel beside it (only the workspace shown here).
         self.tools_rects.clear();
+        if let Some(r) = self.panel_rect() {
+            self.tools_rects.insert(panel::PANEL, r);
+        }
         for (i, (id, rect)) in shown.iter_mut().enumerate() {
             if i >= here || self.ws().minimized.contains(id) {
                 continue;
@@ -2789,6 +2836,9 @@ impl App {
         }
         // A press off a pane's Tools gives the keys back to the pane.
         if self.tools_focus.is_some() && self.tools_at(self.pointer.0, self.pointer.1).is_none() {
+            if let Some(id) = self.tools_focus {
+                self.todo_edit_end(id);
+            }
             self.tools_focus = None;
             self.tools_dirty = true;
         }
@@ -3262,6 +3312,8 @@ impl App {
         }
         // A pane's Tools: what the pointer is on lit; the move its there.
         if self.tools_hover(x, y) {
+            // (Come straight from the title bar: its button let go.)
+            self.title_leave();
             return;
         }
         // A running command's card, up or due (jobcard.rs).
@@ -5949,6 +6001,9 @@ impl App {
                 }
             }
         }
+        // Notes, to-dos, the clipboard history, jot's panel, as other windows
+        // have left them (tools/scope.rs).
+        self.shared_lists_tick();
         // Files going to or coming from other machines (transfers.rs).
         self.transfers_tick();
         self.chip_news_tick();
@@ -6025,6 +6080,7 @@ impl App {
             self.timers_loaded = true;
             self.load_timers();
             self.load_tools();
+            self.panel_open();
         }
         let soon = match self.bg_tick() {
             Some(d) => soon.min(d),

@@ -53,6 +53,8 @@ PICKS = {
     "ARROW_DOWN": "arrow-down",
     # The clipboard history (app::clips): pin, save as a set, delete.
     "PIN": "pin", "BOOKMARK": "bookmark", "TRASH": "trash-bin-minimalistic",
+    # jot's panels, in the title bar (app::panel).
+    "NOTES": "notes", "CLIPBOARD": "clipboard-list", "TODO": "checklist-minimalistic",
     # Projects' marks, in Solar's bold (its line reads badly at 14):
     # one picked by its name, as its color is.
     "PROJ_PEN": "pen-bold", "PROJ_MOON": "moon-bold", "PROJ_SERVER": "server-bold", "PROJ_CODE": "code-bold",
