@@ -561,7 +561,7 @@ impl App {
                         let head = Rect { x: pad, y, w: inner_w, h: row_h - px(6.0) };
                         if shows(head.y, head.h) {
                             let up = self.machines[k].client.connected();
-                            self.canvas.icon_in(icons::SERVER, Rect { x: head.x + px(4.0), y: head.y + (head.h - ih) / 2, w: ih, h: ih }, ih, c.faint);
+                            self.canvas.icon_in(icons::MONITOR, Rect { x: head.x + px(4.0), y: head.y + (head.h - ih) / 2, w: ih, h: ih }, ih, c.faint);
                             let x = self.canvas.text(&mut self.fonts.side_small, &self.machines[k].host.clone().unwrap_or_default(), (head.x + px(4.0) + ih + px(9.0)) as f32, head.y + (head.h - dh) / 2, c.faint, clip) + px(8.0);
                             let s = px(7.0);
                             self.canvas.round_fill(Rect { x, y: head.y + (head.h - s) / 2, w: s, h: s }, s / 2, if up { 0x3DBB7E } else { 0xF0B43C }, 255);
@@ -606,7 +606,7 @@ impl App {
                 (icons::MONITOR, hostname(), "this machine".to_string(), None)
             } else {
                 let up = self.machines[k].client.connected();
-                (icons::SERVER, self.machines[k].host.clone().unwrap_or_default(), String::new(), Some(if up { 0x3DBB7E } else { 0xF0B43C }))
+                (icons::MONITOR, self.machines[k].host.clone().unwrap_or_default(), String::new(), Some(if up { 0x3DBB7E } else { 0xF0B43C }))
             };
             // Every machine in the same quiet gray; a remote one's dot says
             // whether it is reached.

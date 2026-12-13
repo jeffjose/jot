@@ -561,7 +561,7 @@ impl App {
         // The machine's chip.
         let k = self.foot_machine();
         let machine = self.machine_name(k);
-        let micon = if k == 0 { icons::MONITOR } else { icons::SERVER };
+        let micon = icons::MONITOR;
         let (ih, cih) = (px(16.0), px(12.0));
         let ch = px(24.0).min(h - px(6.0));
         let cw = px(9.0) + ih + px(7.0) + self.fonts.ui.width(&machine) + px(6.0) + cih + px(8.0);

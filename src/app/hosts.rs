@@ -2,9 +2,10 @@
 //! columns, the machines at the left, each with a dot for how it is
 //! (green up, amber connecting or trying again, red can't, grey when
 //! used) and at its row's right what it holds, or why not in two words;
-//! at the right the one under the pointer or the arrows. Up: its
-//! workspaces, a click goes straight to one, and its terminals no pane
-//! shows. Down: why, its test's steps as they go, and the fix when it is
+//! at the right the one under the pointer or the arrows. Up (M3 on the
+//! "jot: not built yet" canvas): its workspaces two to a row, a click goes
+//! straight to one; its terminals in no window, told as a number until
+//! clicked; New terminal. Down: why, its test's steps as they go, and the fix when it is
 //! yours to make (a changed key's in red). Trying again: when, Try now,
 //! Stop trying. Lost with its panes open: its workspaces greyed, as they
 //! were. Add a machine in place: a field, ~/.ssh/config's hosts with
@@ -37,6 +38,8 @@ pub(super) enum HostHit {
     AddCancel,
     /// Those connected when used, shown.
     Unfold,
+    /// The terminals in no window, shown or folded.
+    Loose,
     /// One config.toml names that connects when used: reached now.
     Use(String),
     Settings,
@@ -68,6 +71,41 @@ pub(super) struct HostPanel {
     /// when used shown.
     pub find: TextField,
     pub unfolded: bool,
+    /// The terminals in no window listed (folded: how many).
+    pub loose: bool,
+    /// How many of `right` are its workspaces, two to a row.
+    pub grid: usize,
+}
+
+/// Terminals of one name told once: each name, how many have it, and the
+/// first of them.
+fn twins(labels: &[String]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, l) in labels.iter().enumerate() {
+        match out.iter_mut().find(|(first, _)| labels[*first] == *l) {
+            Some((_, n)) => *n += 1,
+            None => out.push((i, 1)),
+        }
+    }
+    out
+}
+
+/// Where an arrow goes in the right column: `grid` workspaces two to a row,
+/// then a row each. None: back to the machines.
+fn step(i: usize, n: usize, grid: usize, code: KeyCode) -> Option<usize> {
+    let n = n.max(1);
+    match code {
+        KeyCode::ArrowRight => Some(if i < grid && i % 2 == 0 && i + 1 < grid { i + 1 } else { i }),
+        KeyCode::ArrowLeft => (i < grid && i % 2 == 1).then(|| i - 1),
+        KeyCode::ArrowDown if i + 2 < grid => Some(i + 2),
+        // (From the last row to what is under it, from either side.)
+        KeyCode::ArrowDown if i < grid => Some(if grid < n { grid } else { 0 }),
+        KeyCode::ArrowDown => Some((i + 1) % n),
+        KeyCode::ArrowUp if i < 2 && grid > 0 => Some(n - 1),
+        KeyCode::ArrowUp if i < grid => Some(i - 2),
+        KeyCode::ArrowUp => Some((i + n - 1) % n),
+        _ => Some(i),
+    }
 }
 
 /// How a machine is, for its dot.
@@ -196,7 +234,7 @@ impl App {
         if self.hosts.take().is_none() {
             self.menu = None;
             let lit = self.foot_machine();
-            self.hosts = Some(HostPanel { anchor, lit, hits: Vec::new(), tested: Vec::new(), right: Vec::new(), col: None, adding: None, find: TextField::default(), unfolded: false });
+            self.hosts = Some(HostPanel { anchor, lit, hits: Vec::new(), tested: Vec::new(), right: Vec::new(), col: None, adding: None, find: TextField::default(), unfolded: false, loose: false, grid: 0 });
             self.host_lit(lit);
         }
         self.full = true;
@@ -321,21 +359,20 @@ impl App {
         let at = list.iter().position(|&k| k == lit).unwrap_or(0);
         match code {
             KeyCode::Escape => self.close_hosts(),
-            KeyCode::ArrowRight if n_right > 0 => {
+            KeyCode::ArrowRight if n_right > 0 && col.is_none() => {
                 if let Some(p) = &mut self.hosts {
                     p.col = Some(0);
                 }
             }
-            KeyCode::ArrowLeft => {
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
                 if let Some(p) = &mut self.hosts {
-                    p.col = None;
+                    p.col = p.col.and_then(|i| step(i, n_right, p.grid, code));
                 }
             }
             KeyCode::ArrowUp | KeyCode::ArrowDown => match col {
                 Some(i) => {
-                    let n = n_right.max(1);
                     if let Some(p) = &mut self.hosts {
-                        p.col = Some(if code == KeyCode::ArrowUp { (i + n - 1) % n } else { (i + 1) % n });
+                        p.col = step(i, n_right, p.grid, code);
                     }
                 }
                 None if !list.is_empty() => {
@@ -449,6 +486,11 @@ impl App {
                     p.unfolded = true;
                 }
             }
+            HostHit::Loose => {
+                if let Some(p) = &mut self.hosts {
+                    p.loose = !p.loose;
+                }
+            }
             HostHit::Settings => {
                 self.close_hosts();
                 self.open_settings();
@@ -497,7 +539,7 @@ impl App {
         let head_h = px(30.0);
         let (machines, later, folded) = self.host_list();
         let many = self.many();
-        let lw = px(250.0);
+        let lw = px(200.0);
         let rw = px(400.0);
         let w = (lw + rw).min(self.canvas.width - anchor.x - px(8.0));
         let mut hits: Vec<(Rect, HostHit)> = Vec::new();
@@ -512,20 +554,27 @@ impl App {
         let dropped = health != Health::Up && self.has_panes_on(lit);
         let set = if health == Health::Up || dropped { self.machine_set(lit) } else { Vec::new() };
         let marks = self.set_marks(&set);
-        let free: Vec<terminals::Free> = if health == Health::Up { self.free_terminals().into_iter().filter(|f| f.k == lit && !f.elsewhere).take(6).collect() } else { Vec::new() };
+        let free: Vec<terminals::Free> = if health == Health::Up { self.free_terminals().into_iter().filter(|f| f.k == lit && !f.elsewhere).collect() } else { Vec::new() };
+        // Those in no window: how many, and, unfolded, each name once.
+        let names = twins(&free.iter().map(|f| f.label.clone()).collect::<Vec<_>>());
+        let loose = self.hosts.as_ref().is_some_and(|p| p.loose);
+        let gh = px(32.0);
+        let card = adding.is_some() || health != Health::Up;
+        let rows = |n: usize| n.div_ceil(2) as i32 * gh;
+        let up_h = px(6.0) + rows(set.len()).max(gh) + px(13.0) + if free.is_empty() { 0 } else { gh + if loose { rows(names.len()) } else { 0 } } + gh + px(6.0);
         let why = self.machines.get(lit).and_then(|m| m.why.clone());
         let next = self.machines.get(lit).and_then(|m| m.client.next_try());
         let add_test = adding.as_ref().and_then(|(f, _, picked)| picked.clone().or_else(|| Some(f.string().trim().to_string()).filter(|s| !s.is_empty()))).and_then(|h| self.machine_tests.lock().ok().and_then(|t| t.get(&h).cloned()));
         let fix_lines = steps.as_ref().and_then(|s| s.iter().find(|st| st.ok == Some(false))).map_or(0, |st| st.said.lines().count().saturating_sub(1) * 3);
         let right_rows = match (&adding, health) {
             (Some((_, m, _)), _) => 4 + m.len().min(6) + 2,
-            (None, Health::Up) => 2 + set.len().max(1) + if free.is_empty() { 0 } else { 1 + free.len() },
             (None, _) if dropped => 4 + set.len(),
             _ => 3 + steps.as_ref().map_or(3, |s| s.len() + 2) + fix_lines,
         };
         let left_rows = machines.len() + later.len() + usize::from(folded > 0) + 2 + usize::from(many);
-        let left_h = head_h + left_rows as i32 * row_h + px(16.0);
-        let right_h = head_h + right_rows as i32 * row_h * 3 / 4 + px(110.0);
+        // (Its rows, the line, Add a machine; the field, past eight.)
+        let left_h = px(6.0) + (left_rows as i32 - 1) * row_h + px(16.0) + if many { px(2.0) } else { 0 };
+        let right_h = if card { head_h + right_rows as i32 * row_h * 3 / 4 + px(110.0) } else { up_h };
         let h = left_h.max(right_h).min(self.canvas.height - anchor.y - anchor.h - px(12.0));
         let r = Rect { x: anchor.x, y: anchor.y + anchor.h + px(4.0), w, h };
         let s = px(20.0);
@@ -533,6 +582,8 @@ impl App {
         self.float_save(area);
         self.canvas.panel(r, px(10.0), c.panel, c.edge);
         hits.push((r, HostHit::Panel));
+        // Nothing of it past its own edge, however much it holds.
+        let clip_was = self.canvas.clip.replace(Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 });
         let grp = |app: &mut App, text: &str, x: i32, y: i32, clip: Rect| {
             app.canvas.text(&mut app.fonts.small, text, x as f32, y + head_h - sh - px(6.0), c.dim, clip);
         };
@@ -573,12 +624,13 @@ impl App {
                 self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, if col.is_none() { 26 } else { 16 }), 255);
             }
             let hl = self.health(k);
-            let tx = row.x + px(26.0);
-            if k == 0 {
-                let ib = px(16.0);
-                self.canvas.icon_in(icons::MONITOR, Rect { x: row.x + px(5.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, c.dim);
-            } else {
-                dot(self, row.x + px(8.0), y, hl.color());
+            // One mark for a machine, this one or another; how another is,
+            // a dot at its right (M3 on the "jot: not built yet" canvas).
+            let tx = row.x + px(30.0);
+            let ib = px(16.0);
+            self.canvas.icon_in(icons::MONITOR, Rect { x: row.x + px(7.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, c.dim);
+            if k > 0 && !row.contains(self.pointer.0, self.pointer.1) {
+                dot(self, row.x + row.w - px(16.0), y, hl.color());
             }
             let n = self.machine_name(k);
             let shown = k == self.foot_machine();
@@ -599,23 +651,25 @@ impl App {
             } else {
                 hits.push((row, HostHit::Machine(k)));
             }
-            self.canvas.text_fit(&mut self.fonts.ui, &n, tx, y + (row_h - uh) / 2, (row.x + row.w - px(12.0) - cog_w - tx).max(0), if shown || k == lit { c.text } else { c.dim }, row);
+            self.canvas.text_fit(&mut self.fonts.ui, &n, tx, y + (row_h - uh) / 2, (row.x + row.w - px(22.0) - cog_w - tx).max(0), if shown || k == lit { c.text } else { c.dim }, row);
             y += row_h;
         }
         // Those that connect when used, not reached yet: a click reaches it.
         for h in &later {
             let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
             lift(self, row);
-            dot(self, row.x + px(8.0), y, Health::Idle.color());
-            let tx = row.x + px(26.0);
-            self.canvas.text_fit(&mut self.fonts.ui, h, tx, y + (row_h - uh) / 2, (row.x + row.w - px(12.0) - tx).max(0), c.dim, row);
+            dot(self, row.x + row.w - px(16.0), y, Health::Idle.color());
+            let tx = row.x + px(30.0);
+            let ib = px(16.0);
+            self.canvas.icon_in(icons::MONITOR, Rect { x: row.x + px(7.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, c.faint);
+            self.canvas.text_fit(&mut self.fonts.ui, h, tx, y + (row_h - uh) / 2, (row.x + row.w - px(22.0) - tx).max(0), c.dim, row);
             hits.push((row, HostHit::Use(h.clone())));
             y += row_h;
         }
         if folded > 0 {
             let row = Rect { x: left.x + px(4.0), y, w: left.w - px(8.0), h: row_h };
             lift(self, row);
-            self.canvas.text(&mut self.fonts.small, &format!("{folded} more, when used"), (row.x + px(26.0)) as f32, y + (row_h - sh) / 2, c.dim, row);
+            self.canvas.text(&mut self.fonts.small, &format!("{folded} more, when used"), (row.x + px(30.0)) as f32, y + (row_h - sh) / 2, c.dim, row);
             hits.push((row, HostHit::Unfold));
             y += row_h;
         }
@@ -628,8 +682,8 @@ impl App {
             lift(self, add);
         }
         let pi = px(14.0);
-        self.canvas.icon_in(icons::PLUS, Rect { x: add.x + px(6.0), y: y + (row_h - pi) / 2, w: pi, h: pi }, pi, c.dim);
-        self.canvas.text(&mut self.fonts.ui, "Add a machine", (add.x + px(26.0)) as f32, y + (row_h - uh) / 2, c.dim, add);
+        self.canvas.icon_in(icons::PLUS, Rect { x: add.x + px(8.0), y: y + (row_h - pi) / 2, w: pi, h: pi }, pi, c.dim);
+        self.canvas.text(&mut self.fonts.ui, "Add a machine", (add.x + px(30.0)) as f32, y + (row_h - uh) / 2, c.dim, add);
         hits.push((add, HostHit::AddOpen));
 
         // The right column.
@@ -682,7 +736,76 @@ impl App {
             y
         };
         let mut y = right.y;
-        if let Some((field, matches, picked)) = &adding {
+        let mut grid = 0;
+        if adding.is_none() && !card {
+            // Its workspaces, two to a row: the mark, the name, how many
+            // terminals when more than one; the one you are in lit.
+            let gw = (right.w - px(12.0)) / 2;
+            let cell = |i: usize, y: i32| Rect { x: right.x + px(6.0) + (i as i32 % 2) * gw, y: y + i as i32 / 2 * gh, w: gw, h: gh };
+            let ti = px(14.0);
+            // A row: its mark drawn before it, its name, a count at its right.
+            let said = |app: &mut App, row: Rect, name: &str, count: &str, ink: u32| {
+                let cw = if count.is_empty() { 0 } else { app.fonts.small.width(count) };
+                app.canvas.text_fit(&mut app.fonts.ui, name, row.x + px(30.0), row.y + (gh - uh) / 2, (row.w - px(30.0) - px(12.0) - cw - if cw > 0 { px(8.0) } else { 0 }).max(0), ink, row);
+                app.canvas.text(&mut app.fonts.small, count, (row.x + row.w - px(10.0) - cw) as f32, row.y + (gh - sh) / 2, c.dim, row);
+            };
+            let mark_at = |row: Rect| Rect { x: row.x + px(8.0), y: row.y + (gh - ti) / 2, w: ti, h: ti };
+            y += px(6.0);
+            for (i, ((d, wname, color), mark)) in set.iter().zip(marks.iter()).enumerate() {
+                let row = cell(i, y);
+                let (count, here, open) = match d {
+                    FootDot::Here(wi) => {
+                        let mut ids = Vec::new();
+                        self.workspaces[*wi].root.panes(&mut ids);
+                        (ids.len(), *wi == self.current, true)
+                    }
+                    FootDot::There(..) => (0, false, false),
+                };
+                if here {
+                    self.canvas.round_fill(row, px(6.0), mix(c.panel, c.text, 18), 255);
+                }
+                lift(self, row);
+                self.glass_tile(mark_at(row), *color, Some(*mark));
+                let count = if count > 1 { count.to_string() } else { String::new() };
+                said(self, row, wname, &count, if open { c.text } else { c.dim });
+                right_hits.push((row, HostHit::Workspace(*d)));
+            }
+            grid = set.len();
+            if set.is_empty() {
+                self.canvas.text(&mut self.fonts.small, "No workspaces there yet", x0 as f32, y + (gh - sh) / 2, c.dim, right);
+            }
+            y += rows(set.len()).max(gh) + px(6.0);
+            self.canvas.fill(Rect { x: right.x + px(10.0), y, w: right.w - px(20.0), h: 1 }, c.edge);
+            y += px(7.0);
+            let wide = |y: i32| Rect { x: right.x + px(6.0), y, w: gw * 2, h: gh };
+            if !free.is_empty() {
+                // Those in no window: how many; a click lists them, each
+                // name once, a click on one beside the pane you are in.
+                let row = wide(y);
+                lift(self, row);
+                self.canvas.icon_in(if loose { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, mark_at(row), px(12.0), c.dim);
+                said(self, row, "Not in a window", &free.len().to_string(), c.text);
+                right_hits.push((row, HostHit::Loose));
+                y += gh;
+                if loose {
+                    for (i, (first, n)) in names.iter().enumerate() {
+                        let f = &free[*first];
+                        let row = cell(i, y);
+                        lift(self, row);
+                        self.canvas.icon_in(icons::program_mark(&f.label).unwrap_or(icons::TERMINAL), mark_at(row), ti, c.dim);
+                        let count = if *n > 1 { n.to_string() } else { String::new() };
+                        said(self, row, &f.label, &count, c.dim);
+                        right_hits.push((row, HostHit::Do(Action::SplitTerminal(f.k, f.sid))));
+                    }
+                    y += rows(names.len());
+                }
+            }
+            let row = wide(y);
+            lift(self, row);
+            self.canvas.icon_in(icons::PLUS, mark_at(row), ti, c.dim);
+            said(self, row, "New terminal", "", c.dim);
+            right_hits.push((row, HostHit::Do(Action::NewTerminalOn(lit))));
+        } else if let Some((field, matches, picked)) = &adding {
             // Add a machine: typed, or one of ~/.ssh/config's; tested
             // before it is added.
             grp(self, "Add a machine", x0, y, right);
@@ -739,8 +862,8 @@ impl App {
                 n => format!("{n} workspaces"),
             };
             let (state, tone) = match health {
-                Health::Up if lit == 0 => (format!("This machine · {spaces}"), c.dim),
-                Health::Up => (format!("Connected · {spaces}"), c.dim),
+                // (Up: its workspaces, above.)
+                Health::Up => (spaces, c.dim),
                 _ if dropped => (format!("Reconnecting… {}", when(next)), 0xE5C07B),
                 Health::Down if why.as_deref().is_some_and(|w| w.contains("has changed since")) => ("Its key changed".into(), 0xFF8B8F),
                 Health::Down => (format!("Can't connect: {}", super::machines::short_why(why.as_deref().unwrap_or(""))), 0xFF8B8F),
@@ -754,8 +877,8 @@ impl App {
             y += px(12.0) + hh + px(3.0) + sh + px(12.0);
             self.canvas.fill(Rect { x: right.x, y, w: right.w - 1, h: 1 }, c.edge);
             y += px(6.0);
-            if health == Health::Up || dropped {
-                // Its workspaces: as they are, or greyed as they were.
+            if dropped {
+                // Its workspaces, greyed as they were.
                 for ((d, wname, color), mark) in set.iter().zip(marks.iter()) {
                     let row = Rect { x: right.x + px(4.0), y, w: right.w - px(8.0), h: row_h };
                     lift(self, row);
@@ -782,40 +905,11 @@ impl App {
                     right_hits.push((row, HostHit::Workspace(*d)));
                     y += row_h;
                 }
-                if dropped {
                     y = say(self, "Its terminals run on there; their panes show their last screen and come back as they were.", x0, y + px(6.0), c.dim);
                     let bx = button(self, &mut right_hits, x0, y, "Try now", HostHit::TryNow(lit), Some(self.cur_accent));
                     if let Some(h) = &host {
                         button(self, &mut right_hits, bx, y, "Test", HostHit::Test(h.clone()), None);
                     }
-                } else {
-                    if set.is_empty() {
-                        self.canvas.text(&mut self.fonts.small, "No workspaces there yet.", x0 as f32, y + (row_h - sh) / 2, c.dim, right);
-                        y += row_h;
-                    }
-                    if !free.is_empty() {
-                        grp(self, "Not shown", x0, y, right);
-                        y += head_h;
-                        for f in &free {
-                            let row = Rect { x: right.x + px(4.0), y, w: right.w - px(8.0), h: row_h };
-                            lift(self, row);
-                            let ti = px(12.0);
-                            self.canvas.icon_in(icons::program_mark(&f.label).unwrap_or(icons::SERVER), Rect { x: row.x + px(8.0), y: y + (row_h - ti) / 2, w: ti, h: ti }, ti, c.dim);
-                            self.canvas.text(&mut self.fonts.ui, &f.label, (row.x + px(28.0)) as f32, y + (row_h - uh) / 2, c.dim, row);
-                            right_hits.push((row, HostHit::Do(Action::SplitTerminal(f.k, f.sid))));
-                            y += row_h;
-                        }
-                    }
-                    // Its one main button, in a foot of its own.
-                    let by = (right.y + right.h - px(10.0) - sh - px(10.0)).max(y + px(16.0));
-                    self.canvas.fill(Rect { x: right.x, y: by - px(10.0), w: right.w - 1, h: 1 }, c.edge);
-                    let label = format!("+ Terminal on {name}");
-                    button(self, &mut right_hits, x0, by, &label, HostHit::Do(Action::NewTerminalOn(lit)), Some(self.cur_accent));
-                    if let Some(h) = &host {
-                        let tw = self.fonts.small.width("Test") + px(18.0);
-                        button(self, &mut right_hits, right.x + right.w - px(12.0) - tw, by, "Test", HostHit::Test(h.clone()), None);
-                    }
-                }
             } else {
                 // Why, as the test finds it, step by step; until it has, what
                 // the connection last said. The fix when it is yours, a
@@ -874,11 +968,17 @@ impl App {
                 self.canvas.ring(Rect { x: rr.x - o, y: rr.y - o, w: rr.w + 2 * o, h: rr.h + 2 * o }, px(8.0), px(1.5).max(1), c.text);
             }
         }
+        self.canvas.clip = clip_was;
         let right_list: Vec<HostHit> = right_hits.iter().map(|(_, h)| h.clone()).collect();
         hits.extend(right_hits);
+        // (Only what is in sight: a short window cuts the last rows.)
+        for (h, _) in &mut hits {
+            h.h = h.h.min(r.y + r.h - h.y).max(0);
+        }
         if let Some(p) = &mut self.hosts {
             p.hits = hits;
             p.right = right_list;
+            p.grid = grid;
             if p.col.is_some_and(|i| i >= p.right.len()) {
                 p.col = None;
             }
@@ -905,6 +1005,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminals_of_one_name_are_told_once() {
+        let l: Vec<String> = ["comfyx", "claude", "comfyx", "comfyx"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(twins(&l), [(0, 3), (1, 1)]);
+    }
+
+    #[test]
+    fn the_arrows_go_by_two_among_the_workspaces() {
+        use KeyCode::*;
+        // Five workspaces (three rows), then two rows: seven in all.
+        let go = |i, code| step(i, 7, 5, code);
+        assert_eq!((go(0, ArrowRight), go(1, ArrowRight), go(4, ArrowRight)), (Some(1), Some(1), Some(4)));
+        assert_eq!((go(3, ArrowLeft), go(2, ArrowLeft), go(5, ArrowLeft)), (Some(2), None, None));
+        assert_eq!((go(0, ArrowDown), go(2, ArrowDown), go(3, ArrowDown), go(4, ArrowDown), go(6, ArrowDown)), (Some(2), Some(4), Some(5), Some(5), Some(0)));
+        assert_eq!((go(5, ArrowUp), go(4, ArrowUp), go(1, ArrowUp)), (Some(4), Some(2), Some(6)));
+        // A machine with none: its rows alone.
+        assert_eq!((step(0, 2, 0, ArrowDown), step(0, 2, 0, ArrowUp)), (Some(1), Some(1)));
+    }
 
     #[test]
     fn reached_first_then_those_that_need_you() {

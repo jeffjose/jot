@@ -670,7 +670,7 @@ pub fn command_mark(a: &Action) -> Mark {
         Action::FontLarger => Mark::Icon(icons::PLUS),
         Action::FontSmaller => Mark::Icon(icons::MINUS),
         Action::Settings => Mark::Icon(icons::SETTINGS),
-        Action::ConnectPrompt => Mark::Icon(icons::SERVER),
+        Action::ConnectPrompt => Mark::Icon(icons::MONITOR),
         Action::Sidebar => Mark::Icon(icons::SIDEBAR),
         Action::Palette => Mark::Icon(icons::SEARCH),
         _ => Mark::None,
