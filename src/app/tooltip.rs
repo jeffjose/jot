@@ -15,7 +15,14 @@ pub(super) const TIP_DELAY: Duration = Duration::from_millis(500);
 impl App {
     /// What the pointer is on that has a tooltip: the button's place, and
     /// what to say.
-    pub(super) fn tooltip(&self) -> Option<(Rect, String)> {
+    pub(super) fn tooltip(&mut self) -> Option<(Rect, String)> {
+        // A menu's chips: their keys (overlay.rs).
+        if self.menu.is_some() {
+            let (x, y) = self.pointer;
+            let (i, r) = self.top_chip_at(x, y)?;
+            let key = self.menu.as_ref()?.top.as_ref()?.chips[i].key;
+            return (!key.is_empty()).then(|| (r, key.to_string()));
+        }
         if self.menu.is_some() || self.palette.is_some() || self.settings.is_some() || self.drag.is_some() || self.switcher.is_some() {
             return None;
         }

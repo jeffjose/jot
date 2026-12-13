@@ -296,6 +296,15 @@ time, and the reader always knows what it means.
   pasted at that pane's prompt once all of it is there, the pane's
   header saying "↓ name · 43%" meanwhile). A file from the desktop does
   the same. Pressed anywhere else, a drag selects.
+- **The pane's right click** (RM5 on the "jot: not built yet" canvas):
+  Copy, Paste and Clear side by side on top, always in the same place,
+  words not icons, their keys on hover, Copy dim with nothing selected.
+  Under them what was clicked on: text selected (Pin to Notes, Find in
+  Tools), else a command, named small and dim (Copy output, Copy command,
+  Run again, Edit command, Pin to quick bar), else nothing. Then Split ›
+  and More ›. Text selected elsewhere in the pane leaves the rows about the
+  command; Copy still copies it. Theme… is a list of its own, each shown
+  on the pane as it is hovered. No Workspace and no Close here.
 - **A chip's menu**: right click on a chip opens its own menu, not the
   pane's (right click anywhere else keeps the pane's). Its first row says
   what it is: the name, then dim the kind and its size or length (a
