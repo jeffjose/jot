@@ -896,6 +896,14 @@ impl Terminal {
         style_hash
     }
 
+    /// A cell by its row in the scrollback and screen together.
+    fn screen_ref(&self, at: (u16, u64)) -> Option<GhosttyGridRef> {
+        unsafe {
+            let mut r: GhosttyGridRef = std::mem::zeroed();
+            (ghostty_terminal_grid_ref(self.raw, screen_point(at), &mut r) == GHOSTTY_SUCCESS).then_some(r)
+        }
+    }
+
     fn grid_ref(&self, x: u16, y: u16) -> Option<GhosttyGridRef> {
         unsafe {
             let point = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: u32::from(y) } } };
@@ -931,8 +939,8 @@ impl Terminal {
     }
 
     /// Selects the word under a cell, as a double click does.
-    pub fn select_word(&mut self, at: (u16, u16)) {
-        let Some(r) = self.grid_ref(at.0, at.1) else { return };
+    pub fn select_word(&mut self, at: (u16, u64)) {
+        let Some(r) = self.screen_ref(at) else { return };
         unsafe {
             let mut opts: GhosttyTerminalSelectWordOptions = std::mem::zeroed();
             opts.size = std::mem::size_of::<GhosttyTerminalSelectWordOptions>();
@@ -946,8 +954,8 @@ impl Terminal {
 
     /// Selects the line under a cell, wrapped rows and all, as a triple
     /// click does; blanks at either end are left out.
-    pub fn select_line(&mut self, at: (u16, u16)) {
-        let Some(r) = self.grid_ref(at.0, at.1) else { return };
+    pub fn select_line(&mut self, at: (u16, u64)) {
+        let Some(r) = self.screen_ref(at) else { return };
         const BLANK: [u32; 2] = [' ' as u32, '\t' as u32];
         unsafe {
             let mut opts: GhosttyTerminalSelectLineOptions = std::mem::zeroed();
@@ -967,15 +975,23 @@ impl Terminal {
     }
 
     /// Whether a cell of the view is in what is selected.
-    pub fn selected_at(&self, x: u16, y: u16) -> bool {
+    pub fn selected_at(&self, (x, y): (u16, u64)) -> bool {
+        let mut row = vec![Cell::default(); x as usize + 1];
+        self.mark_selected(y, &mut row);
+        row[x as usize].selected
+    }
+    /// Which cells of `row`, the scrollback and screen's `y`th, are
+    /// selected: screen_row does not say.
+    pub fn mark_selected(&self, y: u64, row: &mut [Cell]) {
         unsafe {
             let mut sel: GhosttySelection = std::mem::zeroed();
             if ghostty_terminal_get(self.raw, GHOSTTY_TERMINAL_DATA_SELECTION, &mut sel as *mut _ as *mut c_void) != GHOSTTY_SUCCESS {
-                return false;
+                return;
             }
-            let point = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: u32::from(y) } } };
-            let mut on = false;
-            ghostty_terminal_selection_contains(self.raw, &sel, point, &mut on) == GHOSTTY_SUCCESS && on
+            for (x, c) in row.iter_mut().enumerate() {
+                let mut on = false;
+                c.selected = ghostty_terminal_selection_contains(self.raw, &sel, screen_point((x as u16, y)), &mut on) == GHOSTTY_SUCCESS && on;
+            }
         }
     }
 
@@ -1062,12 +1078,7 @@ impl Terminal {
     /// Selects from one cell to another, counted in rows from the top of
     /// the scrollback, both included.
     pub fn select_rows(&mut self, from: (u16, u64), to: (u16, u64)) {
-        let at = |(x, y): (u16, u64)| unsafe {
-            let point = GhosttyPoint { tag: GHOSTTY_POINT_TAG_SCREEN, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: y as u32 } } };
-            let mut r: GhosttyGridRef = std::mem::zeroed();
-            (ghostty_terminal_grid_ref(self.raw, point, &mut r) == GHOSTTY_SUCCESS).then_some(r)
-        };
-        let (Some(start), Some(end)) = (at(from), at(to)) else { return };
+        let (Some(start), Some(end)) = (self.screen_ref(from), self.screen_ref(to)) else { return };
         let sel = GhosttySelection { start, end, rectangle: false };
         unsafe { ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_SELECTION, &sel as *const _ as *const c_void) };
     }
@@ -1483,13 +1494,9 @@ impl Terminal {
 
     /// Selects the output of the command at a cell of the view, as the
     /// shell marked it. False when there is none there.
-    pub fn select_output_at(&mut self, x: u16, y: u16) -> bool {
+    pub fn select_output_at(&mut self, at: (u16, u64)) -> bool {
+        let Some(r) = self.screen_ref(at) else { return false };
         unsafe {
-            let point = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: u32::from(y) } } };
-            let mut r: GhosttyGridRef = std::mem::zeroed();
-            if ghostty_terminal_grid_ref(self.raw, point, &mut r) != GHOSTTY_SUCCESS {
-                return false;
-            }
             let mut sel: GhosttySelection = std::mem::zeroed();
             if ghostty_terminal_select_output(self.raw, &r, &mut sel) != GHOSTTY_SUCCESS {
                 return false;
@@ -1688,6 +1695,11 @@ impl Terminal {
     }
 }
 
+/// A place by its row in the scrollback and screen together.
+fn screen_point((x, y): (u16, u64)) -> GhosttyPoint {
+    GhosttyPoint { tag: GHOSTTY_POINT_TAG_SCREEN, value: GhosttyPointValue { coordinate: GhosttyPointCoordinate { x, y: y as u32 } } }
+}
+
 #[inline]
 fn hash_palette(palette: &[Rgb; 256]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -1755,6 +1767,34 @@ mod tests {
 
     fn key(t: &mut Terminal, key: GhosttyKey, mods: u32, text: &str, unshifted: char) -> Vec<u8> {
         t.encode_key(key, mods as u16, GHOSTTY_KEY_ACTION_PRESS, text, unshifted as u32)
+    }
+
+    /// Rows in the scrollback are selected as those on the screen are: a
+    /// pane taller than its terminal shows them over its top.
+    #[test]
+    fn rows_over_the_top_of_the_screen_can_be_selected() {
+        let mut t = term();
+        for i in 0..60 {
+            t.write(format!("line {i} here\r\n").as_bytes());
+        }
+        let (_, offset, _) = t.scrollbar();
+        assert!(offset > 10);
+        let first = offset - 3;
+        t.select_rows((5, first), (3, offset + 1));
+        assert_eq!(t.selection_text().unwrap(), format!("{first} here\nline {} here\nline {} here\nline {offset} here\nline", first + 1, first + 2));
+        // Which of their cells are, to be drawn so.
+        let mut row = Vec::new();
+        t.screen_row(first, 80, &mut row);
+        t.mark_selected(first, &mut row);
+        assert!(!row[4].selected && row[5].selected && row[10].selected);
+        assert!(t.selected_at((0, first + 1)) && !t.selected_at((0, first - 1)));
+        // A word, and a line.
+        t.select_word((6, first));
+        assert_eq!(t.selection_text().unwrap(), first.to_string());
+        t.select_line((2, first));
+        assert_eq!(t.selection_text().unwrap(), format!("line {first} here"));
+        t.clear_selection();
+        assert!(!t.selected_at((2, first)));
     }
 
     /// What a program asks of you reaches jot: the bell, a desktop notice

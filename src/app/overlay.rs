@@ -720,7 +720,7 @@ impl App {
         let busy = under.and_then(|id| self.panes.get(&id)).is_some_and(|p| p.shell.marked && !p.shell.at_prompt && p.shell.running.is_some());
         // Clicked on what is selected: about that. Beside it (an output
         // copied is left selected), about the command there; Copy still copies.
-        let on_selection = selection && self.pane_at(self.pointer.0, self.pointer.1).is_some_and(|(id, cell)| self.panes.get(&id).is_some_and(|p| p.term.selected_at(cell.0, cell.1)));
+        let on_selection = selection && self.text_at(self.pointer).is_some_and(|(id, cell)| self.panes.get(&id).is_some_and(|p| p.term.selected_at(cell)));
         let items = pane_rows(on_selection, command.as_ref().map(|(id, cmd)| (*id, cmd.as_str())), busy);
         let split = vec![
             c("Right", "Alt V", Action::Split(Dir::Across)),

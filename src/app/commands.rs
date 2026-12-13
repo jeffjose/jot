@@ -429,9 +429,9 @@ impl App {
 
     /// The output of the command under the pointer, selected and copied.
     pub(super) fn copy_output_at(&mut self, at: (i32, i32)) {
-        let Some((id, cell)) = self.pane_at(at.0, at.1) else { return };
+        let Some((id, cell)) = self.text_at(at) else { return };
         let Some(p) = self.panes.get_mut(&id) else { return };
-        if p.term.select_output_at(cell.0, cell.1) {
+        if p.term.select_output_at(cell) {
             p.full = true;
             self.copy(false);
             self.copy(true);
@@ -442,10 +442,8 @@ impl App {
     /// The command whose rows are at a point of the window: the last one
     /// to start at or above it and not end before it.
     pub(super) fn command_at(&self, at: (i32, i32)) -> Option<String> {
-        let (id, cell) = self.pane_at(at.0, at.1)?;
+        let (id, (_, row)) = self.text_at(at)?;
         let p = self.panes.get(&id)?;
-        let (_, offset, _) = p.term.scrollbar();
-        let row = offset + cell.1 as u64;
         // The command running, from its first row to the cursor, else one
         // that ended.
         let running = p.shell.running.as_ref().filter(|(_, start, _)| *start <= row && row <= p.term.cursor_now().1).map(|(_, _, line)| line.clone());

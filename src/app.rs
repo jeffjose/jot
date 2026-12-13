@@ -293,7 +293,9 @@ enum Drag {
     /// this far below its top.
     SideBar { ws: bool, grab: i32 },
     Divider(Divider),
-    Select { pane: PaneId, from: (u16, u16) },
+    /// Text, from a cell: its column, and its row of the scrollback and
+    /// screen together (see App::text_at).
+    Select { pane: PaneId, from: (u16, u64) },
     Pane(dnd::Carry),
     /// A terminal's row in the sidebar, held or dragged onto a pane.
     Side(sidebar::SideCarry),
@@ -532,7 +534,7 @@ pub struct App {
     pin_lit: Option<(PaneId, usize, pin::PinHit)>,
     /// Commands run now from a bar, as they end: pane, output, status.
     ran: Arc<std::sync::Mutex<Vec<(PaneId, String, i32)>>>,
-    last_click: Option<(Instant, (u16, u16), u8)>,
+    last_click: Option<(Instant, (u16, u64), u8)>,
     /// The last press on a divider, for a second one on it to swap the two
     /// sides: when, and which (its split's path and gap).
     divider_click: Option<(Instant, Vec<usize>, usize)>,
@@ -2709,6 +2711,33 @@ impl App {
         })
     }
 
+    /// The cell of pane `p`'s text nearest a point: its column, and its row
+    /// of the scrollback and screen together. Those from the scrollback that
+    /// fill a pane taller than its terminal (see place) are in it too.
+    fn text_cell(&self, p: &Pane, x: i32, y: i32) -> (u16, u64) {
+        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (_, offset, _) = p.term.scrollbar();
+        let above = ((p.content.y - p.view.y).max(0) / ch) as i64;
+        let row = (y - p.content.y).div_euclid(ch) as i64;
+        let row = row.clamp(-above, p.rows as i64 - 1);
+        (((x - p.content.x) / cw).clamp(0, p.cols as i32 - 1) as u16, offset.saturating_add_signed(row))
+    }
+
+    /// The pane at a point of the window, and the cell of its text there.
+    pub(super) fn text_at(&self, (x, y): (i32, i32)) -> Option<(PaneId, (u16, u64))> {
+        let (id, _) = self.pane_at(x, y)?;
+        Some((id, self.text_cell(self.panes.get(&id)?, x, y)))
+    }
+
+    /// What is selected in a pane changed: the rows over its terminal's top
+    /// are not its to say so of.
+    fn selection_moved(&mut self, id: PaneId) {
+        if let Some(p) = self.panes.get_mut(&id).filter(|p| p.content.y > p.view.y) {
+            p.full = true;
+        }
+        self.redraw();
+    }
+
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         // A press off a pane's Tools gives the keys back to the pane.
         if self.tools_focus.is_some() && self.tools_at(self.pointer.0, self.pointer.1).is_none() {
@@ -3032,12 +3061,13 @@ impl App {
                 return;
             }
         }
-        let Some((id, cell)) = self.pane_at(x, y) else { return };
+        let Some((id, _)) = self.pane_at(x, y) else { return };
         if !self.roam_shown {
             self.set_focus(id);
         }
         match button {
             MouseButton::Left => {
+                let Some((_, cell)) = self.text_at((x, y)) else { return };
                 // One click, two (a word), three (the line), then round again.
                 // The third may land anywhere on the row the second did.
                 let n = match self.last_click {
@@ -3070,7 +3100,7 @@ impl App {
                     // On a link: let go here, and it is copied.
                     self.link_press = on_link.map(|l| ((x, y), l));
                 }
-                self.redraw();
+                self.selection_moved(id);
             }
             MouseButton::Middle => self.paste(true),
             _ => {}
@@ -3282,13 +3312,10 @@ impl App {
             }
             Some(Drag::Select { pane, from }) => {
                 let (pane, from) = (*pane, *from);
-                if let Some(p) = self.panes.get_mut(&pane) {
-                    let cx = ((x - p.content.x) / self.fonts.cell_w).clamp(0, p.cols as i32 - 1) as u16;
-                    let cy = ((y - p.content.y) / self.fonts.cell_h).clamp(0, p.rows as i32 - 1) as u16;
-                    if (cx, cy) != from {
-                        p.term.select(from, (cx, cy));
-                        self.redraw();
-                    }
+                let to = self.panes.get(&pane).map(|p| self.text_cell(p, x, y));
+                if let (Some(p), Some(to)) = (self.panes.get_mut(&pane), to.filter(|to| *to != from)) {
+                    p.term.select_rows(from, to);
+                    self.selection_moved(pane);
                 }
             }
             None => {
@@ -4690,7 +4717,9 @@ impl App {
             let (_, offset, _) = p.term.scrollbar();
             let mut hist = Vec::new();
             for i in 0..above {
-                p.term.screen_row(offset - (above - i) as u64, p.cols, &mut hist);
+                let y = offset - (above - i) as u64;
+                p.term.screen_row(y, p.cols, &mut hist);
+                p.term.mark_selected(y, &mut hist);
                 paint(canvas, view.y + i * ch, NOT_GRID, &hist, None, None, &mut wrapped);
             }
         }
