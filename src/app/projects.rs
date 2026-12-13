@@ -588,11 +588,7 @@ impl App {
         let notify = self.panes.get(&id).is_some_and(|p| p.shell.notify);
         let n = id as u64;
         let roams = self.roam_holds(id);
-        let mut items = Vec::new();
-        if roams {
-            items.extend([c("Dock", "›", Action::Submenu(1)), c("Put away", "Alt `", Action::Roam), None]);
-        }
-        items.push(c("Rename", "", Action::RenameTerminal(k, sid)));
+        let mut items = vec![c("Rename", "", Action::RenameTerminal(k, sid))];
         if here {
             items.extend([
                 c("Icon…", "", Action::PaneIconMenu),
@@ -631,7 +627,7 @@ impl App {
         items.dedup_by(|a, b| a.is_none() && b.is_none());
         self.palette = None;
         self.menu_at = at;
-        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: vec![themes, self.roam_dock_items()], open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
+        self.menu = Some(super::overlay::Menu { items, at, hover: None, children: vec![themes], open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
         self.full = true;
         self.redraw();
     }

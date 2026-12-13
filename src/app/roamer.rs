@@ -279,13 +279,16 @@ impl App {
         self.roamer.on = true;
     }
 
-    /// Its sides, as a menu has them, the one it is at ticked.
-    pub(super) fn roam_dock_items(&self) -> Vec<Option<crate::palette::Item>> {
+    /// The pin's menu, under it: the sides it can be at, the one it is at
+    /// ticked; over the panes; away.
+    pub(super) fn open_roam_menu(&mut self) {
         use crate::palette::{Action, Item};
-        let tick = |on: bool| if on { "✓".to_string() } else { String::new() };
-        let mut v: Vec<Option<Item>> = [Dock::Left, Dock::Right, Dock::Top, Dock::Bottom].iter().map(|d| Some(Item { label: d.name().into(), hint: tick(!self.roamer.floaty && *d == self.roamer.dock), action: Action::RoamDock(at(*d) as u8) })).collect();
-        v.push(Some(Item { label: "Float".into(), hint: tick(self.roamer.floaty), action: Action::RoamFloat }));
-        v
+        let Some(r) = self.multi_tags.iter().find(|(.., k)| *k == watch::Tag::Pin).map(|(r, ..)| *r) else { return };
+        let tick = |on: bool| if on { "✓" } else { "" };
+        let row = |label: &str, hint: &str, action| Some(Item { label: label.into(), hint: hint.into(), action });
+        let mut items: Vec<Option<Item>> = [Dock::Left, Dock::Right, Dock::Top, Dock::Bottom].iter().map(|d| row(d.name(), tick(!self.roamer.floaty && *d == self.roamer.dock), Action::RoamDock(at(*d) as u8))).collect();
+        items.extend([row("Float", tick(self.roamer.floaty), Action::RoamFloat), None, row("Next side", "Alt Shift `", Action::RoamNext), row("Put away", "Alt `", Action::Roam)]);
+        self.open_items_menu_at(items, (r.x, r.y + r.h + self.px(2.0)));
     }
 
     /// Pane `id` the one you are in, wherever it is: the roamer brought up

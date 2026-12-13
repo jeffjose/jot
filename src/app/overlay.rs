@@ -477,6 +477,7 @@ impl App {
             Action::Roam => self.toggle_roam(),
             Action::RoamDock(i) => self.dock_roamer(super::tools::Dock::ALL[i as usize % 4]),
             Action::RoamFloat => self.float_roamer(),
+            Action::RoamNext => self.next_roam_side(),
             Action::Promote => self.promote(),
             Action::Clear => {
                 if let Some(p) = self.focused().and_then(|f| self.panes.get_mut(&f)) {
@@ -1250,6 +1251,9 @@ impl App {
             let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == Tag::PaneCog).map(|(r, ..)| *r).unwrap_or_default();
             return self.open_pane_menu(id, (r.x, r.y + r.h + self.px(2.0)));
         }
+        if kind == Tag::Pin {
+            return self.open_roam_menu();
+        }
         if kind == Tag::Project {
             let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == Tag::Project).map(|(r, ..)| *r).unwrap_or_default();
             return self.open_project_menu(id, (r.x, r.y + r.h + self.px(2.0)));
@@ -1283,7 +1287,7 @@ impl App {
             Tag::Split => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
             Tag::Close => vec![c("Close pane", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
-            Tag::Project | Tag::PaneCog | Tag::Job | Tag::History | Tag::Bell | Tag::Stop => Vec::new(),
+            Tag::Project | Tag::PaneCog | Tag::Pin | Tag::Job | Tag::History | Tag::Bell | Tag::Stop => Vec::new(),
         };
         while matches!(items.last(), Some(None)) {
             items.pop();
@@ -1315,7 +1319,12 @@ impl App {
 
 impl App {
     /// A menu of these items at the pointer: no line at its ends.
-    pub(super) fn open_items_menu(&mut self, mut items: Vec<Option<Item>>) {
+    pub(super) fn open_items_menu(&mut self, items: Vec<Option<Item>>) {
+        self.open_items_menu_at(items, self.pointer);
+    }
+
+    /// The same, its top left at a place (under the button it is of).
+    pub(super) fn open_items_menu_at(&mut self, mut items: Vec<Option<Item>>, at: (i32, i32)) {
         // Items left out leave their separators; one between groups is enough.
         items.dedup_by(|a, b| a.is_none() && b.is_none());
         while matches!(items.last(), Some(None)) {
@@ -1325,8 +1334,8 @@ impl App {
             items.remove(0);
         }
         self.palette = None;
-        self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
+        self.menu_at = at;
+        self.menu = Some(Menu { items, at, hover: None, children: Vec::new(), open: None, icons: Vec::new(), cogs: Vec::new(), top: None, head: None });
         self.full = true;
         self.redraw();
     }

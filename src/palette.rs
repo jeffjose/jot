@@ -121,6 +121,7 @@ pub enum Action {
     /// The roamer docked at a side (by Dock::ALL), or over the panes.
     RoamDock(u8),
     RoamFloat,
+    RoamNext,
     /// The pane you are in into the roamer, or back out of it.
     Promote,
     Clear,

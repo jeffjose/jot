@@ -85,3 +85,11 @@ impl App {
         Some(Duration::from_millis(300))
     }
 }
+
+impl App {
+    /// The text's size in a browser's tabs, kept.
+    pub(super) fn web_text_size(&mut self, size: f32) {
+        self.config.web_font_size = Some(size);
+        persist::set_config_value("web-font-size", &format!("{size}"));
+    }
+}

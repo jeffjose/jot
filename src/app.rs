@@ -204,6 +204,9 @@ pub struct Pane {
     pub(super) printed: Instant,
     /// The height its command line and job row had when it was laid out.
     pub(super) bar_h: i32,
+    /// Another window gives its terminal its size (typed into last there):
+    /// this one asks, and draws it at the size the session says.
+    pub(super) theirs: bool,
     /// The foreground process group as the session last said it, and
     /// since when: how long a program found without the shell's marks has
     /// run (tcsh's, a script), for its header's clock.
@@ -927,7 +930,10 @@ impl App {
         let notes = attached.notes;
         // The quake window: its own font size kept apart (it has no window
         // state); else the window's, as it was left.
-        let font_size = if crate::quake_mode() { persist::load_quake_font().unwrap_or(config.font_size) } else { start_window.map_or(config.font_size, |s| s.font_size) }.clamp(6.0, 48.0);
+        let font_size = if cfg!(target_arch = "wasm32") {
+            // A tab has no place kept (save_window): its size is in the config.
+            config.web_font_size.unwrap_or(config.font_size)
+        } else if crate::quake_mode() { persist::load_quake_font().unwrap_or(config.font_size) } else { start_window.map_or(config.font_size, |s| s.font_size) }.clamp(6.0, 48.0);
         let (sb_open, sb_width, sb_frac) = persist::load_sidebar();
         let theme = Theme::by_name(&config.theme);
         let accent = crate::theme::accent(&config.accent);
@@ -1341,7 +1347,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
+            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, theirs: false, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -1794,7 +1800,10 @@ impl App {
                 } else {
                     p.untold = Some((cols, rows));
                 }
-                if (cols, rows) != (p.cols, p.rows) {
+                // Another window's to give: not drawn at this one's size first,
+                // to be put back a moment later (text went to and fro as a
+                // line was dragged in the other).
+                if !p.theirs && (cols, rows) != (p.cols, p.rows) {
                     p.term.resize(cols, rows, cw as u32, ch as u32);
                     p.cols = cols;
                     p.lines.clear();
@@ -2139,6 +2148,10 @@ impl App {
 
     fn set_font_size(&mut self, size: f32) {
         self.font_size = size.clamp(6.0, 48.0);
+        // In a browser's tab, for it reloaded, and the next one.
+        if cfg!(target_arch = "wasm32") && self.config.web_font_size.unwrap_or(self.config.font_size) != self.font_size {
+            self.web_text_size(self.font_size);
+        }
         // Kept for the next start (see save_window; the quake window's apart).
         if crate::quake_mode() {
             persist::save_quake_font(self.font_size);
@@ -2977,6 +2990,10 @@ impl App {
                     watch::Tag::TeeStop => self.stop_tee(id),
                     watch::Tag::Minimize => self.minimize(id),
                     watch::Tag::Keep => self.keep_pane(id),
+                    watch::Tag::Pin => {
+                        self.set_focus(id);
+                        self.open_roam_menu();
+                    }
                     watch::Tag::PaneCog => {
                         self.set_focus(id);
                         let r = self.multi_tags.iter().find(|(_, p, k)| *p == id && *k == watch::Tag::PaneCog).map(|(r, ..)| *r).unwrap_or_default();
@@ -3624,6 +3641,9 @@ impl App {
                         p.pty.speaks.set(ours);
                     }
                     for id in self.views(id) {
+                        if let Some(p) = self.panes.get_mut(&id) {
+                            p.theirs = (cols, rows) != p.want;
+                        }
                         if let Some(p) = self.panes.get_mut(&id).filter(|p| (p.cols, p.rows) != (cols, rows)) {
                             crate::debuglog::log(format!("pane {id:x}: the session says {cols}x{rows}"));
                             p.resized = Instant::now();
@@ -3863,7 +3883,7 @@ impl App {
             // project's tint over that.
             wanted.extend(ids.into_iter().map(|id| (id, self.pane_theme(id, t))));
         }
-        wanted.extend(self.roam_all().into_iter().map(|r| (r, self.theme)));
+        wanted.extend(self.roam_all().into_iter().map(|r| (r, self.pane_theme(r, self.theme))));
         for (id, t) in wanted {
             if let Some(p) = self.panes.get_mut(&id) {
                 if !std::ptr::eq(p.theme, t) {
@@ -5124,11 +5144,17 @@ impl App {
             x = self.draw_side_button(bar);
         }
         // The roamer's first starts with a pin, its headers a step lighter:
-        // never taken for one of the workspace's own.
+        // never taken for one of the workspace's own. The pin is where it is
+        // docked, floated or put away from.
         if roams && self.roam_drawn().first() == Some(&id) {
-            let iw = self.px(14.0);
-            self.canvas.icon_in(crate::canvas::icons::PIN, Rect { x, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, dim);
-            x += iw + self.px(6.0);
+            let r = Rect { x: x - self.px(6.0), y: bar.y + (h - b) / 2, w: b, h: b };
+            let on = self.multi_lit == Some((id, watch::Tag::Pin));
+            if on {
+                self.canvas.round_fill(r, self.px(5.0), lift, 24);
+            }
+            self.canvas.icon_in(crate::canvas::icons::PIN, r, self.px(14.0), if on { fg } else { dim });
+            self.multi_tags.push((r, id, watch::Tag::Pin));
+            x = r.x + b + self.px(4.0);
         }
         // Its machine, when another, and its project: one badge (L1 on the
         // "jot: pane header badge" canvas). Slim: 10px short of the

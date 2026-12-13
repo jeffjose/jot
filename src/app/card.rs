@@ -220,6 +220,7 @@ pub(super) struct Card {
     /// link PEEK_AFTER longer.
     pub peek: bool,
     pub since: Instant,
+    pub way: Way,
 }
 
 impl Card {
@@ -227,6 +228,57 @@ impl Card {
     pub(super) fn contains(&self, x: i32, y: i32) -> bool {
         self.rect.contains(x, y) || self.peek_rect.is_some_and(|r| r.contains(x, y))
     }
+}
+
+/// The pointer's way from a link to its strip, over what lies between (text,
+/// other links): followed as a nested menu follows it to its submenu.
+#[derive(Clone, Copy)]
+pub(super) struct Way {
+    /// The nearest it has been to the strip since it left the link, and when
+    /// it last came nearer.
+    near: i32,
+    moved: Instant,
+}
+
+/// How long the pointer may stop on its way, or stray, before it is taken
+/// to be going elsewhere.
+const WAY: Duration = Duration::from_millis(300);
+
+/// How far a point is from `r`.
+fn away(r: Rect, x: i32, y: i32) -> i32 {
+    let dx = (r.x - x).max(x - (r.x + r.w)).max(0);
+    let dy = (r.y - y).max(y - (r.y + r.h)).max(0);
+    ((dx * dx + dy * dy) as f32).sqrt() as i32
+}
+
+impl Way {
+    pub fn new() -> Way {
+        Way { near: i32::MAX, moved: Instant::now() }
+    }
+
+    /// The pointer `d` from the strip now: whether it is still on its way
+    /// there. Coming nearer it always is; turned back by more than `stray`,
+    /// it is not; else for WAY.
+    fn on(&mut self, d: i32, stray: i32, now: Instant) -> bool {
+        if d < self.near {
+            (self.near, self.moved) = (d, now);
+            return true;
+        }
+        d <= self.near.saturating_add(stray) && now.duration_since(self.moved) < WAY
+    }
+}
+
+/// A button of a strip, as it is drawn.
+struct Face<'a> {
+    icon: char,
+    /// None: its icon alone, narrow (⌄, ⋮).
+    word: &'a str,
+    w: i32,
+    /// The pointer is on it, or its menu is up.
+    on: bool,
+    /// On a lighter step at rest: what is most often wanted.
+    main: bool,
+    copied: bool,
 }
 
 /// A selection's copy button (as Google Docs and Notion have one): where it
@@ -730,7 +782,7 @@ impl App {
         let (px, py) = self.pointer;
         let anchor = rows.iter().find(|r| py >= r.y && py < r.y + r.h).or(rows.first()).copied()?;
         let (first, last) = (*rows.first()?, *rows.last()?);
-        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, held: None, copied: None, peek: false, since: Instant::now() };
+        let mut card = Card { link: link.clone(), anchor, at_x: px, first, last, meta: String::new(), media: None, body: Body::None, buttons: Vec::new(), rect: Rect::default(), peek_rect: None, hits: Vec::new(), lit: None, held: None, copied: None, peek: false, since: Instant::now(), way: Way::new() };
         match &link.target {
             // A colour: its card shown at once, the colour as hex, rgb and
             // hsl to copy.
@@ -858,7 +910,24 @@ impl App {
                 changed = true;
             }
         }
+        // The pointer stopped between a link and its strip, or strayed: the
+        // strip goes, and what it is on now is looked at.
+        let (x, y) = self.pointer;
+        let between = self.card.as_ref().filter(|c| c.held.is_none() && !c.contains(x, y) && !c.anchor.contains(x, y)).map(|c| (c.way.moved + WAY, c.link.target.clone())).filter(|(_, t)| self.link_at_point((x, y)).is_none_or(|l| l.target != *t));
+        let mut way_out = None;
+        if let Some((at, _)) = between {
+            if at <= now {
+                self.close_card();
+                self.link_cell = None;
+                self.update_link();
+            } else {
+                way_out = Some(at);
+            }
+        }
         let mut next = self.card.as_ref().and_then(|c| c.copied.as_ref().map(|(_, at)| *at + COPIED_FOR));
+        if let Some(at) = way_out {
+            next = Some(next.map_or(at, |n| n.min(at)));
+        }
         // A selection's copy button, ticked: gone after a moment.
         if let Some(at) = self.sel_copy.as_ref().and_then(|s| s.copied) {
             if now.duration_since(at) >= COPIED_FOR {
@@ -930,6 +999,7 @@ impl App {
         let slack = (self.scale * 4.0) as i32;
         let grow = |r: Rect| Rect { x: r.x - slack, y: r.y - slack, w: r.w + 2 * slack, h: r.h + 2 * slack };
         if grow(card.rect).contains(x, y) || card.peek_rect.is_some_and(|r| grow(r).contains(x, y)) {
+            card.way = Way { near: 0, moved: Instant::now() };
             let lit = card.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, d)| d.clone());
             if lit != card.lit {
                 // On the eye: the peek.
@@ -946,10 +1016,22 @@ impl App {
             return true;
         }
         let (anchor, target) = (card.anchor, card.link.target.clone());
-        if !anchor.contains(x, y) && self.link_at_point((x, y)).is_none_or(|l| l.target != target) {
-            self.close_card();
-            self.link_cell = None;
+        // Off the link, on its way to the strip: what it passes over is
+        // passed by.
+        let d = [Some(card.rect), card.peek_rect].into_iter().flatten().map(|r| away(r, x, y)).min().unwrap_or(0);
+        if anchor.contains(x, y) || self.link_at_point((x, y)).is_some_and(|l| l.target == target) {
+            if let Some(c) = self.card.as_mut() {
+                // From here, not from where it once was.
+                c.way = Way { near: d, moved: Instant::now() };
+            }
+            return false;
         }
+        let stray = self.px(24.0);
+        if self.card.as_mut().is_some_and(|c| c.way.on(d, stray, Instant::now())) {
+            return true;
+        }
+        self.close_card();
+        self.link_cell = None;
         false
     }
 
@@ -1078,12 +1160,12 @@ impl App {
     /// A selection's copy button, just below and right of where the mouse
     /// let go of it (kept in the window).
     pub(super) fn sel_copy_at(&mut self, (x, y): (i32, i32)) {
-        let s = self.px(28.0);
+        let (s, w) = (self.px(34.0), self.face_w("Copy").max(self.face_w("Copied")) + 2 * self.px(3.0));
         let margin = self.px(4.0);
-        let rx = (x + self.px(10.0)).clamp(margin, (self.canvas.width - s - margin).max(margin));
+        let rx = (x + self.px(10.0)).clamp(margin, (self.canvas.width - w - margin).max(margin));
         let below = y + self.px(14.0);
         let ry = if below + s + margin <= self.canvas.height { below } else { (y - self.px(14.0) - s).max(margin) };
-        self.sel_copy = Some(SelCopy { rect: Rect { x: rx, y: ry, w: s, h: s }, copied: None, lit: false });
+        self.sel_copy = Some(SelCopy { rect: Rect { x: rx, y: ry, w, h: s }, copied: None, lit: false });
         self.redraw();
     }
 
@@ -1129,13 +1211,12 @@ impl App {
     pub(super) fn draw_sel_copy(&mut self) {
         let Some(s) = self.sel_copy.as_ref() else { return };
         let (r, copied, lit) = (s.rect, s.copied.is_some(), s.lit);
-        let c = self.cur_theme.chrome();
         let sp = self.px(16.0);
         let area = Rect { x: r.x - sp, y: r.y - sp, w: r.w + 2 * sp, h: r.h + 2 * sp };
         self.float_save(area);
-        self.canvas.panel(r, self.px(7.0), if lit { mix(c.panel, c.text, 22) } else { c.panel }, c.edge);
-        let ib = self.px(14.0);
-        self.canvas.icon_in(if copied { icons::CHECK } else { icons::COPY }, r, ib, if copied { 0x8FD6A8 } else { c.text });
+        // The same as a link's strip, Copy alone.
+        let face = Face { icon: icons::COPY, word: "Copy", w: r.w - 2 * self.px(3.0), on: lit, main: true, copied };
+        self.draw_strip(r, &[face]);
         self.damage.push(area);
     }
 
@@ -1178,6 +1259,53 @@ impl App {
         self.canvas.icon_in(icons::CHECK, Rect { x: r.x + px(8.0), y: r.y + (h - ib) / 2, w: ib, h: ib }, ib, 0x8FD6A8);
         self.canvas.text(&mut self.fonts.small, words, (r.x + px(8.0) + ib + px(5.0)) as f32, r.y + (h - sh) / 2, c.text, r);
         self.damage.push(area);
+    }
+
+    /// How wide a strip's button is: its icon, its word after it.
+    fn face_w(&mut self, word: &str) -> i32 {
+        self.px(8.0) + self.px(16.0) + self.px(6.0) + self.fonts.ui.width(word) + self.px(9.0)
+    }
+
+    /// A strip of buttons, each its icon and its word, a line between one
+    /// and the next: a link's, and a selection's. Where each is.
+    fn draw_strip(&mut self, strip: Rect, faces: &[Face]) -> Vec<Rect> {
+        let c = self.cur_theme.chrome();
+        let scale = self.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        let (inset, ib, uh) = (px(3.0), px(16.0), self.fonts.ui.height);
+        let bh = strip.h - 2 * inset;
+        self.canvas.panel(strip, px(7.0), c.panel, c.edge);
+        let mut out = Vec::new();
+        let mut bx = strip.x + inset;
+        for (i, f) in faces.iter().enumerate() {
+            if i > 0 {
+                self.canvas.fill(Rect { x: bx + px(2.0), y: strip.y + (strip.h - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
+                bx += px(2.0) + 1 + px(2.0);
+            }
+            let br = Rect { x: bx, y: strip.y + inset, w: f.w, h: bh };
+            let step = if f.on { 34 } else if f.main { 20 } else { 0 };
+            if step > 0 {
+                self.canvas.round_fill(br, px(5.0), mix(c.panel, c.text, step), 255);
+            }
+            let (icon, word, ink, text) = match f {
+                // (In Copy's own width: nothing moves.)
+                Face { copied: true, .. } => (icons::CHECK, "Copied", 0x8FD6A8, 0x8FD6A8),
+                _ if step > 0 => (f.icon, f.word, c.text, c.text),
+                _ => (f.icon, f.word, c.dim, mix(c.dim, c.text, 130)),
+            };
+            if word.is_empty() {
+                self.canvas.icon_in(icon, br, if icon == icons::CHEVRON_DOWN { px(12.0) } else { ib }, ink);
+            } else {
+                let tw = self.fonts.ui.width(word);
+                let between = px(6.0).min((f.w - ib - tw) / 3).max(0);
+                let x = br.x + (f.w - ib - between - tw) / 2;
+                self.canvas.icon_in(icon, Rect { x, y: br.y, w: ib, h: bh }, ib, ink);
+                self.canvas.text(&mut self.fonts.ui, word, (x + ib + between) as f32, br.y + (bh - uh) / 2, text, br);
+            }
+            out.push(br);
+            bx += f.w;
+        }
+        out
     }
 
     /// The card, over all else but the toasts and tooltips ("B" on the
@@ -1430,45 +1558,15 @@ impl App {
 
         // The strip's buttons: Copy on a lighter step (it is what is most
         // often wanted), Peek too while the peek is shown.
-        self.canvas.panel(strip, px(7.0), c.panel, c.edge);
-        let uh = self.fonts.ui.height;
-        let mut hits: Vec<(Rect, Do)> = Vec::new();
-        let mut bx = strip.x + inset;
-        for (i, (act, icon, word, bw)) in faces.into_iter().enumerate() {
-            if i > 0 {
-                self.canvas.fill(Rect { x: bx + px(2.0), y: strip.y + (shh - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
-                bx += line;
-            }
-            let br = Rect { x: bx, y: strip.y + inset, w: bw, h: bh };
-            let on = lit.as_ref() == Some(&act) || card.held.as_ref() == Some(&act);
-            let copied = card.copied.as_ref().is_some_and(|(d, _)| *d == act);
-            let step = match act {
-                _ if on => 34,
-                Do::Copy(_) => 20,
-                Do::Peek if card.peek => 20,
-                _ => 0,
-            };
-            if step > 0 {
-                self.canvas.round_fill(br, px(5.0), mix(c.panel, c.text, step), 255);
-            }
-            let bright = on || step > 0;
-            let (icon, word, ink, text) = match act {
-                // (In Copy's own width: nothing moves.)
-                Do::Copy(_) if copied => (icons::CHECK, "Copied", 0x8FD6A8, 0x8FD6A8),
-                _ => (icon, word, if bright { c.text } else { c.dim }, if bright { c.text } else { mix(c.dim, c.text, 130) }),
-            };
-            if word.is_empty() {
-                self.canvas.icon_in(icon, br, if matches!(act, Do::As) { px(12.0) } else { ib }, ink);
-            } else {
-                let tw = self.fonts.ui.width(word);
-                let between = px(6.0).min((bw - ib - tw) / 3).max(0);
-                let x = br.x + (bw - ib - between - tw) / 2;
-                self.canvas.icon_in(icon, Rect { x, y: br.y, w: ib, h: bh }, ib, ink);
-                self.canvas.text(&mut self.fonts.ui, word, (x + ib + between) as f32, br.y + (bh - uh) / 2, text, br);
-            }
-            hits.push((br, act));
-            bx += bw;
-        }
+        let shown: Vec<Face> = faces
+            .iter()
+            .map(|(act, icon, word, w)| {
+                let on = lit.as_ref() == Some(act) || card.held.as_ref() == Some(act);
+                let copied = matches!(act, Do::Copy(_)) && card.copied.as_ref().is_some_and(|(d, _)| d == act);
+                Face { icon: *icon, word, w: *w, on, main: matches!(act, Do::Copy(_)) || *act == Do::Peek && card.peek, copied }
+            })
+            .collect();
+        let mut hits: Vec<(Rect, Do)> = self.draw_strip(strip, &shown).into_iter().zip(faces.into_iter().map(|f| f.0)).collect();
         card.rect = strip;
         card.peek_rect = peek;
         hits.extend(peek_hits);
@@ -1500,6 +1598,22 @@ mod tests {
     fn strip(target: Target, machine: usize, peek: bool) -> Vec<&'static str> {
         let link = Link { pane: 1, spans: Vec::new(), target };
         strip_of(&link, machine, peek, true).iter().map(|d| match d { Do::As => "⌄", Do::More => "⋮", d => face(d, &link).1 }).collect()
+    }
+
+    #[test]
+    fn the_way_to_a_strip_is_followed_not_a_turn_away() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let mut w = Way { near: 60, moved: t };
+        // Nearer, however slow or roundabout.
+        assert!(w.on(50, 24, t + ms(500)));
+        assert!(w.on(20, 24, t + ms(1500)));
+        // A little off it, a moment; not for good.
+        assert!(w.on(35, 24, t + ms(1600)));
+        assert!(!w.on(35, 24, t + ms(1900)));
+        // Turned away: at once.
+        assert!(!w.on(60, 24, t + ms(1510)));
+        assert_eq!(away(Rect { x: 10, y: 10, w: 20, h: 10 }, 33, 24), 5);
+        assert_eq!(away(Rect { x: 10, y: 10, w: 20, h: 10 }, 15, 15), 0);
     }
 
     /// Copy always, first, whatever it is; the rest by its kind.

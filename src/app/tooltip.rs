@@ -87,6 +87,7 @@ impl App {
                 // The badge says its name; a click says the rest.
                 watch::Tag::Project => return None,
                 watch::Tag::PaneCog => "More".to_string(),
+                watch::Tag::Pin => "Roamer".to_string(),
                 watch::Tag::History => "History".to_string(),
                 watch::Tag::Focus if zoomed => "Show all panes  ·  Alt Shift F".to_string(),
                 watch::Tag::Focus => "Maximize  ·  Alt Shift F".to_string(),

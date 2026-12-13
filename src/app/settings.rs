@@ -31,6 +31,7 @@ pub enum Key {
     Contrast,
     UiFamily,
     UiSize,
+    WebSize,
     Captions,
     StatusLine,
     /// A workspace's theme, in the list of themes.
@@ -60,7 +61,7 @@ pub enum Key {
     Debug,
 }
 
-const ALL_KEYS: [Key; 26] = [Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Web, Key::WebPort, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
+const ALL_KEYS: [Key; 27] = [Key::WebSize, Key::Bold, Key::WsColors, Key::CommandBars, Key::PromptChips, Key::Web, Key::WebPort, Key::Ligatures, Key::Theme, Key::Accent, Key::Contrast, Key::EditorColors, Key::ColorMarks, Key::Family, Key::Size, Key::LineHeight, Key::UiFamily, Key::UiSize, Key::Captions, Key::StatusLine, Key::QuakeHeight, Key::QuakeWidth, Key::QuakePosition, Key::QuakeAlign, Key::QuakeMonitor, Key::QuakeAllWorkspaces, Key::QuakeHideOnBlur];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -264,6 +265,7 @@ fn config_key(key: Key) -> &'static str {
         Key::Contrast => "min-contrast",
         Key::UiFamily => "ui-font-family",
         Key::UiSize => "ui-font-size",
+        Key::WebSize => "web-font-size",
         Key::Captions => "captions",
         Key::StatusLine => "status-line",
         Key::WsTheme => "theme",
@@ -366,6 +368,7 @@ impl App {
             Key::Contrast => (c.min_contrast - persist::default_min_contrast()).abs() > 0.001,
             Key::UiFamily => !c.ui_font_family.eq_ignore_ascii_case(font::INTERFACE_DEFAULT),
             Key::UiSize => c.ui_font_size != persist::default_ui_font_size(),
+            Key::WebSize => c.web_font_size.is_some_and(|s| s != c.font_size),
             Key::Captions => !c.captions,
             Key::StatusLine => c.status_line,
             Key::WsTheme => false,
@@ -438,6 +441,12 @@ impl App {
             Key::LineHeight => {
                 self.config.line_height = persist::default_line_height();
                 self.reload_fonts();
+            }
+            Key::WebSize => {
+                self.config.web_font_size = None;
+                if cfg!(target_arch = "wasm32") {
+                    self.set_font_size(self.config.font_size);
+                }
             }
             Key::UiSize => {
                 self.config.ui_font_size = persist::default_ui_font_size();
@@ -680,6 +689,14 @@ impl App {
                 self.set_font_size(self.font_size + by as f32);
                 self.config.font_size = self.font_size;
                 persist::set_config_value("font-size", &format!("{}", self.font_size));
+            }
+            Hit::Step(Key::WebSize, by) => {
+                let size = (self.config.web_font_size.unwrap_or(self.config.font_size) + by as f32).clamp(6.0, 48.0);
+                self.web_text_size(size);
+                // This one a tab: at once. Another takes it as it is reloaded.
+                if cfg!(target_arch = "wasm32") {
+                    self.set_font_size(size);
+                }
             }
             Hit::Step(Key::Contrast, by) => {
                 let v = ((self.config.min_contrast * 2.0).round() + by as f32) / 2.0;
@@ -1145,6 +1162,7 @@ impl App {
         let bold_text = self.config.bold_text;
         let command_bars = self.config.command_bars;
         let prompt_chips = self.config.prompt_chips;
+        let web_size = self.config.web_font_size.unwrap_or(self.config.font_size);
         let web = (self.config.web, self.config.web_port, if st.section == BROWSER { crate::webstate::read() } else { None });
         st.web_state = web.2.clone();
         let q = &self.config;
@@ -2024,6 +2042,12 @@ impl App {
                 }
             }
             page.push((b, Hit::WebPort));
+            y += row_h;
+            canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
+        }
+        {
+            let mid = title(canvas, fonts, &mut page, y, "Text size", "Of its tabs. Ctrl + and Ctrl − in one set it too.", Key::WebSize);
+            stepper(canvas, fonts, &mut page, mid, Key::WebSize, &format!("{web_size}"));
             y += row_h;
             canvas.fill(Rect { x: body.x, y, w: body.w, h: 1 }, rule);
         }

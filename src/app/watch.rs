@@ -953,6 +953,8 @@ pub enum Tag {
     Project,
     /// By its ×: the pane's ⋮ menu, all it can do (G1).
     PaneCog,
+    /// The roamer's pin: its sides, Float, Put away.
+    Pin,
     /// Beside the running command (not part of it): the pane's commands
     /// listed (histpop.rs).
     History,
