@@ -226,6 +226,11 @@ time, and the reader always knows what it means.
   last session back unasked, its agents resumed (resume.rs). No root, no
   service: a user's systemd has no word of when there is a screen on every
   desktop (XFCE), and starts its own before one.
+  "Start at boot" (boot.rs) is a systemd user service, jot.service: the
+  session itself, started as the machine starts (Linger on), which brings
+  the last session back with no window (server.rs bring_back) and stays
+  up, empty or not, across jot restart. Windows and the quake window only
+  show its terminals.
 - **Themes** (themes.rs): a few of jot's own (Default, Default Light, the
   well known); the thousand and more of iTerm2-Color-Schemes not in jot but
   asked for once, in the picker (Ctrl K, Theme; Settings › Appearance, and a pane's More

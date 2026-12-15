@@ -506,7 +506,7 @@ fn bench_mux_e2e() {
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let sock_srv = sock.clone();
     std::thread::spawn(move || {
-        crate::mux::server::run(&sock_srv, None);
+        crate::mux::server::run(&sock_srv, None, false, false);
     });
     for _ in 0..500 {
         if sock.exists() {

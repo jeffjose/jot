@@ -543,12 +543,17 @@ impl App {
         let at = |choices: &[&str], now: &str| choices.iter().position(|n| n.eq_ignore_ascii_case(now)).unwrap_or(0);
         let switch = |page, group, name, also, key, on| Line { page, group, name, also, ctls: vec![Ctl::Switch(key, on)], reset: reset(key), ..Default::default() };
         let mut out = vec![
+            switch(GENERAL, "Startup", "Start at boot", "restart reboot systemd service background keep running terminals", Key::Boot, (st.section == GENERAL || !st.search.text.is_empty()) && crate::boot::on()),
             switch(GENERAL, "Startup", "Open at login", "autostart boot start", Key::Login, (st.section == GENERAL || !st.search.text.is_empty()) && crate::login::on()),
             Line { page: GENERAL, group: "Startup", name: "Last session", also: "restore resume reboot", ctls: vec![Ctl::Seg(Key::Restore, &["Restore", "Ask"], at(RESTORES, &c.restore))], reset: reset(Key::Restore), ..Default::default() },
             Line { page: GENERAL, group: "About", name: "Version", also: "about commit", ctls: vec![Ctl::Text(crate::version().trim_start_matches("jot ").to_string()), Ctl::Icon(icons::COPY, Hit::CopyVersion)], ..Default::default() },
             Line { page: GENERAL, group: "About", name: "Configuration", also: "config.toml file", ctls: vec![Ctl::Text(persist::shorten(&persist::config_path())), Ctl::Button("Open", Hit::OpenConfig)], ..Default::default() },
             Line { page: GENERAL, group: "About", name: "Debug log", also: "file", ctls: vec![Ctl::Text(persist::shorten(&crate::debuglog::log_path())), Ctl::Button("Open", Hit::OpenLog), Ctl::Switch(Key::Debug, crate::debug())], ..Default::default() },
         ];
+        // Only a machine has a boot: a browser's tab shows what its machine has.
+        if cfg!(target_arch = "wasm32") {
+            out.retain(|l| l.name != "Start at boot");
+        }
         let accent = ACCENTS.iter().position(|(_, a)| *a == self.accent);
         let font = |key: Key, size: Key| if self.modified(key) && self.modified(size) { Some(Hit::ResetFont(key)) } else { reset(key).or(reset(size)) };
         let fonts = [

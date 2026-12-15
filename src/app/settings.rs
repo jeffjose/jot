@@ -44,6 +44,8 @@ pub enum Key {
     /// Opened at login (login.rs), no setting of the config's; the last
     /// session brought back without asking.
     Login,
+    /// Started at boot (boot.rs), its terminals kept running with no window.
+    Boot,
     Restore,
     Web,
     WebPort,
@@ -303,7 +305,7 @@ fn config_key(key: Key) -> &'static str {
         Key::PromptChips => "prompt-chips",
         Key::Web => "web",
         Key::Restore => "restore",
-        Key::Login => "",
+        Key::Login | Key::Boot => "",
         Key::WebPort => "web-port",
         Key::WsColors => "workspace-colors",
         Key::Bold => "bold-text",
@@ -417,7 +419,7 @@ impl App {
             Key::PromptChips => !c.prompt_chips,
             Key::Web => !c.web,
             Key::Restore => c.restore != persist::default_restore(),
-            Key::Login => false,
+            Key::Login | Key::Boot => false,
             Key::WebPort => c.web_port != persist::default_web_port(),
             Key::WsColors => !c.workspace_colors,
             Key::Bold => c.bold_text,
@@ -517,7 +519,7 @@ impl App {
                 self.refresh_panes();
             }
             // The session's server sees them in the config (webhost.rs).
-            Key::Login => {}
+            Key::Login | Key::Boot => {}
             Key::Restore => self.config.restore = persist::default_restore(),
             Key::Web => self.config.web = true,
             Key::WebPort => {
@@ -649,6 +651,14 @@ impl App {
     fn toggle(&mut self, key: Key) {
         let c = &mut self.config;
         let on = match key {
+            Key::Boot => {
+                match crate::boot::set(!crate::boot::on()) {
+                    Ok(Some(said)) => self.toast("Start at boot", &said, None, None),
+                    Ok(None) => {}
+                    Err(e) => self.toast("Start at boot", &e.to_string(), None, None),
+                }
+                return;
+            }
             Key::Login => {
                 if let Err(e) = crate::login::set(!crate::login::on()) {
                     self.toast("Open at login", &e.to_string(), None, None);

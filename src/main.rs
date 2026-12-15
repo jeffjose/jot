@@ -26,6 +26,7 @@ mod keys;
 mod debuglog;
 mod layout;
 mod login;
+mod boot;
 mod mux;
 mod persist;
 mod palette;
@@ -200,7 +201,8 @@ fn main() {
     if args.first().is_some_and(|a| a == "serve") {
         let Some(path) = args.get(1) else { return eprintln!("jot serve: which socket?") };
         let handover = args.iter().position(|a| a == "--handover").and_then(|i| args.get(i + 1)).map(std::path::Path::new);
-        return mux::server::run(std::path::Path::new(path), handover);
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        return mux::server::run(std::path::Path::new(path), handover, has("--boot"), has("--stay"));
     }
     // `jot web-host PORT`: jot in a browser, given by this machine's
     // session (started by jot serve).
@@ -290,6 +292,7 @@ fn main() {
     }
     if !quake_mode() {
         login::mend();
+        boot::mend();
     }
     let config = persist::load_config();
     // The quake window has its own panes; the last session saved is the main

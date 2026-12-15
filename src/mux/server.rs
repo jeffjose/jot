@@ -1168,7 +1168,8 @@ impl Server {
 /// `jot serve PATH`: the session, until its last pane ends. With a
 /// handover file, the session the server before this one (in this same
 /// process) handed over: its panes and socket taken up as they were.
-pub fn run(path: &Path, handover: Option<&Path>) {
+pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
+    STAY.store(boot || stay, Ordering::Relaxed);
     use std::os::fd::{AsRawFd, FromRawFd};
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
@@ -1182,7 +1183,13 @@ pub fn run(path: &Path, handover: Option<&Path>) {
         }
         // A session started afresh: the last one kept apart first, for jot
         // restore, whatever this one saves over session.toml.
-        None => match { crate::persist::keep_last_session(); UnixListener::bind(path) } {
+        // Started by the machine: not over one running (a window's), and its
+        // socket, left from before the restart, taken.
+        None if boot && UnixStream::connect(path).is_ok() => {
+            crate::debuglog::log("session: one runs already; not started at boot");
+            return;
+        }
+        None => match { crate::persist::keep_last_session(); if boot { let _ = std::fs::remove_file(path); } UnixListener::bind(path) } {
             Ok(l) => (Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), reopen: None, projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), main_seen: false }, l),
             Err(e) => {
                 eprintln!("jot serve: {}: {e}", path.display());
@@ -1190,6 +1197,10 @@ pub fn run(path: &Path, handover: Option<&Path>) {
             }
         },
     };
+    // At boot, the last session back, its terminals with no window.
+    if boot && handover.is_none() && crate::persist::load_config().restore != "never" {
+        s.bring_back(&tx);
+    }
     let listener_fd = listener.as_raw_fd();
     {
         let tx = tx.clone();
@@ -1488,7 +1499,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                         s.left.push((name, l));
                     }
                     s.save();
-                    if s.panes.is_empty() && s.windows.is_empty() {
+                    if s.panes.is_empty() && s.windows.is_empty() && !stays() {
                         break;
                     }
                 }
@@ -1516,7 +1527,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                 s.panes.remove(&id);
                 s.tell_numbers(None);
                 crate::pty::reap();
-                if s.panes.is_empty() && s.windows.is_empty() {
+                if s.panes.is_empty() && s.windows.is_empty() && !stays() {
                     break;
                 }
             }
@@ -1559,7 +1570,7 @@ pub fn run(path: &Path, handover: Option<&Path>) {
                 }
                 // Started but never taken up: nothing to keep it, but a
                 // browser that may come.
-                if !web.as_ref().is_some_and(|w| w.on()) && s.windows.is_empty() && s.panes.is_empty() && started.elapsed() > Duration::from_secs(30) {
+                if !stays() && !web.as_ref().is_some_and(|w| w.on()) && s.windows.is_empty() && s.panes.is_empty() && started.elapsed() > Duration::from_secs(30) {
                     break;
                 }
             }
@@ -1804,7 +1815,11 @@ impl Server {
             keep_on_exec(*fd, true);
         }
         let c = |s: &str| std::ffi::CString::new(s).unwrap_or_default();
-        let args = [c("jot"), c("serve"), c(&path.to_string_lossy()), c("--handover"), c(&file.to_string_lossy())];
+        // Kept running with nothing in it, if it was (the machine's).
+        let mut args = vec![c("jot"), c("serve"), c(&path.to_string_lossy()), c("--handover"), c(&file.to_string_lossy())];
+        if stays() {
+            args.push(c("--stay"));
+        }
         let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
         let exe = c(exe);
@@ -2300,5 +2315,138 @@ mod title_tests {
         assert_eq!(last_title(b"plain output"), None);
         assert_eq!(last_title(b"\x1b]0;cut off"), None);
         assert_eq!(last_title(b"\x1b]7;file://host/dir\x07"), None, "not a title");
+    }
+}
+
+/// Started by the machine at boot (jot.service, `jot serve PATH --boot`):
+/// kept running with no window and no terminal, and across jot restart.
+static STAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kept running with nothing in it, as a session the machine started is.
+pub fn stays() -> bool {
+    STAY.load(Ordering::Relaxed)
+}
+
+impl Server {
+    /// The last session brought back with no window: each of this machine's
+    /// terminals started again where it was, its program resumed (an agent's
+    /// session), what it held above its prompt; its workspaces kept as a
+    /// window that left them, for the first window to take up.
+    fn bring_back(&mut self, tx: &Sender<Ev>) {
+        use crate::persist::{Session, Spec};
+        let Some(mut last) = std::fs::read_to_string(crate::persist::last_session_path()).ok().and_then(|t| toml::from_str::<Session>(&t).ok()) else { return };
+        let resume = std::mem::take(&mut last.resume);
+        let desktop = self.desktop.clone().or_else(find_desktop).unwrap_or_default();
+        // Its terminals by their names for good: one in a layout and its
+        // saved shape is one terminal.
+        let mut started: HashMap<String, u64> = HashMap::new();
+        let mut walk = |spec: &mut Spec, s: &mut Server| {
+            fn each(spec: &mut Spec, f: &mut dyn FnMut(&mut Spec)) {
+                match spec {
+                    Spec::Across { v: kids, .. } | Spec::Down { h: kids, .. } => kids.iter_mut().for_each(|k| each(k, f)),
+                    _ => f(spec),
+                }
+            }
+            each(spec, &mut |p| {
+                let Spec::Pane { cmd, cwd, empty: false, id, host: None, key } = p else { return };
+                let k = key.clone().filter(|k| valid_key(k)).unwrap_or_else(new_key);
+                let pane = match started.get(&k) {
+                    Some(pane) => *pane,
+                    None => {
+                        let dir = cwd.as_deref().map(crate::persist::expand).unwrap_or_else(crate::pty::home);
+                        let dir = if dir.is_dir() { dir } else { crate::pty::home() };
+                        // As a window would start it (App::spawn): what ran in
+                        // it, then its shell, saying it was resumed.
+                        let run = match resume.get(&k) {
+                            Some(r) => format!("{r}; exec env JOT_RESUMED=1 \"$SHELL\""),
+                            None => cmd.clone(),
+                        };
+                        let Some(pane) = s.start(tx, &run, &dir, cmd.clone(), &k, &desktop) else { return };
+                        crate::debuglog::log(format!("session: brought back {k} in {}{}", dir.display(), if resume.contains_key(&k) { ", resumed" } else { "" }));
+                        started.insert(k.clone(), pane);
+                        pane
+                    }
+                };
+                *id = Some(pane);
+                *key = Some(k);
+            });
+        };
+        let mut one = |s: &mut Session, me: &mut Server| {
+            for w in s.workspaces.iter_mut() {
+                for l in [w.layout.as_mut(), w.saved.as_mut()].into_iter().flatten() {
+                    walk(l, me);
+                }
+            }
+            for p in s.popouts.iter_mut() {
+                walk(p, me);
+            }
+            if let Some(r) = s.roamer.as_mut() {
+                walk(&mut r.layout, me);
+            }
+        };
+        // Each window's own when there were several, else the one; what
+        // each held kept by its place, as a window saves it ("1-2").
+        let mut windows = std::mem::take(&mut last.windows);
+        if windows.is_empty() {
+            one(&mut last, self);
+            for (wi, w) in last.workspaces.iter().enumerate() {
+                for (pi, pane) in w.layout.iter().flat_map(crate::persist::ids_in_order).enumerate() {
+                    if let Some((text, when)) = crate::persist::load_scrollback(&format!("{}-{}", wi + 1, pi + 1)) {
+                        let ago = when.elapsed().map(ago).unwrap_or_default();
+                        let mut b = text.into_bytes();
+                        b.extend_from_slice(format!("\x1b[0m\r\n\x1b[2m── kept from the last run, {ago} ago ──\x1b[0m\r\n").as_bytes());
+                        self.output(pane, b);
+                    }
+                }
+            }
+            windows.push(last);
+        } else {
+            for w in windows.iter_mut() {
+                one(w, self);
+            }
+        }
+        for (i, mut w) in windows.into_iter().enumerate() {
+            w.more = 0;
+            if let Ok(text) = toml::to_string(&w) {
+                self.left.push((1 + i as u64, text));
+            }
+        }
+        // Saved from here on, as a window would have it.
+        self.main_seen = true;
+        crate::debuglog::log(format!("session: {} terminals brought back with no window", started.len()));
+    }
+
+    /// A terminal started with no window to show it (bring_back).
+    fn start(&mut self, tx: &Sender<Ev>, run: &str, cwd: &Path, cmd: String, key: &str, desktop: &Env) -> Option<u64> {
+        let (cols, rows, px) = (120, 40, (0, 0));
+        let mut env = desktop.clone();
+        if let Ok(k) = std::ffi::CString::new(key) {
+            env.push((std::ffi::CString::from(c"JOT_PANE_KEY"), Some(k)));
+        }
+        let pty = match Local::spawn(run, cwd, cols, rows, px, &env) {
+            Ok(pty) => pty,
+            Err(e) => {
+                eprintln!("jot serve: could not start a shell: {e}");
+                return None;
+            }
+        };
+        let pane = self.next_pane;
+        self.next_pane += 1;
+        let keys = start_io(tx, pane, &pty);
+        let mut log = Log::default();
+        log.size(cols, rows);
+        let number = self.free_number();
+        self.panes.insert(pane, Pane { key: Some(key.to_string()), pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: Vec::new(), windows: Vec::new(), sizes: HashMap::new(), size: (cols, rows, px), owner: None, number, title: String::new() });
+        Some(pane)
+    }
+}
+
+/// How long ago, as a pane's kept scrollback says it.
+fn ago(d: Duration) -> String {
+    match d.as_secs() {
+        s if s < 90 => format!("{s} s"),
+        s if s < 90 * 60 => format!("{} min", s / 60),
+        s if s < 36 * 3600 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86400),
     }
 }
