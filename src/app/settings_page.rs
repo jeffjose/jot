@@ -543,13 +543,35 @@ impl App {
         let at = |choices: &[&str], now: &str| choices.iter().position(|n| n.eq_ignore_ascii_case(now)).unwrap_or(0);
         let switch = |page, group, name, also, key, on| Line { page, group, name, also, ctls: vec![Ctl::Switch(key, on)], reset: reset(key), ..Default::default() };
         let mut out = vec![
-            switch(GENERAL, "Startup", "Start at boot", "restart reboot systemd service background keep running terminals", Key::Boot, (st.section == GENERAL || !st.search.text.is_empty()) && crate::boot::on()),
             switch(GENERAL, "Startup", "Open at login", "autostart boot start", Key::Login, (st.section == GENERAL || !st.search.text.is_empty()) && crate::login::on()),
             Line { page: GENERAL, group: "Startup", name: "Last session", also: "restore resume reboot", ctls: vec![Ctl::Seg(Key::Restore, &["Restore", "Ask"], at(RESTORES, &c.restore))], reset: reset(Key::Restore), ..Default::default() },
             Line { page: GENERAL, group: "About", name: "Version", also: "about commit", ctls: vec![Ctl::Text(crate::version().trim_start_matches("jot ").to_string()), Ctl::Icon(icons::COPY, Hit::CopyVersion)], ..Default::default() },
             Line { page: GENERAL, group: "About", name: "Configuration", also: "config.toml file", ctls: vec![Ctl::Text(persist::shorten(&persist::config_path())), Ctl::Button("Open", Hit::OpenConfig)], ..Default::default() },
             Line { page: GENERAL, group: "About", name: "Debug log", also: "file", ctls: vec![Ctl::Text(persist::shorten(&crate::debuglog::log_path())), Ctl::Button("Open", Hit::OpenLog), Ctl::Switch(Key::Debug, crate::debug())], ..Default::default() },
         ];
+        // Start at boot, as it stands, first; what keeps it from working
+        // said with what fixes it.
+        if let Some(b) = &st.boot {
+            let mut boot = Line { page: GENERAL, group: "Startup", name: "Start at boot", also: "restart reboot systemd service background keep running terminals", ..Default::default() };
+            let wanted = c.start_at_boot;
+            match (b.systemd, b.on, b.running) {
+                (false, ..) => boot.left = vec![Left::Text("Needs systemd".into())],
+                (true, false, _) if wanted => {
+                    boot.left = vec![Left::Red("Not enabled".into())];
+                    boot.ctls = vec![Ctl::Button("Fix", Hit::BootFix), Ctl::Switch(Key::Boot, true)];
+                }
+                (true, on, running) => {
+                    boot.left = vec![Left::Text(if !on { String::new() } else if running { "Running".into() } else { "From the next restart".into() })];
+                    boot.ctls = vec![Ctl::Switch(Key::Boot, on)];
+                }
+            }
+            out.insert(0, boot);
+            // Started as the machine starts only with Linger on; without it,
+            // at the next login.
+            if b.systemd && b.on && !b.linger {
+                out.insert(1, Line { page: GENERAL, group: "Startup", name: "Before login", find: "Start before login", also: "linger boot loginctl", under: true, left: vec![Left::Red("Off: starts at login".into())], ctls: vec![Ctl::Icon(icons::COPY, Hit::CopyLinger), Ctl::Button("Turn on", Hit::LingerFix)], ..Default::default() });
+            }
+        }
         // Only a machine has a boot: a browser's tab shows what its machine has.
         if cfg!(target_arch = "wasm32") {
             out.retain(|l| l.name != "Start at boot");

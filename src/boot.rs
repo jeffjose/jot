@@ -138,3 +138,39 @@ mod tests {
         assert!(unit("/50%/jot", "s", &[]).contains("\"/50%%/jot\""));
     }
 }
+
+/// How it stands, for Settings: whether this machine has systemd, whether
+/// the service is on and running now, and whether it starts before a login.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub systemd: bool,
+    pub on: bool,
+    /// This session is the service's (else a window's: the service takes
+    /// over at the next restart).
+    pub running: bool,
+    pub linger: bool,
+}
+
+/// Looked at now (a few calls to systemctl: when Settings › General opens,
+/// and after something is done there, not as it is drawn).
+pub fn status() -> Status {
+    let systemd = Command::new("systemctl").args(["--user", "--version"]).output().is_ok_and(|o| o.status.success());
+    let running = systemd && Command::new("systemctl").args(["--user", "is-active", UNIT]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "active");
+    Status { systemd, on: on(), running, linger: lingers() }
+}
+
+/// What turns on starting before a login, as it is typed: for the user
+/// themselves, systemd lets them without root on most machines.
+pub fn linger_command() -> String {
+    format!("loginctl enable-linger {}", std::env::var("USER").unwrap_or_default())
+}
+
+/// Starting before a login turned on, as linger_command says.
+pub fn enable_linger() -> std::io::Result<()> {
+    let out = Command::new("loginctl").args(["enable-linger"]).output()?;
+    if out.status.success() && lingers() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(std::io::Error::other(if said.is_empty() { "loginctl could not turn it on".to_string() } else { said }))
+}

@@ -99,6 +99,11 @@ pub enum Hit {
     CopyQuake,
     OpenConfig,
     OpenLog,
+    /// Start at boot: turned on again where it did not take; starting
+    /// before a login turned on, or its command copied to run by hand.
+    BootFix,
+    LingerFix,
+    CopyLinger,
     /// A workspace's row, opened where it is or closed up again; its name's
     /// field; its accent (an index into the accents, or past them for its
     /// own); that typed as hex; its theme's list; the workspace closed.
@@ -212,6 +217,8 @@ pub struct Settings {
     /// The browser's port being typed; how it stood when last drawn.
     pub web_port: Option<TextField>,
     pub web_state: Option<crate::webstate::State>,
+    /// Start at boot as it stands (boot.rs), looked at as General opens.
+    pub boot: Option<crate::boot::Status>,
     /// What was just copied: ticked until the pointer leaves it.
     pub copied: Option<Hit>,
 }
@@ -331,8 +338,17 @@ impl App {
         self.config.machine = read.machine;
         self.config.downloads = read.downloads;
         self.settings = Some(Settings::default());
+        self.boot_looked();
         self.full = true;
         self.redraw();
+    }
+
+    /// Start at boot looked at again, for Settings › General to say.
+    pub(super) fn boot_looked(&mut self) {
+        let status = (!cfg!(target_arch = "wasm32")).then(crate::boot::status);
+        if let Some(s) = &mut self.settings {
+            s.boot = status;
+        }
     }
 
     /// Appearance again, when the theme picker was opened from there.
@@ -652,11 +668,15 @@ impl App {
         let c = &mut self.config;
         let on = match key {
             Key::Boot => {
-                match crate::boot::set(!crate::boot::on()) {
+                // On, or meant to be (on by default, not taken): off.
+                let to = !(crate::boot::on() || self.config.start_at_boot);
+                self.config.start_at_boot = to;
+                match crate::boot::set(to) {
                     Ok(Some(said)) => self.toast("Start at boot", &said, None, None),
                     Ok(None) => {}
                     Err(e) => self.toast("Start at boot", &e.to_string(), None, None),
                 }
+                self.boot_looked();
                 return;
             }
             Key::Login => {
@@ -822,6 +842,9 @@ impl App {
                     s.search = TextField::default();
                     s.searching = false;
                 }
+                if i == GENERAL {
+                    self.boot_looked();
+                }
             }
             Hit::Search => {
                 if let Some(s) = &mut self.settings {
@@ -862,6 +885,24 @@ impl App {
             Hit::CopyVersion | Hit::CopyQuake => {
                 let text = if hit == Hit::CopyVersion { crate::version() } else { "jot --quake".to_string() };
                 self.clip_set(text, false);
+                if let Some(s) = &mut self.settings {
+                    s.copied = Some(hit);
+                }
+            }
+            Hit::BootFix => {
+                if let Err(e) = crate::boot::set(true) {
+                    self.toast("Start at boot", &e.to_string(), None, None);
+                }
+                self.boot_looked();
+            }
+            Hit::LingerFix => {
+                if let Err(e) = crate::boot::enable_linger() {
+                    self.toast("Start before login", &format!("{e}. Run it yourself: sudo {}", crate::boot::linger_command()), None, None);
+                }
+                self.boot_looked();
+            }
+            Hit::CopyLinger => {
+                self.clip_set(crate::boot::linger_command(), false);
                 if let Some(s) = &mut self.settings {
                     s.copied = Some(hit);
                 }
@@ -1145,7 +1186,7 @@ impl App {
                 full.to_string()
             }
             Hit::MachineWhy(i) => self.machine_rows().get(*i)?.why.clone()?,
-            h @ (Hit::CopyVersion | Hit::CopyQuake | Hit::WebCopy) => if s.copied == Some(*h) { "Copied" } else { "Copy" }.into(),
+            h @ (Hit::CopyVersion | Hit::CopyQuake | Hit::WebCopy | Hit::CopyLinger) => if s.copied == Some(*h) { "Copied" } else { "Copy" }.into(),
             Hit::Reset(_) | Hit::ResetFont(_) | Hit::QuakeSize => "Reset".into(),
             _ => return None,
         };
