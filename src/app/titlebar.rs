@@ -501,7 +501,7 @@ impl App {
                 self.new_workspace();
             }
             Some(TitleHit::Find) => self.open_palette(),
-            Some(TitleHit::Roamer) => self.toggle_roam(),
+            Some(TitleHit::Roamer) => self.roam_button(),
             Some(TitleHit::Panel(i)) => self.panel_toggle(super::panel::PANELS[(i as usize).min(2)]),
             Some(TitleHit::Update) => {
                 self.update_card_toggle();

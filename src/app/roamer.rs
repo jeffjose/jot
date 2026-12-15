@@ -212,6 +212,18 @@ impl App {
         }
     }
 
+    /// The title bar's roamer button: shown, it is put away; else brought.
+    /// (Not as Alt `, which takes the keys to it first: to be in it, it is
+    /// clicked, as any pane is.)
+    pub(super) fn roam_button(&mut self) {
+        let seen = self.roam_beside() || self.roamer.slide.is_some_and(|(show, ..)| show);
+        if seen {
+            self.put_roamer_away();
+        } else {
+            self.bring_roamer();
+        }
+    }
+
     pub(super) fn bring_roamer(&mut self) {
         if self.roamer.ws.is_none() {
             let cwd = self.roamer.cwd.clone().or_else(|| self.focused().and_then(|f| self.panes.get(&f)).filter(|p| !p.pty.remote()).and_then(|p| p.pty.cwd())).unwrap_or_else(pty::home);
