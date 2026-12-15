@@ -115,6 +115,9 @@ pub struct Look {
     pub theme: Option<String>,
     /// Its panes' background washed toward its color, 0 to 100.
     pub tint: Option<u8>,
+    /// A pane's text, steps larger (or smaller) than the window's: Ctrl
+    /// Shift = and −. Panes only.
+    pub size: Option<i32>,
 }
 
 impl Look {
@@ -128,6 +131,7 @@ impl Look {
             "color" => self.color = u32::from_str_radix(value, 16).ok(),
             "theme" => self.theme = Some(value.to_string()),
             "tint" => self.tint = value.parse().ok(),
+            "size" => self.size = value.parse().ok().filter(|s: &i32| *s != 0),
             _ => {}
         }
     }
@@ -145,6 +149,9 @@ impl Look {
         }
         if let Some(t) = self.tint {
             out += &format!("{kind}\t{who}\ttint\t{t}\n");
+        }
+        if let Some(s) = self.size {
+            out += &format!("{kind}\t{who}\tsize\t{s}\n");
         }
         out
     }
@@ -782,6 +789,9 @@ mod tests {
         let mut b = ByHand::default();
         b.panes.insert(1, Some("jot".into()));
         b.pane_looks.insert(1, Look { color: Some(0x12A594), theme: Some("Rosé Pine".into()), ..Look::default() });
+        // A pane's own text size (textsize.rs), larger or smaller.
+        b.pane_looks.insert(2, Look { size: Some(3), ..Look::default() });
+        b.pane_looks.insert(3, Look { size: Some(-2), ..Look::default() });
         b.looks.insert("side quest".into(), Look { icon: Some('\u{e31b}'), tint: Some(30), ..Look::default() });
         b.folders.insert("jot".into(), vec!["~/scripts/jot".into(), "~/scripts/jot-mach".into()]);
         let text = format!("session\t100\n{}", b.text());
@@ -972,6 +982,7 @@ impl Told {
             color: hex(i + 1),
             theme: Some(get(i + 2).to_string()).filter(|t| !t.is_empty()),
             tint: get(i + 3).parse().ok(),
+            size: None,
         };
         let project = Some(get(0)).filter(|n| !n.is_empty()).map(|n| {
             let mut p = project_named(n);
@@ -1069,8 +1080,8 @@ mod told_tests {
         p.colored = true;
         let t = Told {
             project: Some(p),
-            look: Look { icon: None, color: Some(0x12A594), theme: Some("Nord".into()), tint: Some(30) },
-            own: Look { icon: Some('\u{e011}'), color: None, theme: None, tint: None },
+            look: Look { icon: None, color: Some(0x12A594), theme: Some("Nord".into()), tint: Some(30), size: None },
+            own: Look { icon: Some('\u{e011}'), color: None, theme: None, tint: None, size: None },
             name: Some("builds".into()),
         };
         assert_eq!(Told::decode(&t.encode()), t);

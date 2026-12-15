@@ -806,7 +806,7 @@ impl App {
     pub(super) fn make_card(&mut self) -> Option<Card> {
         let link = self.link.clone()?;
         let p = self.panes.get(&link.pane)?;
-        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (cw, ch) = self.cell_for(p);
         // The row of it the pointer is on, else its first.
         let rows: Vec<Rect> = link.spans.iter().map(|s| Rect { x: p.content.x + s.x0 as i32 * cw, y: p.content.y + s.y as i32 * ch, w: (s.x1 - s.x0 + 1) as i32 * cw, h: ch }).collect();
         let (px, py) = self.pointer;

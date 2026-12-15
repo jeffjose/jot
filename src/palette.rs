@@ -111,6 +111,9 @@ pub enum Action {
     WorkspaceUndo(usize),
     /// A pane shown for a look kept, its workspace saved with it.
     KeepPane(u64),
+    /// The pane you are in, its own text a step larger (1), smaller (-1),
+    /// or (0) the window's again (textsize.rs).
+    PaneText(i32),
     WorkspaceSaveAsNew(usize),
     WorkspaceDuplicate(usize),
     WorkspaceMove(usize, i32),

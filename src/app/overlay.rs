@@ -462,6 +462,8 @@ impl App {
             Action::WorkspaceRevert(wi) => self.revert_workspace(if wi == usize::MAX { self.current } else { wi }),
             Action::WorkspaceUndo(wi) => self.undo_layout(if wi == usize::MAX { self.current } else { wi }),
             Action::KeepPane(id) => self.keep_pane(id),
+            Action::PaneText(0) => self.pane_text_step(None),
+            Action::PaneText(d) => self.pane_text_step(Some(d)),
             Action::WorkspaceSaveAsNew(wi) => self.copy_workspace(wi, true),
             Action::WorkspaceDuplicate(wi) => self.copy_workspace(wi, false),
             Action::WorkspaceMove(wi, by) => self.move_workspace(wi, by),
@@ -784,6 +786,9 @@ impl App {
             c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
             c("Minimize", "", Action::Minimize),
             c("Pop out", "Alt Shift O", Action::PopOut),
+            c("Text larger", "Ctrl Shift =", Action::PaneText(1)),
+            c("Text smaller", "Ctrl Shift −", Action::PaneText(-1)),
+            if focused.is_some_and(|f| self.panes.get(&f).is_some_and(|p| p.font_step != 0)) { c("Window's text size", "Ctrl Shift 0", Action::PaneText(0)) } else { None },
             c(&self.promote_label(), "Alt Shift R", Action::Promote),
             c("Swap terminal…", "Alt '", Action::PickTerminal),
             c("Make empty space", "", Action::MakeSpace),
@@ -1337,6 +1342,7 @@ impl App {
             Tag::Split => vec![c("Split right", "Alt V", Action::Split(Dir::Across)), c("Split down", "Alt S", Action::Split(Dir::Down)), c("Split left", "Alt Shift V", Action::SplitBefore(Dir::Across)), c("Split up", "Alt Shift S", Action::SplitBefore(Dir::Down))],
             Tag::Close => vec![c("Close pane", "Alt X", Action::Close), c("Kill terminal", "", Action::EndPane)],
             Tag::Keep => vec![c("Keep", "click", Action::KeepPane(id))],
+            Tag::TextSize => vec![c("Text larger", "Ctrl Shift =", Action::PaneText(1)), c("Text smaller", "Ctrl Shift −", Action::PaneText(-1)), c("Window's text size", "click", Action::PaneText(0))],
             Tag::Project | Tag::PaneCog | Tag::Pin | Tag::Job | Tag::History | Tag::Bell | Tag::Stop => Vec::new(),
         };
         while matches!(items.last(), Some(None)) {

@@ -48,6 +48,7 @@ pub(crate) mod links;
 #[cfg(not(test))]
 mod links;
 mod away;
+mod textsize;
 pub(crate) mod quake;
 mod float;
 mod foot;
@@ -219,6 +220,8 @@ pub struct Pane {
     pub(super) caption_due: bool,
     /// Where ssh typed in it took its rows to another machine (away.rs).
     pub(super) logins: Vec<away::Login>,
+    /// Its text, steps from the window's (textsize.rs); 0 the window's.
+    pub(super) font_step: i32,
     /// Its header had a clock at the last tick: drawn once more when it
     /// has none, the command done.
     pub(super) clocked: bool,
@@ -610,6 +613,8 @@ pub struct App {
     /// found, by where it was found, so it stays the same Far.
     hops_at: Instant,
     hop_fars: HashMap<String, Arc<crate::far::Far>>,
+    /// Fonts for panes at their own text size, by their step (textsize.rs).
+    pane_fonts: HashMap<i32, Fonts>,
     card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
     card_infos: HashMap<std::path::PathBuf, String>,
     card_info_asked: std::collections::HashSet<std::path::PathBuf>,
@@ -1128,6 +1133,7 @@ impl App {
             sel_copy: None,
             hops_at: Instant::now(),
             hop_fars: HashMap::new(),
+            pane_fonts: HashMap::new(),
             card_thumbs: HashMap::new(),
             card_infos: HashMap::new(),
             card_info_asked: Default::default(),
@@ -1415,8 +1421,16 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, theirs: false, fg_since: (0, Instant::now()), caption_due: false, clocked: false, logins: Vec::new() },
+            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, theirs: false, fg_since: (0, Instant::now()), caption_due: false, clocked: false, logins: Vec::new(), font_step: 0 },
         );
+        // Its own text size, as it was kept (textsize.rs): this computer's.
+        let step = self.panes.get(&id).filter(|p| p.pty.machine == 0).and_then(|p| projects::pane_look(p.pty.pane).size).unwrap_or(0);
+        if step != 0 {
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.font_step = step;
+            }
+            self.ensure_pane_fonts(step);
+        }
         if let Some(p) = self.panes.get_mut(&id).filter(|_| past) {
             p.shell.used = true;
         }
@@ -1443,11 +1457,12 @@ impl App {
         }
         let (now_ms, now_inst) = (crate::mux::now_ms(), Instant::now());
         for (id, log) in std::mem::take(&mut self.replays) {
+            let cell = self.pane_cell(id);
             for e in crate::mux::log_entries(&log) {
                 let Some(p) = self.panes.get_mut(&id) else { break };
                 match e {
                     crate::mux::Entry::Size(cols, rows) => {
-                        let (cw, ch) = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
+                        let (cw, ch) = (cell.0 as u32, cell.1 as u32);
                         p.term.resize(cols, rows, cw, ch);
                         p.cols = cols;
                         p.rows = rows;
@@ -1830,11 +1845,12 @@ impl App {
         // Room around the text, as VS Code's terminal leaves: at the sides,
         // above, and below, the same (the last row never on the pane's
         // rounded edge; what whole rows leave is split above and below).
-        let (cw, ch, cap, pad, top, bottom) = (self.fonts.cell_w, self.fonts.cell_h, self.caption_h(), self.px(12.0), self.px(8.0), self.px(8.0));
+        let (cap, pad, top, bottom) = (self.caption_h(), self.px(12.0), self.px(8.0), self.px(8.0));
         let fit: Vec<(PaneId, Rect, Rect, u16, u16)> = shown
             .iter()
             .map(|&(id, rect)| {
                 let (bar, qbar) = (self.bar_height(id), self.qbar_height(id));
+                let (cw, ch) = self.pane_cell(id);
                 let content = Rect { x: rect.x + pad, y: rect.y + cap + top + qbar, w: (rect.w - 2 * pad).max(0), h: (rect.h - cap - top - bottom - bar - qbar).max(0) };
                 let cols = (content.w / cw).clamp(1, u16::MAX as i32) as u16;
                 let rows = (content.h / ch).clamp(1, u16::MAX as i32) as u16;
@@ -1863,6 +1879,8 @@ impl App {
         let on_screen: Vec<PaneId> = shown.iter().take(here).map(|(id, _)| *id).collect();
         for (id, rect, content, cols, rows) in sized {
             let bar_h = self.bar_height(id);
+            // (Its own cell: textsize.rs.)
+            let (cw, ch) = self.pane_cell(id);
             let Some(p) = self.panes.get_mut(&id) else { continue };
             p.bar_h = bar_h;
             if !on_screen.contains(&id) || self.behind.is_some() {
@@ -2232,6 +2250,7 @@ impl App {
     /// The fonts made again, after a setting of theirs changed.
     fn reload_fonts(&mut self) {
         self.fonts = Fonts::new(&self.font_choice(), self.scale);
+        self.rebuild_pane_fonts();
         self.relayout();
     }
 
@@ -2247,6 +2266,7 @@ impl App {
         }
         self.unsaved = true;
         self.fonts = Fonts::new(&self.font_choice(), self.scale);
+        self.rebuild_pane_fonts();
         // Its programs told the new size once the presses stop, not at each:
         // each telling has them draw all they show again.
         self.size_settle = Some(Instant::now() + SIZE_SETTLE);
@@ -2518,6 +2538,11 @@ impl App {
                 // As a browser's new window: another view of the session's
                 // workspaces.
                 KeyCode::KeyN => self.new_window(),
+                // The pane you are in alone, its text larger, smaller, the
+                // window's again (Ctrl = and − are the window's): textsize.rs.
+                KeyCode::Equal | KeyCode::NumpadAdd => self.pane_text_step(Some(1)),
+                KeyCode::Minus | KeyCode::NumpadSubtract => self.pane_text_step(Some(-1)),
+                KeyCode::Digit0 | KeyCode::Numpad0 => self.pane_text_step(None),
                 KeyCode::ArrowUp => self.jump_prompt(-1),
                 KeyCode::ArrowDown => self.jump_prompt(1),
                 KeyCode::KeyE => self.open_editor(),
@@ -2838,8 +2863,9 @@ impl App {
         ids.into_iter().find_map(|id| {
             let p = self.panes.get(&id)?;
             p.rect.contains(x, y).then(|| {
-                let cx = ((x - p.content.x).max(0) / self.fonts.cell_w).min(p.cols as i32 - 1) as u16;
-                let cy = ((y - p.content.y).max(0) / self.fonts.cell_h).min(p.rows as i32 - 1) as u16;
+                let (cw, ch) = self.cell_for(p);
+                let cx = ((x - p.content.x).max(0) / cw).min(p.cols as i32 - 1) as u16;
+                let cy = ((y - p.content.y).max(0) / ch).min(p.rows as i32 - 1) as u16;
                 (id, (cx, cy))
             })
         })
@@ -2849,7 +2875,7 @@ impl App {
     /// of the scrollback and screen together. Those from the scrollback that
     /// fill a pane taller than its terminal (see place) are in it too.
     fn text_cell(&self, p: &Pane, x: i32, y: i32) -> (u16, u64) {
-        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (cw, ch) = self.cell_for(p);
         let (_, offset, _) = p.term.scrollbar();
         let above = ((p.content.y - p.view.y).max(0) / ch) as i64;
         let row = (y - p.content.y).div_euclid(ch) as i64;
@@ -3101,6 +3127,10 @@ impl App {
                     watch::Tag::TeeStop => self.stop_tee(id),
                     watch::Tag::Minimize => self.minimize(id),
                     watch::Tag::Keep => self.keep_pane(id),
+                    watch::Tag::TextSize => {
+                        self.set_focus(id);
+                        self.pane_text_step(None);
+                    }
                     watch::Tag::Pin => {
                         self.set_focus(id);
                         self.open_roam_menu();
@@ -3744,7 +3774,8 @@ impl App {
                 // what the program draws for it (as Claude Code redraws its
                 // foot) lands where it should.
                 Output::Size(id, cols, rows) => {
-                    let (cw, ch) = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
+                    let (cw, ch) = self.pane_cell(id);
+                    let (cw, ch) = (cw as u32, ch as u32);
                     // Answering for it while it is at this window's size.
                     // Any of its views here: one in a workspace not shown
                     // keeps an old size.
@@ -4298,7 +4329,17 @@ impl App {
         (Rect { x: view.x + sx * cw, y: view.y + sy * ch, w: view.w - sx * cw, h: view.h - sy * ch }, above)
     }
 
+    /// A pane drawn: at its own text size, its fonts in the window's place
+    /// while it is (textsize.rs).
     fn draw_pane(&mut self, id: PaneId, n: usize, full: bool, focused: bool) {
+        let swapped = self.swap_pane_fonts(id);
+        self.draw_pane_inner(id, n, full, focused);
+        if swapped {
+            self.unswap_pane_fonts(id);
+        }
+    }
+
+    fn draw_pane_inner(&mut self, id: PaneId, n: usize, full: bool, focused: bool) {
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
         let cap_h = self.caption_h();
         let (sel, tfg) = (self.cur_theme.selection, self.cur_theme.fg);
@@ -5029,6 +5070,10 @@ impl App {
         // Shown for a look (draft.rs): a click keeps it.
         if self.is_peek(id) && self.ws().root.contains(id) {
             tags.push((Some(watch::Tag::Keep), "keep".into(), 0x8B8D98));
+        }
+        // Its own text size, a step or more off the window's (textsize.rs).
+        if let Some(s) = self.pane_step_label(id) {
+            tags.push((Some(watch::Tag::TextSize), s, 0x8B8D98));
         }
         if copying {
             tags.push((None, "scroll".into(), 0xFFC53D));
@@ -5844,6 +5889,7 @@ impl ApplicationHandler<()> for App {
         self.scale = window.scale_factor() as f32;
         if (self.scale - 1.0).abs() > 1e-4 {
             self.fonts = Fonts::new(&self.font_choice(), self.scale);
+            self.rebuild_pane_fonts();
         }
         let size = window.inner_size();
         self.canvas.resize(size.width as i32, size.height as i32);
@@ -6174,12 +6220,17 @@ impl App {
         if let Some(at) = self.size_settle {
             if at <= Instant::now() {
                 self.size_settle = None;
-                let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+                let (fw, fh) = (self.fonts.cell_w, self.fonts.cell_h);
                 for (id, p) in self.panes.iter_mut() {
                     let Some((cols, rows)) = p.untold.take().filter(|s| *s != p.want) else { continue };
                     crate::debuglog::log(format!("pane {id:x}: {}x{} -> {cols}x{rows}", p.want.0, p.want.1));
                     p.want = (cols, rows);
                     p.resized = Instant::now();
+                    // (Its own cell: textsize.rs.)
+                    let (cw, ch) = match self.pane_fonts.get(&p.font_step).filter(|_| p.font_step != 0) {
+                        Some(f) => (f.cell_w, f.cell_h),
+                        None => (fw, fh),
+                    };
                     p.pty.resize(cols, rows, ((cols as i32 * cw) as u32, (rows as i32 * ch) as u32));
                 }
             } else {
@@ -6989,7 +7040,7 @@ impl App {
     /// shows it.
     fn refill(&mut self, k: usize, h: crate::mux::Held) -> Result<(), crate::mux::Held> {
         let id = crate::mux::app_id(k, h.pane);
-        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (cw, ch) = self.pane_cell(id);
         let (scrollback, ..) = (self.config.scrollback,);
         let Some(p) = self.panes.get_mut(&id) else { return Err(h) };
         // Its size here told again: a session reached again (restarted, or

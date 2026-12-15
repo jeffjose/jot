@@ -125,7 +125,7 @@ impl App {
             // to another machine says so in a small label at its foot.
             if let (Some((todo, say)), Some(p)) = (self.drop_on(&what, on), self.panes.get(&on)) {
                 let (r, content, cur) = (p.rect, p.content, p.term.cursor());
-                let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+                let (cw, ch) = self.cell_for(p);
                 self.float_save(r);
                 match todo {
                     DropDo::Insert(text) => {

@@ -55,7 +55,11 @@ time, and the reader always knows what it means.
 
 - **Geist** for the interface, **Fira Code** in the terminal. One UI size
   (13 px) with a small one for counts and keys; hierarchy comes from
-  `text` / `dim` / `faint`, not from sizes.
+  `text` / `dim` / `faint`, not from sizes. The terminal's text: Ctrl = and
+  Ctrl − the window's, every pane's; Ctrl Shift = and Ctrl Shift − the pane
+  you are in alone, in steps over the window's (so it keeps its lead as
+  the window's changes), "+2" in its header (a click, or Ctrl Shift 0,
+  gives it the window's again), kept with its own look (textsize.rs).
 - **Settings** (settings.rs, settings_page.rs; the "jot: Settings" canvas):
   seven pages and a field that finds a setting in any of them. One line a
   setting: a plain name of a word or three, its control at the right, no

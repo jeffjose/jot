@@ -1528,7 +1528,7 @@ impl App {
         }
         let Some(picked) = &self.pchips.picked else { return };
         let Some(p) = self.panes.get(&id) else { return };
-        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (cw, ch) = self.cell_for(p);
         let (_, offset, _) = p.term.scrollbar();
         let content = p.content;
         let (x, below, above) = match picked.place {
@@ -2022,7 +2022,7 @@ impl App {
         }
         let offers = self.at_offers();
         let Some(p) = self.panes.get(&at.pane) else { return };
-        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (cw, ch) = self.cell_for(p);
         // Where the cursor is, as the pane or its editor draws it: its cell's
         // top left, the ground there, and the right edge of the text.
         let (cx, cy, dbg, right) = match at.place {

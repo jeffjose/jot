@@ -450,7 +450,7 @@ impl App {
             return;
         }
         let cur = p.term.cursor();
-        let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        let (cw, ch) = self.cell_for(p);
         let (content, bounds) = (p.content, p.rect);
         let rows = self.slash_rows(&typed, mid);
         // Its left at the slash, one column back from the cursor.

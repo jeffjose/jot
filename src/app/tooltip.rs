@@ -104,6 +104,7 @@ impl App {
                 watch::Tag::Split => "Split right  ·  rest on it for more".to_string(),
                 watch::Tag::Minimize => "Minimize to a row  ·  it runs on".to_string(),
                 watch::Tag::Keep => "Shown for a look, gone after a restart  ·  click or type to keep it".to_string(),
+                watch::Tag::TextSize => "Its own text size  ·  click for the window's  ·  Ctrl Shift 0".to_string(),
                 watch::Tag::Multi => "Multi  ·  click to leave it out".to_string(),
                 watch::Tag::Tee => format!("Writing to {tee}  ·  click for more"),
                 watch::Tag::TeeStop => "Stop writing to the file".to_string(),

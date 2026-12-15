@@ -969,6 +969,9 @@ pub enum Tag {
     /// Beside the running command's clock: Ctrl C to it (Shift: killed), the
     /// job row's Stop now in the header.
     Stop,
+    /// Its own text size (+2), not the window's: a click gives it the
+    /// window's again (textsize.rs).
+    TextSize,
 }
 
 impl App {

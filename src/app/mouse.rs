@@ -14,7 +14,8 @@ impl App {
 
     /// Sends the mouse to pane `id`'s program. `button` is libghostty's.
     pub(super) fn send_mouse(&mut self, id: PaneId, action: sys::GhosttyMouseAction, button: Option<sys::GhosttyMouseButton>) {
-        let (cw, ch) = (self.fonts.cell_w as u32, self.fonts.cell_h as u32);
+        let (cw, ch) = self.pane_cell(id);
+        let (cw, ch) = (cw as u32, ch as u32);
         let m = self.mods;
         let mut mods = 0u16;
         for (on, bit) in [(m.shift_key(), sys::GHOSTTY_MODS_SHIFT), (m.control_key(), sys::GHOSTTY_MODS_CTRL), (m.alt_key(), sys::GHOSTTY_MODS_ALT)] {
