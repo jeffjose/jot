@@ -1007,15 +1007,49 @@ pub fn listing_dir(command: &str, cwd: &std::path::Path) -> Option<std::path::Pa
     listing_dir_on(command, cwd, &Disk::here())
 }
 
+/// A command's words as its shell reads them, up to where another command
+/// begins (|, ;, &&, ||, &): quotes and a backslash keep spaces in one
+/// word (`ls -l "Trip 2026" | cut -c30-` is ls, -l, Trip 2026).
+fn shell_words(command: &str) -> Vec<String> {
+    let (mut out, mut word, mut any) = (Vec::new(), String::new(), false);
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') if chars.peek().is_some_and(|n| matches!(n, '"' | '\\' | '$' | '`')) => word.extend(chars.next()),
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                any = true;
+            }
+            (None, '\\') => word.extend(chars.next()),
+            (None, '|' | ';' | '&') => break,
+            (None, c) if c.is_whitespace() => {
+                if any || !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                any = false;
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    if any || !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
 /// The same, on a disk that may be another machine's.
 pub fn listing_dir_on(command: &str, cwd: &std::path::Path, disk: &Disk) -> Option<std::path::PathBuf> {
-    let mut words = command.split_whitespace();
+    let words = shell_words(command);
+    let mut words = words.iter();
     let program = words.next()?.rsplit('/').next()?;
     if !["ls", "ll", "la", "l", "lsd", "exa", "eza", "dir", "tree"].contains(&program) {
         return None;
     }
     let dir = words.filter(|w| !w.starts_with('-')).last()?;
-    let dir = dir.trim_matches(|c| c == '"' || c == '\'');
+    let dir = dir.as_str();
     let path = match dir.strip_prefix("~/") {
         Some(rest) => disk.home.join(rest),
         None if dir == "~" => disk.home.clone(),
@@ -1172,11 +1206,36 @@ impl App {
         Some(Link { pane: id, spans, target, machine: place.machine, on: place.on, cwd: place.cwd })
     }
 
+    /// The command whose output row `row` is in: as the shell's marks say,
+    /// else as the screen says, for a shell that does not mark its prompts
+    /// (another machine's, over ssh): the nearest line above with a prompt's
+    /// end (`$ `, `% `, `# `, `❯ `, `> `) and a command after it. Only a
+    /// listing's is any use (listing_dir), so the search stops at the first
+    /// command found, whatever it is.
+    fn listing_of(p: &Pane, row: u64) -> Option<String> {
+        if let Some(b) = p.shell.blocks.iter().rev().find(|b| b.row < row && row <= b.end) {
+            return Some(b.command.clone());
+        }
+        let mut chars = Vec::new();
+        for r in (row.saturating_sub(200)..row).rev() {
+            p.term.screen_row_chars(r, p.cols, &mut chars);
+            let line: String = chars.iter().map(|c| if *c == '\0' { ' ' } else { *c }).collect();
+            let after = ["$ ", "% ", "# ", "❯ ", "> "].iter().filter_map(|m| line.find(m).map(|i| i + m.len())).min();
+            if let Some(cmd) = after.map(|i| line[i..].trim()).filter(|c| !c.is_empty()) {
+                return Some(cmd.to_string());
+            }
+        }
+        None
+    }
+
     /// The path at character `at` of `text`, on the machine `place` is:
     /// this computer's disk here; asked of that machine elsewhere; taken as
     /// written where it cannot be asked.
     fn path_in(&self, p: &Pane, place: &away::Place, row: u64, text: &[char], at: usize) -> Option<(usize, usize, Target)> {
         let block = p.shell.blocks.iter().rev().find(|b| b.row < row && row <= b.end);
+        // (On another machine, its shell unmarked: the command read off the
+        // screen, above.)
+        let listing = if place.far.is_some() { Self::listing_of(p, row) } else { None };
         match &place.far {
             None => {
                 let cwd = place.cwd.as_ref()?;
@@ -1192,10 +1251,52 @@ impl App {
             Some(far) => {
                 let disk = Disk { home: PathBuf::from("~"), meta: &|path| far.meta(path) };
                 let cwd = place.cwd.clone().unwrap_or_default();
-                let listed = block.filter(|_| place.cwd.is_some()).and_then(|b| listing_dir_on(&b.command, &cwd, &disk));
+                let listed = listing.as_deref().filter(|_| place.cwd.is_some()).and_then(|c| listing_dir_on(c, &cwd, &disk));
                 listed.and_then(|dir| path_on(text, at, &dir, &disk)).or_else(|| path_on(text, at, &cwd, &disk))
             }
         }
+    }
+
+    /// What is selected in pane `id`, when it names a file or a folder on the
+    /// machine row `row` is on ("jot: remote panes", board 13): taken whole,
+    /// as written (spaces and all), from the folder a listing it is in
+    /// lists, else the pane's folder there. None when it names nothing there,
+    /// or nothing is known yet (asked; fsprobe's answer redraws).
+    pub(super) fn selection_link(&self, id: PaneId, row: u64) -> Option<Link> {
+        let p = self.panes.get(&id)?;
+        let raw = p.term.selection_text()?;
+        let text = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim_end_matches([':', ',', ';']);
+        if text.is_empty() || text.contains('\n') || text.len() > 4096 {
+            return None;
+        }
+        let place = self.place_at(id, Some(row));
+        let listing = Self::listing_of(p, row);
+        let far = place.far.clone();
+        if far.as_ref().is_some_and(|f| f.blind()) {
+            return None;
+        }
+        let meta = |path: &std::path::Path| match &far {
+            Some(f) => f.meta(path),
+            None => crate::fsprobe::meta(path),
+        };
+        let disk = Disk { home: if far.is_some() { PathBuf::from("~") } else { crate::pty::home() }, meta: &meta };
+        let cwd = place.cwd.clone();
+        let candidates: Vec<PathBuf> = if text == "~" {
+            vec![disk.home.clone()]
+        } else if let Some(rest) = text.strip_prefix("~/") {
+            vec![disk.home.join(rest)]
+        } else if text.starts_with('/') {
+            vec![PathBuf::from(text)]
+        } else {
+            let listed = cwd.as_ref().and_then(|c| listing.as_deref().and_then(|l| listing_dir_on(l, c, &disk)));
+            listed.into_iter().chain(cwd.clone()).map(|d| d.join(text)).collect()
+        };
+        let target = candidates.into_iter().find_map(|path| match (disk.meta)(&path) {
+            crate::fsprobe::Meta::Dir => Some(Target::Folder(path)),
+            crate::fsprobe::Meta::File => Some(Target::File(path, None)),
+            _ => None,
+        })?;
+        Some(Link { pane: id, spans: Vec::new(), target, machine: place.machine, on: place.on, cwd })
     }
 
     /// The link or path at a point of the window, if any.
@@ -1659,6 +1760,12 @@ mod bare_tests {
         assert_eq!(media, dir.join("media"));
         assert!(super::listing_dir("ls", &dir).is_none());
         assert!(super::listing_dir("cat media", &dir).is_none());
+        // A folder with a space, quoted or escaped, and the rest of a pipe.
+        std::fs::create_dir_all(dir.join("Trip 2026")).unwrap();
+        assert_eq!(super::listing_dir("ls -l 'Trip 2026' | cut -c30-", &dir), Some(dir.join("Trip 2026")));
+        assert_eq!(super::listing_dir("ls \"Trip 2026\"; echo done", &dir), Some(dir.join("Trip 2026")));
+        assert_eq!(super::listing_dir("ls Trip\\ 2026 && pwd", &dir), Some(dir.join("Trip 2026")));
+        assert_eq!(super::shell_words("ls -l \"a b\" c\\ d | x"), ["ls", "-l", "a b", "c d"]);
         let line: Vec<char> = "green.mp4  red.png  shots".chars().collect();
         assert!(matches!(path_at(&line, 12, &media), Some((11, 18, Target::File(..)))));
         let _ = std::fs::remove_dir_all(&dir);

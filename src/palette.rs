@@ -295,6 +295,14 @@ pub enum ChipDo {
     Gif(PathBuf),
     /// The text in a flyout to change before it is copied (promptchips.rs).
     Edit(u64, String),
+    /// The file or folder itself on the clipboard (a file manager pastes it,
+    /// jot's paste types its path); from another machine, fetched into this
+    /// computer's drop folder first.
+    CopyFile(usize, PathBuf),
+    /// Fetched from another machine into this computer's Downloads.
+    Download(usize, PathBuf),
+    /// A file's text, read on another machine.
+    CopyContentsFrom(usize, PathBuf),
 }
 
 #[derive(Clone, Debug)]

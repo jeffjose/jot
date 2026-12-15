@@ -389,6 +389,19 @@ time, and the reader always knows what it means.
   name: no Peek and no Open of it until it can be fetched. Where jot
   cannot ask (mosh, ssh inside another machine's pane, no answer), a
   word with a slash is something to copy, as written.
+- **A path selected by hand** ("jot: remote panes", boards 12 to 15): text
+  selected that names a file or a folder on the machine it is on (as
+  written, spaces and all; from the folder the listing above it lists,
+  read off the screen where the shell does not mark its prompts, else the
+  pane's folder there) is a chip: its strip is Copy, Copy file, Download
+  (from another machine) and ⋮; its right click has the chip's rows over
+  the pane's, its name and kind under Copy, Paste, Clear. Copy file puts
+  the file itself on the clipboard (text/uri-list: a file manager or an
+  upload pastes it), its path as the selection; from another machine it
+  is fetched into this computer's drop folder first. jot's paste (Ctrl
+  Shift V, Shift Insert) types its path, quoted, or once it has all come;
+  Ctrl V stays the program's. A chip's menu has Copy file, Download,
+  Copy contents (read there, up to 4 MB) and host:path in Copy as ›.
 - **A chip dragged**: pressed on a path, a link or a thing to copy and
   moved a few pixels, its name follows the pointer as a small dark chip;
   the pane under it framed and dimmed, saying what letting go does:

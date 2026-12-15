@@ -733,7 +733,38 @@ impl App {
         // Clicked on what is selected: about that. Beside it (an output
         // copied is left selected), about the command there; Copy still copies.
         let on_selection = selection && self.text_at(self.pointer).is_some_and(|(id, cell)| self.panes.get(&id).is_some_and(|p| p.term.selected_at(cell)));
-        let items = pane_rows(on_selection, command.as_ref().map(|(id, cmd)| (*id, cmd.as_str())), busy);
+        let mut items = pane_rows(on_selection, command.as_ref().map(|(id, cmd)| (*id, cmd.as_str())), busy);
+        // What is selected names a file or a folder where it is ("jot: remote
+        // panes", board 13): its chip's rows first, Copy file among them (Copy
+        // is the chip on top), its name and kind under the chips.
+        let mut file_kids: Vec<Vec<Option<Item>>> = Vec::new();
+        let mut file_caption = None;
+        let picked = self.text_at(self.pointer).filter(|_| on_selection).and_then(|(id, (_, row))| self.selection_link(id, row));
+        if let Some(link) = picked {
+            let facts = self.chip_facts(&link);
+            file_caption = facts.head.as_ref().map(|h| format!("{} · {}", h.title, h.sub));
+            let (rows, kids) = super::chipmenu::build(&facts);
+            // (Its submenus come after Split and More.)
+            let mut rows: Vec<Option<Item>> = rows
+                .into_iter()
+                .filter(|r| !r.as_ref().is_some_and(|i| i.label == "Copy" && i.hint == "click"))
+                .map(|r| {
+                    r.map(|mut i| {
+                        if let Action::Submenu(k) = i.action {
+                            i.action = Action::Submenu(k + 2);
+                        }
+                        i
+                    })
+                })
+                .collect();
+            while matches!(rows.first(), Some(None)) {
+                rows.remove(0);
+            }
+            rows.push(None);
+            rows.extend(items);
+            items = rows;
+            file_kids = kids;
+        }
         let split = vec![
             c("Right", "Alt V", Action::Split(Dir::Across)),
             c("Down", "Alt S", Action::Split(Dir::Down)),
@@ -769,10 +800,10 @@ impl App {
             TopChip { label: "Paste", key: "Ctrl Shift V", action: Some(Action::Paste) },
             TopChip { label: "Clear", key: "", action: Some(Action::Clear) },
         ];
-        let caption = command.filter(|_| !on_selection).and_then(|(_, cmd)| cmd.lines().next().map(|l| l.trim().to_string())).unwrap_or_default();
+        let caption = command.filter(|_| !on_selection).and_then(|(_, cmd)| cmd.lines().next().map(|l| l.trim().to_string())).or(file_caption).unwrap_or_default();
         self.palette = None;
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: vec![split, more], open: None, icons: Vec::new(), cogs: Vec::new(), top: Some(MenuTop { chips, lit: None, caption }), head: None });
+        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: [vec![split, more], file_kids].concat(), open: None, icons: Vec::new(), cogs: Vec::new(), top: Some(MenuTop { chips, lit: None, caption }), head: None });
         self.full = true;
         self.redraw();
     }

@@ -31,8 +31,9 @@ impl App {
         }
         let (x, y) = self.pointer;
         // A selection's copy button (card.rs).
-        if let Some(s) = self.sel_copy.as_ref().filter(|s| s.copied.is_none() && s.rect.contains(x, y)) {
-            return Some((s.rect, "Copy  ·  Ctrl Shift C".to_string()));
+        let copy_button = self.sel_copy.as_ref().filter(|s| s.copied.is_none()).and_then(|s| s.hits.iter().find(|(r, d)| *d == super::card::SelDo::Copy && r.contains(x, y)).map(|(r, _)| *r));
+        if let Some(r) = copy_button {
+            return Some((r, "Copy  ·  Ctrl Shift C".to_string()));
         }
         // The split button's row; a pane's Tools (splitpop.rs, tools/).
         if let Some(tip) = self.split_pop_tip().or_else(|| self.tools_tip()).or_else(|| self.qbar_tip()) {

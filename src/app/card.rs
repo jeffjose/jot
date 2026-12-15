@@ -103,6 +103,8 @@ pub(super) enum Made {
     /// A link's picture on the clipboard (its link), or why not
     /// (chipmenu.rs).
     Clipped(Result<String, String>),
+    /// A file's text read on another machine (Copy contents), or why not.
+    Contents(Result<String, String>),
 }
 
 pub(super) enum Body {
@@ -296,6 +298,26 @@ pub(super) struct SelCopy {
     pub rect: Rect,
     pub copied: Option<Instant>,
     pub lit: bool,
+    /// The selection when it names a file or folder where its text is
+    /// (links.rs selection_link, "jot: remote panes" board 13): its strip
+    /// is then a chip's, Copy file and the rest beside Copy.
+    pub link: Option<Link>,
+    /// Where it was let go of, the pane and the row: looked at again when
+    /// an answer comes from the other machine.
+    pub from: Option<(PaneId, u64)>,
+    pub at: (i32, i32),
+    /// Its buttons as drawn, and the one the pointer is on.
+    pub hits: Vec<(Rect, SelDo)>,
+    pub on: Option<SelDo>,
+}
+
+/// A selection strip's buttons.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum SelDo {
+    Copy,
+    CopyFile,
+    Download,
+    More,
 }
 
 /// How much longer the pointer rests on a link, its buttons shown, before
@@ -912,6 +934,8 @@ impl App {
                 }
                 Made::Themes => self.themes_came(),
                 Made::Clipped(Err(why)) => self.toast("Can't copy the picture", &why, None, None),
+                Made::Contents(Ok(text)) => self.clip_set(text, false),
+                Made::Contents(Err(why)) => self.toast("Can't copy its contents", &why, None, None),
             }
             changed = true;
         }
@@ -1172,12 +1196,67 @@ impl App {
     /// A selection's copy button, just below and right of where the mouse
     /// let go of it (kept in the window).
     pub(super) fn sel_copy_at(&mut self, (x, y): (i32, i32)) {
-        let (s, w) = (self.px(34.0), self.face_w("Copy").max(self.face_w("Copied")) + 2 * self.px(3.0));
+        // The pane and row it was let go of on: a path there, its strip a chip's.
+        let from = self.text_at((x, y)).map(|(id, (_, row))| (id, row));
+        let link = from.and_then(|(id, row)| self.selection_link(id, row));
+        self.sel_copy = Some(SelCopy { rect: Rect::default(), copied: None, lit: false, link, from, at: (x, y), hits: Vec::new(), on: None });
+        self.sel_place();
+        self.redraw();
+    }
+
+    /// The strip's buttons, by what the selection is: Copy; for a file or a
+    /// folder, Copy file, Download from another of jot's machines, and ⋮
+    /// (its whole menu).
+    fn sel_buttons(link: Option<&Link>) -> Vec<SelDo> {
+        let mut out = vec![SelDo::Copy];
+        if let Some(l) = link {
+            if l.machine != super::away::ELSEWHERE {
+                out.push(SelDo::CopyFile);
+            }
+            if l.machine != 0 && l.machine != super::away::ELSEWHERE && matches!(l.target, Target::File(..)) {
+                out.push(SelDo::Download);
+            }
+            out.push(SelDo::More);
+        }
+        out
+    }
+
+    fn sel_face(&mut self, d: SelDo) -> (char, &'static str, i32) {
+        match d {
+            SelDo::Copy => (icons::COPY, "Copy", self.face_w("Copy").max(self.face_w("Copied"))),
+            SelDo::CopyFile => (icons::COPY, "Copy file", self.face_w("Copy file").max(self.face_w("Copied"))),
+            SelDo::Download => (icons::ARROW_DOWN, "Download", self.face_w("Download")),
+            SelDo::More => (icons::MORE, "", self.px(28.0)),
+        }
+    }
+
+    /// The strip placed below and right of where the selection was let go
+    /// of (above with no room), kept in the window, as wide as its buttons.
+    fn sel_place(&mut self) {
+        let Some(s) = self.sel_copy.as_ref() else { return };
+        let ((x, y), buttons) = (s.at, Self::sel_buttons(s.link.as_ref()));
+        let gaps = (buttons.len() as i32 - 1).max(0) * (self.px(4.0) + 1);
+        let w: i32 = buttons.iter().map(|d| self.sel_face(*d).2).sum::<i32>() + gaps + 2 * self.px(3.0);
+        let h = self.px(34.0);
         let margin = self.px(4.0);
         let rx = (x + self.px(10.0)).clamp(margin, (self.canvas.width - w - margin).max(margin));
         let below = y + self.px(14.0);
-        let ry = if below + s + margin <= self.canvas.height { below } else { (y - self.px(14.0) - s).max(margin) };
-        self.sel_copy = Some(SelCopy { rect: Rect { x: rx, y: ry, w, h: s }, copied: None, lit: false });
+        let ry = if below + h + margin <= self.canvas.height { below } else { (y - self.px(14.0) - h).max(margin) };
+        if let Some(s) = self.sel_copy.as_mut() {
+            s.rect = Rect { x: rx, y: ry, w, h };
+        }
+    }
+
+    /// An answer came from another machine: the selection looked at again,
+    /// its strip a chip's once it names something there.
+    pub(super) fn sel_refresh(&mut self) {
+        let Some((id, row)) = self.sel_copy.as_ref().filter(|s| s.link.is_none() && s.copied.is_none()).and_then(|s| s.from) else { return };
+        let Some(link) = self.selection_link(id, row) else { return };
+        if let Some(s) = self.sel_copy.as_mut() {
+            s.link = Some(link);
+        }
+        self.sel_place();
+        self.full = true;
         self.redraw();
     }
 
@@ -1193,23 +1272,46 @@ impl App {
     /// button a tick a moment. True when it was on it.
     pub(super) fn sel_copy_click(&mut self) -> bool {
         let (x, y) = self.pointer;
-        if !self.sel_copy.as_ref().is_some_and(|s| s.rect.contains(x, y)) {
-            return false;
+        let Some(s) = self.sel_copy.as_ref().filter(|s| s.rect.contains(x, y)) else { return false };
+        let hit = s.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, d)| *d);
+        let link = s.link.clone();
+        let path = link.as_ref().and_then(|l| match &l.target {
+            Target::File(p, _) | Target::Folder(p) => Some((l.machine, p.clone())),
+            _ => None,
+        });
+        match (hit, path) {
+            (Some(SelDo::CopyFile), Some((k, p))) => self.chip_do(crate::palette::ChipDo::CopyFile(k, p)),
+            (Some(SelDo::Download), Some((k, p))) => {
+                self.chip_do(crate::palette::ChipDo::Download(k, p));
+                self.sel_copy_off();
+                return true;
+            }
+            (Some(SelDo::More), _) => {
+                let under = s.rect;
+                self.sel_copy_off();
+                if let Some(l) = link {
+                    self.chip_menu_at(&l, (under.x, under.y + under.h + self.px(4.0)), false);
+                }
+                return true;
+            }
+            (None, _) => return true,
+            _ => self.copy(false),
         }
-        self.copy(false);
         if let Some(s) = self.sel_copy.as_mut() {
             s.copied = Some(Instant::now());
+            s.lit = hit == Some(SelDo::CopyFile);
         }
         self.redraw();
         true
     }
 
-    /// The pointer over the copy button: lit, the hand. True when on it.
+    /// The pointer over the strip: the button under it lit. True when on it.
     pub(super) fn sel_copy_hover(&mut self, x: i32, y: i32) -> bool {
         let Some(s) = self.sel_copy.as_mut() else { return false };
         let on = s.rect.contains(x, y);
-        if on != s.lit {
-            s.lit = on;
+        let lit = s.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, d)| *d);
+        if lit != s.on {
+            s.on = lit;
             self.redraw();
         }
         if on {
@@ -1222,13 +1324,28 @@ impl App {
 
     pub(super) fn draw_sel_copy(&mut self) {
         let Some(s) = self.sel_copy.as_ref() else { return };
-        let (r, copied, lit) = (s.rect, s.copied.is_some(), s.lit);
+        // (`lit` after a click: which button said Copied, Copy or Copy file.)
+        let (r, copied, file_copied, on, buttons) = (s.rect, s.copied.is_some(), s.lit, s.on, Self::sel_buttons(s.link.as_ref()));
         let sp = self.px(16.0);
         let area = Rect { x: r.x - sp, y: r.y - sp, w: r.w + 2 * sp, h: r.h + 2 * sp };
         self.float_save(area);
-        // The same as a link's strip, Copy alone.
-        let face = Face { icon: icons::COPY, word: "Copy", w: r.w - 2 * self.px(3.0), on: lit, main: true, copied };
-        self.draw_strip(r, &[face]);
+        // The same as a link's strip: Copy alone, or a path's buttons.
+        let faces: Vec<(SelDo, char, &'static str, i32)> = buttons.iter().map(|d| {
+            let (icon, word, w) = self.sel_face(*d);
+            (*d, icon, word, w)
+        }).collect();
+        let faces: Vec<Face> = faces
+            .iter()
+            .map(|(d, icon, word, w)| {
+                let said = copied && ((*d == SelDo::Copy && !file_copied) || (*d == SelDo::CopyFile && file_copied));
+                Face { icon: *icon, word, w: *w, on: on == Some(*d), main: *d == SelDo::Copy, copied: said }
+            })
+            .collect();
+        let rects = self.draw_strip(r, &faces);
+        let hits: Vec<(Rect, SelDo)> = rects.into_iter().zip(buttons).collect();
+        if let Some(s) = self.sel_copy.as_mut() {
+            s.hits = hits;
+        }
         self.damage.push(area);
     }
 

@@ -52,6 +52,8 @@ pub(super) struct Transfer {
     /// onto a pane, a file dropped on one).
     pub paste: Option<PaneId>,
     pub pasted: bool,
+    /// Fetched for Copy file: on the clipboard, as a file, once it is here.
+    pub clip: bool,
     pub ended: Option<Instant>,
 }
 
@@ -223,6 +225,18 @@ fn fingerprint(host: Option<&str>, path: &str) -> Option<Print> {
     let (kind, size, hash) = (w.next()?, w.next()?, w.next()?);
     let ok = out.status.success() && matches!(kind, "F" | "D") && hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit());
     ok.then(|| Some(Print { folder: kind == "D", size: size.parse().ok()?, hash: hash.to_string() }))?
+}
+
+/// Up to `max` bytes of a file on `host`, read there (a path from ~/ is
+/// from its home).
+pub(super) fn read_far(host: &str, path: &str, max: usize) -> Result<Vec<u8>, String> {
+    let p = path.strip_prefix("~/").unwrap_or(path);
+    let out = std::process::Command::new("ssh").args(SSH).arg(host).arg(format!("head -c {max} {}", quote(p))).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(last_line(&String::from_utf8_lossy(&out.stderr)))
+    }
 }
 
 /// A dropped file's name in its drop folder: its own, with ten of its
@@ -458,25 +472,53 @@ impl App {
     /// Sends `path` (on machine `from`) to machine `to`'s Downloads folder;
     /// with `paste`, its path is pasted at that pane when it is all there.
     pub(super) fn send_file(&mut self, from: usize, path: &str, to: usize, paste: Option<PaneId>) {
+        self.send_inner(from, path, to, paste, false);
+    }
+
+    /// Copy file of a file on machine `from`: fetched into this computer's
+    /// drop folder, then on the clipboard; jot's paste meanwhile waits for
+    /// it (paste_when_fetched).
+    pub(super) fn fetch_to_copy(&mut self, from: usize, path: &str) {
+        let id = self.send_inner(from, path, 0, None, true);
+        self.copied_file = None;
+        self.pending_copy = Some(id);
+    }
+
+    /// jot's paste in pane `on` while Copy file's transfer `id` is on its
+    /// way: its path typed there once it has all come. False when it is
+    /// not on its way (done, failed, gone): the clipboard is pasted.
+    pub(super) fn paste_when_fetched(&mut self, id: u64, on: PaneId) -> bool {
+        let Ok(mut l) = self.transfers.list.lock() else { return false };
+        let Some(t) = l.iter_mut().find(|t| t.id == id && t.state == XState::Going) else { return false };
+        t.paste = Some(on);
+        drop(l);
+        self.transfers.gen.fetch_add(1, Ordering::Relaxed);
+        self.full = true;
+        self.redraw();
+        true
+    }
+
+    fn send_inner(&mut self, from: usize, path: &str, to: usize, paste: Option<PaneId>, clip: bool) -> u64 {
         let host = |k: usize| self.machines.get(k).and_then(|m| m.host.clone());
         let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string();
         let src = Spot { host: host(from), path: path.to_string() };
         let dst_host = host(to);
         // Dropped on a pane (its path typed there once it is all there): the
         // machine's drop folder; sent to keep (Send to): its Downloads.
-        let dst_dir = if paste.is_some() { self.drop_folder_of(to) } else { self.downloads_of(to) };
+        let dst_dir = if paste.is_some() || clip { self.drop_folder_of(to) } else { self.downloads_of(to) };
         let peer = if to == 0 { self.machine_name(from) } else { self.machine_name(to) };
         self.transfers.next += 1;
         let id = self.transfers.next;
-        let t = Transfer { id, name: name.clone(), peer, down: to == 0, src: src.clone(), dst_host: dst_host.clone(), dest: String::new(), bytes: 0, total: 0, pct: None, left: String::new(), state: XState::Going, pid: 0, paste, pasted: false, ended: None };
+        let t = Transfer { id, name: name.clone(), peer, down: to == 0, src: src.clone(), dst_host: dst_host.clone(), dest: String::new(), bytes: 0, total: 0, pct: None, left: String::new(), state: XState::Going, pid: 0, paste, pasted: false, clip, ended: None };
         if let Ok(mut l) = self.transfers.list.lock() {
             l.push(t);
         }
         let (list, gen, wake) = (self.transfers.list.clone(), self.transfers.gen.clone(), self.proxy.clone());
-        let drop = paste.is_some();
+        let drop = paste.is_some() || clip;
         std::thread::spawn(move || run(id, src, dst_host, dst_dir, name, drop, list, gen, wake));
         self.full = true;
         self.redraw();
+        id
     }
 
     /// What changed in the transfers, taken in: the title bar drawn again,
@@ -489,6 +531,8 @@ impl App {
         self.transfers.seen = gen;
         let mut paste: Vec<(PaneId, String)> = Vec::new();
         let mut waiting: Vec<PaneId> = Vec::new();
+        let mut clipped: Option<(u64, String)> = None;
+        let mut gave_up = false;
         if let Ok(mut l) = self.transfers.list.lock() {
             for t in l.iter_mut() {
                 if let Some(id) = t.paste {
@@ -498,9 +542,24 @@ impl App {
                     if let Some(id) = t.paste {
                         paste.push((id, t.dest.clone()));
                     }
+                    if t.clip {
+                        clipped = Some((t.id, t.dest.clone()));
+                    }
                     t.pasted = true;
                 }
+                if t.clip && matches!(t.state, XState::Failed(_) | XState::Stopped) && self.pending_copy == Some(t.id) {
+                    gave_up = true;
+                }
             }
+        }
+        // Copy file's, all here: the file on the clipboard, if nothing else
+        // was copied since.
+        if let Some((id, dest)) = clipped.filter(|(id, _)| self.pending_copy == Some(*id)) {
+            let _ = id;
+            self.copy_file_here(std::path::PathBuf::from(dest));
+        }
+        if gave_up {
+            self.pending_copy = None;
         }
         // All of it there: its path pasted where it was dropped, not sent.
         for (id, path) in paste {
@@ -599,7 +658,10 @@ impl App {
                     }
                     let k = |h: &Option<String>| h.as_ref().and_then(|h| self.machines.iter().position(|m| m.host.as_ref() == Some(h))).unwrap_or(0);
                     let (from, to) = (k(&t.src.host), k(&t.dst_host));
-                    self.send_file(from, &t.src.path, to, t.paste);
+                    let id = self.send_inner(from, &t.src.path, to, t.paste, t.clip);
+                    if t.clip {
+                        self.pending_copy = Some(id);
+                    }
                 }
             }
             XHit::Panel => {}

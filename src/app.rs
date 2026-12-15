@@ -679,6 +679,11 @@ pub struct App {
     behind: Option<behind::Behind>,
     /// What jot last put on the clipboard and the selection.
     copied: (Option<String>, Option<String>),
+    /// A file jot put on the clipboard itself (Copy file): its paste in a
+    /// pane types its path, quoted. And one still being fetched for it, a
+    /// transfer's id: pasted meanwhile, its path goes in once it is here.
+    copied_file: Option<PathBuf>,
+    pending_copy: Option<u64>,
     saved_at: Instant,
     unsaved: bool,
     captions_at: Instant,
@@ -1157,6 +1162,8 @@ impl App {
             side_peek: None,
             behind: None,
             copied: (None, None),
+            copied_file: None,
+            pending_copy: None,
             saved_at: Instant::now(),
             unsaved: false,
             captions_at: Instant::now() - Duration::from_secs(10),
@@ -2244,6 +2251,11 @@ impl App {
     /// click pastes), and keeps it: reading back what jot itself put
     /// there can come back empty on X11.
     pub(super) fn clip_set(&mut self, text: String, primary: bool) {
+        // (Something else copied: no file of jot's on the clipboard now.)
+        if !primary {
+            self.copied_file = None;
+            self.pending_copy = None;
+        }
         let cb = self.clipboard.get_or_insert_with(|| arboard::Clipboard::new().expect("clipboard"));
         if primary {
             use arboard::SetExtLinux;
@@ -2347,7 +2359,21 @@ impl App {
     }
 
     fn paste(&mut self, primary: bool) {
+        // A file Copy file is still fetching: its path goes in here once it
+        // has all come (transfers.rs).
+        if !primary {
+            if let (Some(t), Some(id)) = (self.pending_copy, self.focused()) {
+                if self.paste_when_fetched(t, id) {
+                    return;
+                }
+            }
+        }
         let (Some(text), Some(id)) = (self.clip_get(primary), self.focused()) else { return };
+        // A file jot put on the clipboard: its path, quoted for the shell.
+        if !primary && self.copied_file.as_ref().is_some_and(|f| f.display().to_string() == text) {
+            self.insert_word(id, &text);
+            return;
+        }
         self.keep_pane(id);
         for id in self.input_targets(id) {
             let Some(p) = self.panes.get_mut(&id) else { continue };
@@ -5980,6 +6006,8 @@ impl ApplicationHandler<()> for App {
         // what was drawn from such paths, looked at again.
         if crate::fsprobe::take_changed() {
             self.update_link();
+            // (And a selection's strip, its path known now.)
+            self.sel_refresh();
             self.full = true;
             self.redraw();
         }

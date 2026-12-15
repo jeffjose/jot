@@ -82,6 +82,9 @@ pub(super) struct Facts {
     pub open_with: Vec<Option<Item>>,
     /// A server's chip in a pane's header, which a click opens (not copies).
     pub port_chip: bool,
+    /// The machine's host as ssh knows it, another machine's: for its
+    /// host:path, as scp and rsync write one.
+    pub host: Option<String>,
     /// Copy as › ends in Edit…: the prompt-chips setting is on.
     pub edit: bool,
     /// A link to a picture (its path ends .png, .jpg…), and curl to fetch it.
@@ -212,6 +215,11 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
                 _ => {}
             }
             items.push(row("Copy", "click", ChipDo::Copy(full.clone())));
+            // The thing itself on the clipboard: here at once, from another of
+            // jot's machines once it is fetched (transfers.rs).
+            if f.machine != super::away::ELSEWHERE {
+                items.push(row("Copy file", "", ChipDo::CopyFile(f.machine, path.clone())));
+            }
             // The thing itself, right under its name, not in Copy as ›: a
             // picture (a PNG as it is, else made one with ffmpeg), a
             // video's frame, a file's text.
@@ -219,7 +227,13 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
                 Kind::Picture if here && f.clip_image && (is_png(&full) || f.ffmpeg) => items.push(row("Copy image", "", ChipDo::CopyImage(path.clone()))),
                 Kind::Video if here && f.clip_image && f.ffmpeg => items.push(row("Copy frame", "", ChipDo::CopyFrame(path.clone()))),
                 Kind::File if here => items.push(row("Copy contents", "", ChipDo::CopyContents(path.clone()))),
+                Kind::File if f.machine != super::away::ELSEWHERE => items.push(row("Copy contents", "", ChipDo::CopyContentsFrom(f.machine, path.clone()))),
                 _ => {}
+            }
+            // As scp and rsync write a path on another machine.
+            if let Some(h) = f.host.as_ref().filter(|_| !here) {
+                let at = format!("{h}:{full}");
+                forms.push(row(&format!("{h}:path"), &at, ChipDo::Copy(at.clone())));
             }
             // Last, the path in a flyout to change before it is copied.
             if f.edit {
@@ -227,6 +241,9 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
             }
             sub("Copy as", forms, &mut items);
             items.push(row("Insert path", "", ChipDo::Insert(f.pane, rel.clone())));
+            if !here && f.machine != super::away::ELSEWHERE && kind != Kind::Folder {
+                items.push(row("Download", "~/Downloads", ChipDo::Download(f.machine, path.clone())));
+            }
             items.push(None);
             // A folder here is shown as itself; on another machine it is
             // a pane there (Open in a pane).
@@ -516,6 +533,7 @@ impl App {
         let here = machine == 0;
         let cwd = if here { link.cwd.clone().or_else(|| self.panes.get(&link.pane).and_then(|p| p.pty.cwd())) } else { link.cwd.clone() };
         let mut f = Facts { pane: link.pane, machine, cwd: cwd.clone(), jog: super::card::jog(), ffmpeg: ffmpeg(), clip_image: image_clipper().is_some(), edit: self.config.prompt_chips, ..Default::default() };
+        f.host = self.machines.get(machine).and_then(|m| m.host.clone()).filter(|_| machine != 0);
         let away = if here { String::new() } else { format!(" on {}", if link.on.is_empty() { self.machine_name(machine) } else { link.on.clone() }) };
         let size = |p: &Path| if crate::fsprobe::is_remote(p) { None } else { crate::fsprobe::timed("stat", p, || std::fs::metadata(p)).ok().filter(|m| m.is_file()).map(|m| super::transfers::size(m.len())) };
         let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
@@ -674,8 +692,39 @@ impl App {
             ChipDo::Frames(p) => self.show_picture(p, true),
             ChipDo::Gif(p) => self.make_gif(p),
             ChipDo::Edit(pane, text) => self.edit_before_copy(pane, &text),
+            ChipDo::CopyFile(0, p) => self.copy_file_here(p),
+            ChipDo::CopyFile(k, p) => self.fetch_to_copy(k, &p.display().to_string()),
+            ChipDo::Download(k, p) => self.send_file(k, &p.display().to_string(), 0, None),
+            ChipDo::CopyContentsFrom(0, p) => return self.chip_do(ChipDo::CopyContents(p)),
+            ChipDo::CopyContentsFrom(k, p) => {
+                let Some(host) = self.machines.get(k).and_then(|m| m.host.clone()) else { return };
+                let (tx, proxy, path) = (self.card_tx.clone(), self.proxy.clone(), p.display().to_string());
+                std::thread::spawn(move || {
+                    const MAX: usize = 4 << 20;
+                    let made = match super::transfers::read_far(&host, &path, MAX + 1) {
+                        Ok(b) if b.len() > MAX => Err("Larger than 4 MB".to_string()),
+                        Ok(b) => String::from_utf8(b).map_err(|_| "Not text".to_string()),
+                        Err(why) => Err(why),
+                    };
+                    let _ = tx.send(super::card::Made::Contents(made));
+                    let _ = proxy.send_event(());
+                });
+            }
         }
         self.redraw();
+    }
+
+    /// A file or folder of this computer's on the clipboard as itself
+    /// (text/uri-list: a file manager, a browser's upload paste it), its
+    /// path as the selection a middle click pastes; jot's own paste types
+    /// the path, quoted (App::paste).
+    pub(super) fn copy_file_here(&mut self, p: PathBuf) {
+        self.clip_set(p.display().to_string(), false);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(cb) = self.clipboard.as_mut() {
+            let _ = cb.set().file_list(&[&p]);
+        }
+        self.copied_file = Some(p);
     }
 
     /// A PNG put on the clipboard as a picture.
@@ -934,12 +983,13 @@ mod tests {
         let mut f = file(Kind::File, "/home/jj/proj/src/a b.rs");
         f.send = vec![Some(Item { label: "skyfall".into(), hint: "~/Downloads".into(), action: Action::MachinesSettings })];
         let (items, kids) = build(&f);
-        assert_eq!(labels(&items), ["Copy", "Copy contents", "Copy as", "Insert path", "─", "Show in folder", "Send to"]);
-        assert_eq!(items[1].as_ref().unwrap().action, Action::Chip(ChipDo::CopyContents("/home/jj/proj/src/a b.rs".into())));
+        assert_eq!(labels(&items), ["Copy", "Copy file", "Copy contents", "Copy as", "Insert path", "─", "Show in folder", "Send to"]);
+        assert_eq!(items[1].as_ref().unwrap().action, Action::Chip(ChipDo::CopyFile(0, "/home/jj/proj/src/a b.rs".into())));
+        assert_eq!(items[2].as_ref().unwrap().action, Action::Chip(ChipDo::CopyContents("/home/jj/proj/src/a b.rs".into())));
         assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder"]);
         assert_eq!(kids[0][1].as_ref().unwrap().hint, "src/a b.rs");
         // (Raw: quoted for the pane's shell as it is typed, insert_word.)
-        assert_eq!(items[3].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "src/a b.rs".into())));
+        assert_eq!(items[4].as_ref().unwrap().action, Action::Chip(ChipDo::Insert(7, "src/a b.rs".into())));
     }
 
     /// With prompt chips on, Copy as › ends in Edit…, its flyout given the
@@ -973,22 +1023,43 @@ mod tests {
         assert!(is_png(url_path("https://foo.example/A.PNG#x")));
     }
 
+    /// A text file on another of jot's machines ("jot: remote panes", board
+    /// 13): Copy file fetches it, its contents read there, Download, and
+    /// host:path for scp; on a host jot does not manage, only its names.
+    #[test]
+    fn a_file_on_another_machine_is_fetched_read_and_named_for_scp() {
+        let mut f = file(Kind::File, "~/media/notes.txt");
+        f.machine = 1;
+        f.host = Some("skyfall".into());
+        let (items, kids) = build(&f);
+        assert_eq!(labels(&items), ["Copy", "Copy file", "Copy contents", "Copy as", "Insert path", "Download", "─", "Show in folder"]);
+        assert_eq!(items[1].as_ref().unwrap().action, Action::Chip(ChipDo::CopyFile(1, "~/media/notes.txt".into())));
+        assert_eq!(items[2].as_ref().unwrap().action, Action::Chip(ChipDo::CopyContentsFrom(1, "~/media/notes.txt".into())));
+        assert_eq!(items[5].as_ref().unwrap().action, Action::Chip(ChipDo::Download(1, "~/media/notes.txt".into())));
+        assert_eq!(labels(&kids[0]).last().unwrap(), "skyfall:path");
+        assert_eq!(kids[0].last().unwrap().as_ref().unwrap().action, Action::Chip(ChipDo::Copy("skyfall:~/media/notes.txt".into())));
+        f.machine = super::super::away::ELSEWHERE;
+        f.host = None;
+        let (items, _) = build(&f);
+        assert_eq!(labels(&items), ["Copy", "Copy as", "Insert path"]);
+    }
+
     #[test]
     fn a_file_elsewhere_is_only_named_and_sent() {
         let mut f = file(Kind::Picture, "/home/jj/proj/shot.png");
         f.machine = 2;
         let (items, kids) = build(&f);
-        assert_eq!(labels(&items), ["Copy", "Copy as", "Insert path", "─", "Show in folder"]);
+        assert_eq!(labels(&items), ["Copy", "Copy file", "Copy as", "Insert path", "Download", "─", "Show in folder"]);
         assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder"]);
     }
 
     #[test]
     fn pictures_videos_and_folders_lead_with_what_they_are_for() {
         let (items, kids) = build(&file(Kind::Picture, "/home/jj/proj/shot.png"));
-        assert_eq!(labels(&items), ["Preview", "Open in jog", "─", "Copy", "Copy image", "Copy as", "Insert path", "─", "Show in folder"]);
+        assert_eq!(labels(&items), ["Preview", "Open in jog", "─", "Copy", "Copy file", "Copy image", "Copy as", "Insert path", "─", "Show in folder"]);
         assert_eq!(labels(&kids[0]), ["Full path", "Relative path", "Name", "Parent folder"]);
         let (items, kids) = build(&file(Kind::Video, "/home/jj/proj/clip.mp4"));
-        assert_eq!(labels(&items), ["Play in jog", "Show frames", "Save as GIF", "─", "Copy", "Copy frame", "Copy as", "Insert path", "─", "Show in folder"]);
+        assert_eq!(labels(&items), ["Play in jog", "Show frames", "Save as GIF", "─", "Copy", "Copy file", "Copy frame", "Copy as", "Insert path", "─", "Show in folder"]);
         assert_eq!(labels(&kids[0])[0], "Full path");
         let mut no_ffmpeg = file(Kind::Video, "/home/jj/proj/clip.mp4");
         no_ffmpeg.ffmpeg = false;
@@ -1000,7 +1071,7 @@ mod tests {
         jpg.ffmpeg = false;
         assert!(!labels(&build(&jpg).0).contains(&"Copy image".to_string()));
         let (items, _) = build(&file(Kind::Folder, "/home/jj/proj/src"));
-        assert_eq!(labels(&items), ["Open in a pane", "cd here", "New workspace here", "─", "Copy", "Copy as", "Insert path", "─", "Show in folder"]);
+        assert_eq!(labels(&items), ["Open in a pane", "cd here", "New workspace here", "─", "Copy", "Copy file", "Copy as", "Insert path", "─", "Show in folder"]);
     }
 
     #[test]
