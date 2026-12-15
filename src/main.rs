@@ -293,6 +293,8 @@ fn main() {
     if !quake_mode() {
         login::mend();
     }
+    // The quake window too: some use only it.
+    boot::mend();
     let config = persist::load_config();
     // The quake window has its own panes; the last session saved is the main
     // window's.
