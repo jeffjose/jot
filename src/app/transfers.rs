@@ -52,6 +52,9 @@ pub(super) struct Transfer {
     /// onto a pane, a file dropped on one).
     pub paste: Option<PaneId>,
     pub pasted: bool,
+    /// Its path typed at the pane already, while it comes, under a ghost
+    /// chip (ghost.rs): not pasted again when it is all there.
+    pub typed: bool,
     /// Fetched for Copy file: on the clipboard, as a file, once it is here.
     pub clip: bool,
     pub ended: Option<Instant>,
@@ -364,11 +367,10 @@ fn run(id: u64, src: Spot, dst_host: Option<String>, dst_dir: String, name: Stri
     if !both_away {
         // A folder's contents into its folder there (the slashes), its files
         // as they are: links, permissions, times (-rlpt; not owners, which
-        // a copy has no use for).
+        // a copy has no use for). A file keeps its permissions and its
+        // time too, so it sorts where it did (ls -t).
         let mut argv: Vec<String> = vec!["rsync".into(), "-s".into(), "--info=progress2".into()];
-        if folder {
-            argv.push("-rlpt".into());
-        }
+        argv.push(if folder { "-rlpt" } else { "-pt" }.into());
         argv.extend(["-e".into(), ssh.clone()]);
         if folder {
             argv.extend([format!("{}/", from.trim_end_matches('/')), format!("{}/", to.trim_end_matches('/'))]);
@@ -382,8 +384,10 @@ fn run(id: u64, src: Spot, dst_host: Option<String>, dst_dir: String, name: Stri
         scp.push("-3".into());
     }
     if folder {
-        scp.extend(["-r".into(), "-p".into()]);
+        scp.push("-r".into());
     }
+    // Times kept, as rsync's -t.
+    scp.push("-p".into());
     scp.extend(SSH.iter().map(|s| s.to_string()));
     scp.push(from);
     scp.push(to);
@@ -509,7 +513,7 @@ impl App {
         let peer = if to == 0 { self.machine_name(from) } else { self.machine_name(to) };
         self.transfers.next += 1;
         let id = self.transfers.next;
-        let t = Transfer { id, name: name.clone(), peer, down: to == 0, src: src.clone(), dst_host: dst_host.clone(), dest: String::new(), bytes: 0, total: 0, pct: None, left: String::new(), state: XState::Going, pid: 0, paste, pasted: false, clip, ended: None };
+        let t = Transfer { id, name: name.clone(), peer, down: to == 0, src: src.clone(), dst_host: dst_host.clone(), dest: String::new(), bytes: 0, total: 0, pct: None, left: String::new(), state: XState::Going, pid: 0, paste, pasted: false, typed: false, clip, ended: None };
         if let Ok(mut l) = self.transfers.list.lock() {
             l.push(t);
         }
@@ -533,13 +537,26 @@ impl App {
         let mut waiting: Vec<PaneId> = Vec::new();
         let mut clipped: Option<(u64, String)> = None;
         let mut gave_up = false;
+        // Its name where it lands known while it comes: typed now, under a
+        // ghost chip, at a pane on its prompt (in vim: when all there).
+        let mut ghost: Vec<(u64, PaneId, String)> = Vec::new();
+        let (mut done, mut failed): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
         if let Ok(mut l) = self.transfers.list.lock() {
             for t in l.iter_mut() {
                 if let Some(id) = t.paste {
                     waiting.push(id);
+                    if t.state == XState::Going && !t.typed && !t.dest.is_empty() && self.panes.get(&id).is_some_and(|p| !p.term.alt_screen()) {
+                        t.typed = true;
+                        ghost.push((t.id, id, t.dest.clone()));
+                    }
+                }
+                match t.state {
+                    XState::Done => done.push(t.id),
+                    XState::Failed(_) | XState::Stopped => failed.push(t.id),
+                    _ => {}
                 }
                 if t.state == XState::Done && !t.pasted {
-                    if let Some(id) = t.paste {
+                    if let Some(id) = t.paste.filter(|_| !t.typed) {
                         paste.push((id, t.dest.clone()));
                     }
                     if t.clip {
@@ -560,6 +577,12 @@ impl App {
         }
         if gave_up {
             self.pending_copy = None;
+        }
+        for (t, on, dest) in ghost {
+            self.type_ghost(t, on, &dest);
+        }
+        if !self.ghosts.list.is_empty() {
+            self.ghosts_tick(&done, &failed);
         }
         // All of it there: its path pasted where it was dropped, not sent.
         for (id, path) in paste {

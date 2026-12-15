@@ -433,7 +433,16 @@ time, and the reader always knows what it means.
   meet and one dropped again is not sent again. A folder goes whole, as
   one stream (rsync -rlpt, scp -r without rsync), named by its listing
   (each name, size and time) as dir-3f9a1c2b7e; dropped again, only what
-  changed is sent. Pressed anywhere else, a drag selects.
+  changed is sent. Files and folders keep their times (and permissions),
+  so they sort there as they did here. Dropped at a prompt, its path is
+  typed at once, as soon as its name there is known, under a ghost chip:
+  a thin green ring filling, its name, the percent ("jot: remote panes",
+  C1). Drop several, each has its own. Enter in that pane waits until
+  all of them are there, then runs ("· Enter waits" in its header; Enter
+  again: now; Esc or Ctrl C: it waits no longer); one failed shows the
+  danger mark a moment and its Enter is not run. In a program on the
+  whole screen (vim) nothing is typed until all of it is there. Pressed
+  anywhere else, a drag selects.
 - **The pane's right click** (RM5 on the "jot: not built yet" canvas):
   Copy, Paste and Clear side by side on top, always in the same place,
   words not icons, their keys on hover, Copy dim with nothing selected.

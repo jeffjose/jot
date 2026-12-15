@@ -49,6 +49,7 @@ pub(crate) mod links;
 mod links;
 mod away;
 mod textsize;
+mod ghost;
 pub(crate) mod quake;
 mod float;
 mod foot;
@@ -615,6 +616,8 @@ pub struct App {
     hop_fars: HashMap<String, Arc<crate::far::Far>>,
     /// Fonts for panes at their own text size, by their step (textsize.rs).
     pane_fonts: HashMap<i32, Fonts>,
+    /// Paths typed for files still coming, their ghost chips (ghost.rs).
+    ghosts: ghost::Ghosts,
     card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
     card_infos: HashMap<std::path::PathBuf, String>,
     card_info_asked: std::collections::HashSet<std::path::PathBuf>,
@@ -1134,6 +1137,7 @@ impl App {
             hops_at: Instant::now(),
             hop_fars: HashMap::new(),
             pane_fonts: HashMap::new(),
+            ghosts: ghost::Ghosts::default(),
             card_thumbs: HashMap::new(),
             card_infos: HashMap::new(),
             card_info_asked: Default::default(),
@@ -2782,6 +2786,11 @@ impl App {
             _ => "",
         };
         let text = event.text.as_deref().filter(|t| !t.is_empty()).unwrap_or(if m.alt_key() { logical } else { "" });
+        // Enter while a file dropped here is still coming waits for it
+        // (ghost.rs).
+        if event.state == ElementState::Pressed && self.ghost_key(id, code, m) {
+            return;
+        }
         // An @ where a word starts at a prompt, and its list, see the key
         // first; then a chip on the line (promptchips.rs): at its edge,
         // the keys for all of it.
@@ -4987,6 +4996,8 @@ impl App {
             self.draw_job_thread(id);
         }
         self.draw_blocks(id);
+        // Files still coming to it, their paths as ghost chips (ghost.rs).
+        self.draw_ghosts(id);
         self.draw_float(id);
         // Its scrollbar, over all of it.
         self.draw_scroll_bar(id);
@@ -5142,7 +5153,7 @@ impl App {
         // is (transfers.rs): "↓ name · 43%", and a thin bar along the foot.
         let coming = self.transfers.list.lock().ok().and_then(|l| l.iter().rev().find(|t| t.paste == Some(id) && t.state == transfers::XState::Going).map(|t| (t.name.clone(), t.pct.unwrap_or(0))));
         if let Some((name, pct)) = &coming {
-            let label = format!("↓ {name} · {pct}%");
+            let label = if self.enter_waits(id) { format!("↓ {name} · {pct}% · Enter waits") } else { format!("↓ {name} · {pct}%") };
             let w = (self.px(14.0) + self.fonts.ui.width(&label)).min(bar.w / 2);
             let r = Rect { x: right - w, y: bar.y + (h - b) / 2, w, h: b };
             self.canvas.round_fill(r, self.px(5.0), lift, 18);
@@ -6130,6 +6141,10 @@ impl App {
         self.shared_lists_tick();
         // Files going to or coming from other machines (transfers.rs).
         self.transfers_tick();
+        // A failed one's ghost, shown a moment, gone (ghost.rs).
+        if self.ghosts.list.iter().any(|g| g.failed.is_some()) {
+            self.ghosts_tick(&[], &[]);
+        }
         self.chip_news_tick();
         // The ports the panes listen on, for their headers (ports.rs).
         self.poll_ports();
