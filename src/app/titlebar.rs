@@ -236,7 +236,7 @@ impl App {
         // The tabs' say: each workspace's name, color, draft; a name being
         // typed; the machine.
         let tab_said = if tabs {
-            let set = self.machine_set(self.foot_machine());
+            let set = self.tab_set(self.foot_machine());
             let drafts: Vec<bool> = set.iter().map(|(d, ..)| matches!(d, super::foot::FootDot::Here(wi) if self.is_draft(*wi))).collect();
             let typing = self.inline.as_ref().map(|i| (i.target, i.field.string(), i.field.selection()));
             let waiting: Vec<bool> = (0..self.workspaces.len()).map(|wi| self.ws_waiting(wi)).collect();
@@ -589,7 +589,7 @@ impl App {
         let line_x = find.x + find.w + px(6.0);
         self.canvas.fill(Rect { x: line_x, y: (h - px(16.0)) / 2, w: 1, h: px(16.0) }, c.edge);
         // The tabs.
-        let set = self.machine_set(k);
+        let set = self.tab_set(k);
         let marks = self.set_marks(&set);
         let th = px(26.0).min(h - px(4.0));
         let ts = px(16.0);
@@ -778,18 +778,7 @@ impl App {
             } else {
                 self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 9 }), 255);
             }
-            let quake = self.is_quake_dot(d);
-            if quake {
-                // Quake: built in, its icon plain and gray, an edge in place
-                // of a fill.
-                if !here && !floating {
-                    self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 0 }), 255);
-                    self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 40));
-                }
-                self.canvas.icon_in(icons::QUAKE, Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, ts, if here { c.text } else { c.dim });
-            } else {
-                self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, color, marks.get(i).copied());
-            }
+            self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, color, marks.get(i).copied());
             if named(i) {
                 let nx = tab.x + px(6.0) + ts + px(8.0);
                 if let Some(target) = renaming(self, d) {

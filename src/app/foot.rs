@@ -145,7 +145,7 @@ impl App {
     /// The workspace after the one you are in (`by` 1) or before it (-1),
     /// down the sidebar's list, round the end (Alt Page Down, Alt Page Up).
     pub(super) fn go_step(&mut self, by: i32) {
-        let n = if crate::quake_mode() { self.foot_machines().len() } else { self.machine_set(self.foot_machine()).len() };
+        let n = if crate::quake_mode() { self.foot_machines().len() } else { self.tab_set(self.foot_machine()).len() };
         if n < 2 {
             return;
         }
@@ -153,7 +153,7 @@ impl App {
             let k = self.foot_machine();
             self.foot_machines().iter().position(|m| *m == k)
         } else {
-            self.machine_set(self.foot_machine()).iter().position(|(d, ..)| *d == FootDot::Here(self.current))
+            self.tab_set(self.foot_machine()).iter().position(|(d, ..)| *d == FootDot::Here(self.current))
         };
         let to = at.map_or(0, |i| (i as i32 + by).rem_euclid(n as i32) as usize);
         self.go_nth(to);
@@ -219,7 +219,7 @@ impl App {
                 // From the title bar's chip: how many workspaces it has, and
                 // how many of its panes wait on you.
                 let label = if self.ws_on_top() {
-                    let n = self.machine_set(k).len();
+                    let n = self.tab_set(k).len();
                     let waiting = self.activity().iter().filter(|d| d.state == 3 && self.ws_machine(d.wi) == k).count();
                     let mut l = format!("{}   {n} workspace{}", self.machine_name(k), if n == 1 { "" } else { "s" });
                     if waiting > 0 {
@@ -588,5 +588,13 @@ impl App {
             }
             FootDot::There(k, i) => self.machines.get(*k).and_then(|m| m.listing.get(*i)).is_some_and(|l| quake_spec(&l.spec)),
         }
+    }
+}
+
+impl App {
+    /// Machine `k`'s workspaces as the title bar's tabs: Quake is in the
+    /// sidebar only.
+    pub(super) fn tab_set(&self, k: usize) -> Vec<(FootDot, String, u32)> {
+        self.machine_set(k).into_iter().filter(|(d, ..)| !self.is_quake_dot(d)).collect()
     }
 }
