@@ -466,6 +466,7 @@ impl App {
             Action::WorkspaceDuplicate(wi) => self.copy_workspace(wi, false),
             Action::WorkspaceMove(wi, by) => self.move_workspace(wi, by),
             Action::WorkspaceDelete(wi) => self.delete_workspace(wi, event_loop),
+            Action::CloseUntouched(wi) => self.close_untouched(wi, event_loop),
             Action::WorkspaceRename(wi) => self.rename_workspace_at(wi),
             Action::AddMachinePrompt => self.add_machine_prompt(),
             Action::WorkspaceLook(wi) => {

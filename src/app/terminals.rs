@@ -559,3 +559,57 @@ mod name_tests {
         assert_eq!(term_name("~", None), "~");
     }
 }
+
+impl App {
+    /// Workspace `wi`'s untouched terminals: opened and never used. Each a
+    /// shell at its prompt that has run no command, has nothing typed at
+    /// it, nothing running in it or under it, was not brought back with a
+    /// past, has no name given, and is not the pane you are in. One is left
+    /// when all of them are. A shell that does not mark its prompts never is.
+    pub(super) fn untouched(&self, wi: usize) -> Vec<PaneId> {
+        let Some(ws) = self.workspaces.get(wi) else { return Vec::new() };
+        let mut ids = Vec::new();
+        ws.root.panes(&mut ids);
+        let focused = self.focused();
+        let found: Vec<PaneId> = ids
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != focused || wi != self.current)
+            .filter(|id| {
+                let Some(p) = self.panes.get(id) else { return false };
+                let s = &p.shell;
+                let typed = s.line.as_deref().map_or(s.input_at.is_some(), |l| !l.trim().is_empty());
+                let (k, sid) = crate::mux::split_id(crate::mux::base_id(*id));
+                s.marked && !s.used && s.at_prompt && !typed && pane_running(p).is_none() && !children(p) && self.given_name(k, sid).is_none()
+            })
+            .collect();
+        // Not every one: the workspace keeps a pane.
+        if found.len() == ids.len() {
+            return found.into_iter().skip(1).collect();
+        }
+        found
+    }
+
+    /// Those ended, their panes closed.
+    pub(super) fn close_untouched(&mut self, wi: usize, event_loop: &ActiveEventLoop) {
+        for id in self.untouched(wi) {
+            crate::debuglog::log(format!("pane {id:x}: untouched, closed"));
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.pty.end = true;
+            }
+            self.close(id, event_loop);
+        }
+        self.full = true;
+        self.redraw();
+    }
+}
+
+/// Whether a pane's shell has a process under it (a job in the background):
+/// asked of this machine's own, from /proc; another's is taken as having
+/// none past what runs in front.
+fn children(p: &Pane) -> bool {
+    if p.pty.machine != 0 || p.pty.pid <= 0 {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", p.pty.pid)).is_ok_and(|s| !s.trim().is_empty())
+}

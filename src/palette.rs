@@ -115,6 +115,8 @@ pub enum Action {
     WorkspaceDuplicate(usize),
     WorkspaceMove(usize, i32),
     WorkspaceDelete(usize),
+    /// A workspace's untouched terminals ended (terminals.rs `untouched`).
+    CloseUntouched(usize),
     WorkspaceRename(usize),
     WorkspaceLook(usize),
     Roam,

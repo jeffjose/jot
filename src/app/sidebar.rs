@@ -942,7 +942,13 @@ impl App {
         if at + 1 < same.len() {
             items.push(c(if self.ws_on_top() { "Move right" } else { "Move down" }, "", Action::WorkspaceMove(wi, 1)));
         }
-        items.extend([None, c("Close workspace", if wi == self.current { "Ctrl W" } else { "" }, Action::WorkspaceDelete(wi))]);
+        // Terminals opened and never used: ended at once (terminals.rs).
+        let n = self.untouched(wi).len();
+        items.push(None);
+        if n > 0 {
+            items.push(c(&format!("Close untouched terminals ({n})"), "", Action::CloseUntouched(wi)));
+        }
+        items.push(c("Close workspace", if wi == self.current { "Ctrl W" } else { "" }, Action::WorkspaceDelete(wi)));
         self.open_items_menu(items);
     }
 }

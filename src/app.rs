@@ -1301,6 +1301,9 @@ impl App {
         }
         let client = self.machines[m].client.clone();
         let held = start.pane.and_then(|p| self.held.remove(&crate::mux::app_id(m, p)));
+        // Brought back from a saved layout, started anew: it has a past, and
+        // is not untouched (one taken up says so by its marks played back).
+        let mut past = held.is_none() && start.key.is_some();
         let mut kept = None;
         let mut log = None;
         let (pane, pid, cmd) = match held {
@@ -1359,6 +1362,8 @@ impl App {
         let base = crate::mux::app_id(m, pane);
         let id = (0..256u64).map(|v| crate::mux::view_id(base, v)).find(|v| !self.panes.contains_key(v)).unwrap_or(base);
         if let Some(log) = log {
+            // Its scrollback from before a restart, played back: a past.
+            past |= log.windows(KEPT.len()).any(|w| w == KEPT);
             self.replays.push((id, log));
         }
         // Another view of it here already: what that one knows (its folder,
@@ -1399,6 +1404,9 @@ impl App {
             id,
             Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, theirs: false, fg_since: (0, Instant::now()), caption_due: false, clocked: false, logins: Vec::new() },
         );
+        if let Some(p) = self.panes.get_mut(&id).filter(|_| past) {
+            p.shell.used = true;
+        }
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
             p.tee = tee.map(|t| watch::Tee { path: PathBuf::from(t.path), lines: t.lines as usize, armed: t.armed });
@@ -6961,3 +6969,7 @@ impl App {
         Ok(())
     }
 }
+
+/// The line put under a pane's scrollback from before a restart (here and
+/// by the session at boot): a pane with it has a past.
+const KEPT: &[u8] = "── kept from the last run".as_bytes();

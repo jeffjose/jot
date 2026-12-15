@@ -56,6 +56,10 @@ pub fn short_time(t: Duration) -> String {
 
 #[derive(Default)]
 pub struct Shell {
+    /// A command has run in it (begun, as its marks say, its old
+    /// output played back too), or it was brought back with a past: not
+    /// untouched.
+    pub used: bool,
     /// The shell has marked its prompts: there is something to build on.
     pub marked: bool,
     pub at_prompt: bool,
@@ -154,6 +158,11 @@ impl App {
         for (e, at) in events {
             // Where the cursor was as this mark came (the chunk may go on past it).
             let (at_x, row) = at.unwrap_or((0, row));
+            // A command begun (not an end: shells mark one before their first
+            // prompt too).
+            if matches!(e, ShellEvent::Output(_)) {
+                p.shell.used = true;
+            }
             match e {
                 ShellEvent::Prompt => {
                     p.shell.marked = true;
