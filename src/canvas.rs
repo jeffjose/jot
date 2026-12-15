@@ -3760,6 +3760,9 @@ pub mod icons {
     /// The quake window, as a workspace: Solar's panel-top-open, a window that
     /// comes down from the top.
     pub const QUAKE: char = '\u{e364}';
+    /// Open in the jot window, from the quake window's bar: Solar's
+    /// square-arrow-right-up.
+    pub const WINDOW_OPEN: char = '\u{e365}';
     /// A path's card (app::card): what the path is, by its name.
     pub const FILE: char = '\u{e340}';
     pub const FOLDER: char = '\u{e341}';

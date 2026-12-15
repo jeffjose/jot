@@ -600,7 +600,7 @@ pub fn commands() -> Vec<Item> {
         c("Close pane", "Alt X", Action::Close),
         c("Kill terminal (ends its shell)", "", Action::EndPane),
         c("Swap terminal…", "Alt '", Action::PickTerminal),
-        c("New window", "Ctrl Shift N", Action::NewWindow),
+        c(if crate::quake_mode() { "Open in jot window" } else { "New window" }, "Ctrl Shift N", Action::NewWindow),
         c("New terminal in this pane", "Alt N", Action::NewTerminalHere),
         c("Next terminal in this pane", "Alt .", Action::NextTerminal),
         c("Previous terminal in this pane", "Alt ,", Action::PrevTerminal),

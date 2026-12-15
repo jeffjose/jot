@@ -491,6 +491,15 @@ impl App {
                 }
                 _ => "jot: send needs a pane (a label, or 1.2) and text\n".into(),
             },
+            // From the quake window: a terminal shown here, this window forward.
+            Some("present") => match args.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                Some(sid) => {
+                    let host = args.get(1).cloned().unwrap_or_default();
+                    self.present_terminal(&host, sid);
+                    String::new()
+                }
+                None => "jot: present needs a machine and a terminal\n".into(),
+            },
             Some("focus") => match args.get(1).and_then(|n| self.pane_labeled(n).or_else(|| self.pane_named(n))) {
                 Some((wi, id)) => {
                     self.go_to(wi);

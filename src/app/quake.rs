@@ -475,6 +475,8 @@ pub(super) enum QuakeHit {
     Full,
     /// Its default height again (there while it is not).
     Height,
+    /// The jot window, on the terminal you are in (open_jot_window).
+    Window,
     /// A newer jot installed: Restart to update (update.rs).
     Update,
 }
@@ -560,8 +562,15 @@ impl App {
         let chevron = if self.quake_bar_on_top() { crate::canvas::icons::CHEVRON_DOWN } else { crate::canvas::icons::CHEVRON_UP };
         self.canvas.icon_in(chevron, hide, px(12.0), if lit == Some(QuakeHit::Hide) { c.text } else { c.dim });
         hits.push((hide, QuakeHit::Hide));
+        // Left of it: the jot window, on this terminal.
+        let jw = Rect { x: hide.x - px(2.0) - hw, ..hide };
+        if lit == Some(QuakeHit::Window) {
+            self.canvas.round_fill(jw, px(5.0), lift, 30);
+        }
+        self.canvas.icon_in(crate::canvas::icons::WINDOW_OPEN, jw, px(14.0), if lit == Some(QuakeHit::Window) { c.text } else { c.dim });
+        hits.push((jw, QuakeHit::Window));
         // Narrower than the screen: a button to make it full width again.
-        let mut left_of = hide.x;
+        let mut left_of = jw.x;
         if Shape::of(&self.config).narrowed() {
             let full = Rect { x: hide.x - px(4.0) - hw, y: by, w: hw, h: bh };
             let on = lit == Some(QuakeHit::Full);
@@ -792,6 +801,7 @@ impl App {
             Some(QuakeHit::Machine) => self.quake_machine_menu(),
             Some(QuakeHit::Grip) => self.drag = Some(Drag::QuakeGrip),
             Some(QuakeHit::Hide) => self.quake_hide(),
+            Some(QuakeHit::Window) => self.open_jot_window(),
             Some(QuakeHit::New) => {
                 let k = self.foot_machine();
                 self.new_terminal_on(k);
@@ -1565,5 +1575,55 @@ impl App {
             }
             _ => false,
         }
+    }
+}
+
+impl App {
+    /// The quake window's way to the jot window (its bar's button, Ctrl
+    /// Shift N, Ctrl K): that window brought forward, or started, on the
+    /// terminal you are in, in its Quake workspace; this one hidden.
+    pub(super) fn open_jot_window(&mut self) {
+        let Some(id) = self.focused() else { return };
+        let (k, sid) = crate::mux::split_id(crate::mux::base_id(id));
+        let host = self.machines.get(k).and_then(|m| m.host.clone()).unwrap_or_default();
+        crate::debuglog::log(format!("quake: the jot window, on {host}:{sid}"));
+        crate::remote::present(host, sid);
+        self.quake_hide();
+    }
+
+    /// Asked by the quake window (`present HOST SID`): terminal `sid` of
+    /// machine `host` shown here, in its machine's Quake, and this window
+    /// brought forward.
+    pub(super) fn present_terminal(&mut self, host: &str, sid: u64) {
+        crate::debuglog::log(format!("present: {host}:{sid} asked by the quake window"));
+        let k = if host.is_empty() { 0 } else { self.machine(host) };
+        let base = crate::mux::app_id(k, sid);
+        let views = self.views(base);
+        let here = self.workspaces.iter().position(|w| views.iter().any(|v| w.root.contains(*v)));
+        match here {
+            // Shown here already (its Quake open, or put somewhere else):
+            // gone to, on it.
+            Some(wi) => {
+                self.go_to(wi);
+                if let Some(v) = views.into_iter().find(|v| self.workspaces[wi].root.contains(*v)) {
+                    self.set_focus(v);
+                }
+            }
+            // Its machine's Quake opened here, as its quake window has it
+            // (the terminal you were in its focus); else the terminal alone.
+            None => {
+                let quake = self.machine_set(k).into_iter().find_map(|(d, ..)| matches!(d, super::foot::FootDot::There(..)).then_some(d).filter(|d| self.is_quake_dot(d)));
+                match quake {
+                    Some(d) => self.go_dot(d),
+                    None => self.side_row_click(super::sidebar::SideHit::Free(k, sid)),
+                }
+            }
+        }
+        if let Some(w) = &self.window {
+            w.set_minimized(false);
+            w.focus_window();
+        }
+        self.full = true;
+        self.relayout();
     }
 }

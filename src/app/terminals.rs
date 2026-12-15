@@ -537,7 +537,7 @@ impl App {
     /// window, which has its own.
     pub(super) fn new_window(&mut self) {
         if crate::quake_mode() {
-            return;
+            return self.open_jot_window();
         }
         let exe = std::env::current_exe().map(|e| std::path::PathBuf::from(e.to_string_lossy().trim_end_matches(" (deleted)"))).unwrap_or_else(|_| std::path::PathBuf::from("jot"));
         super::open_detached(&exe, &[]);

@@ -157,3 +157,41 @@ pub fn quake_restart(exe: &str) -> bool {
     let _ = stream.read_to_string(&mut answer);
     answer.starts_with("restarting")
 }
+
+/// From the quake window: the jot window shown on terminal `sid` of machine
+/// `host` (empty: this one), brought forward; one started first if none
+/// runs. On a thread of its own: a window started takes a moment to listen.
+pub fn present(host: String, sid: u64) {
+    std::thread::spawn(move || {
+        let line = format!("present\t{host}\t{sid}\n");
+        let send = || UnixStream::connect(socket_path()).and_then(|mut s| s.write_all(line.as_bytes()).map(|_| s));
+        if let Ok(mut s) = send() {
+            let _ = s.read_to_string(&mut String::new());
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().map(|e| PathBuf::from(e.to_string_lossy().trim_end_matches(" (deleted)"))).unwrap_or_else(|_| PathBuf::from("jot"));
+        let quiet = || std::process::Stdio::null();
+        let started = unsafe {
+            std::process::Command::new(exe)
+                .stdin(quiet())
+                .stdout(quiet())
+                .stderr(quiet())
+                .pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                })
+                .spawn()
+        };
+        if started.is_err() {
+            return;
+        }
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Ok(mut s) = send() {
+                let _ = s.read_to_string(&mut String::new());
+                return;
+            }
+        }
+    });
+}
