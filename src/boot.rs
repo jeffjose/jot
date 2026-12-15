@@ -73,6 +73,12 @@ pub fn on() -> bool {
 /// by a window, runs on as it is); off: disabled and taken away. Whether
 /// the machine starts it before a login (Linger), said when it does not.
 pub fn set(on: bool) -> std::io::Result<Option<String>> {
+    // Off kept, so that it is not turned on again (mend); on, the default.
+    if on {
+        crate::persist::unset_config_value("start-at-boot");
+    } else {
+        crate::persist::set_config_value("start-at-boot", "false");
+    }
     let p = path();
     if on {
         std::fs::create_dir_all(dir())?;
@@ -96,11 +102,20 @@ fn lingers() -> bool {
     std::path::Path::new("/var/lib/systemd/linger").join(user).exists()
 }
 
-/// On: written again when what it says has changed (this jot elsewhere, a
+/// Turned on, unless it was turned off; on, written again when what it
+/// says has changed (this jot elsewhere, a
 /// PATH of more), for the next boot.
 pub fn mend() {
     let p = path();
     if !on() {
+        // On unless turned off (start-at-boot = false, as Settings writes
+        // it): turned on once, where systemd is.
+        if crate::persist::load_config().start_at_boot && Command::new("systemctl").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            match set(true) {
+                Ok(_) => crate::debuglog::log("boot: jot.service on, as by default"),
+                Err(e) => crate::debuglog::log(format!("boot: jot.service not turned on: {e}")),
+            }
+        }
         return;
     }
     let want = now();
