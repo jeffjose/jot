@@ -27,6 +27,26 @@ fn write(line: &str) {
     }
 }
 
+/// The local date and time, to the second (2026-12-14 23:45:43).
+fn local_stamp() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t, &mut tm).is_null() {
+            return format!("{}-{:02}-{:02} {:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    stamp()
+}
+
+/// A line to stderr (a server's goes to serve.log), always, with the time:
+/// what is to be found out after the fact, debugging on or not.
+pub fn always(line: impl AsRef<str>) {
+    eprintln!("{} [{}] {}", local_stamp(), std::process::id(), line.as_ref());
+    log(line);
+}
+
 /// A line now, when debugging.
 pub fn log(line: impl AsRef<str>) {
     if crate::debug() {

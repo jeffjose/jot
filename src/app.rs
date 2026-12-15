@@ -3676,6 +3676,8 @@ impl App {
         // first.
         let mut back: Vec<(usize, Vec<crate::mux::Held>)> = Vec::new();
         let mut exited = Vec::new();
+        // Panes a session did not give back on reconnecting (see taken_back).
+        let mut lost: Vec<PaneId> = Vec::new();
         let shown: Vec<PaneId> = {
             let mut v = Vec::new();
             if let Some(ws) = self.workspaces.get(self.current) {
@@ -3914,7 +3916,7 @@ impl App {
                     // first, or their terminals would be taken for gone.
                     if let Some(i) = back.iter().position(|(m, _)| *m == k) {
                         let (k, held) = back.remove(i);
-                        exited.extend(self.taken_back(k, held));
+                        lost.extend(self.taken_back(k, held));
                         self.connected(k);
                     }
                     self.sync_workspaces(k, specs, held)
@@ -3932,8 +3934,24 @@ impl App {
             self.find_output(id);
         }
         for (k, held) in back {
-            exited.extend(self.taken_back(k, held));
+            lost.extend(self.taken_back(k, held));
             self.connected(k);
+        }
+        // Not given back when the session was reached again: closed here,
+        // but never ended there. Its shell may well be running (a session
+        // that gave back less than it has, a window that lost track of it);
+        // ending it would kill what runs in it (jot restart did, once). Let
+        // go instead (Release): still running, listed in the sidebar.
+        for id in lost {
+            if self.panes.contains_key(&id) && !self.is_space(id) {
+                crate::debuglog::log(format!("pane {id:x}: not given back on reconnecting; let go, not ended"));
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.pty.end = false;
+                }
+                if !self.back_under(id) {
+                    self.close(id, event_loop);
+                }
+            }
         }
         if !exited.is_empty() {
             for id in exited {

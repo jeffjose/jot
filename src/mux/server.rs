@@ -1400,8 +1400,12 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                 ToServer::Close { pane } => {
                     // Dropped: its shell hung up on. Said in the log, with whose
                     // window: a terminal ended by a window is otherwise not seen.
+                    // Always said (serve.log): a shell ended by a window is
+                    // otherwise not seen, and a wrong one is found out only
+                    // after the fact.
                     if let Some(p) = s.panes.get(&pane) {
-                        crate::debuglog::log(format!("session: pane {pane} ({}) ended by window {:x}", p.pty.proc().fg, s.names.get(&c).copied().unwrap_or(0)));
+                        let shows = p.viewers.contains(&c);
+                        crate::debuglog::always(format!("session: pane {pane} ({}, pid {}) ended by window {:x} ({}){}", p.pty.proc().fg, p.pty.pid, s.names.get(&c).copied().unwrap_or(0), s.abouts.get(&c).map_or("", String::as_str), if shows { "" } else { ", which did not show it" }));
                     }
                     s.panes.remove(&pane);
                     s.tell_numbers(None);

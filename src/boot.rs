@@ -96,6 +96,15 @@ pub fn set(on: bool) -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
+/// Whether this jot's session is the one the machine gives the user: its
+/// runtime folder the login's (/run/user/UID), or none said.
+fn machines_own() -> bool {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        None => true,
+        Some(d) => std::path::Path::new(&d) == std::path::Path::new(&format!("/run/user/{}", unsafe { libc::getuid() })),
+    }
+}
+
 /// Whether the user's services start at boot, not at their login.
 fn lingers() -> bool {
     let user = std::env::var("USER").unwrap_or_default();
@@ -106,6 +115,13 @@ fn lingers() -> bool {
 /// says has changed (this jot elsewhere, a
 /// PATH of more), for the next boot.
 pub fn mend() {
+    // Only the machine's own session's: a jot started with a runtime
+    // folder of its own (a test's, a sandbox's) would write its socket into
+    // the one unit there is, and the machine would start that at boot.
+    if !machines_own() {
+        crate::debuglog::log("boot: jot.service left as it is: not this machine's session's runtime folder");
+        return;
+    }
     let p = path();
     if !on() {
         // On unless turned off (start-at-boot = false, as Settings writes

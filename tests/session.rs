@@ -42,7 +42,9 @@ impl Session {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("state")).unwrap();
         before(&dir);
-        let serve = Command::new(env!("CARGO_BIN_EXE_jot")).arg("serve").arg(dir.join("jot-sock")).envs(env(&dir)).spawn().expect("jot serve");
+        // What it says, kept as serve.log keeps a machine's session's.
+        let log = std::fs::File::create(dir.join("serve.log")).unwrap();
+        let serve = Command::new(env!("CARGO_BIN_EXE_jot")).arg("serve").arg(dir.join("jot-sock")).envs(env(&dir)).stderr(log).spawn().expect("jot serve");
         let s = Session { dir, serve };
         let deadline = Instant::now() + Duration::from_secs(5);
         while UnixStream::connect(s.socket()).is_err() {
@@ -403,6 +405,38 @@ fn shared_workspaces_go_over_jot_restart() {
     let mut again = Window::hello(&s.socket(), a.name, true, CAN_SHARE);
     let specs = again.settles(A_WHILE).expect("told again");
     assert!(named(&specs, "w1").is_some(), "{specs:?}");
+}
+
+/// The shell itself goes over jot restart, not a new one in its place; a
+/// window that ends a terminal afterwards is said in serve.log, always, with
+/// whether it showed it, so that a terminal ended wrongly is found out.
+#[test]
+fn a_terminal_s_shell_goes_over_jot_restart_and_its_end_is_said() {
+    let s = Session::start();
+    let mut a = s.window(1, false);
+    let t = a.spawn();
+    let pid_of = |s: &Session| s.jot(&["status", "-v"]).lines().find(|l| l.trim_start().starts_with(&format!("{t} "))).and_then(|l| l.split("pid ").nth(1)).and_then(|r| r.split_whitespace().next()).map(str::to_string);
+    let before = pid_of(&s).expect("its shell");
+    let out = s.jot(&["restart"]);
+    assert!(out.contains("terminals"), "{out}");
+    let mut again = Window::hello(&s.socket(), a.name, true, 0);
+    assert!(again.given.contains(&t), "given back: {:?}", again.given);
+    assert_eq!(pid_of(&s).as_deref(), Some(before.as_str()), "the same shell");
+    // Ended by another window, one that does not show it.
+    let mut other = s.window(2, false);
+    other.close(t);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(s.dir.join("serve.log")).unwrap_or_default();
+        if log.contains(&format!("pane {t} (")) {
+            assert!(log.contains("ended by window 2"), "{log}");
+            assert!(log.contains("which did not show it"), "{log}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "not said: {log}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(again);
 }
 
 #[test]
