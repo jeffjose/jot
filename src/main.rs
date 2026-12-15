@@ -17,6 +17,7 @@ extern crate jot_web_winit as winit;
 mod app;
 mod canvas;
 mod field;
+mod far;
 mod fsprobe;
 mod emoji;
 mod font;

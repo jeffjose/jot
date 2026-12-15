@@ -365,6 +365,12 @@ impl Terminal {
         self.string(GHOSTTY_TERMINAL_DATA_TITLE)
     }
 
+    /// The folder the program last reported (OSC 7's URI as sent, or a
+    /// bare path); empty when none.
+    pub fn pwd(&self) -> String {
+        self.string(GHOSTTY_TERMINAL_DATA_PWD)
+    }
+
     /// Clears the screen and the scrollback, the cursor to the top: Cmd-K.
     pub fn clear(&mut self) {
         self.write(b"\x1b[H\x1b[2J\x1b[3J");

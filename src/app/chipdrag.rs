@@ -31,8 +31,10 @@ pub(super) enum DropDo {
 impl App {
     /// What dropping `what` on pane `on` does, and what the pane says of it.
     pub(super) fn drop_on(&self, what: &Carried, on: PaneId) -> Option<(DropDo, String)> {
-        let to = crate::mux::split_id(on).0;
-        let cwd = self.panes.get(&on).and_then(|p| p.pty.cwd());
+        // Where the pane is now: an ssh in it is that machine (away.rs).
+        let there = self.place_at(on, None);
+        let to = there.machine;
+        let cwd = there.cwd.clone();
         let as_path = |path: &std::path::Path| {
             let written = match &cwd {
                 Some(c) => transfers::relative_to(path, c),
@@ -46,16 +48,21 @@ impl App {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if to == 0 {
                     Some((DropDo::Insert(as_path(path)), "Insert path".into()))
-                } else if crate::fsprobe::is_file(path) {
+                } else if to != super::away::ELSEWHERE && crate::fsprobe::is_file(path) {
                     Some((DropDo::Send(0, path.display().to_string()), format!("Send {name} to {}", self.machine_name(to))))
                 } else {
                     None
                 }
             }
             Carried::Chip(link) => {
-                let from = crate::mux::split_id(link.pane).0;
+                let from = link.machine;
+                // The same machine: the same one of jot's, or the same host
+                // elsewhere by name.
+                let same = from == to && (from != super::away::ELSEWHERE || link.on == there.on);
                 match &link.target {
-                    links::Target::File(path, _) | links::Target::Folder(path) if from == to => Some((DropDo::Insert(as_path(path)), "Insert path".into())),
+                    links::Target::File(path, _) | links::Target::Folder(path) if same => Some((DropDo::Insert(as_path(path)), "Insert path".into())),
+                    // To or from a machine jot does not manage: nothing is sent.
+                    links::Target::File(..) if from == super::away::ELSEWHERE || to == super::away::ELSEWHERE => None,
                     links::Target::File(path, _) => Some((DropDo::Send(from, path.display().to_string()), format!("Send to {}", self.machine_name(to)))),
                     links::Target::Folder(_) => None,
                     links::Target::Url(u) => Some((DropDo::Insert(u.clone()), "Insert link".into())),
@@ -97,7 +104,8 @@ impl App {
                 self.set_focus(on);
             }
             Some(DropDo::Send(from, path)) => {
-                self.send_file(from, &path, crate::mux::split_id(on).0, Some(on));
+                let to = self.place_at(on, None).machine;
+                self.send_file(from, &path, to, Some(on));
                 self.set_focus(on);
             }
             None => {}
@@ -302,7 +310,8 @@ impl App {
     /// shell needs, a space before it when the line has a word right there.
     pub(super) fn insert_link(&mut self, link: &links::Link) {
         let on = link.pane;
-        let cwd = self.panes.get(&on).and_then(|p| p.pty.cwd());
+        // Relative to the folder it was found from, on its own machine.
+        let cwd = if link.machine == 0 { link.cwd.clone().or_else(|| self.panes.get(&on).and_then(|p| p.pty.cwd())) } else { link.cwd.clone() };
         let raw = match &link.target {
             links::Target::File(path, _) | links::Target::Folder(path) => match &cwd {
                 Some(c) => transfers::relative_to(path, c),

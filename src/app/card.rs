@@ -153,7 +153,13 @@ fn strip_of(link: &Link, machine: usize, peek: bool, image: bool) -> Vec<Do> {
             return out;
         }
         Target::Url(_) => out.extend([Do::As, Do::Open, Do::Insert]),
-        Target::Folder(dir) => out.extend([Do::As, Do::Chip(ChipDo::Cd(link.pane, dir.clone())), Do::Chip(ChipDo::OpenPane(machine, dir.clone()))]),
+        Target::Folder(dir) => {
+            out.extend([Do::As, Do::Chip(ChipDo::Cd(link.pane, dir.clone()))]);
+            // (A pane can be opened on jot's own machines only.)
+            if machine != super::away::ELSEWHERE {
+                out.push(Do::Chip(ChipDo::OpenPane(machine, dir.clone())));
+            }
+        }
         Target::File(path, _) => {
             out.push(Do::As);
             match media_of(path) {
@@ -798,6 +804,9 @@ impl App {
             }
             // A URL's peek would be its own text: none.
             Target::Url(_) => {}
+            // (On another machine: nothing of it here to show, until it is
+            // fetched from there; never this computer's file of that name.)
+            Target::Folder(_) | Target::File(..) if link.machine != 0 => {}
             Target::Folder(dir) => {
                 let (items, count, media) = folder_items(dir, 12);
                 let files = items.iter().filter(|(_, d)| !d).count().max(count.saturating_sub(items.iter().filter(|(_, d)| *d).count()));
@@ -827,7 +836,7 @@ impl App {
         }
         let peek = !matches!(card.body, Body::None | Body::Color { .. });
         let image = matches!(&link.target, Target::File(p, _) if super::chipmenu::copies_image(p));
-        card.buttons = strip_of(&link, crate::mux::split_id(link.pane).0, peek, image);
+        card.buttons = strip_of(&link, link.machine, peek, image);
         Some(card)
     }
 
@@ -1599,7 +1608,7 @@ mod tests {
     use super::*;
 
     fn strip(target: Target, machine: usize, peek: bool) -> Vec<&'static str> {
-        let link = Link { pane: 1, spans: Vec::new(), target };
+        let link = Link::here(1, Vec::new(), target);
         strip_of(&link, machine, peek, true).iter().map(|d| match d { Do::As => "⌄", Do::More => "⋮", d => face(d, &link).1 }).collect()
     }
 

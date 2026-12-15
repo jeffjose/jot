@@ -757,6 +757,19 @@ pub struct Link {
     pub pane: PaneId,
     pub spans: Vec<Span>,
     pub target: Target,
+    /// The machine its text is on (away.rs): 0 here, one of jot's, or
+    /// ELSEWHERE; and that machine's name, empty here.
+    pub machine: usize,
+    pub on: String,
+    /// The folder a path was found from, on that machine, when known.
+    pub cwd: Option<PathBuf>,
+}
+
+impl Link {
+    /// A link on this computer.
+    pub fn here(pane: PaneId, spans: Vec<Span>, target: Target) -> Link {
+        Link { pane, spans, target, machine: 0, on: String::new(), cwd: None }
+    }
 }
 
 /// The URLs in a line of text: where each starts and ends (end not
@@ -991,6 +1004,11 @@ fn host_at(line: &[char], i: usize) -> Option<usize> {
 /// The folder a listing command (`ls media`, `eza -l src`, `ll ~/x`)
 /// lists, when it names one: the names it prints are in it.
 pub fn listing_dir(command: &str, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    listing_dir_on(command, cwd, &Disk::here())
+}
+
+/// The same, on a disk that may be another machine's.
+pub fn listing_dir_on(command: &str, cwd: &std::path::Path, disk: &Disk) -> Option<std::path::PathBuf> {
     let mut words = command.split_whitespace();
     let program = words.next()?.rsplit('/').next()?;
     if !["ls", "ll", "la", "l", "lsd", "exa", "eza", "dir", "tree"].contains(&program) {
@@ -999,11 +1017,11 @@ pub fn listing_dir(command: &str, cwd: &std::path::Path) -> Option<std::path::Pa
     let dir = words.filter(|w| !w.starts_with('-')).last()?;
     let dir = dir.trim_matches(|c| c == '"' || c == '\'');
     let path = match dir.strip_prefix("~/") {
-        Some(rest) => crate::pty::home().join(rest),
-        None if dir == "~" => crate::pty::home(),
+        Some(rest) => disk.home.join(rest),
+        None if dir == "~" => disk.home.clone(),
         None => cwd.join(dir),
     };
-    crate::fsprobe::is_dir(&path).then_some(path)
+    ((disk.meta)(&path) == crate::fsprobe::Meta::Dir).then_some(path)
 }
 
 /// The line of text a cell (`x`, `y`) is in, its rows joined: those of a
@@ -1073,6 +1091,23 @@ fn joined_line(rows: &[Vec<char>], cols: usize, y: usize, x: usize) -> Option<(V
     Some((text, at?, cells))
 }
 
+/// Row `y` alone, not joined to the rows around it: its text, where cell
+/// `x` is in it, and each character's (row, column). None when the
+/// terminal wrapped it at its edge (then it is one line with the next).
+fn alone_row(rows: &[Vec<char>], cols: usize, y: usize, x: usize) -> Option<(Vec<char>, usize, Vec<(usize, usize)>)> {
+    let row = rows.get(y)?;
+    let row = &row[..row.len().min(cols)];
+    if x >= row.len() {
+        return None;
+    }
+    let text: Vec<char> = row.iter().map(|c| if *c == '\0' { ' ' } else { *c }).collect();
+    let end = text.iter().rposition(|c| !c.is_whitespace()).map_or(0, |i| i + 1);
+    if end + 2 >= cols {
+        return None;
+    }
+    Some((text, x, (0..row.len()).map(|c| (y, c)).collect()))
+}
+
 impl App {
     /// The link under a cell of a pane, if there is one.
     /// (`y`: its row, as Span has it.)
@@ -1090,40 +1125,42 @@ impl App {
             while x1 + 1 < p.cols && same(x1 + 1) {
                 x1 += 1;
             }
-            return Some(Link { pane: id, spans: vec![Span { y, x0, x1 }], target: Target::Url(uri) });
+            let place = self.place_at(id, Some(row));
+            return Some(Link { pane: id, spans: vec![Span { y, x0, x1 }], target: Target::Url(uri), machine: place.machine, on: place.on, cwd: None });
         }
         // With the rows over its top: a line may go on from one to the other.
         let over = p.above.len() as i32;
         let rows: std::borrow::Cow<[Vec<char>]> = if over == 0 { (&p.lines).into() } else { p.above.iter().chain(&p.lines).cloned().collect::<Vec<_>>().into() };
-        let (joined, at, cells) = joined_line(&rows, p.cols as usize, usize::try_from(y + over).ok()?, x as usize)?;
-        let url = urls(&joined).into_iter().find(|(s, e)| at >= *s && at < *e).map(|(s, e)| (s, e, joined[s..e].iter().collect::<String>()));
-        // Else an address a server printed, with no scheme (opened over http).
-        let url = url.or_else(|| hosts(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e));
-        let (start, end, target) = match url {
-            Some((s, e, u)) => (s, e, Target::Url(u)),
-            // On another machine: its files are not here to look at, so a
-            // word with a slash in it is taken for a path there, as written
-            // (Copy path, Send to; not opened here).
-            None if crate::mux::split_id(id).0 != 0 => {
-                let cwd = p.pty.cwd().unwrap_or_else(|| std::path::PathBuf::from("~"));
-                match remote_path_at(&joined, at, &cwd) {
-                    Some(found) => found,
-                    None => tokens(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e).map(|(s, e, kind)| (s, e, Target::Text(joined[s..e].iter().collect(), kind)))?,
-                }
+        let yy = usize::try_from(y + over).ok()?;
+        let (joined, at, cells) = joined_line(&rows, p.cols as usize, yy, x as usize)?;
+        // The machine this row is on, and its folder there (away.rs).
+        let place = self.place_at(id, Some(row));
+        // The line as joined, then, when it was joined to rows after it, the
+        // row alone: a path at the end of a wide row is not one with the next
+        // row's words run onto it (…/notes.txt, then "and/or").
+        let mut tries = vec![(joined, at, cells)];
+        if let Some(alone) = alone_row(&rows, p.cols as usize, yy, x as usize).filter(|a| a.2.len() < tries[0].2.len()) {
+            tries.push(alone);
+        }
+        let mut found = None;
+        for (i, (text, at, _)) in tries.iter().enumerate() {
+            let url = urls(text).into_iter().find(|(s, e)| *at >= *s && *at < *e).map(|(s, e)| (s, e, Target::Url(text[s..e].iter().collect::<String>())));
+            // Else an address a server printed, with no scheme (opened over http).
+            let url = url.or_else(|| hosts(text).into_iter().find(|(s, e, _)| *at >= *s && *at < *e).map(|(s, e, u)| (s, e, Target::Url(u))));
+            if let Some(f) = url.or_else(|| self.path_in(p, &place, row, text, *at)) {
+                found = Some((i, f));
+                break;
             }
+        }
+        // Else a thing to copy: a size, a hash, a UUID...
+        let (which, (start, end, target)) = match found {
+            Some(f) => f,
             None => {
-                let cwd = p.pty.cwd()?;
-                // A name in what `ls media` printed is in media: looked for
-                // there first, then in the pane's folder.
-                let listed = p.shell.blocks.iter().rev().find(|b| b.row < row && row <= b.end).and_then(|b| listing_dir(&b.command, &cwd));
-                let path = listed.and_then(|dir| path_at(&joined, at, &dir)).or_else(|| path_at(&joined, at, &cwd));
-                // Else a thing to copy: a size, a hash, a UUID...
-                match path {
-                    Some(found) => found,
-                    None => tokens(&joined).into_iter().find(|(s, e, _)| at >= *s && at < *e).map(|(s, e, kind)| (s, e, Target::Text(joined[s..e].iter().collect(), kind)))?,
-                }
+                let (text, at, _) = &tries[0];
+                (0, tokens(text).into_iter().find(|(s, e, _)| *at >= *s && *at < *e).map(|(s, e, kind)| (s, e, Target::Text(text[s..e].iter().collect(), kind)))?)
             }
         };
+        let cells = &tries[which].2;
         // Its cells, row by row: an underline a row.
         let mut spans: Vec<Span> = Vec::new();
         for &(ry, rx) in &cells[start..end] {
@@ -1132,7 +1169,33 @@ impl App {
                 _ => spans.push(Span { y: ry as i32 - over, x0: rx as u16, x1: rx as u16 }),
             }
         }
-        Some(Link { pane: id, spans, target })
+        Some(Link { pane: id, spans, target, machine: place.machine, on: place.on, cwd: place.cwd })
+    }
+
+    /// The path at character `at` of `text`, on the machine `place` is:
+    /// this computer's disk here; asked of that machine elsewhere; taken as
+    /// written where it cannot be asked.
+    fn path_in(&self, p: &Pane, place: &away::Place, row: u64, text: &[char], at: usize) -> Option<(usize, usize, Target)> {
+        let block = p.shell.blocks.iter().rev().find(|b| b.row < row && row <= b.end);
+        match &place.far {
+            None => {
+                let cwd = place.cwd.as_ref()?;
+                // A name in what `ls media` printed is in media: looked for
+                // there first, then in the pane's folder.
+                let listed = block.and_then(|b| listing_dir(&b.command, cwd));
+                listed.and_then(|dir| path_at(text, at, &dir)).or_else(|| path_at(text, at, cwd))
+            }
+            // Not to be asked (mosh, ssh within ssh), or not answering: a word
+            // with a slash in it is taken for a path there, as written, to be
+            // copied; nothing is opened or shown of it.
+            Some(far) if far.blind() => remote_path_at(text, at, place.cwd.as_deref().unwrap_or(std::path::Path::new(""))),
+            Some(far) => {
+                let disk = Disk { home: PathBuf::from("~"), meta: &|path| far.meta(path) };
+                let cwd = place.cwd.clone().unwrap_or_default();
+                let listed = block.filter(|_| place.cwd.is_some()).and_then(|b| listing_dir_on(&b.command, &cwd, &disk));
+                listed.and_then(|dir| path_on(text, at, &dir, &disk)).or_else(|| path_on(text, at, &cwd, &disk))
+            }
+        }
     }
 
     /// The link or path at a point of the window, if any.
@@ -1213,7 +1276,7 @@ impl App {
         let Some(link) = self.link.take() else { return false };
         // A size, a hash...: nothing to open; copied, as a click does. So
         // too a path on another machine, which is not here to open.
-        if matches!(link.target, Target::Text(..)) || (crate::mux::split_id(link.pane).0 != 0 && matches!(link.target, Target::File(..) | Target::Folder(_))) {
+        if matches!(link.target, Target::Text(..)) || (link.machine != 0 && matches!(link.target, Target::File(..) | Target::Folder(_))) {
             self.copy_link(link);
             return true;
         }
@@ -1458,12 +1521,30 @@ pub fn remote_path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option
 }
 
 pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize, usize, Target)> {
+    path_on(line, at, cwd, &Disk::here())
+}
+
+/// Where paths are looked at: this computer's disk, or another machine's
+/// (far.rs), with its home, `~` there.
+pub struct Disk<'a> {
+    pub home: PathBuf,
+    pub meta: &'a dyn Fn(&std::path::Path) -> crate::fsprobe::Meta,
+}
+
+impl Disk<'static> {
+    pub fn here() -> Disk<'static> {
+        Disk { home: crate::pty::home(), meta: &crate::fsprobe::meta }
+    }
+}
+
+/// The path around character `at`, if it is there on `disk`.
+pub fn path_on(line: &[char], at: usize, cwd: &std::path::Path, disk: &Disk) -> Option<(usize, usize, Target)> {
     if at >= line.len() {
         return None;
     }
     // Inside quotes, as ls and shells write a name with spaces
     // ('/home/jj/European Trip 2026.pdf'): the whole of what they hold.
-    if let Some(found) = quoted_path_at(line, at, cwd) {
+    if let Some(found) = quoted_path_at(line, at, cwd, disk) {
         return Some(found);
     }
     // A space with a backslash before it is part of the word
@@ -1497,7 +1578,7 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
     }
     // A bare word (ls's `src`, `Makefile`) only when it is a file or
     // folder in the pane's own folder; one with a slash or a dot anywhere.
-    if !word.contains('/') && !word.contains('.') && (word.chars().count() < 2 || !crate::fsprobe::exists(&cwd.join(&word))) {
+    if !word.contains('/') && !word.contains('.') && (word.chars().count() < 2 || !matches!((disk.meta)(&cwd.join(&word)), crate::fsprobe::Meta::Dir | crate::fsprobe::Meta::File)) {
         return None;
     }
     // `path:line:col`, the numbers taken off.
@@ -1507,15 +1588,15 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
         numbers.insert(0, parts.pop().unwrap().parse::<u32>().ok()?);
     }
     let name = parts.join(":");
-    let name = name.strip_prefix("a/").or_else(|| name.strip_prefix("b/")).filter(|_| !crate::fsprobe::exists(std::path::Path::new(&name))).unwrap_or(&name);
+    let name = name.strip_prefix("a/").or_else(|| name.strip_prefix("b/")).filter(|_| !matches!((disk.meta)(&cwd.join(&name)), crate::fsprobe::Meta::Dir | crate::fsprobe::Meta::File)).unwrap_or(&name);
     let path = if let Some(rest) = name.strip_prefix("~/") {
-        crate::pty::home().join(rest)
+        disk.home.join(rest)
     } else {
         cwd.join(name)
     };
     // (A network share's path looked at apart from the window: not a link
     // until it has been, fsprobe.rs.)
-    let target = match crate::fsprobe::meta(&path) {
+    let target = match (disk.meta)(&path) {
         crate::fsprobe::Meta::Dir => Target::Folder(path),
         crate::fsprobe::Meta::File => Target::File(path, numbers.first().copied()),
         _ => return None,
@@ -1525,7 +1606,7 @@ pub fn path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize
 
 /// The path in the quotes `at` is in, when it is one there on disk: the
 /// quotes paired from the line's start, ' and " alike.
-fn quoted_path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(usize, usize, Target)> {
+fn quoted_path_at(line: &[char], at: usize, cwd: &std::path::Path, disk: &Disk) -> Option<(usize, usize, Target)> {
     let mut open: Option<(usize, char)> = None;
     for (i, &c) in line.iter().enumerate() {
         match open {
@@ -1537,10 +1618,10 @@ fn quoted_path_at(line: &[char], at: usize, cwd: &std::path::Path) -> Option<(us
                         return None;
                     }
                     let path = match inside.strip_prefix("~/") {
-                        Some(rest) => crate::pty::home().join(rest),
+                        Some(rest) => disk.home.join(rest),
                         None => cwd.join(&inside),
                     };
-                    let target = match crate::fsprobe::meta(&path) {
+                    let target = match (disk.meta)(&path) {
                         crate::fsprobe::Meta::Dir => Target::Folder(path),
                         crate::fsprobe::Meta::File => Target::File(path, None),
                         _ => return None,

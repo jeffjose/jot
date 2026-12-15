@@ -373,6 +373,17 @@ time, and the reader always knows what it means.
   the line of one going, a thin bar under it; Open, Show in folder, Copy
   path on one done; why, and Try again, on one that failed. A path on
   another machine is not opened here: copied, or sent.
+- **Where a path is** ("jot: remote panes", boards 2 and 3): the machine
+  its text is on. A jot machine's pane is that machine; `ssh host` typed
+  in a pane here makes the rows it prints that host's, while it runs and
+  after, and its header shows the host as a jot machine's does. A path
+  there has a chip only when that machine says it is there (asked over
+  ssh as the user has it set up, nothing installed there, never on the
+  window's thread); its folder from its prompt's report, its title, or
+  its login shell found by age. Never this computer's file of the same
+  name: no Peek and no Open of it until it can be fetched. Where jot
+  cannot ask (mosh, ssh inside another machine's pane, no answer), a
+  word with a slash is something to copy, as written.
 - **A chip dragged**: pressed on a path, a link or a thing to copy and
   moved a few pixels, its name follows the pointer as a small dark chip;
   the pane under it framed and dimmed, saying what letting go does:

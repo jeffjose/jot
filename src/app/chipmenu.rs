@@ -188,6 +188,8 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
             // What it is for, first: a folder's panes, a picture's and a
             // video's viewers.
             match kind {
+                // (A pane or a workspace is opened on jot's own machines only.)
+                Kind::Folder if f.machine == super::away::ELSEWHERE => items.extend([row("cd here", "", ChipDo::Cd(f.pane, path.clone())), None]),
                 Kind::Folder => items.extend([row("Open in a pane", "", ChipDo::OpenPane(f.machine, path.clone())), row("cd here", "", ChipDo::Cd(f.pane, path.clone())), row("New workspace here", "", ChipDo::NewWorkspace(f.machine, path.clone())), None]),
                 Kind::Picture if here => {
                     items.push(row("Preview", "", ChipDo::Preview(path.clone())));
@@ -228,7 +230,7 @@ pub(super) fn build(f: &Facts) -> (Vec<Option<Item>>, Vec<Vec<Option<Item>>>) {
             items.push(None);
             // A folder here is shown as itself; on another machine it is
             // a pane there (Open in a pane).
-            if kind != Kind::Folder {
+            if kind != Kind::Folder && f.machine != super::away::ELSEWHERE {
                 items.push(row("Show in folder", "", ChipDo::ShowInFolder(f.machine, parent_dir)));
             } else if here {
                 items.push(row("Show in folder", "", ChipDo::ShowInFolder(0, path.clone())));
@@ -478,7 +480,7 @@ impl App {
 
     /// A right click on a pane's port chip: the server's menu.
     pub(super) fn open_port_menu(&mut self, pane: PaneId, port: u16) {
-        let link = Link { pane, spans: Vec::new(), target: Target::Url(format!("http://localhost:{port}/")) };
+        let link = Link::here(pane, Vec::new(), Target::Url(format!("http://localhost:{port}/")));
         let mut facts = self.chip_facts(&link);
         facts.port_chip = true;
         self.show_chip_menu(facts, self.pointer);
@@ -508,11 +510,13 @@ impl App {
 
     /// What the chip is, and what is there to do with it.
     pub(super) fn chip_facts(&self, link: &Link) -> Facts {
-        let machine = crate::mux::split_id(link.pane).0;
+        // The machine its text is on (an ssh's rows are that machine's),
+        // and the folder it was found from there.
+        let machine = link.machine;
         let here = machine == 0;
-        let cwd = self.panes.get(&link.pane).and_then(|p| p.pty.cwd());
+        let cwd = if here { link.cwd.clone().or_else(|| self.panes.get(&link.pane).and_then(|p| p.pty.cwd())) } else { link.cwd.clone() };
         let mut f = Facts { pane: link.pane, machine, cwd: cwd.clone(), jog: super::card::jog(), ffmpeg: ffmpeg(), clip_image: image_clipper().is_some(), edit: self.config.prompt_chips, ..Default::default() };
-        let away = if here { String::new() } else { format!(" on {}", self.machine_name(machine)) };
+        let away = if here { String::new() } else { format!(" on {}", if link.on.is_empty() { self.machine_name(machine) } else { link.on.clone() }) };
         let size = |p: &Path| if crate::fsprobe::is_remote(p) { None } else { crate::fsprobe::timed("stat", p, || std::fs::metadata(p)).ok().filter(|m| m.is_file()).map(|m| super::transfers::size(m.len())) };
         let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
         match &link.target {

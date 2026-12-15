@@ -1271,7 +1271,7 @@ impl App {
             }
         }
         let p = self.panes.get(&id)?;
-        let remote = crate::mux::split_id(id).0 != 0 || p.pty.remote();
+        let remote = self.away(id);
         let cwd = p.pty.cwd();
         // On another machine its files are not here to look at: a word with
         // a slash is taken for a path there, as written.
@@ -1389,7 +1389,7 @@ impl App {
                 let raw: String = line.text[chip.start..chip.end].iter().collect();
                 let at = line.cells[chip.start];
                 let last_row = line.cells.last().map_or(at.0, |c| c.0);
-                let remote = crate::mux::split_id(id).0 != 0 || self.panes.get(&id).is_some_and(|p| p.pty.remote());
+                let remote = self.away(id);
                 let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).filter(|_| !remote);
                 let flyout = Flyout::new(&chip.value, cwd);
                 self.pchips.picked = Some(Picked { pane: id, chip, raw, at, last_row, flyout, place: Place::Prompt, anchor: (0, 0, 0) });
@@ -1691,7 +1691,7 @@ impl App {
         let mut shown: Vec<Offer> = Vec::new();
         for k in ids {
             let Some(p) = self.panes.get(&k) else { continue };
-            let remote = crate::mux::split_id(k).0 != 0 || p.pty.remote();
+            let remote = self.away(k);
             let cwd = p.pty.cwd();
             // Its rows as last drawn; in this pane, not the line being typed.
             let (_, offset, _) = p.term.scrollbar();
@@ -1704,7 +1704,9 @@ impl App {
                 for (s, e) in super::links::urls(row) {
                     found.push(Offer { text: row[s..e].iter().collect(), kind: ChipKind::Url, shown: true, deep: false });
                 }
-                if let (Some(cwd), false) = (&cwd, remote) {
+                // (Rows an ssh printed are that machine's: not looked for here.)
+                let row_away = !p.logins.is_empty() && !self.place_at(k, Some(at_row)).here();
+                if let (Some(cwd), false) = (&cwd, remote || row_away) {
                     let mut i = 0;
                     while i < row.len() {
                         if row[i].is_whitespace() || (i > 0 && !row[i - 1].is_whitespace()) {
@@ -1754,7 +1756,7 @@ impl App {
                 }
             }
         }
-        let remote = crate::mux::split_id(id).0 != 0 || self.panes.get(&id).is_some_and(|p| p.pty.remote());
+        let remote = self.away(id);
         let here = match (&here_cwd, remote) {
             (Some(cwd), false) => listing(cwd, "", false)
                 .into_iter()
@@ -1911,7 +1913,7 @@ impl App {
     /// The folder `dir` (as typed after the @) of the pane's own folder,
     /// on this machine: none on another.
     fn at_base(&self, pane: PaneId, dir: &str) -> Option<PathBuf> {
-        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
+        let remote = self.away(pane);
         let cwd = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote)?;
         Some(match dir.strip_prefix("~/") {
             Some(rest) => crate::pty::home().join(rest),
@@ -1984,7 +1986,7 @@ impl App {
         if text == "/" {
             let into = format!("{}{}/", at.dir, at.typed);
             let listed = !at.typed.is_empty() && self.at_offers().iter().any(|o| o.kind == ChipKind::Folder && o.text == format!("{}/", at.typed));
-            let remote = crate::mux::split_id(at.pane).0 != 0 || self.panes.get(&at.pane).is_some_and(|p| p.pty.remote());
+            let remote = self.away(at.pane);
             let there = !remote
                 && self.panes.get(&at.pane).and_then(|p| p.pty.cwd()).is_some_and(|cwd| {
                     crate::fsprobe::is_dir(&match into.strip_prefix("~/") {
@@ -2171,7 +2173,7 @@ impl App {
         if !self.config.prompt_chips {
             return vec![Vec::new(); lines.len()];
         }
-        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
+        let remote = self.away(pane);
         let cwd = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote);
         if self.pchips.ed_found.len() > 200 {
             self.pchips.ed_found.clear();
@@ -2307,7 +2309,7 @@ impl App {
                 let x = e.origin.0 + chip.start as i32 * cw;
                 let y = e.origin.1 + row as i32 * ch;
                 let anchor = (x, y + ch + self.px(4.0), y - self.px(4.0));
-                let remote = crate::mux::split_id(id).0 != 0 || self.panes.get(&id).is_some_and(|p| p.pty.remote());
+                let remote = self.away(id);
                 let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).filter(|_| !remote);
                 let flyout = Flyout::new(&chip.value, cwd);
                 self.pchips.picked = Some(Picked { pane: id, chip, raw, at: (0, 0), last_row: 0, flyout, place: Place::Editor(row), anchor });
@@ -2328,7 +2330,7 @@ impl App {
     /// Copy as › Edit… on a chip in a pane's output: its text in the
     /// flyout, by the pointer, to change and copy (Enter, or Copy).
     pub(super) fn edit_before_copy(&mut self, pane: PaneId, text: &str) {
-        let remote = crate::mux::split_id(pane).0 != 0 || self.panes.get(&pane).is_some_and(|p| p.pty.remote());
+        let remote = self.away(pane);
         let cwd = self.panes.get(&pane).and_then(|p| p.pty.cwd()).filter(|_| !remote);
         let kind = if is_url(text) { ChipKind::Url } else { ChipKind::File };
         let chip = Chip { start: 0, end: 0, value: text.to_string(), kind };

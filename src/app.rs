@@ -47,6 +47,7 @@ mod find;
 pub(crate) mod links;
 #[cfg(not(test))]
 mod links;
+mod away;
 pub(crate) mod quake;
 mod float;
 mod foot;
@@ -216,6 +217,8 @@ pub struct Pane {
     /// Its header alone to be drawn again (its clock moved on), not the
     /// whole pane.
     pub(super) caption_due: bool,
+    /// Where ssh typed in it took its rows to another machine (away.rs).
+    pub(super) logins: Vec<away::Login>,
     /// Its header had a clock at the last tick: drawn once more when it
     /// has none, the command done.
     pub(super) clocked: bool,
@@ -1394,7 +1397,7 @@ impl App {
         let caption = folder_name(&pty.cwd().unwrap_or(start.cwd));
         self.panes.insert(
             id,
-            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, theirs: false, fg_since: (0, Instant::now()), caption_due: false, clocked: false },
+            Pane { guess: guess::Guess::default(), term, pty, cmd, content: Rect::default(), view: Rect::default(), rect: Rect::default(), cols, rows, want: (cols, rows), full: true, cursor_was: None, theme: self.theme, caption, activity: false, started: Instant::now(), resized: Instant::now(), untold: None, lines: Vec::new(), above: Vec::new(), shell: commands::Shell::default(), has_images: false, print: None, tee: None, filter: None, last_line: String::new(), program_title: None, ports: Vec::new(), scroll_cache: vt::ScrollCache::default(), canvas_stale: false, printed: Instant::now(), bar_h: 0, theirs: false, fg_since: (0, Instant::now()), caption_due: false, clocked: false, logins: Vec::new() },
         );
         // A tee and a queue the session kept going, shown again.
         if let (Some((tee, queue)), Some(p)) = (kept, self.panes.get_mut(&id)) {
@@ -3743,6 +3746,8 @@ impl App {
                                 p.fg_since = (proc.pgrp, Instant::now());
                             }
                             p.pty.proc = proc.clone();
+                            // An ssh begun or ended: its rows are elsewhere.
+                            Self::follow_logins(p);
                         }
                     }
                     self.redraw();
@@ -5242,6 +5247,9 @@ impl App {
             let host = mach.host.clone().unwrap_or_default();
             if mach.client.connected() { (host, true) } else { (format!("{host} · reconnecting"), false) }
         });
+        // `ssh host` typed in a pane here: that machine, as a jot machine's
+        // pane says its own (away.rs).
+        let host = host.or_else(|| self.login_badge(id).map(|h| (h, true)));
         let project = self.badge_of(id);
         let mut caption = if title_is_command { String::new() } else { caption.to_string() };
         if host.is_some() || project.is_some() {

@@ -277,7 +277,7 @@ pub fn take_changed() -> bool {
     CHANGED.swap(false, Ordering::Relaxed)
 }
 
-fn answered() {
+pub(crate) fn answered() {
     CHANGED.store(true, Ordering::Relaxed);
     if let Some(w) = WAKER.get() {
         w();

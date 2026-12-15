@@ -647,6 +647,10 @@ impl App {
     pub(super) fn send_to_items(&self, from: usize, path: &str) -> Vec<Option<crate::palette::Item>> {
         use crate::palette::{Action, Item};
         let mut out: Vec<Option<Item>> = Vec::new();
+        // (From a machine jot does not manage, nothing can be fetched.)
+        if from == super::away::ELSEWHERE {
+            return out;
+        }
         if from != 0 {
             out.push(Some(Item { label: self.machine_name(0), hint: "this computer".into(), action: Action::SendTo(from, path.to_string(), None) }));
         }
