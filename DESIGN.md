@@ -386,9 +386,16 @@ time, and the reader always knows what it means.
   ssh as the user has it set up, nothing installed there, never on the
   window's thread); its folder from its prompt's report, its title, or
   its login shell found by age. Never this computer's file of the same
-  name: no Peek and no Open of it until it can be fetched. Where jot
-  cannot ask (mosh, ssh inside another machine's pane, no answer), a
-  word with a slash is something to copy, as written.
+  name: no Peek and no Open of it until it can be fetched. ssh within
+  ssh is followed: the machine before is asked what is in front of its
+  shell, and an ssh there is the next machine, its rows from then its
+  own, the badge its name, reached as the user reached it (that machine's
+  ssh on to it); the badge steps back as each ends. Each machine's badge
+  has its own color, picked by its name and the same every day, or the
+  one Settings › Machines gives it (Color: Auto or an accent; color in
+  its [[machine]] block), its words dark or light by how light it is.
+  Where jot cannot ask (mosh, no answer), a word with a slash is
+  something to copy, as written.
 - **A path selected by hand** ("jot: remote panes", boards 12 to 15): text
   selected that names a file or a folder on the machine it is on (as
   written, spaces and all; from the folder the listing above it lists,

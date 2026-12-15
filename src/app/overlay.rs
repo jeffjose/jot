@@ -482,7 +482,11 @@ impl App {
             Action::RoamNext => self.next_roam_side(),
             Action::Promote => self.promote(),
             Action::Clear => {
+                // What was selected goes with what it was on (it stayed over
+                // empty space), and its copy button with it.
+                self.sel_copy_off();
                 if let Some(p) = self.focused().and_then(|f| self.panes.get_mut(&f)) {
+                    p.term.clear_selection();
                     p.term.clear();
                     // The shell draws its prompt again at the top.
                     p.pty.write(b"\x0c");

@@ -866,6 +866,10 @@ pub struct MachineSpec {
     /// Where a file dropped on a pane of it is put; DROP_FOLDER when not said.
     #[serde(default, rename = "drop-folder", skip_serializing_if = "Option::is_none")]
     pub drop_folder: Option<String>,
+    /// Its badge's color, a name of theme::ACCENTS or #RRGGBB; one picked
+    /// by its host's name when not said (theme::machine_tint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// "start": connected when jot starts (the default); "use": when first
     /// used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -906,6 +910,9 @@ impl MachineSpec {
         }
         if let Some(d) = self.drop_folder.as_deref().filter(|d| !d.trim().is_empty() && *d != DROP_FOLDER) {
             out += &format!("drop-folder = {}\n", q(d));
+        }
+        if let Some(c) = self.color.as_deref().filter(|c| !c.trim().is_empty()) {
+            out += &format!("color = {}\n", q(c));
         }
         if !self.on_start() {
             out += "connect = \"use\"\n";

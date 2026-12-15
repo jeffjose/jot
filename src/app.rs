@@ -606,6 +606,10 @@ pub struct App {
     copied_flash: Option<((i32, i32), Instant)>,
     /// A selection's copy button, by where the mouse let go (card.rs).
     sel_copy: Option<card::SelCopy>,
+    /// Hops followed (away.rs follow_hops): when last looked, and each one
+    /// found, by where it was found, so it stays the same Far.
+    hops_at: Instant,
+    hop_fars: HashMap<String, Arc<crate::far::Far>>,
     card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
     card_infos: HashMap<std::path::PathBuf, String>,
     card_info_asked: std::collections::HashSet<std::path::PathBuf>,
@@ -1122,6 +1126,8 @@ impl App {
             card_due: None,
             copied_flash: None,
             sel_copy: None,
+            hops_at: Instant::now(),
+            hop_fars: HashMap::new(),
             card_thumbs: HashMap::new(),
             card_infos: HashMap::new(),
             card_info_asked: Default::default(),
@@ -5280,13 +5286,18 @@ impl App {
         // project in its color, a little lighter under the pointer, where a
         // click opens the projects. A pane here has the project alone.
         let m = crate::mux::split_id(id).0;
-        let host = self.machines.get(m).filter(|_| m > 0).map(|mach| {
-            let host = mach.host.clone().unwrap_or_default();
-            if mach.client.connected() { (host, true) } else { (format!("{host} · reconnecting"), false) }
-        });
-        // `ssh host` typed in a pane here: that machine, as a jot machine's
-        // pane says its own (away.rs).
-        let host = host.or_else(|| self.login_badge(id).map(|h| (h, true)));
+        // Where it is now: an ssh typed in it, to the last machine it went on
+        // to (ssh within ssh, away.rs), else a jot machine's own. Each in
+        // its own color (Settings › Machines, else one by its name).
+        let host = match self.login_badge(id) {
+            Some((name, key)) => Some((name, true, self.host_color(&key))),
+            None => self.machines.get(m).filter(|_| m > 0).map(|mach| {
+                let host = mach.host.clone().unwrap_or_default();
+                let color = self.host_color(&host);
+                let shown = self.config.machine.iter().find(|s| s.host == host).map(|s| s.shown().to_string()).unwrap_or_else(|| host.clone());
+                if mach.client.connected() { (shown, true, color) } else { (format!("{shown} · reconnecting"), false, color) }
+            }),
+        };
         let project = self.badge_of(id);
         let mut caption = if title_is_command { String::new() } else { caption.to_string() };
         if host.is_some() || project.is_some() {
@@ -5300,11 +5311,13 @@ impl App {
             // Each part: its width, fill, mark or name, ink; and whether it is
             // the project's.
             let mut parts: Vec<(i32, u32, Part, u32, bool)> = Vec::new();
-            if let Some((name, connected)) = &host {
-                let amber = 0xF0B43C;
-                parts.push((blk, mix(amber, black, 97), Part::Mark(crate::canvas::icons::PROJECT[2]), mix(amber, white, 140), false));
-                let fill = if *connected { amber } else { mix(amber, bg, 110) };
-                parts.push((p6 + self.fonts.ui.width(name) + p7, fill, Part::Name(name.clone()), mix(amber, black, 215), false));
+            if let Some((name, connected, tint)) = &host {
+                let tint = *tint;
+                parts.push((blk, mix(tint, black, 97), Part::Mark(crate::canvas::icons::PROJECT[2]), mix(tint, white, 140), false));
+                let fill = if *connected { tint } else { mix(tint, bg, 110) };
+                // Dark words on a light color, light on a dark one.
+                let ink = if crate::theme::luma(tint) > 0.45 { mix(tint, black, 215) } else { mix(tint, white, 230) };
+                parts.push((p6 + self.fonts.ui.width(name) + p7, fill, Part::Name(name.clone()), ink, false));
             }
             let lit = self.multi_lit == Some((id, watch::Tag::Project));
             if let Some((pr, _)) = &project {
@@ -6098,6 +6111,10 @@ impl App {
         // then, the window woken for it.
         // A card due once the pointer has rested on a link, or a "Copied" to
         // let go: the window woken then (card.rs).
+        // Hops followed (away.rs): looked at again while a pane is in ssh
+        // or on another machine.
+        self.follow_hops();
+        let soon = if self.panes.values().any(|p| p.pty.remote() || p.logins.iter().any(|l| l.to.is_none())) { soon.min(Duration::from_millis(1600)) } else { soon };
         let soon = match self.card_tick() {
             Some(at) => soon.min(at.saturating_duration_since(Instant::now()) + Duration::from_millis(5)),
             None => soon,

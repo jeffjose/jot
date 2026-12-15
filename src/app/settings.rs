@@ -128,6 +128,8 @@ pub enum Hit {
     /// A machine's row: edited, tried again, its ⋮; why it cannot be
     /// reached, to rest on; the Add field, a host from ~/.ssh/config.
     MachineEdit(usize),
+    /// A color picked for the machine being edited (usize::MAX: by its name).
+    MachineColor(usize),
     MachineReconnect(usize),
     MachineMore(usize),
     MachineWhy(usize),
@@ -232,6 +234,8 @@ pub struct MachineEdit {
     pub host: TextField,
     pub downloads: TextField,
     pub drop_folder: TextField,
+    /// Its badge's color as picked here; None: by its name.
+    pub color: Option<String>,
     pub focus: u8,
     pub start: bool,
 }
@@ -922,7 +926,7 @@ impl App {
                 let anchor = self.hit_rect(hit);
                 self.open_list(Key::Machine, i, ["Edit", "Test", "Open in config.toml", "Remove"].map(String::from).to_vec(), None, true, anchor);
             }
-            Hit::MachineEdit(_) | Hit::MachineTest(_) | Hit::MachineFix(_) | Hit::MachineReconnect(_) | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditCancel | Hit::EditSave => self.machine_hit(hit),
+            Hit::MachineEdit(_) | Hit::MachineColor(_) | Hit::MachineTest(_) | Hit::MachineFix(_) | Hit::MachineReconnect(_) | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditCancel | Hit::EditSave => self.machine_hit(hit),
             Hit::ProjIcon(i) => {
                 if let Some(name) = self.shown_project() {
                     super::projects::change(|b| b.looks.entry(name).or_default().icon = icons::PROJECT.get(i).copied());

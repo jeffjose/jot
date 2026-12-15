@@ -1169,6 +1169,24 @@ fn machine_list(p: &mut Page, st: &Settings, rows: &[super::machines::MachineRow
                 let typed = (e.focus == k).then_some(field);
                 p.field(r, &field.string(), typed, hint, true, Hit::EditField(k));
             }
+            // Its badge's color: by its name (Auto), or one of the accents.
+            if !e.was.is_empty() {
+                let (x, mid) = p.inner("Color");
+                let auto = Hit::MachineColor(usize::MAX);
+                let r = Rect { x, y: mid - p.ctl_h / 2, w: p.f.ui.width("Auto") + p.px(20.0), h: p.ctl_h };
+                if e.color.is_none() || p.hover == Some(auto) {
+                    p.cv.round_fill(r, p.px(6.0), p.c.hover, 255);
+                }
+                let ink = if e.color.is_none() { p.c.text } else { p.c.dim };
+                p.label("Auto", r, ink);
+                p.hits.push((r, auto));
+                let from = r.x + r.w + p.px(12.0);
+                let colors: Vec<u32> = ACCENTS.iter().map(|a| a.1).collect();
+                let n = colors.len() as i32;
+                let gap = ((p.right - from - n * p.px(16.0)) / (n - 1)).clamp(1, p.px(7.0));
+                let at = e.color.as_deref().and_then(|a| ACCENTS.iter().position(|(name, _)| name.eq_ignore_ascii_case(a)));
+                p.dots(&colors, at, from, mid, gap, Hit::MachineColor);
+            }
             let (x, mid) = p.inner("Connect");
             let names = ["At startup", "On first use"];
             let w = names.iter().map(|n| p.f.ui.width(n) + p.px(20.0)).sum::<i32>() + 3 * p.px(2.0);

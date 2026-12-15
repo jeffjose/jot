@@ -15,6 +15,9 @@ pub(crate) struct Login {
     pub to: Option<u64>,
     pub pgrp: i32,
     pub far: Arc<Far>,
+    /// An ssh run on the machine before it (host1 → host2), found by
+    /// asking that machine what is in front of its shell (follow_hops).
+    pub hop: bool,
 }
 
 /// A machine that is none of jot's own (an ssh to elsewhere): nothing is
@@ -68,9 +71,10 @@ impl App {
         let fg = p.pty.proc.fg.clone();
         let pg = p.pty.proc.pgrp;
         let kind = login_kind(&fg, !p.pty.remote());
-        let open = p.logins.last().filter(|l| l.to.is_none()).map(|l| l.pgrp);
+        let open = p.logins.iter().rev().find(|l| l.to.is_none() && !l.hop).map(|l| l.pgrp);
         if open.is_some() && (kind.is_none() || open != Some(pg)) {
-            if let Some(l) = p.logins.last_mut() {
+            // It ended: it, and every hop made from it.
+            for l in p.logins.iter_mut().filter(|l| l.to.is_none()) {
                 l.to = Some(row.saturating_sub(1).max(l.from));
             }
             p.full = true;
@@ -89,7 +93,7 @@ impl App {
             row
         };
         let far = if sure { Far::login(pg) } else { Far::unsure(&fg) };
-        p.logins.push(Login { from, to: None, pgrp: pg, far });
+        p.logins.push(Login { from, to: None, pgrp: pg, far, hop: false });
         if p.logins.len() > 64 {
             p.logins.remove(0);
         }
@@ -113,7 +117,14 @@ impl App {
             _ => open,
         };
         if let Some(l) = login {
-            let cwd = if l.to.is_none() { self.login_cwd(p, &l.far) } else { None };
+            // (What the prompt reports, OSC 7 or the title, is the innermost
+            // machine's: for that one only.)
+            let innermost = open.is_some_and(|o| Arc::ptr_eq(&o.far, &l.far));
+            let cwd = match (l.to, innermost) {
+                (None, true) => self.login_cwd(p, &l.far),
+                (None, false) => l.far.cwd(),
+                _ => None,
+            };
             return Place { machine: self.machine_of_far(&l.far), far: Some(l.far.clone()), cwd, on: l.far.name() };
         }
         let k = crate::mux::split_id(id).0;
@@ -142,13 +153,89 @@ impl App {
         crate::far::reported_folder(&p.term.pwd()).or_else(|| crate::far::titled_folder(plain_title(&p.term.title()))).or_else(|| far.cwd())
     }
 
-    /// The machine shown in a pane's header: an ssh running in it, when it
-    /// is a pane here.
-    pub(super) fn login_badge(&self, id: PaneId) -> Option<String> {
+    /// The machine shown in a pane's header: the last an ssh in it went on
+    /// to (hops followed), and the host its color is by. None for one jot
+    /// cannot see into: the pane's own machine says it.
+    pub(super) fn login_badge(&self, id: PaneId) -> Option<(String, String)> {
         let p = self.panes.get(&id)?;
-        if p.pty.remote() {
-            return None;
+        let l = p.logins.iter().rev().find(|l| l.to.is_none() && !l.far.unsure_place())?;
+        let name = l.far.name();
+        let key = l.far.plain_host().map(String::from).unwrap_or_else(|| name.clone());
+        Some((name, key))
+    }
+
+    /// Hops followed (host1 → host2 → …): for each pane in an ssh, or on a
+    /// jot machine, the machine it is on asked what is in front of its
+    /// shell; an ssh there is a machine further on, its rows from now that
+    /// one's, its badge the pane's. One ended, its rows close. Asked at most
+    /// every FRONT_EVERY a shell; answers come back on far.rs's threads and
+    /// wake the window, which looks again.
+    pub(super) fn follow_hops(&mut self) {
+        if self.hops_at.elapsed() < Duration::from_millis(500) {
+            return;
         }
-        p.logins.last().filter(|l| l.to.is_none()).map(|l| l.far.name())
+        self.hops_at = Instant::now();
+        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        for id in ids {
+            let Some(p) = self.panes.get(&id) else { continue };
+            // Where its chain starts: its own ssh (a pane here), or its jot
+            // machine and its shell there.
+            let base: Option<(Arc<Far>, Option<u32>)> = match p.logins.iter().rev().find(|l| l.to.is_none() && !l.hop && !l.far.unsure_place()) {
+                Some(l) => {
+                    let _ = l.far.cwd();
+                    Some((l.far.clone(), l.far.shell_pid()))
+                }
+                None if p.pty.remote() => {
+                    let k = crate::mux::split_id(id).0;
+                    self.machines.get(k).and_then(|m| m.host.clone()).map(|h| (Far::machine(&h), u32::try_from(p.pty.pid).ok().filter(|pid| *pid > 0)))
+                }
+                None => None,
+            };
+            let Some((mut far, mut pid)) = base else { continue };
+            // The chain as it is now, outermost first, each the same Far it
+            // was found as (its rows, its shell found).
+            let mut chain: Vec<Arc<Far>> = Vec::new();
+            for _ in 0..6 {
+                let Some(shell) = pid else { break };
+                let Some((age, words)) = far.front(shell) else { break };
+                let key = format!("{:p}|{shell}|{}", Arc::as_ptr(&far), words.join(" "));
+                let next = match self.hop_fars.get(&key) {
+                    Some(f) => f.clone(),
+                    None => match far.hop(age, &words) {
+                        Some(f) => {
+                            self.hop_fars.insert(key, f.clone());
+                            f
+                        }
+                        None => break,
+                    },
+                };
+                let _ = next.cwd();
+                pid = next.shell_pid();
+                chain.push(next.clone());
+                far = next;
+            }
+            let Some(p) = self.panes.get_mut(&id) else { continue };
+            let open: Vec<Arc<Far>> = p.logins.iter().filter(|l| l.hop && l.to.is_none()).map(|l| l.far.clone()).collect();
+            let same = open.iter().zip(&chain).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
+            if same == open.len() && same == chain.len() {
+                continue;
+            }
+            let (_, row) = p.term.cursor_now();
+            // Those no longer there ended here; those new begin here.
+            for l in p.logins.iter_mut().filter(|l| l.hop && l.to.is_none()).skip(same) {
+                l.to = Some(row.saturating_sub(1).max(l.from));
+            }
+            for f in chain.into_iter().skip(same) {
+                p.logins.push(Login { from: row, to: None, pgrp: 0, far: f, hop: true });
+            }
+            if p.logins.len() > 64 {
+                p.logins.remove(0);
+            }
+            p.full = true;
+            self.full = true;
+        }
+        if self.hop_fars.len() > 256 {
+            self.hop_fars.clear();
+        }
     }
 }

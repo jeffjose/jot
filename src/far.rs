@@ -44,6 +44,9 @@ const BATCH: usize = 64;
 ///           seconds old: its pid; - for none, or more than one
 ///   w PID   that shell's folder; - when it is gone, or something in it
 ///           (tmux, ssh, su) makes its folder not the one shown
+///   f PID   what is in front of that shell, when it is ssh (a hop on to
+///           another machine): its age in seconds and its command line,
+///           its words split by \x1f; - when it is not
 /// No single quote in it: it is sent inside one, to whatever the login
 /// shell is (bash, tcsh, fish).
 const SCRIPT: &str = concat!(
@@ -58,6 +61,9 @@ const SCRIPT: &str = concat!(
     "\"w \"*) t=$(ps -o tpgid= -p \"$a\" 2>/dev/null | tr -d \" \"); c=$(ps -o comm= -p \"$t\" 2>/dev/null); ",
     "case $c in \"\"|tmux*|screen*|ssh|mosh*|docker*|podman*|kubectl|su|sudo|zellij|et) echo -;; ",
     "*) readlink \"/proc/$a/cwd\" 2>/dev/null || echo -;; esac;; ",
+    "\"f \"*) t=$(ps -o tpgid= -p \"$a\" 2>/dev/null | tr -d \" \"); c=$(ps -o comm= -p \"$t\" 2>/dev/null); ",
+    "if [ -z \"$t\" ] || [ \"$t\" = \"$a\" ] || [ \"$c\" != ssh ]; then echo -; else e=$(ps -o etimes= -p \"$t\" | tr -d \" \"); ",
+    "printf \"%s \" \"$e\"; tr \"\\\\000\" \"\\\\037\" < /proc/$t/cmdline; echo; fi;; ",
     "*) echo -;; esac; done"
 );
 
@@ -68,6 +74,8 @@ enum Ask {
     Shell(Arc<Far>),
     /// This login's folder, its shell known.
     Folder(Arc<Far>, u32),
+    /// What is in front of that shell there (a hop on, ssh).
+    Front(Arc<Far>, u32),
 }
 
 impl Ask {
@@ -76,6 +84,7 @@ impl Ask {
             Ask::Path(p) => format!("p {p}\n"),
             Ask::Shell(f) => format!("s {}\n", f.age().unwrap_or(u64::MAX / 2)),
             Ask::Folder(_, pid) => format!("w {pid}\n"),
+            Ask::Front(_, pid) => format!("f {pid}\n"),
         }
     }
 }
@@ -95,8 +104,40 @@ pub struct Line {
     opts: Vec<String>,
     /// Where ssh is run from (its -i key may be named from there).
     dir: Option<PathBuf>,
+    /// A hop's: the machine its ssh runs on, which reaches it as the user's
+    /// own ssh did, with that machine's keys and known hosts.
+    via: Option<Arc<Line>>,
+    key: String,
     known: Mutex<Known>,
     tx: Mutex<Option<Sender<Ask>>>,
+}
+
+/// `s` in single quotes for any login shell (sh, bash, tcsh, fish): a quote
+/// in it closed, given as \', and opened again.
+fn squote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+impl Line {
+    /// The command each machine after the first is reached by, run by the
+    /// login shell of the one before it, innermost the script: `exec ssh …
+    /// host2 'exec ssh … host3 '\''exec sh -c …'\'''`.
+    fn onward(chain: &[&Line]) -> String {
+        match chain.split_first() {
+            None => format!("exec sh -c {}", squote(SCRIPT)),
+            Some((next, rest)) => {
+                let opts: Vec<String> = next.opts.iter().map(|o| squote(o)).collect();
+                format!("exec ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardX11=no {} {} {}", opts.join(" "), squote(&next.host), squote(&Self::onward(rest)))
+            }
+        }
+    }
+
+    /// A machine reached by an ssh run on `parent`'s.
+    fn through(parent: &Arc<Line>, host: &str, opts: Vec<String>) -> Arc<Line> {
+        let key = format!("{}\0>{}\0{host}", parent.key, opts.join("\0"));
+        let mut l = lines().lock().unwrap_or_else(|e| e.into_inner());
+        l.entry(key.clone()).or_insert_with(|| Arc::new(Line { host: host.to_string(), opts, dir: None, via: Some(parent.clone()), key, known: Mutex::new(Known::default()), tx: Mutex::new(None) })).clone()
+    }
 }
 
 fn lines() -> &'static Mutex<HashMap<String, Arc<Line>>> {
@@ -108,7 +149,7 @@ impl Line {
     fn get(host: &str, opts: Vec<String>, dir: Option<PathBuf>) -> Arc<Line> {
         let key = format!("{}\0{host}", opts.join("\0"));
         let mut l = lines().lock().unwrap_or_else(|e| e.into_inner());
-        l.entry(key).or_insert_with(|| Arc::new(Line { host: host.to_string(), opts, dir, known: Mutex::new(Known::default()), tx: Mutex::new(None) })).clone()
+        l.entry(key.clone()).or_insert_with(|| Arc::new(Line { host: host.to_string(), opts, dir, via: None, key, known: Mutex::new(Known::default()), tx: Mutex::new(None) })).clone()
     }
 
     fn down(&self) -> bool {
@@ -206,17 +247,29 @@ impl Line {
 
     fn connect(&self) -> Result<(std::process::Child, std::process::ChildStdin, BufReader<std::process::ChildStdout>), String> {
         use std::process::{Command, Stdio};
+        // The machine reached first, and those reached from it in turn (a
+        // hop's: the user's ssh within ssh, done the same way).
+        let mut chain: Vec<&Line> = vec![self];
+        while let Some(v) = chain.last().and_then(|l| l.via.as_deref()) {
+            chain.push(v);
+        }
+        chain.reverse();
+        let root = chain[0];
         let mut cmd = Command::new("ssh");
         cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]);
-        cmd.args(["-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ForwardX11=no", "-o", "ForwardAgent=no"]);
+        cmd.args(["-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "ForwardX11=no"]);
+        // (A hop's onward ssh may log in with the keys the user forwards.)
+        if chain.len() == 1 {
+            cmd.args(["-o", "ForwardAgent=no"]);
+        }
         // A connection shared with another ssh only where it outlives that
         // one (ControlPersist): else the user's own ssh, the first, would
         // wait at its exit for this one to end.
-        if !shares(&self.host, &self.opts, self.dir.as_deref()) {
+        if !shares(&root.host, &root.opts, root.dir.as_deref()) {
             cmd.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
         }
-        cmd.args(&self.opts).arg(&self.host).arg(format!("exec sh -c '{SCRIPT}'"));
-        if let Some(d) = self.dir.as_ref().filter(|d| d.is_dir()) {
+        cmd.args(&root.opts).arg(&root.host).arg(Self::onward(&chain[1..]));
+        if let Some(d) = root.dir.as_ref().filter(|d| d.is_dir()) {
             cmd.current_dir(d);
         }
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ssh: {e}"))?;
@@ -256,8 +309,10 @@ impl Line {
             }
         }
         for a in batch {
-            if let Ask::Shell(f) | Ask::Folder(f, _) = a {
-                f.cwd_answer(None, None);
+            match a {
+                Ask::Shell(f) | Ask::Folder(f, _) => f.cwd_answer(None, None),
+                Ask::Front(f, pid) => f.front_answer(*pid, None),
+                Ask::Path(_) => {}
             }
         }
         crate::fsprobe::answered();
@@ -294,6 +349,7 @@ impl Line {
                     Err(_) => f.cwd_answer(None, None),
                 },
                 Ask::Folder(f, pid) => f.cwd_answer(Some(pid), Some(said).filter(|s| s.starts_with('/'))),
+                Ask::Front(f, pid) => f.front_answer(pid, Some(said)),
             }
         }
         // (The folder of a shell just found: asked at once, next.)
@@ -344,8 +400,19 @@ pub struct Far {
     line: OnceLock<Option<Arc<Line>>>,
     /// The ssh's process group here, for its age.
     pgrp: i32,
+    /// A hop's (ssh run on the machine before it): its age there when it
+    /// was found, and when; its age now is from these.
+    born: Option<(u64, Instant)>,
+    /// What is in front of each shell there it was asked about (its pid):
+    /// an ssh on to another machine, its age and words; when last known,
+    /// and whether it is being asked.
+    front: Mutex<HashMap<u32, (Option<Instant>, Option<(u64, Vec<String>)>, bool)>>,
     folder: Mutex<Folder>,
 }
+
+/// How often what is in front of a shell is asked again (a hop begun or
+/// ended), while it is looked at.
+const FRONT_EVERY: Duration = Duration::from_millis(1500);
 
 impl Far {
     /// A jot machine's terminal: its host as config.toml has it.
@@ -357,7 +424,7 @@ impl Far {
                 let (line, who) = (OnceLock::new(), OnceLock::new());
                 let _ = line.set(Some(Line::get(host, Vec::new(), None)));
                 let _ = who.set((shown(host), Some(host.to_string())));
-                Arc::new(Far { who, line, pgrp: 0, folder: Mutex::new(Folder::default()) })
+                Arc::new(Far { who, line, pgrp: 0, born: None, front: Mutex::new(HashMap::new()), folder: Mutex::new(Folder::default()) })
             })
             .clone()
     }
@@ -368,14 +435,14 @@ impl Far {
         let (line, who) = (OnceLock::new(), OnceLock::new());
         let _ = line.set(None);
         let _ = who.set((name.to_string(), None));
-        Arc::new(Far { who, line, pgrp: 0, folder: Mutex::new(Folder::default()) })
+        Arc::new(Far { who, line, pgrp: 0, born: None, front: Mutex::new(HashMap::new()), folder: Mutex::new(Folder::default()) })
     }
 
     /// `ssh …` running in a pane here as process group `pgrp`: its command
     /// read from /proc on a thread of its own (in the browser /proc is the
     /// session's machine's, and far). Not known yet until it has been.
     pub fn login(pgrp: i32) -> Arc<Far> {
-        let me = Arc::new(Far { who: OnceLock::new(), line: OnceLock::new(), pgrp, folder: Mutex::new(Folder::default()) });
+        let me = Arc::new(Far { who: OnceLock::new(), line: OnceLock::new(), pgrp, born: None, front: Mutex::new(HashMap::new()), folder: Mutex::new(Folder::default()) });
         let it = me.clone();
         let read = move || {
             let argv: Vec<String> = std::fs::read(format!("/proc/{pgrp}/cmdline")).unwrap_or_default().split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
@@ -427,8 +494,65 @@ impl Far {
         }
     }
 
-    /// How long its ssh here has run, in seconds.
+    /// Whether jot cannot see into it at all (mosh, a container): a place,
+    /// but not one with a machine to ask.
+    pub fn unsure_place(&self) -> bool {
+        matches!(self.line.get(), Some(None)) && self.pgrp <= 0 && self.born.is_none()
+    }
+
+    /// The shell there this login or hop reached, once found by its age.
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.folder.lock().ok()?.pid
+    }
+
+    /// An ssh run on this machine, in shell `pid` there, to another (`argv`,
+    /// as long running as `age` seconds): that one, reached through this
+    /// one's: an ssh run there on to it, as the user's own was, with that
+    /// machine's keys; its shell found by age as a login's.
+    pub fn hop(&self, age: u64, argv: &[String]) -> Option<Arc<Far>> {
+        let (opts, host) = parse_ssh(argv)?;
+        let Some(Some(parent)) = self.line.get() else { return None };
+        let name = shown(&host);
+        let plain = opts.is_empty().then(|| host.clone());
+        let (who, line) = (OnceLock::new(), OnceLock::new());
+        let _ = who.set((name, plain));
+        let _ = line.set(Some(Line::through(parent, &host, opts)));
+        Some(Arc::new(Far { who, line, pgrp: 0, born: Some((age, Instant::now())), front: Mutex::new(HashMap::new()), folder: Mutex::new(Folder::default()) }))
+    }
+
+    /// What is in front of shell `pid` there, when it is an ssh on to
+    /// another machine: its age and words, as last found; asked again now
+    /// and then while it is wanted.
+    pub fn front(self: &Arc<Self>, pid: u32) -> Option<(u64, Vec<String>)> {
+        let Some(Some(line)) = self.line.get() else { return None };
+        let mut m = self.front.lock().ok()?;
+        let e = m.entry(pid).or_insert((None, None, false));
+        if !e.2 && e.0.is_none_or(|t| t.elapsed() >= FRONT_EVERY) {
+            e.2 = true;
+            line.send(Ask::Front(self.clone(), pid));
+        }
+        e.1.clone()
+    }
+
+    fn front_answer(&self, pid: u32, said: Option<String>) {
+        let Ok(mut m) = self.front.lock() else { return };
+        let e = m.entry(pid).or_insert((None, None, false));
+        e.2 = false;
+        e.0 = Some(Instant::now());
+        // (Not answered: as it was.)
+        let Some(said) = said else { return };
+        e.1 = said.split_once(' ').and_then(|(age, words)| {
+            let words: Vec<String> = words.split('\x1f').filter(|w| !w.is_empty()).map(String::from).collect();
+            Some((age.trim().parse().ok()?, words)).filter(|(_, w)| !w.is_empty())
+        });
+    }
+
+    /// How long its ssh has run, in seconds: here, from /proc; a hop's,
+    /// from what its machine said.
     fn age(&self) -> Option<u64> {
+        if let Some((age, at)) = self.born {
+            return Some(age + at.elapsed().as_secs());
+        }
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pgrp)).ok()?;
         let start: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
         let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
@@ -463,7 +587,7 @@ impl Far {
     /// A login's folder there, as last found by its shell; asked again
     /// now and then while it is wanted. None until known.
     pub fn cwd(self: &Arc<Self>) -> Option<PathBuf> {
-        if self.pgrp <= 0 {
+        if self.pgrp <= 0 && self.born.is_none() {
             return None;
         }
         let Some(Some(line)) = self.line.get() else { return None };
@@ -621,6 +745,48 @@ mod tests {
         assert_eq!(parse_ssh(&v("ssh -O exit box")), None);
         assert_eq!(parse_ssh(&v("ssh")), None);
         assert_eq!(parse_ssh(&v("scp a b:")), None);
+    }
+
+    /// host1 → host2: host2 reached through host1's connection, its % for
+    /// the ssh inside, its words quoted for sh; a hop of a hop, through
+    /// both.
+    #[test]
+    fn a_hop_is_reached_through_the_machine_before_it() {
+        let first = Far::machine("hop-test-host1");
+        let two = first.hop(12, &v("ssh -l me host2")).unwrap();
+        assert_eq!((two.name(), two.plain_host()), ("host2".to_string(), None));
+        assert_eq!(two.age(), Some(12));
+        let Some(Some(l2)) = two.line.get() else { panic!() };
+        assert_eq!((l2.host.as_str(), l2.opts.clone(), l2.via.as_ref().unwrap().host.as_str()), ("host2", v("-l me"), "hop-test-host1"));
+        let three = two.hop(3, &v("ssh host3")).unwrap();
+        let Some(Some(l3)) = three.line.get() else { panic!() };
+        assert_eq!(three.plain_host(), Some("host3"));
+        // What hop-test-host1's login shell is given: on to host2, and from
+        // there on to host3, the script last, each quoted for the shell
+        // before it.
+        let onward = Line::onward(&[l2, l3]);
+        assert!(onward.starts_with("exec ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardX11=no '-l' 'me' 'host2' 'exec ssh "), "{onward}");
+        assert!(onward.contains("'\\''host3'\\''"), "{onward}");
+        // As each machine's shell reads it, its last word is what the next
+        // is given: two machines on, the script.
+        let last_word = |cmd: &str| {
+            let out = std::process::Command::new("sh").arg("-c").arg("eval \"set -- $1\"; eval \"printf %s \\\"\\${$#}\\\"\"").arg("sh").arg(cmd).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let at_host2 = last_word(&onward);
+        assert!(at_host2.starts_with("exec ssh ") && at_host2.contains("'host3'"), "{at_host2}");
+        assert_eq!(last_word(&at_host2), format!("exec sh -c '{SCRIPT}'"));
+    }
+
+    /// What the far side says of a shell's front: its age and words, split
+    /// by \x1f; or nothing in front.
+    #[test]
+    fn what_is_in_front_of_a_shell_is_read() {
+        let f = Far::machine("front-test-host");
+        f.front_answer(7, Some("41 ssh\x1f-p\x1f2222\x1fbox".into()));
+        assert_eq!(f.front.lock().unwrap().get(&7).unwrap().1, Some((41, v("ssh -p 2222 box"))));
+        f.front_answer(7, Some("-".into()));
+        assert_eq!(f.front.lock().unwrap().get(&7).unwrap().1, None);
     }
 
     #[test]

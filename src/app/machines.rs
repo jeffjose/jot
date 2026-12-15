@@ -145,6 +145,18 @@ impl App {
         self.split_with(Dir::Across, Start { cmd: format!("{editor}{at} {quoted}"), cwd, pane: None, host: None, key: None });
     }
 
+    /// A machine's badge color, by its host as ssh is given it: the one
+    /// Settings › Machines gives it (by host or by the name shown), else one
+    /// picked by its name, the same every day (theme::machine_tint).
+    pub(super) fn host_color(&self, host: &str) -> u32 {
+        let bare = host.rsplit('@').next().unwrap_or(host);
+        let given = self.config.machine.iter().find(|s| s.host == host || s.host == bare || s.shown() == bare).and_then(|s| s.color.as_deref()).filter(|c| !c.trim().is_empty());
+        match given {
+            Some(c) => crate::theme::accent(c),
+            None => crate::theme::machine_tint(bare),
+        }
+    }
+
     /// Where files sent to machine `k` are saved (0: this computer).
     pub(super) fn downloads_of(&self, k: usize) -> String {
         if k == 0 {
@@ -179,6 +191,7 @@ impl App {
                     host: TextField::new(&row.host),
                     downloads: TextField::new(&row.downloads),
                     drop_folder: TextField::new(&row.drop_folder),
+                    color: spec.as_ref().and_then(|s| s.color.clone()),
                     focus: if row.host.is_empty() { 3 } else { 1 },
                     start: spec.as_ref().is_none_or(|s| s.on_start()),
                 };
@@ -242,6 +255,11 @@ impl App {
                     e.focus = if e.was.is_empty() && f < 3 { e.focus } else { f };
                 }
             }
+            Hit::MachineColor(i) => {
+                if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
+                    e.color = crate::theme::ACCENTS.get(i).map(|(n, _)| n.to_string());
+                }
+            }
             Hit::EditStart(start) => {
                 if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
                     e.start = start;
@@ -271,6 +289,7 @@ impl App {
                         name: (!name.is_empty() && name != host).then_some(name),
                         downloads: (!downloads.is_empty() && downloads != "~/Downloads").then_some(downloads),
                         drop_folder: (!drop_folder.is_empty() && drop_folder != persist::DROP_FOLDER).then_some(drop_folder),
+                        color: e.color.clone(),
                         connect: (!e.start).then(|| "use".to_string()),
                         host: host.clone(),
                     };

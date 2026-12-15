@@ -188,6 +188,20 @@ impl Theme {
 /// workspaces are given them.
 pub static AUTO: [&str; 11] = ["orange", "jade", "crimson", "amber", "violet", "cyan", "tomato", "grass", "plum", "teal", "pink"];
 
+/// How light a color is, 0 to 1, as the eye has it (Rec. 709 weights on
+/// sRGB): for words on it, dark or light.
+pub fn luma(c: u32) -> f32 {
+    let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
+}
+
+/// The color a machine's badge has when it was not given one (Settings ›
+/// Machines): one of AUTO, by its host's name, the same from day to day.
+pub fn machine_tint(host: &str) -> u32 {
+    let h = host.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    accent(AUTO[(h % AUTO.len() as u64) as usize])
+}
+
 /// The accent of AUTO a workspace named `name` is given, the colors in
 /// `used` taken: as workspace_accents picks them.
 pub fn give_tint(name: &str, used: &[u32]) -> &'static str {
@@ -219,4 +233,20 @@ pub fn workspace_accents(workspaces: &[(&str, Option<&str>)], default: u32, auto
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod machine_tint_tests {
+    use super::*;
+
+    /// A machine's badge color is one of AUTO, by its name, the same each
+    /// time; and how light a color is tells dark words from light.
+    #[test]
+    fn a_machine_keeps_its_color() {
+        assert_eq!(machine_tint("skyfall"), machine_tint("skyfall"));
+        assert!(AUTO.iter().any(|a| accent(a) == machine_tint("skyfall")));
+        let many: std::collections::HashSet<u32> = ["skyfall", "woodwind", "cinderblock", "gpu-01", "nas"].iter().map(|h| machine_tint(h)).collect();
+        assert!(many.len() >= 3, "{many:?}");
+        assert!(luma(0xFFC53D) > 0.45 && luma(0x6E56CF) < 0.45);
+    }
 }
