@@ -778,7 +778,18 @@ impl App {
             } else {
                 self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 9 }), 255);
             }
-            self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, color, marks.get(i).copied());
+            let quake = self.is_quake_dot(d);
+            if quake {
+                // Quake: built in, its icon plain and gray, an edge in place
+                // of a fill.
+                if !here && !floating {
+                    self.canvas.round_fill(tab, px(7.0), mix(c.side, c.text, if on_tab { 18 } else { 0 }), 255);
+                    self.canvas.ring(tab, px(7.0), 1, mix(c.side, c.text, 40));
+                }
+                self.canvas.icon_in(icons::QUAKE, Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, ts, if here { c.text } else { c.dim });
+            } else {
+                self.glass_tile(Rect { x: tab.x + px(6.0), y: tab.y + (th - ts) / 2, w: ts, h: ts }, color, marks.get(i).copied());
+            }
             if named(i) {
                 let nx = tab.x + px(6.0) + ts + px(8.0);
                 if let Some(target) = renaming(self, d) {

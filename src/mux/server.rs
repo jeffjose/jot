@@ -936,7 +936,9 @@ impl Server {
         // no window gone's workspace with them.
         let shared = self.shared_panes();
         let taken: Vec<u64> = held.iter().map(|h| h.pane).filter(|id| !shared.contains(id)).collect();
-        self.left.retain(|(_, l)| {
+        // The quake window's kept for it: shown here as Quake, they are still its.
+        self.left.retain(|(w, l)| {
+            super::is_quake(*w) ||
             toml::from_str::<crate::persist::Session>(l).map_or(true, |s| !s.workspaces.iter().any(|w| w.layout.as_ref().is_some_and(|l| crate::persist::ids_in_order(l).iter().any(|id| taken.contains(id)))))
         });
         ToClient::Taken { panes: held }

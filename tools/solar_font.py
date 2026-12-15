@@ -31,7 +31,7 @@ from picosvg.svg import SVG
 # jot's name for an icon, and the Solar drawing that stands for it.
 PICKS = {
     "FOCUS": "full-screen", "UNFOCUS": "quit-full-screen", "RESTART": "restart",
-    "PLAY": "play", "CLOSE": "close",
+    "PLAY": "play", "CLOSE": "close", "QUAKE": "panel-top-open",
     "MINUS": "minus", "CHEVRON_DOWN": "alt-arrow-down", "ARROW_RIGHT": "arrow-right",
     "SIDEBAR": "panel-left", "PLUS": "add", "MONITOR": "monitor", "SERVER": "server-minimalistic",
     "CHEVRON_RIGHT": "alt-arrow-right", "SETTINGS": "settings",

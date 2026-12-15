@@ -3757,6 +3757,9 @@ pub mod icons {
     pub const NOTES: char = '\u{e361}';
     pub const CLIPBOARD: char = '\u{e362}';
     pub const TODO: char = '\u{e363}';
+    /// The quake window, as a workspace: Solar's panel-top-open, a window that
+    /// comes down from the top.
+    pub const QUAKE: char = '\u{e364}';
     /// A path's card (app::card): what the path is, by its name.
     pub const FILE: char = '\u{e340}';
     pub const FOLDER: char = '\u{e341}';

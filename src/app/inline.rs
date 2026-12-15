@@ -44,7 +44,8 @@ impl App {
     /// The workspace you are in renamed in place, on the project bar; in
     /// the box when there is no bar.
     pub(super) fn rename_workspace(&mut self) -> bool {
-        if (self.foot_h() == 0 && !self.ws_on_top()) || self.workspaces.is_empty() {
+        // Quake is built in: not renamed.
+        if (self.foot_h() == 0 && !self.ws_on_top()) || self.workspaces.is_empty() || self.ws().name == super::quake::QUAKE_WORKSPACE {
             return false;
         }
         let (id, name) = (self.ws().id, self.ws().name.clone());
@@ -56,7 +57,7 @@ impl App {
     /// its menu, or its name clicked twice there); on the project bar when
     /// the sidebar is tucked away.
     pub(super) fn rename_workspace_at(&mut self, wi: usize) {
-        let Some(ws) = self.workspaces.get(wi) else { return };
+        let Some(ws) = self.workspaces.get(wi).filter(|w| w.name != super::quake::QUAKE_WORKSPACE) else { return };
         let (id, name) = (ws.id, ws.name.clone());
         // With the workspaces as tabs in the title bar: in its tab.
         if self.ws_on_top() {

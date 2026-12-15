@@ -116,6 +116,9 @@ enum Line {
     /// it.
     Term { at: usize, under: bool, end: String },
     Loose { which: usize, n: usize, open: bool },
+    /// Machine `k`'s Quake, not open here: its quake window's terminals, how
+    /// many; a click shows them here.
+    Quake { k: usize, i: usize, n: usize },
     /// The same shells, once: the first of them, how many.
     Twins { at: usize, n: usize },
     CloseIdle(usize),
@@ -244,8 +247,14 @@ impl App {
         let mut order: Vec<usize> = (0..self.machines.len()).collect();
         order.sort_by_key(|k| *k != shown);
         for k in order {
-            let mine: Vec<usize> = (0..self.workspaces.len()).filter(|wi| self.ws_machine(*wi) == k).collect();
-            if mine.is_empty() {
+            let mut mine: Vec<usize> = (0..self.workspaces.len()).filter(|wi| self.ws_machine(*wi) == k).collect();
+            // Quake first: this window's view of it, else the session's.
+            mine.sort_by_key(|wi| !self.is_quake_dot(&super::foot::FootDot::Here(*wi)));
+            let quake = self.machine_set(k).into_iter().find_map(|(d, ..)| match d {
+                super::foot::FootDot::There(m, i) if self.is_quake_dot(&d) => Some((m, i)),
+                _ => None,
+            });
+            if mine.is_empty() && quake.is_none() {
                 continue;
             }
             if k != shown {
@@ -254,6 +263,10 @@ impl App {
                 if self.side_folded.contains(&self.fold_key(k)) {
                     continue;
                 }
+            }
+            if let Some((m, i)) = quake {
+                let n = self.machines.get(m).and_then(|x| x.listing.get(i)).map_or(0, |l| l.panes.len());
+                out.push(Line::Quake { k: m, i, n });
             }
             for wi in mine {
                 let id = self.workspaces[wi].id;
@@ -267,9 +280,11 @@ impl App {
             }
         }
         // In no window; and in others' alone (the quake window's).
+        // (Not Quake's, which are under its row.)
+        let quakes: std::collections::HashSet<(usize, u64)> = self.machines.iter().enumerate().flat_map(|(k, m)| m.listing.iter().filter(|l| super::foot::quake_spec(&l.spec)).flat_map(move |l| l.panes.iter().map(move |s| (k, *s)))).collect();
         let elsewhere: std::collections::HashSet<(usize, u64)> = self.free_terminals().into_iter().filter(|f| f.elsewhere).map(|f| (f.k, f.sid)).collect();
         for which in 0..2 {
-            let own: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.pane.is_none() && elsewhere.contains(&(terms[i].t.k, terms[i].t.sid)) == (which == 1)).collect();
+            let own: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.pane.is_none() && !quakes.contains(&(terms[i].t.k, terms[i].t.sid)) && elsewhere.contains(&(terms[i].t.k, terms[i].t.sid)) == (which == 1)).collect();
             if own.is_empty() {
                 continue;
             }
@@ -413,7 +428,13 @@ impl App {
                     self.side_hits.push((row, hit));
                     chevron(self, *open);
                     let (color, mark) = look.get(wi).copied().unwrap_or((self.cur_accent, None));
-                    self.glass_tile(mark_at(row.x + px(16.0), px(14.0)), color, mark);
+                    let quake = self.is_quake_dot(&super::foot::FootDot::Here(*wi));
+                    if quake {
+                        self.canvas.icon_in(icons::QUAKE, mark_at(row.x + px(16.0), px(14.0)), px(14.0), if here { c.text } else { c.dim });
+                    } else {
+                        self.glass_tile(mark_at(row.x + px(16.0), px(14.0)), color, mark);
+                    }
+                    let name = if quake { "Quake".to_string() } else { name };
                     let mut right = row.x + row.w - px(8.0);
                     if here && near {
                         // A new terminal in the one you are in.
@@ -505,6 +526,19 @@ impl App {
                     self.canvas.icon_in(icons::TERMINAL, mark_at(row.x + px(16.0), s), s, quiet);
                     let words = if *which == 0 { "Not in a window" } else { "In other windows" };
                     self.canvas.text(&mut self.fonts.side, words, (row.x + px(38.0)) as f32, ty, mix(c.dim, c.text, 80), clip);
+                    let n = n.to_string();
+                    let nw = self.fonts.side_small.width(&n);
+                    self.canvas.text(&mut self.fonts.side_small, &n, (row.x + row.w - px(8.0) - nw) as f32, sy, c.dim, clip);
+                }
+                Line::Quake { k, i, n } => {
+                    let hit = SideHit::Workspace(super::foot::FootDot::There(*k, *i));
+                    if lit == Some(hit) {
+                        self.canvas.round_fill(row, px(6.0), hover, 255);
+                    }
+                    self.side_hits.push((row, hit));
+                    chevron(self, false);
+                    self.canvas.icon_in(icons::QUAKE, mark_at(row.x + px(16.0), px(14.0)), px(14.0), c.dim);
+                    self.canvas.text(&mut self.fonts.side, "Quake", (row.x + px(38.0)) as f32, ty, mix(c.dim, c.text, 150), clip);
                     let n = n.to_string();
                     let nw = self.fonts.side_small.width(&n);
                     self.canvas.text(&mut self.fonts.side_small, &n, (row.x + row.w - px(8.0) - nw) as f32, sy, c.dim, clip);

@@ -53,6 +53,10 @@ impl App {
                     super::foot::FootDot::Here(wi) => self.ws_mark(*wi),
                     super::foot::FootDot::There(k, j) => self.listed_spec(*k, *j).and_then(|s| s.mark).map(|m| icons::WORKSPACE[m as usize % icons::WORKSPACE.len()]),
                 };
+                // Quake's own, built in.
+                if self.is_quake_dot(d) {
+                    return icons::QUAKE;
+                }
                 kept.unwrap_or(by_name[i])
             })
             .collect()

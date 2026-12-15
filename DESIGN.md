@@ -237,6 +237,11 @@ time, and the reader always knows what it means.
   themes…), from then on searched there as typed, each shown as it is moved
   over. One taken is written to the themes folder beside config.toml, as
   Ghostty writes one; any Ghostty theme put there is listed (Yours).
+- **Quake as a workspace** (the "jot: Quake as a workspace" canvas): each
+  machine's quake window's terminals are its Quake, built in, first in its
+  tabs and its sidebar group, its icon Solar's panel-top-open in gray (no
+  workspace color): clicked, shown in this window too. Not renamed, not
+  counted by Alt and a number; its tab closed, its terminals run on.
 - **The roamer** (roamer.rs; the RT boards of the "jot: not built yet"
   canvas): terminals of no workspace, one set for every window (and browser
   tab) of the session, shared as a workspace is, there as the

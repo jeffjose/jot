@@ -86,7 +86,8 @@ impl App {
             .listing
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.label.is_empty() && !l.elsewhere)
+            // Its quake window's too, shown there: Quake, built in (below).
+            .filter(|(_, l)| l.label.is_empty() && (!l.elsewhere || quake_spec(&l.spec)))
             .filter_map(|(i, l)| toml::from_str::<WorkspaceSpec>(&l.spec).ok().map(|s| (i, s)))
             .collect();
         if !held.is_empty() {
@@ -97,6 +98,21 @@ impl App {
             for (j, (i, spec)) in held.iter().enumerate() {
                 let name = if spec.name.is_empty() { "workspace".to_string() } else { spec.name.clone() };
                 out.push((FootDot::There(k, *i), name, colors.get(from + j).map_or(self.accent, |c| c.0)));
+            }
+        }
+        // Quake first, one, built in: this window's view of it, else the
+        // session's.
+        let here_quake = out.iter().any(|(d, ..)| matches!(d, FootDot::Here(_)) && self.is_quake_dot(d));
+        let mut seen = here_quake;
+        out.retain(|(d, ..)| match d {
+            FootDot::There(..) if self.is_quake_dot(d) => !std::mem::replace(&mut seen, true),
+            _ => true,
+        });
+        out.sort_by_key(|(d, ..)| !self.is_quake_dot(d));
+        for (d, name, color) in out.iter_mut() {
+            if self.is_quake_dot(d) {
+                *name = "Quake".into();
+                *color = QUAKE_GRAY;
             }
         }
         out
@@ -120,7 +136,8 @@ impl App {
             }
             return;
         }
-        if let Some((d, ..)) = self.machine_set(self.foot_machine()).get(n) {
+        let set: Vec<FootDot> = self.machine_set(self.foot_machine()).into_iter().map(|(d, ..)| d).filter(|d| !self.is_quake_dot(d)).collect();
+        if let Some(d) = set.get(n) {
             self.go_dot(*d);
         }
     }
@@ -549,4 +566,27 @@ pub(super) enum FootHot {
     Dot(usize),
     /// The + after them: a new workspace.
     Plus,
+}
+
+/// Quake's color where a workspace has its own: none, a gray.
+pub(super) const QUAKE_GRAY: u32 = 0x8B8D94;
+
+/// Whether a workspace as a session lists it is its quake window's.
+pub(super) fn quake_spec(spec: &str) -> bool {
+    toml::from_str::<WorkspaceSpec>(spec).is_ok_and(|s| s.name == super::quake::QUAKE_WORKSPACE)
+}
+
+impl App {
+    /// Whether a workspace of the bar is Quake: the quake window's, built
+    /// in, one a machine, first.
+    pub(super) fn is_quake_dot(&self, d: &FootDot) -> bool {
+        match d {
+            // The first of a machine's by that name (an older jot kept more).
+            FootDot::Here(wi) => {
+                let quake = |i: usize| self.workspaces.get(i).is_some_and(|w| w.name == super::quake::QUAKE_WORKSPACE);
+                quake(*wi) && !(0..*wi).any(|i| quake(i) && self.ws_machine(i) == self.ws_machine(*wi))
+            }
+            FootDot::There(k, i) => self.machines.get(*k).and_then(|m| m.listing.get(*i)).is_some_and(|l| quake_spec(&l.spec)),
+        }
+    }
 }
