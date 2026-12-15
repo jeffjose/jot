@@ -1052,7 +1052,9 @@ impl Server {
             s
         };
         let open = self.layouts.iter().map(|(c, l)| (self.names.get(c).copied().unwrap_or(0), l));
-        let all: Vec<(u64, Session)> = open.chain(self.left.iter().map(|(w, l)| (*w, l))).filter_map(|(w, l)| own(l).map(|s| (w, s))).collect();
+        let all: Vec<((u64, bool), Session)> = open.map(|(w, l)| (w, l, true)).chain(self.left.iter().map(|(w, l)| (*w, l, false))).filter_map(|(w, l, open)| own(l).map(|s| ((w, open), s))).collect();
+        // Each workspace once, and no window with nothing of its own.
+        let all: Vec<(u64, Session)> = distinct(all, |i, (_, open)| i == 0 || *open).into_iter().map(|((w, _), s)| (w, s)).collect();
         if all.is_empty() && self.shared.is_empty() {
             return None;
         }
@@ -1487,7 +1489,7 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                         }
                     }
                     let name = s.names.remove(&c).unwrap_or(0);
-                    s.abouts.remove(&c);
+                    let about = s.abouts.remove(&c).unwrap_or_default();
                     s.sharing.retain(|w| *w != c);
                     s.numbering.retain(|w| *w != c);
                     s.reopening.retain(|w| *w != c);
@@ -1495,7 +1497,9 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                     s.afar.retain(|w| *w != c);
                     s.told_projects.remove(&c);
                     s.seen.remove(&c);
-                    if let Some(l) = s.layouts.remove(&c).filter(|_| any) {
+                    // A browser's tab leaves nothing to open again: it comes back
+                    // as a tab, with the workspaces the session shares.
+                    if let Some(l) = s.layouts.remove(&c).filter(|_| any && !about.ends_with(" · browser")) {
                         s.left.push((name, l));
                     }
                     s.save();
@@ -2340,7 +2344,7 @@ impl Server {
         // Its terminals by their names for good: one in a layout and its
         // saved shape is one terminal.
         let mut started: HashMap<String, u64> = HashMap::new();
-        let mut walk = |spec: &mut Spec, s: &mut Server| {
+        let mut walk = |spec: &mut Spec, s: &mut Server, moved: &mut HashMap<u64, u64>| {
             fn each(spec: &mut Spec, f: &mut dyn FnMut(&mut Spec)) {
                 match spec {
                     Spec::Across { v: kids, .. } | Spec::Down { h: kids, .. } => kids.iter_mut().for_each(|k| each(k, f)),
@@ -2367,26 +2371,34 @@ impl Server {
                         pane
                     }
                 };
+                if let Some(old) = *id {
+                    moved.insert(old, pane);
+                }
                 *id = Some(pane);
                 *key = Some(k);
             });
         };
         let mut one = |s: &mut Session, me: &mut Server| {
+            // Old names to new, for the pane each workspace had focus in.
+            let mut moved = HashMap::new();
             for w in s.workspaces.iter_mut() {
                 for l in [w.layout.as_mut(), w.saved.as_mut()].into_iter().flatten() {
-                    walk(l, me);
+                    walk(l, me, &mut moved);
                 }
             }
             for p in s.popouts.iter_mut() {
-                walk(p, me);
+                walk(p, me, &mut moved);
             }
             if let Some(r) = s.roamer.as_mut() {
-                walk(&mut r.layout, me);
+                walk(&mut r.layout, me, &mut moved);
+            }
+            for w in s.workspaces.iter_mut() {
+                w.focus = w.focus.and_then(|f| moved.get(&f).copied()).or(w.focus);
             }
         };
         // Each window's own when there were several, else the one; what
         // each held kept by its place, as a window saves it ("1-2").
-        let mut windows = std::mem::take(&mut last.windows);
+        let mut windows: Vec<Session> = distinct(std::mem::take(&mut last.windows).into_iter().map(|w| ((), w)).collect(), |i, _| i == 0).into_iter().map(|(_, w)| w).collect();
         if windows.is_empty() {
             one(&mut last, self);
             for (wi, w) in last.workspaces.iter().enumerate() {
@@ -2405,10 +2417,22 @@ impl Server {
                 one(w, self);
             }
         }
-        for (i, mut w) in windows.into_iter().enumerate() {
-            w.more = 0;
-            if let Ok(text) = toml::to_string(&w) {
-                self.left.push((1 + i as u64, text));
+        // One window, as the first was: its workspaces in their order, the one
+        // it showed and the pane it was in; any other's after them. (Its
+        // windows' workspaces are shared among windows: several windows
+        // opened again would each bring theirs into the first.)
+        let mut all = windows.into_iter();
+        if let Some(mut first) = all.next() {
+            for w in all {
+                first.workspaces.extend(w.workspaces);
+                first.popouts.extend(w.popouts);
+                if first.roamer.is_none() {
+                    first.roamer = w.roamer;
+                }
+            }
+            first.more = 0;
+            if let Ok(text) = toml::to_string(&first) {
+                self.left.push((1, text));
             }
         }
         // Saved from here on, as a window would have it.
@@ -2448,5 +2472,43 @@ fn ago(d: Duration) -> String {
         s if s < 90 * 60 => format!("{} min", s / 60),
         s if s < 36 * 3600 => format!("{} h", s / 3600),
         s => format!("{} days", s / 86400),
+    }
+}
+
+/// Windows' sessions, a workspace in only the first that has it (by its id:
+/// windows that left again and again kept the same ones) and a window with
+/// nothing of its own left out, unless `keep` says (the first; one open).
+fn distinct<T>(windows: Vec<(T, crate::persist::Session)>, keep: impl Fn(usize, &T) -> bool) -> Vec<(T, crate::persist::Session)> {
+    let mut seen: Vec<u64> = Vec::new();
+    let mut out = Vec::new();
+    for (i, (t, mut s)) in windows.into_iter().enumerate() {
+        s.workspaces.retain(|w| match w.id {
+            Some(id) if seen.contains(&id) => false,
+            Some(id) => {
+                seen.push(id);
+                true
+            }
+            None => true,
+        });
+        if keep(i, &t) || !s.workspaces.is_empty() || !s.popouts.is_empty() || s.roamer.is_some() {
+            out.push((t, s));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod distinct_tests {
+    use crate::persist::{Session, WorkspaceSpec};
+
+    #[test]
+    fn a_workspace_kept_once_and_empty_windows_left_out() {
+        let ws = |name: &str, id: u64| WorkspaceSpec { name: name.into(), id: Some(id), ..Default::default() };
+        let main = Session { workspaces: vec![ws("jot", 1), ws("jog", 2), ws("rapid", 3)], ..Default::default() };
+        let tab = Session { workspaces: vec![ws("sunny", 4), ws("salty", 5)], ..Default::default() };
+        let windows = vec![main, Session::default(), Session { workspaces: vec![ws("rapid", 3)], ..Default::default() }, tab.clone(), tab.clone(), tab];
+        let kept = super::distinct(windows.into_iter().map(|s| ((), s)).collect(), |i, _| i == 0);
+        let names: Vec<Vec<&str>> = kept.iter().map(|(_, s)| s.workspaces.iter().map(|w| w.name.as_str()).collect()).collect();
+        assert_eq!(names, vec![vec!["jot", "jog", "rapid"], vec!["sunny", "salty"]]);
     }
 }
