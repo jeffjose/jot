@@ -180,6 +180,76 @@ fn place(host: Option<&str>, dir: &str, name: &str) -> Result<String, String> {
     }
 }
 
+/// A file's size and a fingerprint of what is in it, quick at any size: the
+/// whole of a small file, else its size and 64 KB from its start, middle
+/// and end (as imohash does), through md5sum. Run by sh where the file is,
+/// its path as $1.
+const FINGERPRINT: &str = "f=$1; s=$(wc -c < \"$f\") || exit 3; s=$((s+0)); if [ $s -le 196608 ]; then h=$(md5sum < \"$f\"); else h=$({ echo $s; head -c 65536 \"$f\"; dd if=\"$f\" bs=65536 skip=$((s/131072)) count=1 2>/dev/null; tail -c 65536 \"$f\"; } | md5sum); fi; echo \"$s ${h%% *}\"";
+
+/// Size and fingerprint of `path` on `host` (none: here).
+fn fingerprint(host: Option<&str>, path: &str) -> Option<(u64, String)> {
+    use std::process::{Command, Stdio};
+    let out = match host {
+        None => Command::new("sh").arg("-c").arg(FINGERPRINT).arg("sh").arg(persist::expand(path)).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?,
+        Some(h) => {
+            // ~/ is its home there: the path without it is from there.
+            let p = path.strip_prefix("~/").unwrap_or(path);
+            let mut child = Command::new("ssh").args(SSH).arg(h).arg(format!("sh -s {}", quote(p))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+            if let Some(mut i) = child.stdin.take() {
+                let _ = i.write_all(format!("set -- {}\n{FINGERPRINT}\n", quote(p)).as_bytes());
+            }
+            child.wait_with_output().ok()?
+        }
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (size, hash) = text.trim().split_once(' ')?;
+    let hash = hash.trim();
+    (out.status.success() && hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| Some((size.parse().ok()?, hash.to_string())))?
+}
+
+/// A dropped file's name in its drop folder: its own, with ten of its
+/// fingerprint's digits (bar-3f9a1c2b7e.txt), so two files of one name
+/// never meet, and one dropped again is the one already there.
+pub(super) fn with_print(name: &str, hash: &str) -> String {
+    let id = &hash[..hash.len().min(10)];
+    match name.rfind('.').filter(|i| *i > 0) {
+        Some(i) => format!("{}-{id}{}", &name[..i], &name[i..]),
+        None => format!("{name}-{id}"),
+    }
+}
+
+/// The folder made and the path `name` has in it, on `host` (none: here),
+/// and the size of what is at that path already, if anything.
+fn place_exact(host: Option<&str>, dir: &str, name: &str) -> Result<(String, Option<u64>), String> {
+    match host {
+        None => {
+            let dir = persist::expand(dir);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let p = dir.join(name);
+            let have = std::fs::metadata(&p).ok().filter(|m| m.is_file()).map(|m| m.len());
+            Ok((p.display().to_string(), have))
+        }
+        Some(h) => {
+            let d = match dir.strip_prefix("~/") {
+                Some(rest) => format!("\"$HOME\"/{}", quote(rest)),
+                None if dir == "~" => "\"$HOME\"".to_string(),
+                None => quote(dir),
+            };
+            let script = format!("d={d}; mkdir -p \"$d\" || exit 3; p=\"$d\"/{n}; if [ -f \"$p\" ]; then s=$(wc -c < \"$p\"); echo $((s+0)); else echo -; fi; printf '%s' \"$p\"\n", n = quote(name));
+            let mut child = std::process::Command::new("ssh").args(SSH).arg(h).arg("sh -s").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+            if let Some(mut i) = child.stdin.take() {
+                let _ = i.write_all(script.as_bytes());
+            }
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            match (out.status.success(), text.split_once('\n')) {
+                (true, Some((have, path))) if !path.trim().is_empty() => Ok((path.trim().to_string(), have.trim().parse().ok())),
+                _ => Err(last_line(&String::from_utf8_lossy(&out.stderr))),
+            }
+        }
+    }
+}
+
 fn last_line(s: &str) -> String {
     s.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("it did not say why").to_string()
 }
@@ -192,7 +262,7 @@ fn at(host: Option<&str>, path: &str) -> String {
 }
 
 /// Runs one transfer, telling `list` how it goes.
-fn run(id: u64, src: Spot, dst_host: Option<String>, dst_dir: String, name: String, list: Arc<Mutex<Vec<Transfer>>>, gen: Arc<AtomicU64>, wake: winit::event_loop::EventLoopProxy<()>) {
+fn run(id: u64, src: Spot, dst_host: Option<String>, dst_dir: String, name: String, drop: bool, list: Arc<Mutex<Vec<Transfer>>>, gen: Arc<AtomicU64>, wake: winit::event_loop::EventLoopProxy<()>) {
     let tell = |f: &dyn Fn(&mut Transfer)| {
         if let Ok(mut l) = list.lock() {
             if let Some(t) = l.iter_mut().find(|t| t.id == id) {
@@ -209,16 +279,38 @@ fn run(id: u64, src: Spot, dst_host: Option<String>, dst_dir: String, name: Stri
         t.ended = Some(Instant::now());
     });
     let peer_host = dst_host.clone().or(src.host.clone()).unwrap_or_default();
-    let dest = match place(dst_host.as_deref(), &dst_dir, &name) {
-        Ok(p) => p,
-        Err(why) => return fail(format!("Can't connect to {peer_host}: {why}")),
-    };
-    // Its size, for "12 MB of 57 MB": here, or asked of its machine.
-    let total = match src.host.as_deref() {
-        None => std::fs::metadata(persist::expand(&src.path)).map(|m| m.len()).ok(),
-        Some(h) => {
-            let p = src.path.strip_prefix("~/").unwrap_or(&src.path);
-            std::process::Command::new("ssh").args(SSH).arg(h).arg(format!("stat -c %s {}", quote(p))).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+    // Dropped on a pane: named by what is in it (bar-3f9a1c2b7e.txt), and
+    // not sent again when that file is there already, all of it.
+    let printed = if drop { fingerprint(src.host.as_deref(), &src.path) } else { None };
+    let (dest, total) = match &printed {
+        Some((size, hash)) => match place_exact(dst_host.as_deref(), &dst_dir, &with_print(&name, hash)) {
+            Ok((p, have)) if have == Some(*size) => {
+                return tell(&|t: &mut Transfer| {
+                    t.dest = p.clone();
+                    t.total = *size;
+                    t.bytes = *size;
+                    t.pct = Some(100);
+                    t.state = XState::Done;
+                    t.ended = Some(Instant::now());
+                });
+            }
+            Ok((p, _)) => (p, Some(*size)),
+            Err(why) => return fail(format!("Can't connect to {peer_host}: {why}")),
+        },
+        None => {
+            let dest = match place(dst_host.as_deref(), &dst_dir, &name) {
+                Ok(p) => p,
+                Err(why) => return fail(format!("Can't connect to {peer_host}: {why}")),
+            };
+            // Its size, for "12 MB of 57 MB": here, or asked of its machine.
+            let total = match src.host.as_deref() {
+                None => std::fs::metadata(persist::expand(&src.path)).map(|m| m.len()).ok(),
+                Some(h) => {
+                    let p = src.path.strip_prefix("~/").unwrap_or(&src.path);
+                    std::process::Command::new("ssh").args(SSH).arg(h).arg(format!("stat -c %s {}", quote(p))).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                }
+            };
+            (dest, total)
         }
     };
     if let Some(n) = total {
@@ -344,7 +436,8 @@ impl App {
             l.push(t);
         }
         let (list, gen, wake) = (self.transfers.list.clone(), self.transfers.gen.clone(), self.proxy.clone());
-        std::thread::spawn(move || run(id, src, dst_host, dst_dir, name, list, gen, wake));
+        let drop = paste.is_some();
+        std::thread::spawn(move || run(id, src, dst_host, dst_dir, name, drop, list, gen, wake));
         self.full = true;
         self.redraw();
     }
@@ -375,7 +468,18 @@ impl App {
         // All of it there: its path pasted where it was dropped, not sent.
         for (id, path) in paste {
             if let Some(p) = self.panes.get(&id) {
-                p.pty.write(&p.term.encode_paste(&shell_word(&path)));
+                // A space before it when a word is right there (a path dropped
+                // just before), as Insert does: by what the screen has just
+                // before the cursor (a path pasted is not in the line jot
+                // follows key by key, nor is another machine's).
+                let joined = {
+                    let (x, row) = p.term.cursor_now();
+                    let mut chars = Vec::new();
+                    p.term.screen_row_chars(row, p.cols, &mut chars);
+                    x > 0 && chars.get(x as usize - 1).is_some_and(|c| !c.is_whitespace() && *c != '\0')
+                };
+                let word = shell_word(&path);
+                p.pty.write(&p.term.encode_paste(&if joined { format!(" {word}") } else { word }));
             }
         }
         // The headers of the panes waiting for one, and the title bar and
@@ -641,6 +745,37 @@ mod tests {
         assert_eq!(free_name(".bashrc", |n| n == ".bashrc"), ".bashrc-2");
         assert_eq!(size(182 * 1024), "182 KB");
         assert_eq!(size(41 * 1024 * 1024), "41 MB");
+    }
+
+    #[test]
+    fn a_dropped_file_is_named_by_what_is_in_it() {
+        assert_eq!(with_print("bar.txt", "3f9a1c2b7e0011223344556677889900"), "bar-3f9a1c2b7e.txt");
+        assert_eq!(with_print("Makefile", "3f9a1c2b7e0011223344556677889900"), "Makefile-3f9a1c2b7e");
+        assert_eq!(with_print(".bashrc", "3f9a1c2b7e0011223344556677889900"), ".bashrc-3f9a1c2b7e");
+        let dir = std::env::temp_dir().join(format!("jot-print-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).display().to_string();
+        // A small file: its whole md5.
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        assert_eq!(fingerprint(None, &p("a.txt")), Some((6, "b1946ac92492d2347c6235b4d2611184".into())));
+        // The same bytes elsewhere: the same print; other bytes: another.
+        std::fs::write(dir.join("b.txt"), "hello\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "hellO\n").unwrap();
+        assert_eq!(fingerprint(None, &p("b.txt")), fingerprint(None, &p("a.txt")));
+        assert_ne!(fingerprint(None, &p("c.txt")), fingerprint(None, &p("a.txt")));
+        // A big one: its size and three samples, the same for a copy, and
+        // another when its middle differs.
+        let mut big = vec![7u8; 1 << 20];
+        std::fs::write(dir.join("big1"), &big).unwrap();
+        std::fs::write(dir.join("big2"), &big).unwrap();
+        big[(1 << 19) + 10] = 8;
+        std::fs::write(dir.join("big3"), &big).unwrap();
+        let one = fingerprint(None, &p("big1")).unwrap();
+        assert_eq!(one.0, 1 << 20);
+        assert_eq!(fingerprint(None, &p("big2")), Some(one.clone()));
+        assert_ne!(fingerprint(None, &p("big3")), Some(one));
+        assert_eq!(fingerprint(None, &p("nothing-here")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

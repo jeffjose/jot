@@ -399,7 +399,11 @@ time, and the reader always knows what it means.
   header saying "↓ name · 43%" meanwhile). A file from the desktop does
   the same. The drop folder is jot's own, ~/.cache/jot/drop unless
   Settings › Machines says another (drop-folder), never Downloads, which
-  is for Send to. Pressed anywhere else, a drag selects.
+  is for Send to. A dropped file is named by what is in it (bar.txt as
+  bar-3f9a1c2b7e.txt: md5 of the whole of a small file, else of its size
+  and 64 KB from its start, middle and end), so two of one name never
+  meet and one dropped again is not sent again. Pressed anywhere else, a
+  drag selects.
 - **The pane's right click** (RM5 on the "jot: not built yet" canvas):
   Copy, Paste and Clear side by side on top, always in the same place,
   words not icons, their keys on hover, Copy dim with nothing selected.
