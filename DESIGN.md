@@ -402,8 +402,10 @@ time, and the reader always knows what it means.
   is for Send to. A dropped file is named by what is in it (bar.txt as
   bar-3f9a1c2b7e.txt: md5 of the whole of a small file, else of its size
   and 64 KB from its start, middle and end), so two of one name never
-  meet and one dropped again is not sent again. Pressed anywhere else, a
-  drag selects.
+  meet and one dropped again is not sent again. A folder goes whole, as
+  one stream (rsync -rlpt, scp -r without rsync), named by its listing
+  (each name, size and time) as dir-3f9a1c2b7e; dropped again, only what
+  changed is sent. Pressed anywhere else, a drag selects.
 - **The pane's right click** (RM5 on the "jot: not built yet" canvas):
   Copy, Paste and Clear side by side on top, always in the same place,
   words not icons, their keys on hover, Copy dim with nothing selected.

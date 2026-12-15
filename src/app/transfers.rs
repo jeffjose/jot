@@ -182,12 +182,29 @@ fn place(host: Option<&str>, dir: &str, name: &str) -> Result<String, String> {
 
 /// A file's size and a fingerprint of what is in it, quick at any size: the
 /// whole of a small file, else its size and 64 KB from its start, middle
-/// and end (as imohash does), through md5sum. Run by sh where the file is,
-/// its path as $1.
-const FINGERPRINT: &str = "f=$1; s=$(wc -c < \"$f\") || exit 3; s=$((s+0)); if [ $s -le 196608 ]; then h=$(md5sum < \"$f\"); else h=$({ echo $s; head -c 65536 \"$f\"; dd if=\"$f\" bs=65536 skip=$((s/131072)) count=1 2>/dev/null; tail -c 65536 \"$f\"; } | md5sum); fi; echo \"$s ${h%% *}\"";
+/// and end (as imohash does), through md5sum. A folder's: the size of all
+/// its files, and the md5 of its listing (each name, kind, size and time),
+/// read without reading the files. Run by sh where it is, its path as $1;
+/// says F or D, the size, the md5.
+const FINGERPRINT: &str = concat!(
+    "f=$1; if [ -d \"$f\" ]; then cd \"$f\" || exit 3; ",
+    "s=$(find . -type f -printf \"%s\\n\" | awk \"{t+=\\$1} END {printf \\\"%d\\\", t}\"); ",
+    "h=$(find . -printf \"%P %y %s %T@\\n\" | LC_ALL=C sort | md5sum); echo \"D $s ${h%% *}\"; exit; fi; ",
+    "s=$(wc -c < \"$f\") || exit 3; s=$((s+0)); if [ $s -le 196608 ]; then h=$(md5sum < \"$f\"); ",
+    "else h=$({ echo $s; head -c 65536 \"$f\"; dd if=\"$f\" bs=65536 skip=$((s/131072)) count=1 2>/dev/null; tail -c 65536 \"$f\"; } | md5sum); fi; ",
+    "echo \"F $s ${h%% *}\""
+);
+
+/// What a fingerprint says of a file or a folder.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Print {
+    pub folder: bool,
+    pub size: u64,
+    pub hash: String,
+}
 
 /// Size and fingerprint of `path` on `host` (none: here).
-fn fingerprint(host: Option<&str>, path: &str) -> Option<(u64, String)> {
+fn fingerprint(host: Option<&str>, path: &str) -> Option<Print> {
     use std::process::{Command, Stdio};
     let out = match host {
         None => Command::new("sh").arg("-c").arg(FINGERPRINT).arg("sh").arg(persist::expand(path)).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?,
@@ -202,9 +219,10 @@ fn fingerprint(host: Option<&str>, path: &str) -> Option<(u64, String)> {
         }
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let (size, hash) = text.trim().split_once(' ')?;
-    let hash = hash.trim();
-    (out.status.success() && hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| Some((size.parse().ok()?, hash.to_string())))?
+    let mut w = text.split_whitespace();
+    let (kind, size, hash) = (w.next()?, w.next()?, w.next()?);
+    let ok = out.status.success() && matches!(kind, "F" | "D") && hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit());
+    ok.then(|| Some(Print { folder: kind == "D", size: size.parse().ok()?, hash: hash.to_string() }))?
 }
 
 /// A dropped file's name in its drop folder: its own, with ten of its
@@ -281,10 +299,13 @@ fn run(id: u64, src: Spot, dst_host: Option<String>, dst_dir: String, name: Stri
     let peer_host = dst_host.clone().or(src.host.clone()).unwrap_or_default();
     // Dropped on a pane: named by what is in it (bar-3f9a1c2b7e.txt), and
     // not sent again when that file is there already, all of it.
+    // A folder: sent whole, as one stream (rsync -rlpt, which on a second drop
+    // sends only what is not there yet).
     let printed = if drop { fingerprint(src.host.as_deref(), &src.path) } else { None };
+    let folder = printed.as_ref().is_some_and(|p| p.folder);
     let (dest, total) = match &printed {
-        Some((size, hash)) => match place_exact(dst_host.as_deref(), &dst_dir, &with_print(&name, hash)) {
-            Ok((p, have)) if have == Some(*size) => {
+        Some(Print { size, hash, folder }) => match place_exact(dst_host.as_deref(), &dst_dir, &if *folder { format!("{name}-{}", &hash[..10]) } else { with_print(&name, hash) }) {
+            Ok((p, have)) if !folder && have == Some(*size) => {
                 return tell(&|t: &mut Transfer| {
                     t.dest = p.clone();
                     t.total = *size;
@@ -327,11 +348,27 @@ fn run(id: u64, src: Spot, dst_host: Option<String>, dst_dir: String, name: Stri
     let src_path = if src.host.is_some() { src.path.strip_prefix("~/").unwrap_or(&src.path).to_string() } else { persist::expand(&src.path).display().to_string() };
     let (from, to) = (at(src.host.as_deref(), &src_path), at(dst_host.as_deref(), &dest));
     if !both_away {
-        tries.push(vec!["rsync".into(), "-s".into(), "--info=progress2".into(), "-e".into(), ssh.clone(), from.clone(), to.clone()]);
+        // A folder's contents into its folder there (the slashes), its files
+        // as they are: links, permissions, times (-rlpt; not owners, which
+        // a copy has no use for).
+        let mut argv: Vec<String> = vec!["rsync".into(), "-s".into(), "--info=progress2".into()];
+        if folder {
+            argv.push("-rlpt".into());
+        }
+        argv.extend(["-e".into(), ssh.clone()]);
+        if folder {
+            argv.extend([format!("{}/", from.trim_end_matches('/')), format!("{}/", to.trim_end_matches('/'))]);
+        } else {
+            argv.extend([from.clone(), to.clone()]);
+        }
+        tries.push(argv);
     }
     let mut scp: Vec<String> = vec!["scp".into()];
     if both_away {
         scp.push("-3".into());
+    }
+    if folder {
+        scp.extend(["-r".into(), "-p".into()]);
     }
     scp.extend(SSH.iter().map(|s| s.to_string()));
     scp.push(from);
@@ -757,7 +794,7 @@ mod tests {
         let p = |n: &str| dir.join(n).display().to_string();
         // A small file: its whole md5.
         std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
-        assert_eq!(fingerprint(None, &p("a.txt")), Some((6, "b1946ac92492d2347c6235b4d2611184".into())));
+        assert_eq!(fingerprint(None, &p("a.txt")), Some(Print { folder: false, size: 6, hash: "b1946ac92492d2347c6235b4d2611184".into() }));
         // The same bytes elsewhere: the same print; other bytes: another.
         std::fs::write(dir.join("b.txt"), "hello\n").unwrap();
         std::fs::write(dir.join("c.txt"), "hellO\n").unwrap();
@@ -771,10 +808,22 @@ mod tests {
         big[(1 << 19) + 10] = 8;
         std::fs::write(dir.join("big3"), &big).unwrap();
         let one = fingerprint(None, &p("big1")).unwrap();
-        assert_eq!(one.0, 1 << 20);
+        assert_eq!(one.size, 1 << 20);
         assert_eq!(fingerprint(None, &p("big2")), Some(one.clone()));
         assert_ne!(fingerprint(None, &p("big3")), Some(one));
         assert_eq!(fingerprint(None, &p("nothing-here")), None);
+        // A folder: the size of its files, and a print of its listing that a
+        // change of a name or a size changes.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(sub.join("in")).unwrap();
+        std::fs::write(sub.join("x.txt"), "12345").unwrap();
+        std::fs::write(sub.join("in/y.txt"), "abc").unwrap();
+        let f1 = fingerprint(None, &p("sub")).unwrap();
+        assert!(f1.folder);
+        assert_eq!(f1.size, 8);
+        assert_eq!(fingerprint(None, &p("sub")), Some(f1.clone()));
+        std::fs::write(sub.join("in/y.txt"), "abcd").unwrap();
+        assert_ne!(fingerprint(None, &p("sub")).map(|f| f.hash), Some(f1.hash));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

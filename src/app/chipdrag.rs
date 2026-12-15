@@ -48,7 +48,7 @@ impl App {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if to == 0 {
                     Some((DropDo::Insert(as_path(path)), "Insert path".into()))
-                } else if to != super::away::ELSEWHERE && crate::fsprobe::is_file(path) {
+                } else if to != super::away::ELSEWHERE && crate::fsprobe::exists(path) {
                     Some((DropDo::Send(0, path.display().to_string()), format!("Send {name} to {}", self.machine_name(to))))
                 } else {
                     None
@@ -62,9 +62,8 @@ impl App {
                 match &link.target {
                     links::Target::File(path, _) | links::Target::Folder(path) if same => Some((DropDo::Insert(as_path(path)), "Insert path".into())),
                     // To or from a machine jot does not manage: nothing is sent.
-                    links::Target::File(..) if from == super::away::ELSEWHERE || to == super::away::ELSEWHERE => None,
-                    links::Target::File(path, _) => Some((DropDo::Send(from, path.display().to_string()), format!("Send to {}", self.machine_name(to)))),
-                    links::Target::Folder(_) => None,
+                    links::Target::File(..) | links::Target::Folder(_) if from == super::away::ELSEWHERE || to == super::away::ELSEWHERE => None,
+                    links::Target::File(path, _) | links::Target::Folder(path) => Some((DropDo::Send(from, path.display().to_string()), format!("Send to {}", self.machine_name(to)))),
                     links::Target::Url(u) => Some((DropDo::Insert(u.clone()), "Insert link".into())),
                     links::Target::Text(t, _) => Some((DropDo::Insert(t.clone()), "Insert".into())),
                 }
