@@ -389,10 +389,12 @@ time, and the reader always knows what it means.
   the pane under it framed and dimmed, saying what letting go does:
   "Insert path" (a pane on the same machine: the path at its cursor,
   relative to its folder when under it, pasted, no Enter) or "Send to
-  skyfall" (another machine: sent to its Downloads folder, its path
+  skyfall" (another machine: sent to its drop folder, its path
   pasted at that pane's prompt once all of it is there, the pane's
   header saying "↓ name · 43%" meanwhile). A file from the desktop does
-  the same. Pressed anywhere else, a drag selects.
+  the same. The drop folder is jot's own, ~/.cache/jot/drop unless
+  Settings › Machines says another (drop-folder), never Downloads, which
+  is for Send to. Pressed anywhere else, a drag selects.
 - **The pane's right click** (RM5 on the "jot: not built yet" canvas):
   Copy, Paste and Clear side by side on top, always in the same place,
   words not icons, their keys on hover, Copy dim with nothing selected.

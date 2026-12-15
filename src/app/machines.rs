@@ -61,7 +61,7 @@ impl App {
             let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
             format!("{}, {}", plural(w, "workspace"), plural(t, "terminal"))
         };
-        let mut rows = vec![MachineRow { host: String::new(), name: self.machine_name(0), state: "This computer".into(), why: None, counts: counts(0), k: Some(0), downloads: self.config.downloads.clone() }];
+        let mut rows = vec![MachineRow { host: String::new(), name: self.machine_name(0), state: "This computer".into(), why: None, counts: counts(0), k: Some(0), downloads: self.config.downloads.clone(), drop_folder: self.config.drop_folder.clone() }];
         for spec in &self.config.machine {
             let k = self.machines.iter().position(|m| m.host.as_deref() == Some(spec.host.as_str()));
             let m = k.and_then(|k| self.machines.get(k));
@@ -71,7 +71,7 @@ impl App {
                 Some(_) => ("Connecting…".to_string(), None),
                 None => ("Not connected".to_string(), None),
             };
-            rows.push(MachineRow { host: spec.host.clone(), name: spec.shown().to_string(), state, why, counts: k.map(counts).unwrap_or_default(), k, downloads: spec.downloads().to_string() });
+            rows.push(MachineRow { host: spec.host.clone(), name: spec.shown().to_string(), state, why, counts: k.map(counts).unwrap_or_default(), k, downloads: spec.downloads().to_string(), drop_folder: spec.drop_folder().to_string() });
         }
         rows
     }
@@ -89,6 +89,7 @@ pub(super) struct MachineRow {
     /// Its place among the window's machines, once it has one.
     pub k: Option<usize>,
     pub downloads: String,
+    pub drop_folder: String,
 }
 
 /// The hosts ~/.ssh/config names (no patterns), for Add a machine.
@@ -151,6 +152,15 @@ impl App {
         }
         self.spec_of(k).map(|s| s.downloads().to_string()).unwrap_or_else(|| "~/Downloads".into())
     }
+
+    /// Where a file dropped on a pane of machine `k` is put there (a folder
+    /// of jot's own, not the Downloads folder: Settings › Machines).
+    pub(super) fn drop_folder_of(&self, k: usize) -> String {
+        if k == 0 {
+            return self.config.drop_folder.clone();
+        }
+        self.spec_of(k).map(|s| s.drop_folder().to_string()).unwrap_or_else(|| persist::DROP_FOLDER.into())
+    }
 }
 
 impl App {
@@ -168,6 +178,7 @@ impl App {
                     name: TextField::new(&spec.as_ref().map(|s| s.shown().to_string()).unwrap_or_else(|| row.name.clone())),
                     host: TextField::new(&row.host),
                     downloads: TextField::new(&row.downloads),
+                    drop_folder: TextField::new(&row.drop_folder),
                     focus: if row.host.is_empty() { 3 } else { 1 },
                     start: spec.as_ref().is_none_or(|s| s.on_start()),
                 };
@@ -228,7 +239,7 @@ impl App {
             Hit::EditField(f) => {
                 if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
                     // This computer's name and host are not jot's to change.
-                    e.focus = if e.was.is_empty() && f != 3 { e.focus } else { f };
+                    e.focus = if e.was.is_empty() && f < 3 { e.focus } else { f };
                 }
             }
             Hit::EditStart(start) => {
@@ -244,10 +255,14 @@ impl App {
             Hit::EditSave => {
                 let Some(e) = self.settings.as_mut().and_then(|s| s.medit.take()) else { return };
                 let downloads = e.downloads.string().trim().to_string();
+                let drop_folder = e.drop_folder.string().trim().to_string();
                 if e.was.is_empty() {
                     let d = if downloads.is_empty() { "~/Downloads".to_string() } else { downloads };
                     persist::set_config_value("downloads", &format!("\"{}\"", d.replace('\\', "\\\\").replace('"', "\\\"")));
                     self.config.downloads = d;
+                    let d = if drop_folder.is_empty() { persist::DROP_FOLDER.to_string() } else { drop_folder };
+                    persist::set_config_value("drop-folder", &format!("\"{}\"", d.replace('\\', "\\\\").replace('"', "\\\"")));
+                    self.config.drop_folder = d;
                 } else {
                     let host = e.host.string().trim().to_string();
                     let host = if host.is_empty() { e.was.clone() } else { host };
@@ -255,6 +270,7 @@ impl App {
                     let spec = MachineSpec {
                         name: (!name.is_empty() && name != host).then_some(name),
                         downloads: (!downloads.is_empty() && downloads != "~/Downloads").then_some(downloads),
+                        drop_folder: (!drop_folder.is_empty() && drop_folder != persist::DROP_FOLDER).then_some(drop_folder),
                         connect: (!e.start).then(|| "use".to_string()),
                         host: host.clone(),
                     };
@@ -307,7 +323,7 @@ impl App {
             }
             KeyCode::Tab if editing => {
                 if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
-                    e.focus = if e.was.is_empty() { 3 } else { e.focus % 3 + 1 };
+                    e.focus = if e.was.is_empty() { if e.focus == 3 { 4 } else { 3 } } else { e.focus % 4 + 1 };
                 }
                 self.full = true;
                 self.redraw();
@@ -323,6 +339,7 @@ impl App {
                     1 => Some(&mut e.name),
                     2 => Some(&mut e.host),
                     3 => Some(&mut e.downloads),
+                    4 => Some(&mut e.drop_folder),
                     _ => None,
                 },
                 (None, Some(f)) => Some(f),

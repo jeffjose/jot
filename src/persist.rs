@@ -216,6 +216,12 @@ pub fn default_font_size() -> f32 {
 fn default_downloads() -> String {
     "~/Downloads".into()
 }
+/// Where a file dropped on a pane of a machine is put there: a folder of
+/// jot's own, kept over a restart, not the Downloads folder.
+pub const DROP_FOLDER: &str = "~/.cache/jot/drop";
+fn default_drop_folder() -> String {
+    DROP_FOLDER.into()
+}
 fn default_scrollback() -> usize {
     40960
 }
@@ -366,6 +372,9 @@ pub struct Config {
     /// Where files sent to this computer from another are saved.
     #[serde(default = "default_downloads")]
     pub downloads: String,
+    /// Where a file dropped on a pane here from another machine is put.
+    #[serde(default = "default_drop_folder")]
+    pub drop_folder: String,
     /// The other machines jot connects to ([[machine]]), Settings ›
     /// Machines writing them in place.
     #[serde(default)]
@@ -454,7 +463,7 @@ fn default_projects() -> Vec<String> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, prompt_chips: true, start_at_boot: true, web: true, web_port: default_web_port(), web_font_size: None, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new(), machine: Vec::new(), downloads: default_downloads() }
+        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, prompt_chips: true, start_at_boot: true, web: true, web_port: default_web_port(), web_font_size: None, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new(), machine: Vec::new(), downloads: default_downloads(), drop_folder: default_drop_folder() }
     }
 }
 
@@ -854,6 +863,9 @@ pub struct MachineSpec {
     /// Where files sent to it are saved; ~/Downloads when not said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downloads: Option<String>,
+    /// Where a file dropped on a pane of it is put; DROP_FOLDER when not said.
+    #[serde(default, rename = "drop-folder", skip_serializing_if = "Option::is_none")]
+    pub drop_folder: Option<String>,
     /// "start": connected when jot starts (the default); "use": when first
     /// used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -873,6 +885,10 @@ impl MachineSpec {
         self.downloads.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or("~/Downloads")
     }
 
+    pub fn drop_folder(&self) -> &str {
+        self.drop_folder.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or(DROP_FOLDER)
+    }
+
     pub fn on_start(&self) -> bool {
         self.connect.as_deref() != Some("use")
     }
@@ -887,6 +903,9 @@ impl MachineSpec {
         out += &format!("host = {}\n", q(&self.host));
         if let Some(d) = self.downloads.as_deref().filter(|d| !d.trim().is_empty() && *d != "~/Downloads") {
             out += &format!("downloads = {}\n", q(d));
+        }
+        if let Some(d) = self.drop_folder.as_deref().filter(|d| !d.trim().is_empty() && *d != DROP_FOLDER) {
+            out += &format!("drop-folder = {}\n", q(d));
         }
         if !self.on_start() {
             out += "connect = \"use\"\n";
@@ -987,6 +1006,14 @@ mod machine_tests {
         let two = vec![MachineSpec { name: Some("Sky".into()), downloads: Some("~/in".into()), ..MachineSpec::new("skyfall") }, MachineSpec { connect: Some("use".into()), ..MachineSpec::new("jj@cinder") }];
         let b = with_machines(&a, &two);
         assert!(b.contains("[[machine]]\nname = \"Sky\"\nhost = \"skyfall\"\ndownloads = \"~/in\"\n\n[[machine]]\nhost = \"jj@cinder\"\nconnect = \"use\"\n"), "{b}");
+        // A drop folder of its own is written; the usual one is not.
+        let own = MachineSpec { drop_folder: Some("~/drops".into()), ..MachineSpec::new("skyfall") };
+        assert!(own.block().contains("drop-folder = \"~/drops\"\n"), "{}", own.block());
+        let usual = MachineSpec { drop_folder: Some(super::DROP_FOLDER.into()), ..MachineSpec::new("skyfall") };
+        assert!(!usual.block().contains("drop-folder"));
+        assert_eq!(MachineSpec::new("x").drop_folder(), "~/.cache/jot/drop");
+        let read: super::Config = toml::from_str("drop-folder = \"~/d\"\n[[machine]]\nhost = \"s\"\ndrop-folder = \"/tmp/x\"\n").unwrap();
+        assert_eq!((read.drop_folder.as_str(), read.machine[0].drop_folder()), ("~/d", "/tmp/x"));
         assert_eq!(b.matches("[[machine]]").count(), 2);
         assert!(b.contains("# a trigger\n[[trigger]]"));
         // Parsed back as written.

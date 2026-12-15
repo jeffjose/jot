@@ -1,6 +1,8 @@
 //! Files sent from one machine to another ("jot: send to, and machines"
-//! canvas, boards 1 to 4): saved in the other machine's Downloads folder
-//! (config.toml's downloads, ~/Downloads when not said), a name already
+//! canvas, boards 1 to 4): sent to keep (Send to), saved in the other
+//! machine's Downloads folder (config.toml's downloads, ~/Downloads when not
+//! said); dropped on a pane, in its drop folder (drop-folder,
+//! ~/.cache/jot/drop: jot's own, not Downloads, kept over a restart), a name already
 //! there kept and the new one named name-2.ext. The bytes go with rsync
 //! over ssh, as jot's own connection goes (scp where rsync is missing, and
 //! from one other machine to another); nothing of it on jot's session
@@ -331,7 +333,9 @@ impl App {
         let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string();
         let src = Spot { host: host(from), path: path.to_string() };
         let dst_host = host(to);
-        let dst_dir = self.downloads_of(to);
+        // Dropped on a pane (its path typed there once it is all there): the
+        // machine's drop folder; sent to keep (Send to): its Downloads.
+        let dst_dir = if paste.is_some() { self.drop_folder_of(to) } else { self.downloads_of(to) };
         let peer = if to == 0 { self.machine_name(from) } else { self.machine_name(to) };
         self.transfers.next += 1;
         let id = self.transfers.next;

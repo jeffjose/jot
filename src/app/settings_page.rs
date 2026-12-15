@@ -610,6 +610,10 @@ impl App {
         let w = if typed.is_some() { self.px(260.0) } else { 0 };
         let downloads = Ctl::Field(c.downloads.clone(), typed, true, w, if st.medit.as_ref().is_some_and(|e| e.was.is_empty()) { Hit::EditField(3) } else { Hit::MachineEdit(0) });
         out.push(Line { page: MACHINES, group: this, name: "Downloads", also: "folder files", ctls: vec![downloads], ..Default::default() });
+        let typed = st.medit.as_ref().filter(|e| e.was.is_empty()).map(|e| e.drop_folder.clone());
+        let w = if typed.is_some() { self.px(260.0) } else { 0 };
+        let drops = Ctl::Field(c.drop_folder.clone(), typed, true, w, if st.medit.as_ref().is_some_and(|e| e.was.is_empty()) { Hit::EditField(4) } else { Hit::MachineEdit(0) });
+        out.push(Line { page: MACHINES, group: this, name: "Drop folder", also: "dragged dropped files", ctls: vec![drops], ..Default::default() });
         let left = match (&st.web_state, c.web) {
             (_, false) => vec![],
             (Some(State::On(p)), _) => vec![Left::Link(format!("localhost:{p}"), Hit::WebOpen), Left::Icon(icons::COPY, Hit::WebCopy)],
@@ -1159,7 +1163,7 @@ fn machine_list(p: &mut Page, st: &Settings, rows: &[super::machines::MachineRow
         p.y += p.row_h;
         if let Some(e) = editing {
             let w = p.px(280.0);
-            for (k, label, field, hint) in [(1, "Name", &e.name, ""), (2, "Host", &e.host, "user@host"), (3, "Downloads", &e.downloads, "~/Downloads")] {
+            for (k, label, field, hint) in [(1, "Name", &e.name, ""), (2, "Host", &e.host, "user@host"), (3, "Downloads", &e.downloads, "~/Downloads"), (4, "Drop folder", &e.drop_folder, crate::persist::DROP_FOLDER)] {
                 let (x, mid) = p.inner(label);
                 let r = Rect { x, y: mid - p.ctl_h / 2, w, h: p.ctl_h };
                 let typed = (e.focus == k).then_some(field);

@@ -231,6 +231,7 @@ pub struct MachineEdit {
     pub name: TextField,
     pub host: TextField,
     pub downloads: TextField,
+    pub drop_folder: TextField,
     pub focus: u8,
     pub start: bool,
 }
@@ -337,6 +338,7 @@ impl App {
         let read = persist::load_config();
         self.config.machine = read.machine;
         self.config.downloads = read.downloads;
+        self.config.drop_folder = read.drop_folder;
         self.settings = Some(Settings::default());
         self.boot_looked();
         self.full = true;
