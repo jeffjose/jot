@@ -3767,7 +3767,10 @@ impl App {
                 }
                 // `jot restart`: this window closed and opened again as
                 // the jot installed now, as it was.
-                Output::Reopen(exe) => self.reopen_as(&exe),
+                // Its own session's jot restart only: another machine's restarts
+                // there, and is reached again (Gone).
+                Output::Reopen(0, exe) => self.reopen_as(&exe),
+                Output::Reopen(k, _) => crate::debuglog::log(format!("machine {k}: jot restart there; this window stays")),
                 // Another machine's terminals in its projects, with their names
                 // there (each machine keeps its own).
                 Output::Projects(k, list) => {
@@ -6493,7 +6496,7 @@ fn hearer(k: usize, tx: std::sync::mpsc::Sender<Output>, proxy: EventLoopProxy<(
             Heard::Numbers(n) => Output::Numbers(k, n),
             Heard::Size(p, cols, rows) => Output::Size(id(p), cols, rows),
             Heard::Restarting => Output::Restarting(k),
-            Heard::Reopen(exe) => Output::Reopen(exe),
+            Heard::Reopen(exe) => Output::Reopen(k, exe),
             Heard::Projects(list) => Output::Projects(k, list),
             Heard::Gone => Output::Gone(k),
         };

@@ -1449,7 +1449,10 @@ impl Client {
     pub fn open_remote(host: &str, hear: impl Fn(Heard) + Send + Sync + 'static) -> io::Result<Attached> {
         let hear: Arc<dyn Fn(Heard) + Send + Sync> = Arc::new(hear);
         let want: Vec<u64> = crate::show_pane().into_iter().collect();
-        let (w, r, child, layout, panes) = reach(host, !want.is_empty(), want)?;
+        // Back after jot restart, as the same window (and the quake window
+        // always): its terminals there given back, not started anew.
+        let again = crate::quake_mode() || crate::again().is_some() || !want.is_empty();
+        let (w, r, child, layout, panes) = reach(host, again, want)?;
         let (tx, rx) = channel();
         let h = hear.clone();
         std::thread::Builder::new().name("mux".into()).spawn(move || listen(Box::new(r), tx, h))?;

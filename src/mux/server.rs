@@ -1286,9 +1286,11 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
             // `jot restart`: each window that can, told to close and
             // open again as the jot at `exe`.
             Ev::Said(_, ToServer::Reopen { exe }) => {
-                crate::debuglog::log(format!("session: reopening {} windows as {exe}", s.reopening.len()));
+                crate::debuglog::log(format!("session: reopening the windows here as {exe}"));
                 let mut told = Vec::new();
-                for w in s.reopening.clone() {
+                // Not windows on other machines (their own jot and session).
+                let here: Vec<u64> = s.reopening.iter().copied().filter(|w| !s.afar.contains(w)).collect();
+                for w in here {
                     told.extend(s.names.get(&w));
                     s.send(w, ToClient::Reopen { exe: exe.clone() });
                 }
@@ -1350,7 +1352,7 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                 if again {
                     s.welcome_back(c, window, &want);
                     // Back from the swap after the others were told.
-                    let can = caps & super::CAN_REOPEN != 0;
+                    let can = caps & super::CAN_REOPEN != 0 && caps & super::FROM_AFAR == 0;
                     let late = s.reopen.as_mut().filter(|(_, at, told)| can && at.elapsed() < Duration::from_secs(90) && !told.contains(&window)).map(|(exe, _, told)| {
                         told.push(window);
                         exe.clone()
@@ -1396,7 +1398,11 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                     }
                 }
                 ToServer::Close { pane } => {
-                    // Dropped: its shell hung up on.
+                    // Dropped: its shell hung up on. Said in the log, with whose
+                    // window: a terminal ended by a window is otherwise not seen.
+                    if let Some(p) = s.panes.get(&pane) {
+                        crate::debuglog::log(format!("session: pane {pane} ({}) ended by window {:x}", p.pty.proc().fg, s.names.get(&c).copied().unwrap_or(0)));
+                    }
                     s.panes.remove(&pane);
                     s.tell_numbers(None);
                 }

@@ -49,7 +49,7 @@ pub enum Output {
     /// A machine's server is being swapped for a newer one.
     Restarting(usize),
     /// To close and open again as the jot at the path (`jot restart`).
-    Reopen(String),
+    Reopen(usize, String),
     /// A machine's terminals' projects and names, as its session tells them.
     Projects(usize, Vec<(u64, String)>),
     /// The connection to a machine's session ended.
