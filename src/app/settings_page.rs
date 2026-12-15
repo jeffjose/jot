@@ -500,6 +500,27 @@ impl Page<'_> {
         self.y += self.row_h;
     }
 
+    /// A machine's badge as a pane's header has it: Solar's server on a deep
+    /// shade of its color, then its name, dark or light, on the color.
+    /// Where it ends.
+    fn machine_badge(&mut self, x: i32, mid: i32, name: &str, color: u32) -> i32 {
+        let (white, black) = (0xFFFFFF, 0x000000);
+        let h = self.f.ui.height - self.px(1.0);
+        let (blk, ih, r) = (self.px(18.0), self.px(12.0), self.px(4.0));
+        let (p6, p7) = (self.px(6.0), self.px(7.0));
+        let w = blk + p6 + self.f.ui.width(name) + p7;
+        let all = Rect { x, y: mid - h / 2, w, h };
+        self.cv.round_fill(all, r, color, 255);
+        let mark = Rect { x, y: all.y, w: blk, h };
+        self.cv.round_fill(mark, r, mix(color, black, 97), 255);
+        self.cv.fill(Rect { x: mark.x + blk - r, w: r, ..mark }, mix(color, black, 97));
+        self.icon(icons::PROJECT[2], Rect { x: x + (blk - ih) / 2, y: mid - ih / 2, w: ih, h: ih }, ih, mix(color, white, 140));
+        let ink = if crate::theme::luma(color) > 0.45 { mix(color, black, 215) } else { mix(color, white, 230) };
+        let ty = mid - self.f.ui.height / 2;
+        self.cv.text(&mut self.f.ui, name, (x + blk + p6) as f32, ty, ink, self.view);
+        x + w
+    }
+
     /// A line of a row opened: what it is in gray, then where its controls
     /// start, and its middle.
     fn inner(&mut self, name: &str) -> (i32, i32) {
@@ -1137,15 +1158,33 @@ fn machine_list(p: &mut Page, st: &Settings, rows: &[super::machines::MachineRow
         p.rule();
         let editing = st.medit.as_ref().filter(|e| !e.was.is_empty() && e.was == m.host);
         if editing.is_some() {
-            p.opened(6);
+            p.opened(8);
         }
+        // A row as Workspaces has one (an accordion): the machine's badge as
+        // its panes show it, in its color (the one being picked, while it is
+        // open), what is said of it, ⋮, and the chevron; a click on it opens
+        // it in place, or closes it.
         let mid = p.y + p.row_h / 2;
-        let s = p.px(18.0);
-        let ink = p.c.dim;
-        p.icon(icons::MONITOR, Rect { x: p.x, y: mid - s / 2, w: s, h: s }, p.px(16.0), ink);
-        let ink = p.c.text;
-        let end = p.mid_text(&m.name, p.x + s + p.px(12.0), mid, ink) + p.px(12.0);
-        let mut right = p.ctl(&Ctl::Icon(icons::MORE, Hit::MachineMore(i)), p.right, mid);
+        let row_r = Rect { x: p.x - p.px(12.0), y: p.y + 1, w: p.right - p.x + p.px(24.0), h: p.row_h - 3 };
+        let open_hit = Hit::MachineEdit(i);
+        if p.hover == Some(open_hit) && editing.is_none() {
+            p.cv.round_fill(row_r, p.px(7.0), p.c.field, 255);
+        }
+        p.hits.push((row_r, open_hit));
+        let shown = editing.map(|e| e.name.string()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| m.name.clone());
+        // (Open: the color being picked, or Auto's by its name.)
+        let color = match editing {
+            Some(e) => match e.color.as_deref() {
+                Some(c) => crate::theme::accent(c),
+                None => crate::theme::machine_tint(m.host.rsplit('@').next().unwrap_or(&m.host)),
+            },
+            None => m.color,
+        };
+        let end = p.machine_badge(p.x, mid, &shown, color) + p.px(12.0);
+        let ci = p.px(12.0);
+        let chev = Rect { x: p.right - ci, y: mid - ci / 2, w: ci, h: ci };
+        p.icon(if editing.is_some() { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, chev, ci, p.c.dim);
+        let mut right = p.ctl(&Ctl::Icon(icons::MORE, Hit::MachineMore(i)), chev.x - p.px(8.0), mid);
         match &m.why {
             Some(why) => {
                 let x = p.small(super::machines::reason(why), end, mid, RED);

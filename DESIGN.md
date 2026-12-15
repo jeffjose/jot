@@ -372,8 +372,12 @@ time, and the reader always knows what it means.
   (OSC 7501's progress) draws a thin gray bar along the header's foot.
 
 - **Machines** are config.toml's [[machine]] blocks (host, name, downloads,
-  connect); Settings › Machines shows each, connected or not and why,
-  its ⋮ with Edit, Test and Remove, and writes them in place.
+  drop-folder, color, connect). Settings › Machines lists each as
+  Workspaces does, an accordion: its badge as its panes show it, in its
+  color, connected or not and why, ⋮ (Test, Remove), and a chevron; a
+  click opens it in place (its fields, its color: Auto or an accent, shown
+  at once on its badge here and in its panes), another closes it, Cancel
+  puts the color back, Save writes the block in place.
 - **Sending a file to another machine**: a path's menu, Send to › one
   level of machines, saved in that machine's Downloads folder (a name
   there kept, the new one name-2.ext). Moved with rsync over ssh, not

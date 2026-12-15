@@ -61,7 +61,7 @@ impl App {
             let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
             format!("{}, {}", plural(w, "workspace"), plural(t, "terminal"))
         };
-        let mut rows = vec![MachineRow { host: String::new(), name: self.machine_name(0), state: "This computer".into(), why: None, counts: counts(0), k: Some(0), downloads: self.config.downloads.clone(), drop_folder: self.config.drop_folder.clone() }];
+        let mut rows = vec![MachineRow { host: String::new(), name: self.machine_name(0), state: "This computer".into(), why: None, counts: counts(0), k: Some(0), downloads: self.config.downloads.clone(), drop_folder: self.config.drop_folder.clone(), color: 0 }];
         for spec in &self.config.machine {
             let k = self.machines.iter().position(|m| m.host.as_deref() == Some(spec.host.as_str()));
             let m = k.and_then(|k| self.machines.get(k));
@@ -71,7 +71,7 @@ impl App {
                 Some(_) => ("Connecting…".to_string(), None),
                 None => ("Not connected".to_string(), None),
             };
-            rows.push(MachineRow { host: spec.host.clone(), name: spec.shown().to_string(), state, why, counts: k.map(counts).unwrap_or_default(), k, downloads: spec.downloads().to_string(), drop_folder: spec.drop_folder().to_string() });
+            rows.push(MachineRow { host: spec.host.clone(), name: spec.shown().to_string(), state, why, counts: k.map(counts).unwrap_or_default(), k, downloads: spec.downloads().to_string(), drop_folder: spec.drop_folder().to_string(), color: self.host_color(&spec.host) });
         }
         rows
     }
@@ -90,6 +90,9 @@ pub(super) struct MachineRow {
     pub k: Option<usize>,
     pub downloads: String,
     pub drop_folder: String,
+    /// Its badge's color, as panes show it (the one being picked, while it
+    /// is open).
+    pub color: u32,
 }
 
 /// The hosts ~/.ssh/config names (no patterns), for Add a machine.
@@ -150,6 +153,13 @@ impl App {
     /// picked by its name, the same every day (theme::machine_tint).
     pub(super) fn host_color(&self, host: &str) -> u32 {
         let bare = host.rsplit('@').next().unwrap_or(host);
+        // Being picked in Settings › Machines: shown at once, everywhere.
+        if let Some(e) = self.settings.as_ref().and_then(|s| s.medit.as_ref()).filter(|e| !e.was.is_empty() && (e.was == host || e.was == bare)) {
+            return match e.color.as_deref() {
+                Some(c) => crate::theme::accent(c),
+                None => crate::theme::machine_tint(bare),
+            };
+        }
         let given = self.config.machine.iter().find(|s| s.host == host || s.host == bare || s.shown() == bare).and_then(|s| s.color.as_deref()).filter(|c| !c.trim().is_empty());
         match given {
             Some(c) => crate::theme::accent(c),
@@ -184,6 +194,18 @@ impl App {
             Hit::MachineEdit(i) => {
                 let rows = self.machine_rows();
                 let Some(row) = rows.get(i) else { return };
+                // Open already: clicked again, closed, as it was (an accordion).
+                if !row.host.is_empty() && self.settings.as_ref().and_then(|s| s.medit.as_ref()).is_some_and(|e| e.was == row.host) {
+                    if let Some(s) = &mut self.settings {
+                        s.medit = None;
+                    }
+                    for p in self.panes.values_mut() {
+                        p.full = true;
+                    }
+                    self.full = true;
+                    self.redraw();
+                    return;
+                }
                 let spec = self.config.machine.iter().find(|s| s.host == row.host).cloned();
                 let edit = settings::MachineEdit {
                     was: row.host.clone(),
@@ -259,6 +281,10 @@ impl App {
                 if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
                     e.color = crate::theme::ACCENTS.get(i).map(|(n, _)| n.to_string());
                 }
+                // Its badge in every pane's header, in the color picked now.
+                for p in self.panes.values_mut() {
+                    p.full = true;
+                }
             }
             Hit::EditStart(start) => {
                 if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
@@ -311,6 +337,10 @@ impl App {
         }
         self.full = true;
         self.side_dirty = true;
+        // (A badge's color picked, kept or put back: every header again.)
+        for p in self.panes.values_mut() {
+            p.full = true;
+        }
         self.redraw();
     }
 
