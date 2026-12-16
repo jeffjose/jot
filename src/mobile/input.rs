@@ -246,6 +246,12 @@ impl Mobile {
                 let side = self.drawer_w().max(1) as f32;
                 match f.gesture {
                     Gesture::Pan => self.pan_by(x - f.last.0, y - f.last.1),
+                    // The terminal follows the finger sideways.
+                    Gesture::Swipe => {
+                        self.swipe_dx = dx;
+                        self.slide = None;
+                        self.dirty = true;
+                    }
                     Gesture::Right(start) => {
                         self.right.held = Some(start - dx / side);
                         self.dirty = true;
@@ -285,7 +291,16 @@ impl Mobile {
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 let Some(f) = self.finger.take().filter(|f| f.id == id) else { return };
                 if phase == TouchPhase::Cancelled {
+                    // Whatever the finger held settles where it was going.
                     self.right.go(self.right.shown() > 0.5);
+                    if self.sheet.held.is_some() {
+                        self.sheet.go(self.sheet.shown() > 0.6);
+                    }
+                    if self.swipe_dx != 0.0 {
+                        self.slide = Some((Instant::now(), self.swipe_dx));
+                        self.swipe_dx = 0.0;
+                    }
+                    self.dirty = true;
                     return;
                 }
                 let dx = x - f.from.0;
@@ -330,11 +345,26 @@ impl Mobile {
                             self.fling_at = Some(Instant::now());
                         }
                     }
-                    // On the app bar: back to the terminal shown before, as Alt Tab.
-                    // On the app bar (the pane's header): the next terminal of its
-                    // workspace, or the one before, round (the user, 2026-12-16).
-                    Gesture::Swipe if f.from.1 < (self.top_inset() + dp(self.scale, BAR)) as f32 && dx.abs() > self.canvas.width as f32 / 8.0 => self.next_round(if dx < 0.0 { 1 } else { -1 }),
-                    Gesture::Swipe if dx.abs() > self.canvas.width as f32 / 5.0 => self.next(if dx < 0.0 { 1 } else { -1 }),
+                    // Sideways: the next terminal of the workspace (or the one
+                    // before, round), sliding in from the side the finger left
+                    // (the user: instant was confusing); not far enough, the
+                    // terminal springs back.
+                    Gesture::Swipe => {
+                        let w = self.canvas.width as f32;
+                        let fast = f.at.elapsed() < Duration::from_millis(80) && (dx / f.began.elapsed().as_secs_f32().max(0.01)).abs() > w * 1.5;
+                        let was = self.current;
+                        if dx.abs() > w / 4.0 || (fast && dx.abs() > w / 10.0) {
+                            self.next_round(if dx < 0.0 { 1 } else { -1 });
+                        }
+                        let from = if self.current != was {
+                            // The new one comes in from where the old one went.
+                            if dx < 0.0 { w + dx } else { -(w - dx) }
+                        } else {
+                            dx
+                        };
+                        self.swipe_dx = 0.0;
+                        self.slide = Some((Instant::now(), from));
+                    }
                     _ => {}
                 }
                 self.dirty = true;
@@ -620,17 +650,6 @@ impl Mobile {
         self.show(panes[j]);
         let name = self.name_of(panes[j]);
         self.say(&format!("{} · {} of {}", name, j + 1, panes.len()));
-    }
-
-    fn next(&mut self, by: i32) {
-        let Some(id) = self.current else { return };
-        let Some(ws) = self.workspaces.iter().find(|w| w.panes.contains(&id)) else { return };
-        let panes: Vec<u64> = ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect();
-        let Some(i) = panes.iter().position(|p| *p == id) else { return };
-        let j = i as i32 + by;
-        if j >= 0 && (j as usize) < panes.len() {
-            self.show(panes[j as usize]);
-        }
     }
 
     pub(super) fn set_keyboard(&mut self, on: bool) {

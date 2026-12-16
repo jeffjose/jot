@@ -212,7 +212,9 @@ impl Mobile {
 
 
     fn draw_terminal(&mut self) {
-        let a = self.term_area();
+        // Sideways with a swipe to the next terminal (term_offset).
+        let a0 = self.term_area();
+        let a = Rect { x: a0.x + self.term_offset(), ..a0 };
         let c = self.theme.chrome();
         let Some(id) = self.current.filter(|id| self.terms.contains_key(id)) else {
             let says = match &self.link {

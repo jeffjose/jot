@@ -349,6 +349,10 @@ pub struct Mobile {
     fling_at: Option<Instant>,
     fling_carry: f32,
     list_most: f32,
+    /// A swipe to the next terminal: how far the finger has the terminal
+    /// sideways, and its slide in (begun, from where) once let go.
+    swipe_dx: f32,
+    slide: Option<(Instant, f32)>,
     keyboard: bool,
     ctrl: bool,
     /// The key row's Alt, held for the next key.
@@ -463,6 +467,8 @@ impl Mobile {
             fling_at: None,
             fling_carry: 0.0,
             list_most: 0.0,
+            swipe_dx: 0.0,
+            slide: None,
             keyboard: false,
             ctrl: false,
             alt: false,
@@ -1010,7 +1016,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.fling_at.is_some()
+        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.fling_at.is_some() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
     }
 }
 
@@ -1052,5 +1058,26 @@ impl Mobile {
         self.link = Link::Reaching;
         self.connect();
         self.dirty = true;
+    }
+}
+
+/// How long a terminal takes to slide in after a swipe.
+const SLIDE: Duration = Duration::from_millis(240);
+
+impl Mobile {
+    /// How far sideways the terminal is drawn: with the finger while it
+    /// swipes, then sliding to its place, quick then slow (ease out).
+    pub(super) fn term_offset(&self) -> i32 {
+        if self.swipe_dx != 0.0 {
+            return self.swipe_dx as i32;
+        }
+        match self.slide {
+            Some((at, from)) if at.elapsed() < SLIDE => {
+                let t = at.elapsed().as_secs_f32() / SLIDE.as_secs_f32();
+                let left = (1.0 - t).powi(3);
+                (from * left) as i32
+            }
+            _ => 0,
+        }
     }
 }
