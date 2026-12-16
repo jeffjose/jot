@@ -59,6 +59,7 @@ mod minimize;
 mod projects;
 mod switcher;
 pub(crate) use projects::told_for;
+pub(crate) use projects::workspace_marks;
 mod mouse;
 mod popout;
 mod restore;

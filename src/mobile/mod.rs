@@ -142,6 +142,8 @@ impl Prefs {
 pub(super) struct Ws {
     pub name: String,
     pub tint: u32,
+    /// Its glyph (one of icons::WORKSPACE), as the desktop's tabs draw it.
+    pub mark: char,
     pub panes: Vec<u64>,
 }
 
@@ -218,7 +220,8 @@ pub(super) enum Hit {
     Title,
     /// The switcher's field, and a terminal it lists.
     Search,
-    Found(u64),
+    /// A row of Ctrl K (finder::Pick, kept as drawn).
+    Pick(usize),
     /// A machine of the machines sheet: gone to.
     Machine(usize),
 }
@@ -230,6 +233,8 @@ pub(super) struct Type {
     pub body: UiFont,
     pub sub: UiFont,
     pub label: UiFont,
+    /// The terminal's font, for commands and output in lists.
+    pub mono: UiFont,
 }
 
 pub struct Mobile {
@@ -261,6 +266,12 @@ pub struct Mobile {
     /// The switcher, and what is typed in it.
     finder: Slide,
     query: String,
+    /// Ctrl K's scope, its rows as last drawn (a tap is an index into
+    /// them), Close asked once, and its output search kept per query.
+    scope: finder::Scope,
+    picks: Vec<finder::Pick>,
+    asked_close: bool,
+    out_cache: (String, Vec<(u64, String)>),
     /// The terminal shown, as last drawn to the phone's width: its lines,
     /// and where each row on screen comes from in them (a tap is traced
     /// back by it).
@@ -344,6 +355,10 @@ impl Mobile {
             told: None,
             finder: Slide::new(),
             query: String::new(),
+            scope: finder::Scope::All,
+            picks: Vec::new(),
+            asked_close: false,
+            out_cache: (String::from("\u{0}"), Vec::new()),
             wrapped: Wrapped::default(),
             terms: HashMap::new(),
             workspaces: Vec::new(),
@@ -378,7 +393,7 @@ impl Mobile {
 
     fn interface(config: &Config, scale: f32) -> Type {
         let f = |px: f32| crate::font::ui_font(&config.ui_font_family, px * scale);
-        Type { title: f(18.0), body: f(16.0), sub: f(13.5), label: f(12.5) }
+        Type { title: f(18.0), body: f(16.0), sub: f(13.5), label: f(12.5), mono: crate::font::mono_font(&config.font_family, 15.0 * scale) }
     }
 
     /// The session reached, on a thread of its own: this machine's, or
@@ -437,16 +452,23 @@ impl Mobile {
                 _ => {}
             }
         }
+        let specs: Vec<_> = specs.into_iter().filter(|s| s.roamer.is_none()).collect();
+        // Each workspace's mark as the desktop draws it: its own, else the
+        // one its name is given.
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        let by_name = crate::app::workspace_marks(&names);
+        let marks = crate::canvas::icons::WORKSPACE;
         self.workspaces = specs
-            .into_iter()
-            .filter(|s| s.roamer.is_none())
-            .map(|s| {
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
                 let mut ids = Vec::new();
                 if let Some(l) = &s.layout {
                     panes(l, &mut ids);
                 }
                 let tint = s.tint.as_deref().filter(|t| *t != "default").map(crate::theme::accent).unwrap_or(0x8A8F98);
-                Ws { name: if s.name.is_empty() { "Workspace".into() } else { s.name.clone() }, tint, panes: ids }
+                let mark = s.mark.map(|m| marks[m as usize % marks.len()]).unwrap_or(by_name[i]);
+                Ws { name: if s.name.is_empty() { "Workspace".into() } else { s.name.clone() }, tint, mark, panes: ids }
             })
             .collect();
     }

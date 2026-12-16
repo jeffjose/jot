@@ -590,6 +590,13 @@ pub fn ui_font(family: &str, px: f32) -> UiFont {
     UiFont::new(&interface_font(family), px, None, &Rc::new(std::cell::RefCell::new(None)))
 }
 
+/// The terminal's font as a line of the interface writes it: commands
+/// and output in lists (the mobile client's Ctrl K, its panels), as the
+/// desktop's `fonts.mono` is.
+pub fn mono_font(family: &str, px: f32) -> UiFont {
+    UiFont::new(&terminal_font(family, false).0, px, None, &Rc::new(std::cell::RefCell::new(None)))
+}
+
 fn interface_font(family: &str) -> Rc<Face> {
     loaded(format!("interface|{family}"), || {
         if !family.eq_ignore_ascii_case(INTERFACE_DEFAULT) {

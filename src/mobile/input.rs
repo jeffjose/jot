@@ -364,7 +364,11 @@ impl Mobile {
             Some(Hit::Set(h)) => self.set_do(h),
             Some(Hit::Title) => self.open_finder(),
             Some(Hit::Search) => self.set_keyboard(true),
-            Some(Hit::Found(id)) => self.found(id),
+            Some(Hit::Pick(i)) => {
+                if let Some(p) = self.picks.get(i).cloned() {
+                    self.pick(p);
+                }
+            }
             None => {
                 // On the terminal: a link, a path or a word there is picked, in
                 // its sheet; else the keyboard, to type.
@@ -491,11 +495,11 @@ impl Mobile {
         self.send(bytes);
     }
 
-    fn say(&mut self, word: &str) {
+    pub(super) fn say(&mut self, word: &str) {
         self.told = Some((word.to_string(), Instant::now()));
     }
 
-    fn act(&mut self, a: Act) {
+    pub(super) fn act(&mut self, a: Act) {
         let picked = match &self.sheet_of {
             SheetOf::Pick(p) => Some(p.text.clone()),
             _ => None,
@@ -572,13 +576,23 @@ impl Mobile {
     /// A new terminal on the machine, in the folder of the one shown (else
     /// home), shown at once.
     fn new_terminal(&mut self) {
-        let Some(client) = self.client.clone() else { return };
         let cwd = self.current.and_then(|c| self.terms.get(&c)).map(|t| t.cwd.clone()).unwrap_or_default();
+        self.start("", &cwd);
+    }
+
+    /// A new terminal running `cmd` (a shell when empty) in `cwd` (home
+    /// when empty, ~ as home), shown at once.
+    pub(super) fn start(&mut self, cmd: &str, cwd: &str) {
+        let Some(client) = self.client.clone() else { return };
+        let cwd = match cwd.strip_prefix('~') {
+            Some(rest) => std::env::var("JOT_REMOTE_HOME").ok().or_else(|| home_of(&self.current.and_then(|c| self.terms.get(&c)).map(|t| t.cwd.clone()).unwrap_or_default())).map(|h| format!("{h}{rest}")).unwrap_or_default(),
+            None => cwd.to_string(),
+        };
         let a = self.term_area();
         let (cw, ch) = (self.tfont.cell_w.max(1), self.tfont.cell_h.max(1));
         let (cols, rows) = ((a.w / cw).max(10) as u16, (a.h / ch).max(4) as u16);
         let key = format!("m{:x}", crate::mux::now_ms());
-        match client.spawn("", std::path::Path::new(&cwd), cols, rows, ((cols as i32 * cw) as u32, (rows as i32 * ch) as u32), &key) {
+        match client.spawn(cmd, std::path::Path::new(&cwd), cols, rows, ((cols as i32 * cw) as u32, (rows as i32 * ch) as u32), &key) {
             Ok((pane, _)) => {
                 self.hold(vec![Held { pane, pid: 0, cmd: String::new(), log: Vec::new(), tee: None, queue: Default::default() }]);
                 self.show(pane);
@@ -588,7 +602,7 @@ impl Mobile {
     }
 
     /// Bytes to the terminal shown, which goes to its end to show them.
-    fn send(&mut self, bytes: &[u8]) {
+    pub(super) fn send(&mut self, bytes: &[u8]) {
         let Some(id) = self.current else { return };
         if let Some(t) = self.terms.get_mut(&id) {
             t.vt.scroll_to_bottom();
