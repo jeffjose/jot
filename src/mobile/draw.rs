@@ -95,7 +95,7 @@ impl Mobile {
         let sh = self.ty.sub.height;
         let y0 = top + (h - th - sh) / 2;
         let chev = dp(self.scale, 20.0);
-        let used = self.canvas.text_fit(&mut self.ty.title, &title, x0, y0, room - chev, c.text, bar);
+        let used = self.canvas.text_fit(&mut self.ty.title, &title, x0, y0 + sh, room - chev, c.text, bar);
         let tone = if matches!(self.link, Link::Down(_)) { RED } else { c.dim };
         // Under the name: its workspace (its mark, its name, ⌄: a tap picks
         // another, the user's ask 2026-12-16), then where it is.
@@ -107,19 +107,19 @@ impl Mobile {
         let mut sx = x0;
         if let Some((m, tint, name)) = ws.clone() {
             let ms = dp(self.scale, 13.0);
-            self.glass(m, tint, Rect { x: sx, y: y0 + th + (sh - ms) / 2, w: ms, h: ms }, ms);
+            self.glass(m, tint, Rect { x: sx, y: y0 + (sh - ms) / 2, w: ms, h: ms }, ms);
             sx += ms + dp(self.scale, 5.0);
-            let end = self.canvas.text_fit(&mut self.ty.sub, &name, sx, y0 + th, room / 2, c.text, bar);
-            let cb = Rect { x: end + dp(self.scale, 1.0), y: y0 + th, w: dp(self.scale, 14.0), h: sh };
+            let end = self.canvas.text_fit(&mut self.ty.sub, &name, sx, y0, room / 2, c.text, bar);
+            let cb = Rect { x: end + dp(self.scale, 1.0), y: y0, w: dp(self.scale, 14.0), h: sh };
             self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(self.scale, 11.0), c.dim);
-            ws_hit = Some(Rect { x: x0 - dp(self.scale, 4.0), y: y0 + th - dp(self.scale, 6.0), w: cb.x + cb.w - x0 + dp(self.scale, 10.0), h: sh + dp(self.scale, 14.0) });
+            ws_hit = Some(Rect { x: x0 - dp(self.scale, 4.0), y: top, w: cb.x + cb.w - x0 + dp(self.scale, 10.0), h: y0 + sh + dp(self.scale, 2.0) - top });
             sx = cb.x + cb.w + dp(self.scale, 4.0);
         }
         let rest = sub;
-        self.canvas.text_fit(&mut self.ty.sub, &rest, sx, y0 + th, (x0 + room - sx).max(0), tone, bar);
+        self.canvas.text_fit(&mut self.ty.sub, &rest, sx, y0, (x0 + room - sx).max(0), tone, bar);
         // The title is the switcher's button: a ⌄ says so.
         if self.client.is_some() {
-            let cb = Rect { x: used + dp(self.scale, 2.0), y: y0, w: chev, h: th };
+            let cb = Rect { x: used + dp(self.scale, 2.0), y: y0 + sh, w: chev, h: th };
             self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(self.scale, 16.0), c.dim);
             let whole = Rect { x: x0 - dp(self.scale, 4.0), y: top, w: room + dp(self.scale, 8.0), h };
             self.hits.push((whole, Hit::Title));
