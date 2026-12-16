@@ -17,12 +17,15 @@ impl Mobile {
         let (w, h) = (self.canvas.width, self.canvas.height);
         let bg = self.theme.bg;
         self.canvas.fill(Rect { x: 0, y: 0, w, h }, bg);
-        self.draw_terminal();
-        self.draw_app_bar();
-        if self.prefs.key_row {
-            self.draw_keys();
+        if self.home {
+            self.draw_home();
+        } else {
+            self.draw_terminal();
+            self.draw_app_bar();
+            if self.prefs.key_row {
+                self.draw_keys();
+            }
         }
-        self.draw_drawer();
         self.draw_right();
         self.draw_sheet();
         self.draw_settings();
@@ -63,13 +66,13 @@ impl Mobile {
         let c = self.theme.chrome();
         let w = self.canvas.width;
         let top = self.top_inset();
-        let h = dp(self.scale, 56.0);
+        let h = dp(self.scale, BAR);
         let bar = Rect { x: 0, y: top, w, h };
         self.canvas.fill(Rect { x: 0, y: 0, w, h: top + h }, self.theme.bg);
         let b = dp(self.scale, 48.0);
         let menu = Rect { x: dp(self.scale, 4.0), y: top + (h - b) / 2, w: b, h: b };
-        self.canvas.icon_in(icons::MENU, menu, dp(self.scale, 24.0), c.text);
-        self.hits.push((menu, Hit::Menu));
+        self.canvas.icon_in(icons::CHEVRON_LEFT, menu, dp(self.scale, 24.0), c.text);
+        self.hits.push((menu, Hit::Back));
         let more = Rect { x: w - dp(self.scale, 4.0) - b, y: top + (h - b) / 2, w: b, h: b };
         self.canvas.icon_in(icons::MORE, more, dp(self.scale, 22.0), c.text);
         self.hits.push((more, Hit::More));
@@ -117,37 +120,76 @@ impl Mobile {
             return;
         };
         let theme = self.theme;
-        let (cols, rows) = self.terms.get(&id).map_or((80, 24), |t| (t.cols, t.rows));
-        let wide = self.view_font(cols, a.w);
-        let Mobile { terms, canvas, tfont, view, .. } = self;
-        let font: &mut Fonts = match view.as_mut() {
-            Some((_, f)) if wide => f,
-            _ => tfont,
-        };
+        let Mobile { terms, canvas, tfont, wrapped, .. } = self;
         let Some(t) = terms.get_mut(&id) else { return };
         let dirty = t.vt.update();
-        let (cw, ch) = (font.cell_w.max(1), font.cell_h.max(1));
-        // Taller than the room: its last rows, where the cursor is.
-        let first = ((rows as i32 * ch - a.h).max(0) + ch - 1) / ch;
-        let first = first as u16;
+        let (cw, ch) = (tfont.cell_w.max(1), tfont.cell_h.max(1));
+        // The phone's own grid: the terminal keeps the session's size (the
+        // window that sized it), and its lines are wrapped again to this.
+        let pcols = (a.w / cw).max(10) as usize;
+        let prows = (a.h / ch).max(1) as usize;
         let cursor = t.vt.cursor();
         let at_bottom = t.vt.at_bottom();
+        // Its screen's lines: rows it wrapped joined again.
+        let mut lines: Vec<Vec<Cell>> = Vec::new();
+        let mut at: Option<(usize, usize)> = None;
         let mut cache = ScrollCache::default();
         let mut row: Vec<Cell> = Vec::new();
         t.vt.rows_smart(true, false, dirty, &[], &mut cache, &mut row, |ev, _| {
-            let RowEvent::Row { y, cells, .. } = ev else { return };
-            if y < first {
-                return;
+            let RowEvent::Row { y, cells, wraps } = ev else { return };
+            if !wraps.1 || lines.is_empty() {
+                lines.push(Vec::new());
             }
-            let top = a.y + (y - first) as i32 * ch;
-            if top + ch > a.y + a.h + ch {
-                return;
+            let li = lines.len() - 1;
+            let line = lines.last_mut().unwrap();
+            if at_bottom && cursor.visible && cursor.y == y {
+                at = Some((li, line.len() + cursor.x as usize));
             }
-            for (x, cell) in cells.iter().enumerate() {
-                let left = a.x + x as i32 * cw;
-                if left + cw > a.x + a.w + cw {
+            line.extend_from_slice(cells);
+        });
+        // Blank ends off (up to the cursor), and the empty rows under the last.
+        let blank = |c: &Cell| (c.ch == ' ' || c.ch == '\0') && c.bg.is_none() && c.flags & vt::INVERSE == 0;
+        for (i, line) in lines.iter_mut().enumerate() {
+            let keep = at.filter(|(l, _)| *l == i).map_or(0, |(_, o)| o + 1);
+            while line.len() > keep && line.last().is_some_and(blank) {
+                line.pop();
+            }
+        }
+        let last = lines.iter().rposition(|l| !l.is_empty()).max(at.map(|(l, _)| l)).unwrap_or(0);
+        lines.truncate(last + 1);
+        // The phone's rows: each line in pieces of its width (a wide
+        // character not split across two).
+        let mut rows: Vec<(usize, usize)> = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let mut start = 0;
+            loop {
+                rows.push((i, start));
+                let mut end = start + pcols;
+                if end >= line.len() {
                     break;
                 }
+                // At a space, where there is one in the row's last third:
+                // words whole, as text is wrapped to read.
+                let mid_word = |i: usize| line[i].ch != ' ' && line[i].ch != '\0' && line[i - 1].ch != ' ';
+                if mid_word(end) {
+                    if let Some(sp) = (start + pcols * 2 / 3..end).rev().find(|&i| line[i].ch == ' ') {
+                        end = sp + 1;
+                    }
+                }
+                if line.get(end).is_some_and(|c| c.ch == '\0') && end > start + 1 {
+                    end -= 1;
+                }
+                start = end;
+            }
+        }
+        let first = rows.len().saturating_sub(prows);
+        let end_of = |k: usize| rows.get(k + 1).filter(|n| n.0 == rows[k].0).map_or(usize::MAX, |n| n.1);
+        for (k, &(li, start)) in rows.iter().enumerate().skip(first) {
+            let top = a.y + (k - first) as i32 * ch;
+            let line = &lines[li];
+            let end = end_of(k).min(line.len());
+            for (x, cell) in line[start.min(end)..end].iter().enumerate() {
+                let left = a.x + x as i32 * cw;
                 let (mut fg, mut bg) = (cell.fg.unwrap_or(theme.fg), cell.bg.unwrap_or(theme.bg));
                 if cell.flags & vt::INVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
@@ -156,19 +198,25 @@ impl Mobile {
                 if bg != theme.bg {
                     canvas.fill(r, bg);
                 }
-                let on_cursor = at_bottom && cursor.visible && cursor.x as usize == x && cursor.y == y;
-                if on_cursor {
+                if at == Some((li, start + x)) {
                     canvas.fill(r, cursor.color.unwrap_or(theme.cursor));
                     fg = bg;
                 }
                 if cell.ch != '\0' && cell.ch != ' ' && cell.flags & vt::INVISIBLE == 0 {
                     let style = (cell.flags & vt::BOLD != 0) as u8 | (((cell.flags & vt::ITALIC != 0) as u8) << 1);
-                    let g = font.glyph(cell.ch, style);
+                    let g = tfont.glyph(cell.ch, style);
                     canvas.glyph(g, left, top, fg, a);
                 }
             }
-        });
-        self.grid = (cw, ch, first);
+            // The cursor past the line's end (at the prompt, after a space).
+            if let Some((cl, co)) = at {
+                if cl == li && co >= end && co < start + pcols && (end_of(k) == usize::MAX || co < end_of(k)) {
+                    let r = Rect { x: a.x + (co - start) as i32 * cw, y: top, w: cw, h: ch };
+                    canvas.fill(r, cursor.color.unwrap_or(theme.cursor));
+                }
+            }
+        }
+        *wrapped = Wrapped { lines: lines.iter().map(|l| l.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect()).collect(), rows, first };
         // Scrolled back: a way to the end.
         if !at_bottom {
             let label = "Jump to the end";
@@ -244,82 +292,100 @@ impl Mobile {
         }
     }
 
-    fn draw_drawer(&mut self) {
-        let p = self.drawer.shown();
-        if p <= 0.001 {
-            return;
-        }
+    /// Home: what the app opens on, as Tailscale's list. At the top the
+    /// machine (a tap: the others), the switcher's search, the settings;
+    /// then the terminals shown last, the session's by workspace in their
+    /// colors (agents waiting for you first), those in none; at the foot a
+    /// new terminal.
+    fn draw_home(&mut self) {
         let c = self.theme.chrome();
-        let h = self.canvas.height;
-        let dw = self.drawer_w();
-        self.scrim(p);
-        let x = -dw + (p * dw as f32).round() as i32;
-        let panel = Rect { x, y: 0, w: dw, h };
-        let ground = self.ground();
-        self.canvas.round_fill(panel, 0, ground, 255);
-        self.hits.push((panel, Hit::Panel));
-        // Its head: jot, and the machine with how it is.
-        let top = self.top_inset() + dp(self.scale, 20.0);
-        let px = x + dp(self.scale, 20.0);
-        self.canvas.text(&mut self.ty.title, "jot", px as f32, top, c.text, panel);
-        let my = top + self.ty.title.height + dp(self.scale, 2.0);
-        let (dot, said) = match &self.link {
-            Link::Up => (GREEN, "Connected".to_string()),
-            Link::Reaching => (AMBER, "Connecting".to_string()),
-            Link::Down(_) => (RED, "Not connected".to_string()),
+        let s = self.scale;
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        let ground = self.theme.bg;
+        let top = self.top_inset();
+        let bar_h = dp(s, BAR);
+        let px = dp(s, 20.0);
+        // The machine, as a button: its name, ⌄, and how it is.
+        let name = self.machine();
+        let ty = top + (bar_h - self.ty.title.height) / 2;
+        let end = self.canvas.text(&mut self.ty.title, &name, px as f32, ty, c.text, Rect { x: 0, y: top, w, h: bar_h });
+        let chev = Rect { x: end + dp(s, 4.0), y: ty, w: dp(s, 20.0), h: self.ty.title.height };
+        self.canvas.icon_in(icons::CHEVRON_DOWN, chev, dp(s, 16.0), c.dim);
+        let (dot, _) = match &self.link {
+            Link::Up => (GREEN, ""),
+            Link::Reaching => (AMBER, ""),
+            Link::Down(_) => (RED, ""),
         };
-        let dr = dp(self.scale, 8.0);
-        self.canvas.round_fill(Rect { x: px, y: my + (self.ty.sub.height - dr) / 2, w: dr, h: dr }, dr / 2, dot, 255);
-        let line = format!("{} · {said}", self.machine());
-        let (lx, lroom) = (px + dr + dp(self.scale, 8.0), dw - dp(self.scale, 56.0));
-        self.canvas.text_fit(&mut self.ty.sub, &line, lx, my, lroom, c.dim, panel);
-        let list_top = my + self.ty.sub.height + dp(self.scale, 18.0);
-        let foot_h = dp(self.scale, 128.0) + self.bottom_inset();
-        self.canvas.fill(Rect { x, y: list_top - 1, w: dw, h: 1 }, mix(ground, c.text, 30));
-        // The terminals, by workspace; those in none after.
-        let list = Rect { x, y: list_top, w: dw, h: h - list_top - foot_h };
-        let mut groups: Vec<(String, u32, Vec<u64>)> = self.workspaces.iter().map(|ws| (ws.name.clone(), ws.tint, ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect())).collect();
-        let listed: Vec<u64> = groups.iter().flat_map(|g| g.2.iter().copied()).collect();
+        let dr = dp(s, 8.0);
+        self.canvas.round_fill(Rect { x: chev.x + chev.w + dp(s, 6.0), y: ty + (self.ty.title.height - dr) / 2, w: dr, h: dr }, dr / 2, dot, 255);
+        self.hits.push((Rect { x: 0, y: top, w: chev.x + chev.w + dp(s, 24.0), h: bar_h }, Hit::Machines));
+        let b = dp(s, 48.0);
+        let set = Rect { x: w - dp(s, 6.0) - b, y: top + (bar_h - b) / 2, w: b, h: b };
+        self.canvas.icon_in(icons::SETTINGS, set, dp(s, 22.0), c.text);
+        self.hits.push((set, Hit::Act(input::Act::Settings)));
+        let find = Rect { x: set.x - b, ..set };
+        self.canvas.icon_in(icons::SEARCH, find, dp(s, 22.0), c.text);
+        self.hits.push((find, Hit::Title));
+        if let Link::Down(why) = &self.link {
+            let why = why.clone();
+            self.canvas.text_fit(&mut self.ty.sub, &why, px, top + bar_h - dp(s, 4.0), w - 2 * px, RED, Rect { x: 0, y: top, w, h: bar_h + dp(s, 24.0) });
+        }
+        // The list.
+        let foot_h = dp(s, 80.0) + self.bottom_inset();
+        let list = Rect { x: 0, y: top + bar_h + dp(s, 4.0), w, h: h - top - bar_h - dp(s, 4.0) - foot_h };
+        let mut groups: Vec<(String, u32, Vec<u64>)> = Vec::new();
+        let waiting: Vec<u64> = self.terms.iter().filter(|(_, t)| t.waits.is_some()).map(|(id, _)| *id).collect();
+        if !waiting.is_empty() {
+            groups.push(("Waiting for you".into(), AMBER, waiting));
+        }
+        let recent: Vec<u64> = self.prefs.recent.iter().copied().filter(|r| self.terms.contains_key(r)).take(3).collect();
+        if !recent.is_empty() {
+            groups.push(("Recent".into(), 0, recent));
+        }
+        groups.extend(self.workspaces.iter().map(|ws| (ws.name.clone(), ws.tint, ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect())));
+        let listed: Vec<u64> = self.workspaces.iter().flat_map(|w| w.panes.iter().copied()).collect();
         let mut loose: Vec<u64> = self.terms.keys().copied().filter(|p| !listed.contains(p)).collect();
         loose.sort();
         if !loose.is_empty() {
             groups.push(("Other terminals".into(), 0x8A8F98, loose));
         }
         groups.retain(|g| !g.2.is_empty());
-        // Agents waiting for you, first of all.
-        let waiting: Vec<u64> = self.terms.iter().filter(|(_, t)| t.waits.is_some()).map(|(id, _)| *id).collect();
-        if !waiting.is_empty() {
-            groups.insert(0, ("Waiting for you".into(), AMBER, waiting));
+        if groups.is_empty() {
+            let says = match &self.link {
+                Link::Reaching => "Connecting…",
+                Link::Down(_) => "Not connected",
+                Link::Up => "No terminals yet",
+            };
+            let tw = self.ty.body.width(says);
+            self.canvas.text(&mut self.ty.body, says, ((w - tw) / 2) as f32, list.y + list.h / 3, c.dim, list);
         }
-        let row_h = dp(self.scale, 60.0);
-        let head_h = dp(self.scale, 40.0);
-        let total: i32 = groups.iter().map(|g| head_h + g.2.len() as i32 * row_h).sum::<i32>() + dp(self.scale, 16.0);
+        let row_h = dp(s, 64.0);
+        let head_h = dp(s, 44.0);
+        let total: i32 = groups.iter().map(|g| head_h + g.2.len() as i32 * row_h).sum::<i32>() + dp(s, 16.0);
         let most = (total - list.h).max(0) as f32;
         self.list_y = self.list_y.clamp(0.0, most);
-        let mut y = list.y + dp(self.scale, 4.0) - self.list_y as i32;
+        let mut y = list.y - self.list_y as i32;
         for (name, tint, panes) in groups {
             if y + head_h > list.y && y < list.y + list.h {
-                let ty = y + head_h - self.ty.label.height - dp(self.scale, 8.0);
-                let tr = dp(self.scale, 8.0);
-                if ty >= list.y {
-                    self.canvas.round_fill(Rect { x: px, y: ty + (self.ty.label.height - tr) / 2, w: tr, h: tr }, tr / 2, tint, 255);
+                let ly = y + head_h - self.ty.label.height - dp(s, 10.0);
+                let mut lx = px;
+                if tint != 0 && ly >= list.y {
+                    let tr = dp(s, 8.0);
+                    self.canvas.round_fill(Rect { x: px, y: ly + (self.ty.label.height - tr) / 2, w: tr, h: tr }, tr / 2, tint, 255);
+                    lx += tr + dp(s, 10.0);
                 }
-                let (nx, nroom) = (px + tr + dp(self.scale, 10.0), dw - dp(self.scale, 60.0));
-                self.canvas.text_fit(&mut self.ty.label, &name.to_uppercase(), nx, ty, nroom, c.dim, list);
+                self.canvas.text_fit(&mut self.ty.label, &name.to_uppercase(), lx, ly, w - lx - px, c.dim, list);
             }
             y += head_h;
             for id in panes {
                 if y + row_h > list.y && y < list.y + list.h {
-                    let r = Rect { x: x + dp(self.scale, 10.0), y, w: dw - dp(self.scale, 20.0), h: row_h - dp(self.scale, 4.0) };
+                    let r = Rect { x: dp(s, 10.0), y, w: w - dp(s, 20.0), h: row_h - dp(s, 4.0) };
                     let name = self.name_of(id);
                     let (busy, waits) = self.terms.get(&id).map_or((false, None), |t| (t.busy, t.waits.clone()));
                     let icon = if name.contains("claude") || name.contains("opus") { icons::PROG_CLAUDE } else { icons::TERMINAL };
+                    let dot = if waits.is_some() { Some(AMBER) } else { busy.then_some(GREEN) };
                     let under = waits.unwrap_or_else(|| self.folder_of(id));
-                    let dot = if self.terms.get(&id).is_some_and(|t| t.waits.is_some()) { Some(AMBER) } else { busy.then_some(GREEN) };
-                    let lit = Some(id) == self.current;
-                    if r.y >= list.y - row_h {
-                        self.panel_row(r, list, icon, &name, &under, lit, dot);
-                    }
+                    self.panel_row(r, list, icon, &name, &under, false, dot);
                     let tap = Rect { y: r.y.max(list.y), h: (r.y + r.h).min(list.y + list.h) - r.y.max(list.y), ..r };
                     if tap.h > 0 {
                         self.hits.push((tap, Hit::Row(id)));
@@ -328,27 +394,18 @@ impl Mobile {
                 y += row_h;
             }
         }
-        // Its foot: a new terminal, and the settings.
+        // The foot: a new terminal.
         let fy = h - foot_h;
-        self.canvas.fill(Rect { x, y: fy, w: dw, h: foot_h }, ground);
-        self.canvas.fill(Rect { x, y: fy, w: dw, h: 1 }, mix(ground, c.text, 30));
-        let bw = dw - dp(self.scale, 32.0);
-        let new = Rect { x: x + dp(self.scale, 16.0), y: fy + dp(self.scale, 14.0), w: bw, h: dp(self.scale, 48.0) };
-        self.canvas.round_fill(new, dp(self.scale, 24.0), c.text, 255);
+        self.canvas.fill(Rect { x: 0, y: fy, w, h: foot_h }, ground);
+        let new = Rect { x: dp(s, 16.0), y: fy + dp(s, 14.0), w: w - dp(s, 32.0), h: dp(s, 52.0) };
+        self.canvas.round_fill(new, dp(s, 26.0), c.text, 255);
         let label = "New terminal";
-        let tw = self.ty.body.width(label) + dp(self.scale, 26.0);
+        let tw = self.ty.body.width(label) + dp(s, 26.0);
         let ix = new.x + (new.w - tw) / 2;
-        self.canvas.icon_in(icons::PLUS, Rect { x: ix, y: new.y, w: dp(self.scale, 18.0), h: new.h }, dp(self.scale, 18.0), self.ground());
-        let ty = new.y + (new.h - self.ty.body.height) / 2;
-        let ink = self.ground();
-        self.canvas.text(&mut self.ty.body, label, (ix + dp(self.scale, 26.0)) as f32, ty, ink, new);
+        self.canvas.icon_in(icons::PLUS, Rect { x: ix, y: new.y, w: dp(s, 18.0), h: new.h }, dp(s, 18.0), ground);
+        let ny = new.y + (new.h - self.ty.body.height) / 2;
+        self.canvas.text(&mut self.ty.body, label, (ix + dp(s, 26.0)) as f32, ny, ground, new);
         self.hits.push((new, Hit::Act(input::Act::NewTerminal)));
-        let set = Rect { x: x + dp(self.scale, 10.0), y: new.y + new.h + dp(self.scale, 6.0), w: dw - dp(self.scale, 20.0), h: dp(self.scale, 52.0) };
-        let si = Rect { x: set.x + dp(self.scale, 10.0), y: set.y, w: dp(self.scale, 32.0), h: set.h };
-        self.canvas.icon_in(icons::SETTINGS, si, dp(self.scale, 20.0), c.text);
-        let sty = set.y + (set.h - self.ty.body.height) / 2;
-        self.canvas.text(&mut self.ty.body, "Settings", (si.x + si.w + dp(self.scale, 12.0)) as f32, sty, c.text, set);
-        self.hits.push((set, Hit::Act(input::Act::Settings)));
     }
 
     /// This terminal, at the right: what it is, what to do with it, and
@@ -433,8 +490,12 @@ impl Mobile {
         let c = self.theme.chrome();
         let (w, h) = (self.canvas.width, self.canvas.height);
         self.scrim(p);
+        if self.sheet_of == SheetOf::Machines {
+            return self.draw_machines(p);
+        }
         let row_h = dp(self.scale, 56.0);
         let (title, quote, acts) = match &self.sheet_of {
+            SheetOf::Machines => return,
             SheetOf::Actions => (self.current.map(|id| self.name_of(id)).unwrap_or_else(|| "jot".into()), None, input::ACTIONS.to_vec()),
             SheetOf::Pick(p) => {
                 let kind = match p.kind {
@@ -500,5 +561,54 @@ impl Mobile {
         let ty = pill.y + (ph - self.ty.body.height) / 2;
         let ink = mix(c.text, self.theme.bg, (fade * 255.0) as u32);
         self.canvas.text(&mut self.ty.body, &word, (pill.x + dp(self.scale, 20.0)) as f32, ty, ink, pill);
+    }
+}
+
+impl Mobile {
+    /// The machines sheet: each machine it can reach, the one shown ticked;
+    /// a tap goes to another.
+    fn draw_machines(&mut self, p: f32) {
+        let c = self.theme.chrome();
+        let s = self.scale;
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        let row_h = dp(s, 60.0);
+        let machines = self.prefs.machines.clone();
+        let shown = self.machine();
+        let n = machines.len().max(1) as i32;
+        let sh = dp(s, 28.0) + self.ty.title.height + dp(s, 12.0) + n * row_h + dp(s, 16.0) + self.bottom_inset();
+        let y = h - (p * sh as f32).round() as i32;
+        let ground = mix(self.theme.bg, c.text, 14);
+        let panel = Rect { x: 0, y, w, h: sh + dp(s, 24.0) };
+        self.canvas.round_fill(panel, dp(s, 24.0), ground, 255);
+        self.hits.push((panel, Hit::Panel));
+        let grab = Rect { x: (w - dp(s, 36.0)) / 2, y: y + dp(s, 10.0), w: dp(s, 36.0), h: dp(s, 4.0) };
+        self.canvas.round_fill(grab, dp(s, 2.0), mix(ground, c.text, 70), 255);
+        self.canvas.text(&mut self.ty.title, "Machines", dp(s, 24.0) as f32, y + dp(s, 28.0), c.text, panel);
+        let mut ry = y + dp(s, 28.0) + self.ty.title.height + dp(s, 12.0);
+        if machines.is_empty() {
+            let says = "Only this one: start it with pnpm apk to list the others";
+            self.canvas.text_fit(&mut self.ty.sub, says, dp(s, 24.0), ry + dp(s, 8.0), w - dp(s, 48.0), c.dim, panel);
+        }
+        for (i, (name, _)) in machines.iter().enumerate() {
+            let r = Rect { x: dp(s, 10.0), y: ry, w: w - dp(s, 20.0), h: row_h - dp(s, 4.0) };
+            let here = *name == shown;
+            let under = if here {
+                match &self.link {
+                    Link::Up => "Connected".to_string(),
+                    Link::Reaching => "Connecting".to_string(),
+                    Link::Down(why) => why.clone(),
+                }
+            } else {
+                String::new()
+            };
+            let icon = icons::MONITOR;
+            self.panel_row(r, panel, icon, name, &under, here, None);
+            if here {
+                let cb = Rect { x: r.x + r.w - dp(s, 40.0), y: r.y, w: dp(s, 32.0), h: r.h };
+                self.canvas.icon_in(icons::CHECK, cb, dp(s, 20.0), c.text);
+            }
+            self.hits.push((r, Hit::Machine(i)));
+            ry += row_h;
+        }
     }
 }

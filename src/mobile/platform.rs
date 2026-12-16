@@ -98,6 +98,32 @@ pub fn insets() -> Option<(i32, i32, bool)> {
     }
 }
 
+/// A text the app was started with (`am start --es NAME VALUE`).
+pub fn intent_extra(name: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        with_env(|env, activity| {
+            let intent = env.call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?.l()?;
+            if intent.is_null() {
+                return Ok(None);
+            }
+            let key = env.new_string(name)?;
+            let v = env.call_method(&intent, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", &[(&key).into()])?.l()?;
+            if v.is_null() {
+                return Ok(None);
+            }
+            let s: String = env.get_string(&v.into())?.into();
+            Ok(Some(s))
+        })
+        .flatten()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
 /// A link opened where the system opens them (the browser).
 pub fn open(url: &str) -> bool {
     #[cfg(target_os = "android")]

@@ -687,8 +687,7 @@ impl Fonts {
         let file = match TERM_BY_CHAR.with(|m| m.borrow().get(&c).cloned()) {
             Some(file) => file?,
             None => {
-                let pattern = format!("monospace:charset={:x}:color=false", c as u32);
-                let file = Command::new("fc-match").args(["-f", "%{file}", &pattern]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok());
+                let file = font_file_with(c, "monospace");
                 TERM_BY_CHAR.with(|m| m.borrow_mut().insert(c, file.clone()));
                 file?
             }
@@ -1556,6 +1555,66 @@ pub fn lcd_for(setting: &str) -> Option<Lcd> {
     })
 }
 
+/// A font file with character `c` in it, of a kind (`monospace`, `sans`):
+/// fontconfig's answer; on Android, which has none, the first of the
+/// system's own fonts that has it (symbols, then the rest).
+fn font_file_with(c: char, kind: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = kind;
+        thread_local! {
+            static FACES: std::cell::RefCell<Vec<(String, Option<Face>)>> = Default::default();
+        }
+        const SYSTEM: [&str; 7] = [
+            "/system/fonts/DroidSansMono.ttf",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+            "/system/fonts/NotoSansMath-Regular.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/DroidSans.ttf",
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+        ];
+        FACES.with(|faces| {
+            let mut faces = faces.borrow_mut();
+            for path in SYSTEM {
+                // Each read once, when a character first needs it.
+                if !faces.iter().any(|(p, _)| p == path) {
+                    let face = std::fs::read(path).ok().and_then(|b| Face::new(b, 0));
+                    faces.push((path.to_string(), face));
+                }
+                let has = faces.iter().find(|(p, _)| p == path).and_then(|(_, f)| f.as_ref()).is_some_and(|f| f.glyph_index(c) != 0);
+                if has {
+                    return Some(path.to_string());
+                }
+            }
+            // None of those: every other font the system has, read and let
+            // go but the one that has it (a character not found is asked
+            // once: the answer is kept by the caller).
+            let mut all: Vec<std::path::PathBuf> = std::fs::read_dir("/system/fonts").into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ttf" || x == "otf")).collect();
+            all.sort();
+            for p in all {
+                let path = p.display().to_string();
+                if faces.iter().any(|(q, _)| *q == path) || path.contains("Emoji") {
+                    continue;
+                }
+                if let Some(face) = std::fs::read(&p).ok().and_then(|b| Face::new(b, 0)) {
+                    if face.glyph_index(c) != 0 {
+                        faces.push((path.clone(), Some(face)));
+                        return Some(path);
+                    }
+                }
+            }
+            None
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let pattern = format!("{kind}:charset={:x}:color=false", c as u32);
+        let out = Command::new("fc-match").args(["-f", "%{file}", &pattern]).output().ok()?;
+        String::from_utf8(out.stdout).ok()
+    }
+}
+
 /// A font with `c` in it for the interface's text, asked of fontconfig
 /// once per character and kept once loaded, shared by every interface
 /// size.
@@ -1568,9 +1627,7 @@ fn ui_fallback(c: char) -> Option<std::rc::Rc<Face>> {
         return f;
     }
     let found = (|| {
-        let pattern = format!("sans:charset={:x}:color=false", c as u32);
-        let out = Command::new("fc-match").args(["-f", "%{file}", &pattern]).output().ok()?;
-        let file = String::from_utf8(out.stdout).ok()?;
+        let file = font_file_with(c, "sans")?;
         let face = match BY_FILE.with(|m| m.borrow().get(&file).cloned()) {
             Some(f) => f,
             None => {

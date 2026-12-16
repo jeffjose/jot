@@ -32,7 +32,7 @@ from picosvg.svg import SVG
 PICKS = {
     "FOCUS": "full-screen", "UNFOCUS": "quit-full-screen", "RESTART": "restart",
     "PLAY": "play", "CLOSE": "close", "QUAKE": "panel-top-open", "WINDOW_OPEN": "square-arrow-right-up",
-    "CHEVRON_LEFT": "alt-arrow-left", "KEYBOARD": "keyboard", "MENU": "hamburger-menu",
+    "CHEVRON_LEFT": "alt-arrow-left", "KEYBOARD": "keyboard",
     "MINUS": "minus", "CHEVRON_DOWN": "alt-arrow-down", "ARROW_RIGHT": "arrow-right",
     "SIDEBAR": "panel-left", "PLUS": "add", "MONITOR": "monitor", "SERVER": "server-minimalistic",
     "CHEVRON_RIGHT": "alt-arrow-right", "SETTINGS": "settings",

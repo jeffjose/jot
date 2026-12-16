@@ -71,7 +71,7 @@ impl Mobile {
         let d = move |v: f32| dp(scale, v);
         // Its app bar: back, Settings.
         let top = self.top_inset();
-        let bar_h = d(56.0);
+        let bar_h = d(BAR);
         let b = d(48.0);
         let back = Rect { x: x + d(4.0), y: top + (bar_h - b) / 2, w: b, h: b };
         self.canvas.icon_in(icons::CHEVRON_LEFT, back, d(22.0), c.text);

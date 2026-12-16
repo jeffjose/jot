@@ -11,7 +11,7 @@
 // emulator first, phones by their model). JOT_SERIAL picks without asking.
 
 import { spawnSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
@@ -82,6 +82,24 @@ async function pick(want) {
   return list[n - 1];
 }
 
+
+/** The machines the device can reach: this one, then those in jot's
+ * config ([[machine]] host = ...), each with its port on the device. */
+function machines() {
+  const os = spawnSync("hostname", [], { encoding: "utf8" }).stdout.trim();
+  const jot = spawnSync("sh", ["-c", "command -v jot"], { encoding: "utf8" }).stdout.trim();
+  if (!jot) fail("jot is not on the PATH (its `jot bridge` is what the device reaches)");
+  const conf = join(process.env.XDG_CONFIG_HOME || join(process.env.HOME, ".config"), "jot/config.toml");
+  let hosts = [];
+  try {
+    const text = readFileSync(conf, "utf8");
+    for (const block of text.split(/^\[\[machine\]\]\s*$/m).slice(1)) {
+      const m = block.match(/^\s*host\s*=\s*"([^"]+)"/m);
+      if (m) hosts.push(m[1]);
+    }
+  } catch {}
+  return [{ name: os, local: true, jot }, ...hosts.filter((h) => h !== os).map((h) => ({ name: h, local: false }))].map((m, i) => ({ ...m, port: 5690 + i }));
+}
 function run(cmd, argv, opts = {}) {
   const r = spawnSync(cmd, argv, { stdio: "inherit", ...opts });
   if (r.status !== 0) process.exit(r.status ?? 1);
@@ -111,22 +129,30 @@ const steps = {
       process.exit(r.status ?? 1);
     }
   },
-  // `jot bridge` behind a socket only you can open, given to the device.
+  // Each machine's `jot bridge` behind a socket only you can open, given to
+  // the device at a port of its own: this machine's at 5690, the others'
+  // (its jot config's [[machine]]s, reached by ssh, only when the device
+  // connects) after it.
   bridge(d) {
-    const sock = `/run/user/${process.getuid()}/jot-android-bridge.sock`;
-    const up = spawnSync("pgrep", ["-f", `UNIX-LISTEN:${sock}`]).status === 0;
-    if (!up) {
-      const jot = spawnSync("sh", ["-c", "command -v jot"], { encoding: "utf8" }).stdout.trim();
-      if (!jot) fail("jot is not on the PATH (its `jot bridge` is what the device reaches)");
-      rmSync(sock, { force: true });
-      spawn("socat", [`UNIX-LISTEN:${sock},mode=600,fork`, `EXEC:${jot} bridge`], { detached: true, stdio: "ignore" }).unref();
-      spawnSync("sleep", ["0.3"]);
+    const uid = process.getuid();
+    const ms = machines();
+    for (const m of ms) {
+      const sock = `/run/user/${uid}/jot-bridge-${m.name}.sock`;
+      if (spawnSync("pgrep", ["-f", `UNIX-LISTEN:${sock}`]).status !== 0) {
+        rmSync(sock, { force: true });
+        const script = join(here, "target", `bridge-${m.name}.sh`);
+        mkdirSync(dirname(script), { recursive: true });
+        writeFileSync(script, m.local ? `#!/bin/sh\nexec ${m.jot} bridge\n` : `#!/bin/sh\nexec ssh -T -o BatchMode=yes -o ConnectTimeout=10 ${m.name} 'exec env PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$PATH" jot bridge'\n`, { mode: 0o755 });
+        spawn("socat", [`UNIX-LISTEN:${sock},mode=600,fork`, `EXEC:${script}`], { detached: true, stdio: "ignore" }).unref();
+      }
+      adb(d, "reverse", `tcp:${m.port}`, `localfilesystem:${sock}`);
     }
-    adb(d, "reverse", "tcp:5690", `localfilesystem:${sock}`);
-    console.log(`bridge: ${d.name} -> jot bridge`);
+    spawnSync("sleep", ["0.3"]);
+    console.log(`bridge: ${d.name} -> ${ms.map((m) => `${m.name} (${m.port})`).join(", ")}`);
   },
   run(d) {
-    adb(d, "shell", "am", "start", "-S", "-n", APP);
+    const list = machines().map((m) => `${m.name}=${m.port}`).join(",");
+    adb(d, "shell", "am", "start", "-S", "-n", APP, "--es", "jot.machines", list);
   },
   logs(d) {
     adb(d, "logcat", "-s", "jot");

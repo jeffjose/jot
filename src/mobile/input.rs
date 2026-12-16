@@ -117,7 +117,8 @@ pub(super) enum Gesture {
     /// Sideways over the terminal: the next one of its workspace.
     Swipe,
     /// A side panel, held: from where it was.
-    Drawer(f32),
+    /// In from the left edge over a terminal: back to the list.
+    Back,
     Right(f32),
     /// A panel's list scrolled.
     List,
@@ -164,12 +165,12 @@ impl Mobile {
                         Gesture::List
                     } else if self.sheet.open() {
                         Gesture::Sheet
-                    } else if self.drawer.open() {
-                        if sideways { Gesture::Drawer(self.drawer.shown()) } else { Gesture::List }
                     } else if self.right.open() {
                         if sideways { Gesture::Right(self.right.shown()) } else { Gesture::List }
+                    } else if self.home {
+                        Gesture::List
                     } else if sideways && f.from.0 < edge && dx > 0.0 {
-                        Gesture::Drawer(0.0)
+                        Gesture::Back
                     } else if sideways && f.from.0 > w - edge && dx < 0.0 && self.current.is_some() {
                         Gesture::Right(0.0)
                     } else if sideways {
@@ -181,10 +182,6 @@ impl Mobile {
                 let dt = f.at.elapsed().as_secs_f32().max(0.001);
                 let side = self.drawer_w().max(1) as f32;
                 match f.gesture {
-                    Gesture::Drawer(start) => {
-                        self.drawer.held = Some(start + dx / side);
-                        self.dirty = true;
-                    }
                     Gesture::Right(start) => {
                         self.right.held = Some(start - dx / side);
                         self.dirty = true;
@@ -194,7 +191,7 @@ impl Mobile {
                         self.dirty = true;
                     }
                     Gesture::List => {
-                        if self.drawer.open() {
+                        if self.home && !self.page.open() && !self.finder.open() && !self.sheet.open() {
                             self.list_y -= y - f.last.1;
                         }
                         self.dirty = true;
@@ -222,7 +219,6 @@ impl Mobile {
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 let Some(f) = self.finger.take().filter(|f| f.id == id) else { return };
                 if phase == TouchPhase::Cancelled {
-                    self.drawer.go(self.drawer.shown() > 0.5);
                     self.right.go(self.right.shown() > 0.5);
                     return;
                 }
@@ -230,9 +226,11 @@ impl Mobile {
                 match f.gesture {
                     Gesture::Undecided if f.began.elapsed() >= LONG => self.long_press(x, y),
                     Gesture::Undecided => self.tap(x, y),
-                    Gesture::Drawer(_) => {
-                        let open = self.drawer.shown() > 0.5;
-                        self.drawer.go(open);
+                    // In from the left edge, far enough: back to the list.
+                    Gesture::Back => {
+                        if dx > self.canvas.width as f32 / 5.0 {
+                            self.go_home();
+                        }
                     }
                     Gesture::Right(_) => {
                         let open = self.right.shown() > 0.5;
@@ -251,7 +249,7 @@ impl Mobile {
                         }
                     }
                     // On the app bar: back to the terminal shown before, as Alt Tab.
-                    Gesture::Swipe if f.from.1 < (self.top_inset() + dp(self.scale, 56.0)) as f32 && dx.abs() > self.canvas.width as f32 / 6.0 => {
+                    Gesture::Swipe if f.from.1 < (self.top_inset() + dp(self.scale, BAR)) as f32 && dx.abs() > self.canvas.width as f32 / 6.0 => {
                         if let Some(prev) = self.prefs.recent.iter().copied().find(|r| Some(*r) != self.current && self.terms.contains_key(r)) {
                             self.show(prev);
                         }
@@ -289,15 +287,29 @@ impl Mobile {
             self.sheet.go(false);
         } else if self.right.open() {
             self.right.go(false);
-        } else if self.drawer.open() {
-            self.drawer.go(false);
         }
+    }
+
+    /// Back to the list (home), from a terminal.
+    pub(super) fn go_home(&mut self) {
+        self.home = true;
+        self.set_keyboard(false);
+        self.right.go(false);
+        self.dirty = true;
     }
 
     fn tap(&mut self, x: f32, y: f32) {
         let (x, y) = (x as i32, y as i32);
         match self.hit_at(x, y) {
-            Some(Hit::Menu) => self.drawer.go(true),
+            Some(Hit::Back) => self.go_home(),
+            Some(Hit::Machines) => {
+                self.sheet_of = SheetOf::Machines;
+                self.sheet.go(true);
+            }
+            Some(Hit::Machine(i)) => {
+                self.sheet.go(false);
+                self.switch_machine(i);
+            }
             Some(Hit::More) => {
                 self.sheet_of = SheetOf::Actions;
                 self.sheet.go(true);
@@ -307,7 +319,6 @@ impl Mobile {
             Some(Hit::Panel) => {}
             Some(Hit::Row(id)) => {
                 self.show(id);
-                self.drawer.go(false);
             }
             Some(Hit::Key(k)) => self.key_row(k),
             Some(Hit::Act(a)) => {
@@ -362,15 +373,16 @@ impl Mobile {
     /// What is at a point of the terminal: the run of text without spaces
     /// there (a link, a path or a word, as it looks), or its whole line.
     fn pick_at(&self, x: i32, y: i32, line: bool) -> Option<Pick> {
-        let id = self.current?;
-        let t = self.terms.get(&id)?;
+        self.current?;
+        // Traced back through the lines as drawn to the phone's width: the
+        // whole line, though the phone shows it on several rows.
         let a = self.term_area();
-        let (cw, ch, first) = self.grid;
-        let (col, row) = (((x - a.x) / cw.max(1)) as usize, ((y - a.y) / ch.max(1)) as u64 + first as u64);
-        let (_, offset, _) = t.vt.scrollbar();
-        let mut chars = Vec::new();
-        t.vt.screen_row_chars(offset + row, t.cols, &mut chars);
-        let text: Vec<char> = chars.iter().map(|c| if *c == '\0' { ' ' } else { *c }).collect();
+        let (cw, ch) = (self.tfont.cell_w.max(1), self.tfont.cell_h.max(1));
+        let w = &self.wrapped;
+        let k = w.first + ((y - a.y) / ch).max(0) as usize;
+        let &(li, start) = w.rows.get(k)?;
+        let text: &Vec<char> = w.lines.get(li)?;
+        let col = start + ((x - a.x) / cw).max(0) as usize;
         if line {
             let s: String = text.iter().collect::<String>().trim().to_string();
             return (!s.is_empty()).then_some(Pick { text: s, kind: PickKind::Line });
@@ -448,7 +460,7 @@ impl Mobile {
     fn act(&mut self, a: Act) {
         let picked = match &self.sheet_of {
             SheetOf::Pick(p) => Some(p.text.clone()),
-            SheetOf::Actions => None,
+            _ => None,
         };
         match a {
             Act::NewTerminal => self.new_terminal(),
@@ -474,7 +486,6 @@ impl Mobile {
                 self.set_keyboard(on);
             }
             Act::Settings => {
-                self.drawer.go(false);
                 self.page.go(true);
             }
             Act::CopyScreen => {
@@ -533,7 +544,6 @@ impl Mobile {
             Ok((pane, _)) => {
                 self.hold(vec![Held { pane, pid: 0, cmd: String::new(), log: Vec::new(), tee: None, queue: Default::default() }]);
                 self.show(pane);
-                self.drawer.go(false);
             }
             Err(e) => self.say(&format!("Could not start one: {e}")),
         }
@@ -569,7 +579,7 @@ impl Mobile {
     }
 
     pub(super) fn scroll_lines(&mut self, lines: f32) {
-        if self.drawer.open() {
+        if self.home {
             self.list_y += lines * dp(self.scale, 20.0) as f32;
         } else if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
             t.vt.scroll(lines.round() as isize);
@@ -581,15 +591,15 @@ impl Mobile {
         if event.state != ElementState::Pressed {
             return;
         }
-        // Android's back: what is over the terminal goes; else the drawer.
+        // Android's back: what is over the terminal goes; else back to the list.
         let back = matches!(event.logical_key, WKey::Named(NamedKey::GoBack | NamedKey::BrowserBack)) || matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::BrowserBack));
         if back {
             if self.page.open() {
                 self.page.go(false);
-            } else if self.finder.open() || self.sheet.open() || self.right.open() || self.drawer.open() {
+            } else if self.finder.open() || self.sheet.open() || self.right.open() {
                 self.close_over();
             } else {
-                self.drawer.go(true);
+                self.go_home();
             }
             self.dirty = true;
             return;

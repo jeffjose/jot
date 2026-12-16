@@ -13,6 +13,6 @@
     "apk:run": "node android/apk.mjs run",
     "apk:logs": "node android/apk.mjs logs",
     "apk:shot": "node android/apk.mjs shot",
-    "apk:bridge:stop": "pkill -f \"UNIX-LISTEN:/run/user/$(id -u)/jot-android-bridge.sock\"; rm -f /run/user/$(id -u)/jot-android-bridge.sock; true"
+    "apk:bridge:stop": "pkill -f \"UNIX-LISTEN:/run/user/$(id -u)/jot-bridge-\"; pkill -f \"UNIX-LISTEN:/run/user/$(id -u)/jot-android-bridge\"; rm -f /run/user/$(id -u)/jot-bridge-*.sock /run/user/$(id -u)/jot-android-bridge.sock; true"
   }
 }

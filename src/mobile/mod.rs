@@ -62,12 +62,24 @@ pub(super) struct Cmd {
     pub ended: Option<Option<i32>>,
 }
 
+/// The terminal as drawn to the phone's width: its screen's lines (rows
+/// it wrapped, joined), and, for each row on the phone, which line and
+/// from which character of it; the first of them shown.
+#[derive(Default)]
+pub(super) struct Wrapped {
+    pub lines: Vec<Vec<char>>,
+    pub rows: Vec<(usize, usize)>,
+    pub first: usize,
+}
+
 /// What a bottom sheet shows: the ⋮ menu's actions, or a word, a path, a
 /// link or a line from the terminal, tapped.
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum SheetOf {
     Actions,
     Pick(Pick),
+    /// The machines, to go to another.
+    Machines,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -95,11 +107,15 @@ pub(super) struct Prefs {
     pub last: Option<u64>,
     /// The terminals shown, the latest first: the switcher's Recent.
     pub recent: Vec<u64>,
+    /// The machines it can reach, and the port each is given at on the
+    /// phone (pnpm apk:bridge), as `pnpm apk:run` says them; the one shown.
+    pub machines: Vec<(String, u16)>,
+    pub host: Option<String>,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { text_step: 0, key_row: true, keyboard_on_tap: true, last: None, recent: Vec::new() }
+        Prefs { text_step: 0, key_row: true, keyboard_on_tap: true, last: None, recent: Vec::new(), machines: Vec::new(), host: None }
     }
 }
 
@@ -179,7 +195,10 @@ impl Slide {
 /// Things on the screen a tap does something to.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Hit {
-    Menu,
+    /// Back to the list (home).
+    Back,
+    /// The machine at the top of the list: the others, to pick.
+    Machines,
     More,
     Info,
     /// Over a panel, or the dark behind one: closes what is open, unless
@@ -198,6 +217,8 @@ pub(super) enum Hit {
     /// The switcher's field, and a terminal it lists.
     Search,
     Found(u64),
+    /// A machine of the machines sheet: gone to.
+    Machine(usize),
 }
 
 /// The interface's type at its sizes (density-independent, times the
@@ -233,25 +254,24 @@ pub struct Mobile {
     right: Slide,
     page: Slide,
     sheet_of: SheetOf,
-    /// The terminal last shown, waited for (it comes after connecting).
-    resume: Option<u64>,
     /// A word copied, said for a moment.
     told: Option<(String, Instant)>,
     /// The switcher, and what is typed in it.
     finder: Slide,
     query: String,
-    /// The smaller text a wide terminal is shown in, by its columns and room.
-    view: Option<((u16, i32), Fonts)>,
-    /// How the terminal shown was last laid out: its cells and its first row.
-    grid: (i32, i32, u16),
+    /// The terminal shown, as last drawn to the phone's width: its lines,
+    /// and where each row on screen comes from in them (a tap is traced
+    /// back by it).
+    pub(super) wrapped: Wrapped,
     terms: HashMap<u64, Term>,
     workspaces: Vec<Ws>,
     current: Option<u64>,
     /// Asked of the session already: not asked again.
     asked: Vec<u64>,
-    drawer: Slide,
+    /// On the list (home), not in a terminal.
+    pub(super) home: bool,
     sheet: Slide,
-    /// The drawer's list, scrolled.
+    /// The list, scrolled.
     list_y: f32,
     keyboard: bool,
     ctrl: bool,
@@ -272,6 +292,9 @@ pub struct Mobile {
     insets_at: Instant,
 }
 
+/// The app bar's height, every screen's (dp): close under the status bar.
+pub(super) const BAR: f32 = 48.0;
+
 /// dp: density-independent pixels, the phone's own measure.
 pub(super) fn dp(scale: f32, v: f32) -> i32 {
     (v * scale).round() as i32
@@ -283,6 +306,17 @@ impl Mobile {
         let theme = Theme::by_name(&config.theme);
         let (tx, rx) = channel();
         let scale = 1.0;
+        let mut prefs = Prefs::load();
+        // The machines, as `pnpm apk:run` starts it with them (name=port,
+        // the first this one); on the desktop, this one and its config's.
+        if let Some(list) = platform::intent_extra("jot.machines") {
+            prefs.machines = list.split(',').filter_map(|m| m.split_once('=')).filter_map(|(n, p)| Some((n.trim().to_string(), p.trim().parse().ok()?))).collect();
+            prefs.save();
+        } else if !cfg!(target_os = "android") {
+            prefs.machines = std::iter::once(crate::mux::hostname().to_string()).chain(config.machine.iter().map(|m| m.host.clone())).map(|h| (h, 0)).collect();
+        }
+        // The machine shown last, if it is still one of them.
+        let host = prefs.host.clone().filter(|h| prefs.machines.iter().any(|m| &m.0 == h)).or(host);
         Mobile {
             tfont: Self::terminal_font(&config, scale, 0),
             ty: Self::interface(&config, scale),
@@ -299,21 +333,19 @@ impl Mobile {
             surface: None,
             canvas: Canvas::new(),
             scale,
-            prefs: Prefs::load(),
+            prefs,
             right: Slide::new(),
             page: Slide::new(),
             sheet_of: SheetOf::Actions,
-            resume: None,
             told: None,
             finder: Slide::new(),
             query: String::new(),
-            view: None,
-            grid: (1, 1, 0),
+            wrapped: Wrapped::default(),
             terms: HashMap::new(),
             workspaces: Vec::new(),
             current: None,
             asked: Vec::new(),
-            drawer: Slide::new(),
+            home: true,
             sheet: Slide::new(),
             list_y: 0.0,
             keyboard: false,
@@ -339,28 +371,6 @@ impl Mobile {
         Fonts::new(&crate::font::Choice { family: config.font_family.clone(), size, ui_family: config.ui_font_family.clone(), ui_size: 14.0, line_height: config.line_height, ligatures: config.ligatures, bold: config.bold_text, lcd: None }, scale)
     }
 
-    /// A terminal wider than the phone's room (sized by a window it was
-    /// typed into last, on the desktop): its text made smaller to fit the
-    /// width, until it is typed into here and becomes the phone's size.
-    pub(super) fn view_font(&mut self, cols: u16, room: i32) -> bool {
-        let need = cols as i32 * self.tfont.cell_w;
-        if need <= room {
-            self.view = None;
-            return false;
-        }
-        if self.view.as_ref().is_some_and(|(k, _)| *k == (cols, room)) {
-            return true;
-        }
-        let size = (12.5 + self.prefs.text_step as f32).clamp(8.0, 24.0) * room as f32 / need as f32;
-        let mut f = Self::font_at(&self.config, self.scale, (size * 0.98).max(3.0));
-        // Never wider than the room, whatever the font rounds to.
-        while cols as i32 * f.cell_w > room && f.px > 3.0 {
-            f = Self::font_at(&self.config, self.scale, f.px / self.scale * 0.95);
-        }
-        self.view = Some(((cols, room), f));
-        true
-    }
-
     fn interface(config: &Config, scale: f32) -> Type {
         let f = |px: f32| crate::font::ui_font(&config.ui_font_family, px * scale);
         Type { title: f(18.0), body: f(16.0), sub: f(13.5), label: f(12.5) }
@@ -378,6 +388,12 @@ impl Mobile {
             }
             let _ = proxy.send_event(());
         };
+        // On a phone: the port its machine is given at (pnpm apk:bridge),
+        // for Android's nc to reach its `jot bridge` (mux::reach).
+        if let Some(port) = self.host.as_ref().and_then(|h| self.prefs.machines.iter().find(|m| &m.0 == h)).map(|m| m.1).filter(|p| *p > 0) {
+            // SAFETY: the main thread, before the connection's threads.
+            unsafe { std::env::set_var("JOT_BRIDGE_PORT", port.to_string()) };
+        }
         let attached = match &self.host {
             Some(h) => Client::open_remote(h, hear),
             None => Client::open(hear),
@@ -389,13 +405,7 @@ impl Mobile {
                 if let Ok(s) = toml::from_str::<crate::persist::Session>(&a.layout) {
                     self.take_workspaces(s.workspaces);
                 }
-                // The terminal last shown here, again when it comes; else
-                // nothing shown (nor made the phone's size) until one is
-                // picked: the drawer, to pick from.
-                self.resume = self.prefs.last;
-                if self.resume.is_none() {
-                    self.drawer.go(true);
-                }
+                // It opens on its list (home), the terminals shown last first.
                 self.hold(a.panes);
                 a.client.list();
                 self.want_terminals();
@@ -470,12 +480,6 @@ impl Mobile {
             let first = h.cmd.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
             self.terms.insert(pane, Term { vt, cols, rows, cwd: String::new(), fg: first, busy: false, fling: 0.0, commands: Vec::new(), waits: None });
             self.track(pane);
-        }
-        // The terminal last shown, again, once it has come.
-        if let Some(id) = self.resume.filter(|id| self.current.is_none() && self.terms.contains_key(id)) {
-            self.resume = None;
-            self.show(id);
-            self.drawer.go(false);
         }
         self.fit();
         self.dirty = true;
@@ -601,7 +605,7 @@ impl Mobile {
     /// row, the side margins off.
     pub(super) fn term_area(&self) -> Rect {
         let (w, h) = (self.canvas.width, self.canvas.height);
-        let top = self.top_inset() + dp(self.scale, 56.0);
+        let top = self.top_inset() + dp(self.scale, BAR);
         let bottom = if self.prefs.key_row { dp(self.scale, 52.0) } else { dp(self.scale, 8.0) } + self.bottom_inset();
         let side = dp(self.scale, 10.0);
         Rect { x: side, y: top + dp(self.scale, 4.0), w: (w - 2 * side).max(1), h: (h - top - bottom - dp(self.scale, 8.0)).max(1) }
@@ -628,29 +632,12 @@ impl Mobile {
         }
     }
 
-    /// The terminal shown is the phone's size, whatever window sized it
-    /// before: as if typed into here (the session gives a terminal the size
-    /// of the window typed into last).
-    pub(super) fn claim(&mut self) {
-        if let (Some(id), Some(c)) = (self.current, &self.client) {
-            c.input(id, &[]);
-        }
-    }
-
-    /// The terminal shown made the size of its room, and the session told.
+    /// A window onto the session's terminal, not its owner: the phone
+    /// never sizes it (nor so reshapes it under the desktop's window, or
+    /// anyone's). It keeps the size the session gives it, and is drawn to
+    /// the phone's width by wrapping its lines again (draw.rs). Laid out
+    /// again here when the phone's room changes.
     fn fit(&mut self) {
-        let Some(id) = self.current else { return };
-        let a = self.term_area();
-        let (cw, ch) = (self.tfont.cell_w.max(1), self.tfont.cell_h.max(1));
-        let (cols, rows) = ((a.w / cw).clamp(10, 400) as u16, (a.h / ch).clamp(4, 200) as u16);
-        let Some(t) = self.terms.get_mut(&id) else { return };
-        if (t.cols, t.rows) != (cols, rows) {
-            (t.cols, t.rows) = (cols, rows);
-            t.vt.resize(cols, rows, cw as u32, ch as u32);
-            if let Some(c) = &self.client {
-                c.resize(id, cols, rows, ((cols as i32 * cw) as u32, (rows as i32 * ch) as u32));
-            }
-        }
         self.dirty = true;
     }
 
@@ -664,12 +651,12 @@ impl Mobile {
             self.prefs.save();
         }
         self.current = Some(id);
+        self.home = false;
         if let Some(t) = self.terms.get_mut(&id) {
             t.vt.scroll_to_bottom();
             t.fling = 0.0;
         }
         self.fit();
-        self.claim();
         self.dirty = true;
     }
 
@@ -792,8 +779,6 @@ impl ApplicationHandler for Mobile {
         }
         self.read_insets();
         self.fit();
-        // Back on the phone: the terminal shown is its size again.
-        self.claim();
         self.redraw();
     }
 
@@ -888,7 +873,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.drawer.moving() || self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
+        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
     }
 }
 
@@ -902,4 +887,32 @@ pub fn run(event_loop: EventLoop<()>, host: Option<String>) {
 /// Whether this is the Android emulator (its hardware is "ranchu").
 fn emulator() -> bool {
     std::process::Command::new("getprop").arg("ro.hardware").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ranchu")
+}
+
+impl Mobile {
+    /// Machine `i` of the list shown: its session reached in place of this
+    /// one's, and kept as the one to open on.
+    pub(super) fn switch_machine(&mut self, i: usize) {
+        let Some(name) = self.prefs.machines.get(i).map(|m| m.0.clone()) else { return };
+        if self.host.as_deref() == Some(name.as_str()) && self.client.is_some() {
+            return;
+        }
+        // The terminals hold the connection (their answers go by it): they
+        // go first, so that it ends.
+        self.terms.clear();
+        self.workspaces.clear();
+        self.asked.clear();
+        self.current = None;
+        self.client = None;
+        while self.rx.try_recv().is_ok() {}
+        self.home = true;
+        self.list_y = 0.0;
+        let here = crate::mux::hostname();
+        self.host = (!cfg!(not(target_os = "android")) || name != here).then(|| name.clone());
+        self.prefs.host = Some(name);
+        self.prefs.save();
+        self.link = Link::Reaching;
+        self.connect();
+        self.dirty = true;
+    }
 }

@@ -10,7 +10,6 @@ impl Mobile {
     pub(super) fn open_finder(&mut self) {
         self.query.clear();
         self.finder.go(true);
-        self.drawer.go(false);
         self.set_keyboard(true);
         self.dirty = true;
     }
