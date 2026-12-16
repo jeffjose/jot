@@ -33,6 +33,12 @@ pub(crate) enum MenuAct {
     GoRow(u64),
     Answer(u8),
     Next(i32),
+    CopyScreen,
+    Paste,
+    /// As the desktop's Clear: the screen and what scrolled off gone, and
+    /// Ctrl L for the shell to draw its prompt again at the top.
+    Clear,
+    Find,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -92,14 +98,13 @@ impl Mobile {
                 self.say("Back to the list");
                 return;
             }
-            None if self.term_area().contains(x, y) => {
-                // Terminal text: its whole line, in the bubble.
-                if let Some(pick) = self.pick_at(x, y, true) {
-                    self.sheet_of = SheetOf::Pick(pick);
-                    self.sheet.go(true);
-                }
-                return;
-            }
+            // The terminal: the desktop's right-click menu on a pane, as
+            // far as a phone has it (the user: "clear is needed"), the line
+            // held first.
+            None if self.term_area().contains(x, y) => self.current.map(|id| {
+                let line = self.pick_at(x, y, true).map(|p| p.text).unwrap_or_default();
+                self.pane_menu(id, line)
+            }),
             _ => None,
         };
         match menu {
@@ -125,6 +130,28 @@ impl Mobile {
         rows.push((icons::CLOSE, "Close terminal".into(), MenuAct::Close(id)));
         let ws = self.workspaces.iter().find(|w| w.panes.contains(&id)).map(|w| w.name.clone()).unwrap_or_default();
         Menu { title: self.name_of(id), under: if ws.is_empty() { folder } else { format!("{ws} · {folder}") }, rows }
+    }
+
+    /// A long press on the terminal: the desktop pane's right-click menu
+    /// (Rename, Find, Copy output, Clear, Close…) less what a phone has no
+    /// room for (splits, pop out), with the line held to copy.
+    fn pane_menu(&self, id: u64, line: String) -> Menu {
+        let mut rows = Vec::new();
+        if !line.trim().is_empty() {
+            rows.push((icons::COPY, "Copy this line".to_string(), MenuAct::Copy(line.trim().to_string(), "Copied the line")));
+        }
+        rows.push((icons::COPY, "Copy screen".into(), MenuAct::CopyScreen));
+        rows.push((icons::CLIPBOARD, "Paste".into(), MenuAct::Paste));
+        let last = self.terms.get(&id).map_or(0, |t| t.commands.len());
+        if last > 0 {
+            rows.push((icons::CLIPBOARD, "Copy output".into(), MenuAct::Copy(self.cmd_output_of(id, last - 1), "Copied its output")));
+        }
+        rows.push((icons::CLOSE, "Clear".into(), MenuAct::Clear));
+        rows.push((icons::SEARCH, "Find".into(), MenuAct::Find));
+        rows.push((icons::PENCIL, "Rename…".into(), MenuAct::Rename(id)));
+        rows.push((icons::PLUS, "New terminal here".into(), MenuAct::NewIn(self.folder_of(id))));
+        rows.push((icons::CLOSE, "Close terminal".into(), MenuAct::Close(id)));
+        Menu { title: self.name_of(id), under: self.folder_of(id), rows }
     }
 
     fn ws_menu(&self, wi: usize) -> Menu {
@@ -265,6 +292,16 @@ impl Mobile {
             }
             MenuAct::Answer(n) => self.send(n.to_string().as_bytes()),
             MenuAct::Next(by) => self.next_round(by),
+            MenuAct::CopyScreen => self.act(input::Act::CopyScreen),
+            MenuAct::Paste => self.act(input::Act::Paste),
+            MenuAct::Find => self.act(input::Act::Find),
+            MenuAct::Clear => {
+                if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
+                    t.vt.clear();
+                    t.commands.clear();
+                }
+                self.send(b"\x0c");
+            }
         }
         self.dirty = true;
     }

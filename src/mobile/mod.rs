@@ -20,6 +20,7 @@ mod term_page;
 mod answers;
 mod fullscreen;
 mod menu;
+mod fling;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -309,6 +310,8 @@ pub struct Mobile {
     asked_close: bool,
     /// The long press menu's Close, tapped once.
     menu_armed: Option<usize>,
+    /// A connection being made on its thread (connect), its answer to come.
+    attaching: Option<Receiver<Result<crate::mux::Attached, String>>>,
     /// The landing page narrowed to one workspace (its chip).
     ws_filter: Option<usize>,
     /// The landing page's filter: typed, and the keyboard its.
@@ -354,7 +357,8 @@ pub struct Mobile {
     /// moved, the terminal's part of a row not yet scrolled, how far the
     /// list can go.
     list_v: f32,
-    fling_at: Option<Instant>,
+    flick: Option<fling::Flick>,
+    samples: Vec<(Instant, f32)>,
     fling_carry: f32,
     list_most: f32,
     /// A swipe to the next terminal: how far the finger has the terminal
@@ -446,6 +450,7 @@ impl Mobile {
             picks: Vec::new(),
             asked_close: false,
             menu_armed: None,
+            attaching: None,
             ws_filter: None,
             home_q: String::new(),
             home_q_on: false,
@@ -473,7 +478,8 @@ impl Mobile {
             sheet: Slide::new(),
             list_y: 0.0,
             list_v: 0.0,
-            fling_at: None,
+            flick: None,
+            samples: Vec::new(),
             fling_carry: 0.0,
             list_most: 0.0,
             swipe_dx: 0.0,
@@ -511,6 +517,9 @@ impl Mobile {
     /// another's by `jot bridge` (on Android, through the port the machine
     /// gives it).
     fn connect(&mut self) {
+        if self.attaching.is_some() {
+            return;
+        }
         let tx = Mutex::new(self.tx.clone());
         let proxy = self.proxy.clone();
         let hear = move |h: Heard| {
@@ -525,10 +534,30 @@ impl Mobile {
             // SAFETY: the main thread, before the connection's threads.
             unsafe { std::env::set_var("JOT_BRIDGE_PORT", port.to_string()) };
         }
-        let attached = match &self.host {
-            Some(h) => Client::open_remote(h, hear),
-            None => Client::open(hear),
-        };
+        // Reached on a thread of its own: waiting for a machine on the main
+        // thread froze the app (and could have Android call it not
+        // responding). Its answer comes back through `attaching`.
+        let (done, rx) = std::sync::mpsc::channel();
+        let wake = self.proxy.clone();
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let attached = match &host {
+                Some(h) => Client::open_remote(h, hear),
+                None => Client::open(hear),
+            };
+            let _ = done.send(attached.map_err(|e| e.to_string()));
+            let _ = wake.send_event(());
+        });
+        self.attaching = Some(rx);
+        self.link = Link::Reaching;
+        self.dirty = true;
+    }
+
+    /// The connection begun by connect(), if it has an answer.
+    fn attach_heard(&mut self) {
+        let Some(rx) = &self.attaching else { return };
+        let Ok(attached) = rx.try_recv() else { return };
+        self.attaching = None;
         match attached {
             Ok(a) => {
                 self.client = Some(a.client.clone());
@@ -945,6 +974,7 @@ impl ApplicationHandler for Mobile {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        self.attach_heard();
         self.heard();
         if self.dirty {
             self.redraw();
@@ -1007,6 +1037,7 @@ impl ApplicationHandler for Mobile {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.attach_heard();
         self.heard();
         // The system's bars and keyboard: asked again now and then (the
         // keyboard coming says nothing to the window), more often while
@@ -1031,7 +1062,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.fling_at.is_some() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
+        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.flick.is_some() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
     }
 }
 
@@ -1062,6 +1093,7 @@ impl Mobile {
         self.asked.clear();
         self.current = None;
         self.client = None;
+        self.attaching = None;
         while self.rx.try_recv().is_ok() {}
         self.home = true;
         self.list_y = 0.0;

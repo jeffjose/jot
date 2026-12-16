@@ -9,9 +9,6 @@ use crate::vt::{self, Cell, RowEvent, ScrollCache};
 const GREEN: u32 = 0x3DDC84;
 const AMBER: u32 = 0xF0B43C;
 const RED: u32 = 0xE5484D;
-/// A flick's speed falls to 1/e in this many seconds (Android's lists
-/// glide about as long).
-const FRICTION: f32 = 0.45;
 
 impl Mobile {
     pub(super) fn draw(&mut self) {
@@ -42,49 +39,6 @@ impl Mobile {
     /// The ground of a panel over the terminal: a step lighter.
     pub(super) fn ground(&self) -> u32 {
         mix(self.theme.bg, self.theme.chrome().text, 14)
-    }
-
-    /// A flick's scroll going on, slowing as Android's lists do: by time,
-    /// not by frame (it lost 10% a frame, gone in a tenth of a second: the
-    /// user found it "highly friction"). The terminal in rows a second, the
-    /// list in pixels a second, each losing about two thirds a second.
-    fn flow(&mut self) {
-        let Some(at) = self.fling_at else { return };
-        let now = Instant::now();
-        let dt = now.duration_since(at).as_secs_f32().min(0.05);
-        self.fling_at = Some(now);
-        let keep = (-dt / FRICTION).exp();
-        let mut moving = false;
-        if let Some(t) = self.current.filter(|_| !self.home).and_then(|c| self.terms.get_mut(&c)) {
-            if t.fling.abs() > 1.5 {
-                self.fling_carry += t.fling * dt;
-                let n = self.fling_carry.trunc();
-                if n != 0.0 {
-                    self.fling_carry -= n;
-                    t.vt.scroll(n as isize);
-                }
-                t.fling *= keep;
-                moving = true;
-            } else {
-                t.fling = 0.0;
-            }
-        }
-        if self.home && self.list_v.abs() > 20.0 {
-            let before = self.list_y;
-            self.list_y += self.list_v * dt;
-            self.list_v *= keep;
-            // Stopped at an end (draw_home clamps it): no more to slide.
-            if self.list_y <= 0.0 || self.list_y >= self.list_most || (self.list_y - before).abs() < 0.01 {
-                self.list_v = 0.0;
-            }
-            moving = true;
-        } else {
-            self.list_v = 0.0;
-        }
-        if !moving {
-            self.fling_at = None;
-            self.fling_carry = 0.0;
-        }
     }
 
     /// The dark behind a panel, as far as it is out.
@@ -143,6 +97,12 @@ impl Mobile {
         // workspace / terminal ⌄: the workspace a tap to change it, the
         // terminal a tap for Ctrl K.
         let ws = self.workspaces.iter().find(|w| w.panes.contains(&id)).map(|w| (w.mark, w.tint, w.name.clone()));
+        // What it is and where slide with the terminal on a swipe (the user:
+        // the header cannot stay the same); back, (i) and ⋮ stay put.
+        let off = self.term_offset();
+        x += off;
+        let room_end = room_end + off;
+        let bar = Rect { x: back.x + back.w, y: top, w: (info.x - back.x - back.w).max(0), h };
         if let Some((m, tint, name)) = ws {
             let ms = dp(s, 16.0);
             self.glass(m, tint, Rect { x, y: top + (h - ms) / 2, w: ms, h: ms }, ms);
@@ -166,6 +126,15 @@ impl Mobile {
         if self.client.is_some() {
             self.hits.push((Rect { x: nx - dp(s, 4.0), y: top, w: cb.x + cb.w - nx + dp(s, 8.0), h }, Hit::Title));
         }
+        // Sliding, the words pass under the buttons, not over them.
+        if off != 0 {
+            let bg = self.theme.bg;
+            self.canvas.fill(Rect { x: 0, y: top, w: back.x + back.w, h }, bg);
+            self.canvas.icon_in(icons::CHEVRON_LEFT, back, dp(s, 22.0), c.text);
+            self.canvas.fill(Rect { x: info.x, y: top, w: w - info.x, h }, bg);
+            self.canvas.icon_in(icons::INFO, info, dp(s, 20.0), quiet);
+            self.canvas.icon_in(icons::MORE, more, dp(s, 20.0), quiet);
+        }
         // The strip: where it is.
         let sy = top + h;
         let strip = Rect { x: 0, y: sy, w, h: strip_h };
@@ -173,11 +142,31 @@ impl Mobile {
         // A band a shade off the bar (P3, the user's pick 2026-12-16): no line.
         self.canvas.fill(strip, mix(self.theme.bg, c.text, 10));
         let my = sy + (strip_h - sh) / 2;
+        // Where this terminal is among its workspace's: a dot each, its own
+        // lit, at the strip's middle (they do not slide).
+        let (n, at) = match self.workspaces.iter().find(|w| w.panes.contains(&id)) {
+            Some(ws) => {
+                let live: Vec<u64> = ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect();
+                (live.len(), live.iter().position(|p| *p == id).unwrap_or(0))
+            }
+            None => (0, 0),
+        };
+        if (2..=12).contains(&n) {
+            let (d, gap) = (dp(s, 5.0), dp(s, 5.0));
+            let total = n as i32 * d + (n as i32 - 1) * gap;
+            let x0 = (w - total) / 2;
+            for k in 0..n {
+                let r = Rect { x: x0 + k as i32 * (d + gap), y: sy + (strip_h - d) / 2, w: d, h: d };
+                self.canvas.round_fill(r, d / 2, if k == at { c.text } else { mix(self.theme.bg, c.text, 70) }, 255);
+            }
+        }
+        let pad_fixed = pad;
+        let pad = pad + off;
         // The machine, against the right edge: its icon in its color, its name.
         let host = self.machine();
         let hw = self.ty.sub.width(&host);
         let ms = dp(s, 13.0);
-        let hx = w - pad - hw;
+        let hx = w - pad_fixed - hw + off;
         self.canvas.text(&mut self.ty.sub, &host, hx as f32, my, c.dim, strip);
         let (mark, tint) = (self.machine_mark(&host), self.machine_color(&host));
         let mx = hx - dp(s, 6.0) - ms;

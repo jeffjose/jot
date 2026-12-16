@@ -190,8 +190,6 @@ pub(crate) struct Finger {
     last: (f32, f32),
     began: Instant,
     at: Instant,
-    /// Rows a second, as the finger last moved (for the flick).
-    speed: f32,
     carry: f32,
     gesture: Gesture,
 }
@@ -214,12 +212,15 @@ impl Mobile {
             TouchPhase::Ended | TouchPhase::Cancelled if self.pinch.is_some() => self.pinch_end(),
             TouchPhase::Started => {
                 let now = Instant::now();
-                self.finger = Some(Finger { id, from: (x, y), last: (x, y), began: now, at: now, speed: 0.0, carry: 0.0, gesture: Gesture::Undecided });
+                self.finger = Some(Finger { id, from: (x, y), last: (x, y), began: now, at: now, carry: 0.0, gesture: Gesture::Undecided });
                 // A touch stops a flick.
                 if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
                     t.fling = 0.0;
                 }
                 self.list_v = 0.0;
+                self.flick = None;
+                self.samples.clear();
+                self.track_y(y);
             }
             TouchPhase::Moved => {
                 let Some(mut f) = self.finger.filter(|f| f.id == id) else { return };
@@ -247,7 +248,6 @@ impl Mobile {
                         Gesture::Scroll
                     };
                 }
-                let dt = f.at.elapsed().as_secs_f32().max(0.001);
                 let side = self.drawer_w().max(1) as f32;
                 match f.gesture {
                     Gesture::Pan => self.pan_by(x - f.last.0, y - f.last.1),
@@ -269,7 +269,7 @@ impl Mobile {
                         if self.home && !self.page.open() && !self.finder.open() && !self.sheet.open() {
                             self.list_y -= y - f.last.1;
                             // Its speed, pixels a second, for the flick at the end.
-                            f.speed = 0.6 * f.speed + 0.4 * (-(y - f.last.1) / dt);
+                            self.track_y(y);
                         }
                         self.dirty = true;
                     }
@@ -277,7 +277,7 @@ impl Mobile {
                         // The content follows the finger: down shows what is above.
                         let line = self.tfont.cell_h.max(1) as f32;
                         f.carry += (y - f.last.1) / line;
-                        f.speed = 0.6 * f.speed + 0.4 * (-(y - f.last.1) / line / dt);
+                        self.track_y(y);
                         let n = f.carry.trunc();
                         if n != 0.0 {
                             f.carry -= n;
@@ -334,22 +334,9 @@ impl Mobile {
                         let keep = self.sheet.shown() > 0.6;
                         self.sheet.go(keep);
                     }
-                    Gesture::Scroll => {
-                        // A flick goes on (rows a second), slowing (draw::flow).
-                        if f.at.elapsed() < Duration::from_millis(80) && f.speed.abs() > 4.0 {
-                            if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
-                                t.fling = (f.speed * 1.1).clamp(-600.0, 600.0);
-                            }
-                            self.fling_at = Some(Instant::now());
-                        }
-                    }
-                    Gesture::List if self.home => {
-                        // The list too: pixels a second.
-                        if f.at.elapsed() < Duration::from_millis(80) && f.speed.abs() > 120.0 {
-                            self.list_v = (f.speed * 1.1).clamp(-12000.0, 12000.0);
-                            self.fling_at = Some(Instant::now());
-                        }
-                    }
+                    // A flick goes on, as Android's (fling.rs).
+                    Gesture::Scroll => self.fling_start(),
+                    Gesture::List if self.home => self.fling_start(),
                     // Sideways: the next terminal of the workspace (or the one
                     // before, round), sliding in from the side the finger left
                     // (the user: instant was confusing); not far enough, the
