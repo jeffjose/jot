@@ -1,7 +1,8 @@
 #!/bin/sh
 # jot on Android, day to day:
 #   android/dev.sh emu       start the emulator (crewdroid, headless) and wait for it
-#   android/dev.sh view      watch it in a window (scrcpy)
+#   android/dev.sh gui       the emulator in a window (instead of emu)
+#   android/dev.sh view      watch a headless one in a window (scrcpy)
 #   android/dev.sh build     build the APK (x86_64, for the emulator)
 #   android/dev.sh install   install it on the emulator
 #   android/dev.sh bridge    let the emulator reach this machine's session
@@ -27,6 +28,21 @@ emu)
     npx -y crewdroid up --count 1
     adb -s "$serial" wait-for-device
     echo "emulator up: $serial"
+    ;;
+gui)
+    # The same phone as `emu`, in a window of its own (one at a time on
+    # the port: a headless one is stopped first). Read-only, as crewdroid
+    # starts it: what is installed goes with it, so `go` again after.
+    if adb devices | grep -q "^$serial"; then
+        $adb emu kill >/dev/null 2>&1 || true
+        while adb devices | grep -q "^$serial"; do sleep 0.5; done
+    fi
+    port=${serial#emulator-}
+    setsid emulator -avd "${JOT_AVD:-crew-android-34-google_atd}" -port "$port" -gpu host -feature Vulkan \
+        -no-audio -no-boot-anim -read-only >"$here/target/emulator.log" 2>&1 &
+    adb -s "$serial" wait-for-device
+    until [ "$($adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do sleep 1; done
+    echo "emulator up in a window: $serial"
     ;;
 view)
     command -v scrcpy >/dev/null || { echo "scrcpy is not installed (sudo apt install scrcpy)"; exit 1; }
@@ -71,7 +87,7 @@ down)
     npx -y crewdroid down
     ;;
 *)
-    sed -n '2,13p' "$0"
+    sed -n '2,14p' "$0"
     exit 2
     ;;
 esac
