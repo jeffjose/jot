@@ -5265,6 +5265,52 @@ impl App {
         // one failed.
         // (A shell without marks has nothing to list: its command's chip
         // has no ⌄, a click on it its menu.)
+        // What the left side needs before the command gets any room: what
+        // goes first when a pane is narrow is the command and its clock,
+        // then the folder, then the name, then the project's half of the
+        // badge, the machine's last (the user, 2026-12-16). The ⌄, Stop and
+        // bell stay, small and what is clicked.
+        let folder = self.panes.get(&id).and_then(|p| p.pty.cwd()).map(|c| persist::shorten(&c));
+        let left_need = {
+            let (blk, p6, p7) = (self.px(18.0), self.px(6.0), self.px(7.0));
+            let mut w = pad;
+            let a = self.panes_area();
+            if !crate::quake_mode() && self.phone.is_none() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
+                w += b + self.px(8.0);
+            }
+            if roams {
+                w += b - self.px(2.0);
+            }
+            let m = crate::mux::split_id(id).0;
+            let host = self.login_badge(id).map(|(name, _)| name).or_else(|| {
+                self.machines.get(m).filter(|_| m > 0).map(|mach| {
+                    let host = mach.host.clone().unwrap_or_default();
+                    self.config.machine.iter().find(|s| s.host == host).map(|s| s.shown().to_string()).unwrap_or(host)
+                })
+            });
+            let project = self.badge_of(id).map(|(pr, _)| pr.name);
+            let mut parts = 0;
+            for n in [host, project].into_iter().flatten() {
+                parts += blk + p6 + self.fonts.ui.width(&n) + p7;
+            }
+            if parts > 0 {
+                w += parts + self.px(8.0);
+            }
+            if lead.0.is_some() {
+                w += self.px(16.0) + self.px(7.0);
+            }
+            // (A long name or folder is cut, not waited for: each counts
+            // for a fifth of the header at most.)
+            let cap = bar.w / 5;
+            let name = lead.1.as_deref().filter(|_| title_rest.is_empty() || bare_title).unwrap_or(&title_rest);
+            if !name.is_empty() && !title_is_command {
+                w += self.fonts.ui.width(name).min(cap) + self.px(10.0);
+            }
+            if let Some(dir) = &folder {
+                w += self.fonts.ui.width(dir).min(cap);
+            }
+            bar.x + w
+        };
         let listed = self.has_history(id) || self.running_job(id).is_some();
         let chip_end = (listed || doing.is_some()).then(|| {
             let cv = self.px(12.0);
@@ -5335,7 +5381,7 @@ impl App {
             let start = right - self.px(8.0) - fixed - words_w;
             // Words cut to under 24 px say nothing; a short word (vim) whole
             // is fine.
-            if (!worded || words_w >= full_w.min(self.px(24.0))) && start > bar.x + bar.w / 3 {
+            if (!worded || words_w >= full_w.min(self.px(24.0))) && start > (bar.x + bar.w / 3).max(left_need) {
                 let mut cx = start;
                 if let Some(m) = doing.mark {
                     self.canvas.icon_in(m, Rect { x: cx, y: bar.y + (h - iw) / 2, w: iw, h: iw }, iw, dim);
@@ -5453,7 +5499,10 @@ impl App {
                 }
             }
             let total: i32 = parts.iter().map(|p| p.0).sum();
-            let badge = Rect { x, y: bar.y + (h - bh) / 2, w: total.min((right - x) / 2).max(0), h: bh };
+            // Whole while it fits, the name and folder giving way first;
+            // narrower, cut from its end (the project's half before the
+            // machine's).
+            let badge = Rect { x, y: bar.y + (h - bh) / 2, w: total.min(right - self.px(8.0) - x).max(0), h: bh };
             let end = badge.x + badge.w;
             // The last part's fill under it all, rounded; the others over it,
             // the first rounded at its left only.
@@ -5536,7 +5585,7 @@ impl App {
         // (No pencil or cog under the pointer, G1: Rename and the rest are
         // the ⋮ menu by its ×; a double click on the header renames it.)
         // Its folder, dim, after its name: unless the name says it already.
-        if let Some(dir) = self.panes.get(&id).and_then(|p| p.pty.cwd()).map(|c| persist::shorten(&c)) {
+        if let Some(dir) = folder {
             let room = right - self.px(8.0) - after;
             if !caption.contains(&dir) && room > self.px(40.0) {
                 self.canvas.text_fit(&mut self.fonts.ui, &dir, after, ty, room, dim, bar);
