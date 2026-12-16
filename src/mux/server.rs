@@ -384,64 +384,45 @@ impl Pane {
         Held { pane: id, pid: self.pty.pid, cmd: self.cmd.clone(), log: self.log.encode(), tee: self.tee.as_ref().map(|t| t.state.clone()), queue: self.queue.clone() }
     }
 
-    /// The size viewer `c` gives it, made its own if it is not already.
-    /// Whether that changed it: every window showing it is then told, so
-    /// each draws it at the one size its program writes for, and each
-    /// fills its own pane with it all the same (rows from its scrollback
-    /// over it when the pane is taller, the rows by its cursor when shorter).
-    /// The window typed into last (`typed`) gives it its size, on this
-    /// machine or another, and keeps giving it as it is resized. Until one
-    /// is, a window here gives it rather than one on another machine (in
-    /// `afar`): what is done there does not reshape a terminal here under
-    /// its own window unless it is typed into there.
-    fn size_for(&mut self, c: u64, afar: &[u64], typed: bool) -> bool {
-        if typed && self.owner == Some(c) && self.owner_sized {
-            return false;
-        }
+    /// The size it has: the largest the windows showing it give, its width
+    /// the widest's and its height the tallest's (tmux's "largest"). Every
+    /// window then draws the one size its program writes for: one smaller
+    /// wraps its lines again to its own width (the mobile client) or shows
+    /// the rows by its cursor; one larger has room to spare. Typing in a
+    /// window changes nothing: a terminal watched in two places at once
+    /// keeps its size whichever is used (the user, 2026-12-15: "it can't be
+    /// last interacted"). A phone, which only views, gives none. Whether
+    /// that changed it: every window showing it is then told.
+    fn size_for(&mut self, _c: u64, _afar: &[u64], typed: bool) -> bool {
         if typed {
-            if self.owner != Some(c) {
-                self.owner = Some(c);
-                self.owner_sized = false;
-            }
-        }
-        let owner = self.owner.filter(|o| self.sizes.contains_key(o));
-        let others_here = || self.sizes.keys().any(|v| *v != c && !afar.contains(v));
-        if owner.is_some_and(|o| o != c) || (owner.is_none() && afar.contains(&c) && others_here()) {
             return false;
         }
-        let Some(s) = self.sizes.get(&c).copied() else { return false };
-        if s == self.size {
-            if self.owner == Some(c) {
-                self.owner_sized = true;
-            }
+        self.fit_largest()
+    }
+
+    /// The size made the largest of those the windows showing it give.
+    fn fit_largest(&mut self) -> bool {
+        let Some(s) = self.sizes.values().copied().reduce(|a, b| (a.0.max(b.0), a.1.max(b.1), (a.2 .0.max(b.2 .0), a.2 .1.max(b.2 .1)))) else { return false };
+        if s.0 == self.size.0 && s.1 == self.size.1 {
             return false;
         }
-        crate::debuglog::log(format!("session: pane {}: {}x{} -> {}x{}, window {c}'s", self.pty.pid, self.size.0, self.size.1, s.0, s.1));
+        crate::debuglog::log(format!("session: pane {}: {}x{} -> {}x{}, the largest showing it", self.pty.pid, self.size.0, self.size.1, s.0, s.1));
         self.pty.resize(s.0, s.1, s.2);
         self.log.size(s.0, s.1);
         self.size = s;
-        self.owner_sized = self.owner == Some(c);
         true
     }
 
-    /// Window `c` no longer shows it: if its size was the one, another
-    /// showing it gives the size. Whether that changed it.
-    fn drop_viewer(&mut self, c: u64, afar: &[u64]) -> bool {
+    /// Window `c` no longer shows it: the largest of the others gives the
+    /// size. Whether that changed it.
+    fn drop_viewer(&mut self, c: u64, _afar: &[u64]) -> bool {
         self.viewers.retain(|v| *v != c);
         self.sizes.remove(&c);
         if self.owner == Some(c) {
             self.owner = None;
             self.owner_sized = false;
         }
-        if self.sizes.values().any(|s| *s == self.size) {
-            return false;
-        }
-        // A window here first, then one from afar.
-        let here = self.viewers.iter().rev().find(|v| !afar.contains(v) && self.sizes.contains_key(v)).copied();
-        match here.or(self.viewers.last().copied()) {
-            Some(other) => self.size_for(other, afar, false),
-            None => false,
-        }
+        self.fit_largest()
     }
 
     fn size_msg(&self, pane: u64) -> ToClient {
