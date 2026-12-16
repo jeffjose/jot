@@ -80,6 +80,8 @@ enum Glyph {
     Icon(char),
     /// A workspace's mark, in its color.
     Mark(char, u32),
+    /// A machine: its icon in its color (the app's way, the user 2026-12-16).
+    Machine(char, u32),
 }
 
 struct Row {
@@ -242,7 +244,7 @@ impl Mobile {
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| m.0 != here)
-                    .map(|(i, m)| Row { glyph: Glyph::Icon(icons::MONITOR), line: m.0.clone(), under: String::new(), mono: false, right: String::new(), dot: None, warn: false, pick: Pick::Machine(i) })
+                    .map(|(i, m)| Row { glyph: Glyph::Machine(self.machine_mark(&m.0), self.machine_color(&m.0)), line: m.0.clone(), under: String::new(), mono: false, right: String::new(), dot: None, warn: false, pick: Pick::Machine(i) })
                     .collect();
                 out.push(sec("MACHINES", machines));
                 let folders = self.folders().into_iter().take(4).map(|f| Row { glyph: Glyph::Icon(icons::FOLDER), line: f.clone(), under: "New terminal here".into(), mono: false, right: String::new(), dot: None, warn: false, pick: Pick::Folder(f) }).collect();
@@ -646,6 +648,7 @@ impl Mobile {
         match row.glyph {
             Glyph::Icon(icon) => self.canvas.icon_in(icon, ib, dp(s, 18.0), if row.warn { 0xE5787A } else { c.text }),
             Glyph::Mark(m, color) => self.glass(m, color, ib, dp(s, 20.0)),
+            Glyph::Machine(m, color) => self.canvas.icon_in(m, ib, dp(s, 18.0), color),
         }
         let tx = ib.x + ib.w + dp(s, 14.0);
         let rw = if row.right.is_empty() { 0 } else { self.ty.sub.width(&row.right) + dp(s, 12.0) };

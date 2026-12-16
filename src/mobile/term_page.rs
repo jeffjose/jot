@@ -288,7 +288,14 @@ impl Mobile {
                     let vy = rr.y + (row_h - sub_h) / 2;
                     self.canvas.text(&mut self.ty.sub, k, (rr.x + dp(s, 14.0)) as f32, vy, c.dim, rr);
                     let vw = self.ty.sub.width(v).min(rr.w / 2 + dp(s, 30.0));
-                    self.canvas.text_fit(&mut self.ty.sub, v, rr.x + rr.w - dp(s, 14.0) - vw, vy, vw, c.text, rr);
+                    let vx = rr.x + rr.w - dp(s, 14.0) - vw;
+                    self.canvas.text_fit(&mut self.ty.sub, v, vx, vy, vw, c.text, rr);
+                    // The machine as everywhere: its icon in its color before its name.
+                    if *k == "Machine" {
+                        let ms = dp(s, 15.0);
+                        let (m, tint) = (self.machine_mark(v), self.machine_color(v));
+                        self.canvas.icon_in(m, Rect { x: vx - ms - dp(s, 6.0), y: rr.y + (row_h - ms) / 2, w: ms, h: ms }, ms, tint);
+                    }
                 }
             }
             Tab::Commands | Tab::Outline => {
