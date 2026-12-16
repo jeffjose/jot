@@ -136,7 +136,8 @@ impl Mobile {
         for k in 0..self.workspaces.len() {
             let (col, row) = ((k % 2) as i32, (k / 2) as i32);
             let r = Rect { x: px + col * (cw + gap), y: top + row * (cell_h + gap), w: cw, h: cell_h };
-            let lit = self.ws_filter == Some(k);
+            // Lit: the list's filter on the list; in a terminal, its own.
+            let lit = if self.home { self.ws_filter == Some(k) } else { self.current.is_some_and(|id| self.workspaces[k].panes.contains(&id)) };
             self.canvas.round_fill(r, dp(s, 12.0), mix(ground, c.text, if lit { 44 } else { 22 }), 255);
             let (m, tint, name) = (self.workspaces[k].mark, self.workspaces[k].tint, self.workspaces[k].name.clone());
             let count = self.workspaces[k].panes.iter().filter(|p| self.terms.contains_key(p)).count();

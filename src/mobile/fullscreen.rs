@@ -36,8 +36,17 @@ fn dist(p: (f32, f32), q: (f32, f32)) -> f32 {
 
 impl Mobile {
     /// Whether the terminal shown has a full-screen program up.
+    /// Claude Code draws on the alternate screen too, but is text to read:
+    /// it keeps the wrapping (it crashed the app in this view, 2026-12-16).
     pub(super) fn full_screen(&self) -> bool {
-        !self.home && self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.vt.alt_screen())
+        let Some(id) = self.current.filter(|_| !self.home) else { return false };
+        let Some(t) = self.terms.get(&id) else { return false };
+        if !t.vt.alt_screen() {
+            return false;
+        }
+        let name = self.name_of(id).to_lowercase();
+        let agent = ["claude", "codex", "gemini", "agy", "opus"].iter().any(|a| name.contains(a) || t.fg.to_lowercase().contains(a));
+        !agent
     }
 
     /// A second finger down on a full-screen program: a pinch begins.
@@ -154,14 +163,17 @@ impl Mobile {
             // Its shape the screen's, no larger than 72 by 96.
             let (most_w, most_h) = (dp(scale, 72.0) as f32, dp(scale, 96.0) as f32);
             let k = (most_w / gw as f32).min(most_h / gh as f32);
-            let (mw, mh) = ((gw as f32 * k).round() as i32, (gh as f32 * k).round() as i32);
-            let map = Rect { x: a.x + a.w - mw - dp(scale, 6.0), y: a.y + a.h - mh - dp(scale, 6.0), w: mw, h: mh.max(dp(scale, 16.0)) };
+            // At least 16 dp a side: a screen far wider than tall (or taller
+            // than wide) left a side of 2 px, and clamp(4, 2) aborted the app.
+            let least = dp(scale, 16.0);
+            let (mw, mh) = (((gw as f32 * k).round() as i32).max(least), ((gh as f32 * k).round() as i32).max(least));
+            let map = Rect { x: a.x + a.w - mw - dp(scale, 6.0), y: a.y + a.h - mh - dp(scale, 6.0), w: mw, h: mh };
             self.canvas.round_fill(map, dp(scale, 6.0), 0x000000, 150);
             self.canvas.ring(map, dp(scale, 6.0), 1, mix(self.theme.bg, c.text, 80));
             let vx = map.x + (px as f32 / gw as f32 * mw as f32) as i32;
             let vy = map.y + (py as f32 / gh as f32 * map.h as f32) as i32;
-            let vw = ((a.w as f32 / gw as f32 * mw as f32) as i32).clamp(4, mw);
-            let vh = ((a.h as f32 / gh as f32 * map.h as f32) as i32).clamp(4, map.h);
+            let vw = ((a.w as f32 / gw as f32 * mw as f32) as i32).clamp(2, mw);
+            let vh = ((a.h as f32 / gh as f32 * map.h as f32) as i32).clamp(2, map.h);
             self.canvas.ring(Rect { x: vx, y: vy, w: vw, h: vh }, dp(scale, 2.0), dp(scale, 1.5), c.text);
         }
     }

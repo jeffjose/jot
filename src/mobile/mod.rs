@@ -245,6 +245,9 @@ pub(super) enum Hit {
     /// A workspace chip on the landing page (None: All), and "+N ⌄".
     Chip(Option<usize>),
     MoreWs,
+    /// The landing page's filter field, and its ×.
+    HomeFilter,
+    HomeClear,
     /// A machine of the machines sheet: gone to.
     Machine(usize),
 }
@@ -296,6 +299,9 @@ pub struct Mobile {
     asked_close: bool,
     /// The landing page narrowed to one workspace (its chip).
     ws_filter: Option<usize>,
+    /// The landing page's filter: typed, and the keyboard its.
+    home_q: String,
+    home_q_on: bool,
     /// This terminal's page: its tab, the command lit, Find's field (typed,
     /// its keyboard, its lines kept per query).
     tab: term_page::Tab,
@@ -405,6 +411,8 @@ impl Mobile {
             picks: Vec::new(),
             asked_close: false,
             ws_filter: None,
+            home_q: String::new(),
+            home_q_on: false,
             tab: term_page::Tab::Overview,
             lit_cmd: None,
             tfind: String::new(),
@@ -740,6 +748,7 @@ impl Mobile {
 
     /// Terminal `id` shown.
     pub(super) fn show(&mut self, id: u64) {
+        self.home_q_on = false;
         if self.current != Some(id) {
             self.zoom = 1.0;
             self.pan = (0.0, 0.0);

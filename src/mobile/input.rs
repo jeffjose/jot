@@ -382,6 +382,20 @@ impl Mobile {
                 self.sheet_of = SheetOf::Machines;
                 self.sheet.go(true);
             }
+            // From a terminal (its workspace under its name): another
+            // workspace's terminal shown last, else its first.
+            Some(Hit::Chip(Some(wi))) if !self.home => {
+                self.sheet.go(false);
+                let found = self.workspaces.get(wi).map(|ws| (ws.name.clone(), self.prefs.recent.iter().copied().find(|r| ws.panes.contains(r)).or_else(|| ws.panes.iter().copied().find(|p| self.terms.contains_key(p)))));
+                match found {
+                    Some((name, Some(id))) => {
+                        self.show(id);
+                        self.say(&name);
+                    }
+                    Some((_, None)) => self.say("No terminals there"),
+                    None => {}
+                }
+            }
             Some(Hit::Chip(w)) => {
                 // A chip narrows the list to its workspace; again, or All,
                 // shows everything.
@@ -390,6 +404,15 @@ impl Mobile {
                 if self.sheet.open() {
                     self.sheet.go(false);
                 }
+            }
+            Some(Hit::HomeFilter) => {
+                self.home_q_on = true;
+                self.set_keyboard(true);
+            }
+            Some(Hit::HomeClear) => {
+                self.home_q.clear();
+                self.home_q_on = false;
+                self.set_keyboard(false);
             }
             Some(Hit::MoreWs) => {
                 self.sheet_of = SheetOf::Workspaces;
@@ -532,6 +555,37 @@ impl Mobile {
     }
 
     /// The next terminal of its workspace (1), or the one before (-1).
+    /// A key while the landing page's filter is up: Enter opens the first
+    /// terminal it leaves, Esc leaves the field.
+    pub(super) fn home_key(&mut self, named: Option<&winit::keyboard::NamedKey>, text: &str) {
+        use winit::keyboard::NamedKey;
+        match named {
+            Some(NamedKey::Backspace) => {
+                self.home_q.pop();
+            }
+            Some(NamedKey::Enter) => {
+                let q = self.home_q.trim().to_lowercase();
+                let first = self.workspaces.iter().flat_map(|w| w.panes.iter().copied()).chain(self.terms.keys().copied()).find(|id| self.terms.contains_key(id) && (self.name_of(*id).to_lowercase().contains(&q) || self.folder_of(*id).to_lowercase().contains(&q)));
+                if let Some(id) = first {
+                    self.home_q_on = false;
+                    self.set_keyboard(false);
+                    self.show(id);
+                }
+            }
+            Some(NamedKey::Escape) => {
+                self.home_q_on = false;
+                self.set_keyboard(false);
+            }
+            _ => {
+                if !text.is_empty() && !text.chars().any(|c| c.is_control()) {
+                    self.home_q.push_str(text);
+                    self.list_y = 0.0;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     /// The next terminal (`by` 1) or the one before (-1) of the shown one's
     /// workspace, from the last round to the first; one in no workspace
     /// goes along those in none. Its name said, as it changes.
@@ -760,6 +814,9 @@ impl Mobile {
         if self.right.want && self.tfind_on {
             return self.tfind_key(None, text);
         }
+        if self.home && self.home_q_on && !self.finder.want && !self.page.want {
+            return self.home_key(None, text);
+        }
         if self.finder.want {
             return self.finder_key(None, text);
         }
@@ -824,6 +881,14 @@ impl Mobile {
                 _ => None,
             };
             return self.settings_key(named.as_ref(), text);
+        }
+        // The landing page's filter: the keys are its field's.
+        if self.home && self.home_q_on && !self.finder.want && !self.page.want {
+            let named = match &event.logical_key {
+                WKey::Named(n) => Some(*n),
+                _ => None,
+            };
+            return self.home_key(named.as_ref(), text);
         }
         // This terminal's Find up: the keys are its field's.
         if self.right.want && self.tfind_on {

@@ -97,13 +97,35 @@ impl Mobile {
         let chev = dp(self.scale, 20.0);
         let used = self.canvas.text_fit(&mut self.ty.title, &title, x0, y0, room - chev, c.text, bar);
         let tone = if matches!(self.link, Link::Down(_)) { RED } else { c.dim };
-        self.canvas.text_fit(&mut self.ty.sub, &sub, x0, y0 + th, room, tone, bar);
+        // Under the name: its workspace (its mark, its name, ⌄: a tap picks
+        // another, the user's ask 2026-12-16), then where it is.
+        let ws = match (&self.link, self.current) {
+            (Link::Up, Some(id)) => self.workspaces.iter().find(|w| w.panes.contains(&id)).map(|w| (w.mark, w.tint, w.name.clone())),
+            _ => None,
+        };
+        let mut ws_hit = None;
+        let mut sx = x0;
+        if let Some((m, tint, name)) = ws.clone() {
+            let ms = dp(self.scale, 13.0);
+            self.glass(m, tint, Rect { x: sx, y: y0 + th + (sh - ms) / 2, w: ms, h: ms }, ms);
+            sx += ms + dp(self.scale, 5.0);
+            let end = self.canvas.text_fit(&mut self.ty.sub, &name, sx, y0 + th, room / 2, c.text, bar);
+            let cb = Rect { x: end + dp(self.scale, 1.0), y: y0 + th, w: dp(self.scale, 14.0), h: sh };
+            self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(self.scale, 11.0), c.dim);
+            ws_hit = Some(Rect { x: x0 - dp(self.scale, 4.0), y: y0 + th - dp(self.scale, 6.0), w: cb.x + cb.w - x0 + dp(self.scale, 10.0), h: sh + dp(self.scale, 14.0) });
+            sx = cb.x + cb.w + dp(self.scale, 4.0);
+        }
+        let rest = sub;
+        self.canvas.text_fit(&mut self.ty.sub, &rest, sx, y0 + th, (x0 + room - sx).max(0), tone, bar);
         // The title is the switcher's button: a ⌄ says so.
         if self.client.is_some() {
             let cb = Rect { x: used + dp(self.scale, 2.0), y: y0, w: chev, h: th };
             self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(self.scale, 16.0), c.dim);
             let whole = Rect { x: x0 - dp(self.scale, 4.0), y: top, w: room + dp(self.scale, 8.0), h };
             self.hits.push((whole, Hit::Title));
+            if let Some(r) = ws_hit {
+                self.hits.push((r, Hit::MoreWs));
+            }
         }
     }
 
@@ -365,7 +387,8 @@ impl Mobile {
         let chips_h = self.draw_chips(top + bar_h + dp(s, 2.0));
         // The list.
         // No foot: a new terminal is the + in the bar (the user: not made often).
-        let foot_h = self.bottom_inset();
+        // The foot: a field that narrows the list as it is typed in.
+        let foot_h = dp(s, 68.0) + self.bottom_inset();
         let list_top = top + bar_h + dp(s, 4.0) + chips_h;
         let list = Rect { x: 0, y: list_top, w, h: h - list_top - foot_h };
         // A group: its head, its tint (0: none), its mark, its terminals.
@@ -388,6 +411,15 @@ impl Mobile {
             loose.sort();
             if !loose.is_empty() {
                 groups.push(("Other terminals".into(), 0x8A8F98, None, loose));
+            }
+        }
+        // What the field has: the terminals whose name, folder or workspace has it.
+        let q = self.home_q.trim().to_lowercase();
+        if !q.is_empty() {
+            for g in groups.iter_mut() {
+                let head = g.0.to_lowercase();
+                let keep: Vec<u64> = g.3.iter().copied().filter(|id| head.contains(&q) || self.name_of(*id).to_lowercase().contains(&q) || self.folder_of(*id).to_lowercase().contains(&q)).collect();
+                g.3 = keep;
             }
         }
         groups.retain(|g| !g.3.is_empty());
@@ -440,6 +472,33 @@ impl Mobile {
                 y += row_h;
             }
         }
+        // The field, by the thumb.
+        let fy = h - foot_h;
+        self.canvas.fill(Rect { x: 0, y: fy, w, h: foot_h }, self.theme.bg);
+        let field = Rect { x: dp(s, 16.0), y: fy + dp(s, 10.0), w: w - dp(s, 32.0), h: dp(s, 46.0) };
+        self.canvas.round_fill(field, field.h / 2, mix(self.theme.bg, c.text, 22), 255);
+        let ib = Rect { x: field.x + dp(s, 14.0), y: field.y, w: dp(s, 20.0), h: field.h };
+        self.canvas.icon_in(icons::SEARCH, ib, dp(s, 17.0), c.dim);
+        let tx = ib.x + ib.w + dp(s, 10.0);
+        let body_h = self.ty.body.height;
+        let ty = field.y + (field.h - body_h) / 2;
+        let q = self.home_q.clone();
+        if q.is_empty() {
+            self.canvas.text(&mut self.ty.body, "Filter terminals", (tx + dp(s, 4.0)) as f32, ty, c.dim, field);
+            if self.home_q_on {
+                self.canvas.fill(Rect { x: tx, y: ty, w: dp(s, 2.0), h: body_h }, c.text);
+            }
+        } else {
+            let used = self.canvas.text_fit(&mut self.ty.body, &q, tx, ty, field.x + field.w - tx - dp(s, 48.0), c.text, field);
+            self.canvas.fill(Rect { x: used + dp(s, 1.0), y: ty, w: dp(s, 2.0), h: body_h }, c.text);
+            // × clears it.
+            let xb = Rect { x: field.x + field.w - dp(s, 44.0), y: field.y, w: dp(s, 40.0), h: field.h };
+            self.canvas.icon_in(icons::CLOSE, xb, dp(s, 16.0), c.dim);
+            self.hits.push((field, Hit::HomeFilter));
+            self.hits.push((xb, Hit::HomeClear));
+            return;
+        }
+        self.hits.push((field, Hit::HomeFilter));
     }
 
     fn draw_sheet(&mut self) {
