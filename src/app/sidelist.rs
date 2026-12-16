@@ -35,6 +35,8 @@ pub(super) struct SideList {
     /// Workspaces a machine's session holds, opened in the list: by the
     /// machine and their first terminal.
     held: std::collections::HashSet<(usize, u64)>,
+    /// The roamer's row folded by hand.
+    roam_folded: bool,
     /// Those found, as last drawn.
     found: Vec<SideHit>,
 }
@@ -132,6 +134,8 @@ enum Line {
     Term { at: usize, under: bool, end: String },
     /// A quiet line under a head with nothing under it.
     Empty(&'static str),
+    /// The roamer's row: opened or folded, its terminals' marks.
+    Roamer { open: bool, marks: Vec<(char, bool)> },
     /// Machine `k`'s Quake, not open here: its quake window's terminals, how
     /// many; a click shows them here.
     Quake { k: usize, i: usize, n: usize },
@@ -253,9 +257,16 @@ impl App {
         }
         // The roamer's: of no workspace, over them all.
         let roams: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.ws.is_none() && terms[i].t.pane.is_some_and(|p| self.roam_holds(p))).collect();
+        // A row of its own as Quake's, the pin its mark (as on its first
+        // pane's header), in no section: it is over every workspace and
+        // machine ("Sidebar · Roamer" on the "jot: left panel" canvas).
         if !roams.is_empty() {
-            out.push(Line::Head("Roamer".into(), String::new()));
-            out.extend(roams.into_iter().map(|at| Line::Term { at, under: false, end: String::new() }));
+            let open = !self.side_list.roam_folded;
+            let marks = roams.iter().map(|&i| (terms[i].icon(), agent(terms[i].t.prog).is_some())).collect();
+            out.push(Line::Roamer { open, marks });
+            if open {
+                out.extend(roams.into_iter().map(|at| Line::Term { at, under: true, end: String::new() }));
+            }
             out.push(Line::Gap(10.0));
         }
         // One shape on every machine (the "jot: left panel" canvas, the
@@ -649,6 +660,34 @@ impl App {
                         self.canvas.text_fit(&mut self.fonts.side_small, &n.sub, after, sy, right - after, quiet, clip);
                     }
                 }
+                Line::Roamer { open, marks } => {
+                    let hit = SideHit::FoldRoamer;
+                    if lit == Some(hit) {
+                        self.canvas.round_fill(row, px(6.0), hover, 255);
+                    }
+                    self.side_hits.push((row, hit));
+                    chevron(self, *open);
+                    self.canvas.icon_in(icons::PIN, mark_at(row.x + px(16.0), px(14.0)), px(14.0), c.dim);
+                    let mut right = row.x + row.w - px(8.0);
+                    if !*open {
+                        // Its terminals, a mark each; past six, how many more.
+                        let s = px(12.0);
+                        let more = marks.len().saturating_sub(6);
+                        if more > 0 {
+                            let words = format!("+{more}");
+                            right -= self.fonts.side_small.width(&words);
+                            self.canvas.text(&mut self.fonts.side_small, &words, right as f32, sy, c.dim, clip);
+                            right -= px(4.0);
+                        }
+                        for (icon, bright) in marks.iter().take(6).rev() {
+                            right -= s;
+                            self.canvas.icon_in(*icon, mark_at(right, s), s, if *bright { c.dim } else { mix(c.side, c.dim, 110) });
+                            right -= px(4.0);
+                        }
+                    }
+                    let x = row.x + px(38.0);
+                    self.canvas.text_fit(&mut self.fonts.side, "Roamer", x, ty, (right - px(4.0) - x).max(0), mix(c.dim, c.text, 150), clip);
+                }
                 Line::Quake { k, i, n } => {
                     let hit = SideHit::Workspace(super::foot::FootDot::There(*k, *i));
                     if lit == Some(hit) {
@@ -765,6 +804,7 @@ impl App {
                 let now = self.side_list.open.get(&id).copied().unwrap_or(self.ws().id == id);
                 self.side_list.open.insert(id, !now);
             }
+            SideHit::FoldRoamer => self.side_list.roam_folded = !self.side_list.roam_folded,
             SideHit::FoldHeld(k, first) => {
                 if !self.side_list.held.remove(&(k, first)) {
                     self.side_list.held.insert((k, first));

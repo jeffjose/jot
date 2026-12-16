@@ -36,6 +36,8 @@ pub enum SideHit {
     /// A workspace a machine's session holds that no pane here shows, by
     /// its machine and its first terminal there: folded or opened.
     FoldHeld(usize, u64),
+    /// The roamer's row: folded or opened.
+    FoldRoamer,
     /// Another machine's row at the list's foot: gone to.
     GoMachine(usize),
     /// Its cog, under the pointer: its settings, opened.
@@ -507,7 +509,7 @@ impl App {
             // where it was, a click.
             Some(hit @ (SideHit::Free(..) | SideHit::Pane(_))) => self.drag = Some(Drag::Side(SideCarry { hit, from: (x, y), moving: false, over: None, slot: None })),
             Some(SideHit::Settings) => self.open_settings(),
-            Some(hit @ (SideHit::Find | SideHit::FoldWs(_) | SideHit::FoldHeld(..) | SideHit::CloseIdle)) => self.side_list_click(hit),
+            Some(hit @ (SideHit::Find | SideHit::FoldWs(_) | SideHit::FoldHeld(..) | SideHit::FoldRoamer | SideHit::CloseIdle)) => self.side_list_click(hit),
             Some(SideHit::GoMachine(k)) => self.show_machine(k),
             Some(SideHit::MachineCog(k)) => self.machine_settings(k),
             // A machine's heading: its terminals folded away, or back; its
