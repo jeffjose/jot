@@ -83,14 +83,33 @@ pub(crate) enum Act {
     Copy,
     Insert,
     Open,
+    /// Ctrl K with its name to type.
+    Rename,
+    /// Ctrl K's Output scope.
+    Find,
+    Machines,
+    /// Claude asking: its first choice (1), or Esc.
+    Allow,
+    Deny,
 }
 
-/// The ⋮ sheet.
-pub(super) const ACTIONS: [Act; 6] = [Act::NewTerminal, Act::Paste, Act::Larger, Act::Smaller, Act::Keyboard, Act::Settings];
+/// The ⋮ sheet (H2 on the "jot: Android" canvas, the user's pick
+/// 2026-12-16): four tiles for what is done most, then rounded groups,
+/// the text size a stepper in its row, › where a page follows.
+pub(super) const TILES: [Act; 4] = [Act::CopyScreen, Act::Paste, Act::Rename, Act::NewTerminal];
+/// The tiles when Claude is asking for an answer.
+pub(super) const TILES_ASKED: [Act; 4] = [Act::Allow, Act::Deny, Act::CopyScreen, Act::Keyboard];
+pub(super) const THIS_TERMINAL: [Act; 4] = [Act::Larger, Act::Find, Act::CtrlC, Act::ToEnd];
+pub(super) const ELSEWHERE: [Act; 2] = [Act::Machines, Act::Settings];
 
 impl Act {
     pub fn icon(self) -> char {
         match self {
+            Act::Rename => icons::PENCIL,
+            Act::Find => icons::SEARCH,
+            Act::Machines => icons::MONITOR,
+            Act::Allow => icons::CHECK,
+            Act::Deny => icons::CLOSE,
             Act::NewTerminal => icons::PLUS,
             Act::Paste => icons::CLIPBOARD,
             Act::CtrlC => icons::STOP,
@@ -119,6 +138,11 @@ impl Act {
             Act::Copy => "Copy",
             Act::Insert => "Type it in the terminal",
             Act::Open => "Open",
+            Act::Rename => "Rename",
+            Act::Find => "Find in output",
+            Act::Machines => "Machines",
+            Act::Allow => "Allow",
+            Act::Deny => "Deny",
         }
     }
 
@@ -127,6 +151,8 @@ impl Act {
         match self {
             Act::CopyScreen => "Copy",
             Act::CtrlC => "Stop",
+            Act::NewTerminal => "New",
+            Act::Insert => "Type",
             other => other.word(),
         }
     }
@@ -348,7 +374,9 @@ impl Mobile {
             Some(Hit::Act(a)) => {
                 let from_sheet = self.sheet.open();
                 self.act(a);
-                if from_sheet {
+                // The text size's stepper stays to be stepped again; Machines
+                // turns the sheet into its own.
+                if from_sheet && !matches!(a, Act::Larger | Act::Smaller | Act::Machines) {
                     self.sheet.go(false);
                 }
             }
@@ -413,7 +441,7 @@ impl Mobile {
         let col = start + ((x - a.x) / cw).max(0) as usize;
         if line {
             let s: String = text.iter().collect::<String>().trim().to_string();
-            return (!s.is_empty()).then_some(Pick { text: s, kind: PickKind::Line });
+            return (!s.is_empty()).then_some(Pick { text: s, kind: PickKind::Line, at: (x, y) });
         }
         if text.get(col).is_none_or(|c| c.is_whitespace()) {
             return None;
@@ -437,7 +465,7 @@ impl Mobile {
         } else {
             PickKind::Word
         };
-        Some(Pick { text: s, kind })
+        Some(Pick { text: s, kind, at: (x, y) })
     }
 
     /// The next terminal of its workspace (1), or the one before (-1).
@@ -554,6 +582,24 @@ impl Mobile {
                     }
                 }
             }
+            Act::Rename => {
+                self.sheet.go(false);
+                self.open_finder();
+                self.pick(super::finder::Pick::Rename);
+            }
+            Act::Find => {
+                self.sheet.go(false);
+                self.open_finder();
+                self.pick(super::finder::Pick::Scope(super::finder::Scope::Output));
+            }
+            Act::Machines => {
+                self.sheet_of = SheetOf::Machines;
+                self.sheet.go(true);
+                return;
+            }
+            // Claude Code's choices are its numbers; Esc says no.
+            Act::Allow => self.send(b"1"),
+            Act::Deny => self.send(b"\x1b"),
         }
         self.dirty = true;
     }

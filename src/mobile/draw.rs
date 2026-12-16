@@ -512,59 +512,165 @@ impl Mobile {
         }
         let c = self.theme.chrome();
         let (w, h) = (self.canvas.width, self.canvas.height);
+        // A word picked: a bubble by the finger, the terminal left in view.
+        if let SheetOf::Pick(pick) = &self.sheet_of {
+            let pick = pick.clone();
+            let whole = Rect { x: 0, y: 0, w, h };
+            self.hits.push((whole, Hit::Scrim));
+            return self.draw_bubble(p, &pick);
+        }
         self.scrim(p);
         if self.sheet_of == SheetOf::Machines {
             return self.draw_machines(p);
         }
-        let row_h = dp(self.scale, 56.0);
-        let (title, quote, acts) = match &self.sheet_of {
-            SheetOf::Machines => return,
-            SheetOf::Actions => (self.current.map(|id| self.name_of(id)).unwrap_or_else(|| "jot".into()), None, input::ACTIONS.to_vec()),
-            SheetOf::Pick(p) => {
-                let kind = match p.kind {
-                    PickKind::Link => "Link",
-                    PickKind::Path => "Path",
-                    PickKind::Word => "Word",
-                    PickKind::Line => "Line",
-                };
-                let mut acts = vec![input::Act::Copy, input::Act::Insert];
-                if p.kind == PickKind::Link {
-                    acts.insert(0, input::Act::Open);
-                }
-                (kind.to_string(), Some(p.text.clone()), acts)
-            }
-        };
-        let quote_h = if quote.is_some() { dp(self.scale, 64.0) } else { 0 };
-        let sh = dp(self.scale, 28.0) + self.ty.title.height + dp(self.scale, 12.0) + quote_h + acts.len() as i32 * row_h + dp(self.scale, 16.0) + self.bottom_inset();
+        self.draw_actions(p, c);
+    }
+
+    /// The ⋮ sheet, H2 (the user's pick 2026-12-16): four tiles for what is
+    /// done most (Claude's answers when it asks), then rounded groups with
+    /// short heads, the text size a stepper in its row, › where a page
+    /// follows.
+    fn draw_actions(&mut self, p: f32, c: crate::theme::Chrome) {
+        let s = self.scale;
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        let asked = self.current.and_then(|id| self.terms.get(&id)).is_some_and(|t| t.waits.is_some());
+        let tiles = if asked { input::TILES_ASKED } else { input::TILES };
+        let groups: [(&str, &[input::Act]); 2] = [("THIS TERMINAL", &input::THIS_TERMINAL), ("ELSEWHERE", &input::ELSEWHERE)];
+        let (tile_h, row_h, head_h) = (dp(s, 72.0), dp(s, 50.0), self.ty.label.height + dp(s, 18.0));
+        let rows: i32 = groups.iter().map(|g| g.1.len() as i32).sum();
+        let sh = dp(s, 26.0) + tile_h + dp(s, 8.0) + groups.len() as i32 * head_h + rows * row_h + dp(s, 20.0) + self.bottom_inset();
         let y = h - (p * sh as f32).round() as i32;
         let ground = self.ground();
-        let panel = Rect { x: 0, y, w, h: sh + dp(self.scale, 24.0) };
-        self.canvas.round_fill(panel, dp(self.scale, 24.0), ground, 255);
+        let panel = Rect { x: 0, y, w, h: sh + dp(s, 24.0) };
+        self.canvas.round_fill(panel, dp(s, 24.0), ground, 255);
         self.hits.push((panel, Hit::Panel));
-        let grab = Rect { x: (w - dp(self.scale, 36.0)) / 2, y: y + dp(self.scale, 10.0), w: dp(self.scale, 36.0), h: dp(self.scale, 4.0) };
-        self.canvas.round_fill(grab, dp(self.scale, 2.0), mix(ground, c.text, 70), 255);
-        let tx = dp(self.scale, 24.0);
-        let ty0 = y + dp(self.scale, 28.0);
-        self.canvas.text_fit(&mut self.ty.title, &title, tx, ty0, w - 2 * tx, c.text, panel);
-        let mut ry = y + dp(self.scale, 28.0) + self.ty.title.height + dp(self.scale, 12.0);
-        if let Some(q) = quote {
-            let box_ = Rect { x: dp(self.scale, 16.0), y: ry, w: w - dp(self.scale, 32.0), h: quote_h - dp(self.scale, 12.0) };
-            self.canvas.round_fill(box_, dp(self.scale, 12.0), mix(ground, c.text, 22), 255);
-            let qy = box_.y + (box_.h - self.tfont.mono.height) / 2;
-            self.canvas.text_fit(&mut self.tfont.mono, &q, box_.x + dp(self.scale, 14.0), qy, box_.w - dp(self.scale, 28.0), c.text, box_);
-            ry += quote_h;
+        let grab = Rect { x: (w - dp(s, 36.0)) / 2, y: y + dp(s, 10.0), w: dp(s, 36.0), h: dp(s, 4.0) };
+        self.canvas.round_fill(grab, dp(s, 2.0), mix(ground, c.text, 70), 255);
+        // The tiles.
+        let pad = dp(s, 14.0);
+        let gap = dp(s, 8.0);
+        let tw = (w - 2 * pad - 3 * gap) / 4;
+        let ty0 = y + dp(s, 26.0);
+        let sub_h = self.ty.sub.height;
+        for (i, a) in tiles.iter().enumerate() {
+            let r = Rect { x: pad + i as i32 * (tw + gap), y: ty0, w: tw, h: tile_h };
+            self.canvas.round_fill(r, dp(s, 16.0), mix(ground, c.text, 26), 255);
+            let ib = Rect { x: r.x, y: r.y + dp(s, 12.0), w: r.w, h: dp(s, 24.0) };
+            self.canvas.icon_in(a.icon(), ib, dp(s, 20.0), c.text);
+            let word = a.short();
+            let ww = self.ty.sub.width(word);
+            self.canvas.text(&mut self.ty.sub, word, (r.x + (r.w - ww) / 2) as f32, r.y + r.h - dp(s, 12.0) - sub_h, c.text, r);
+            self.hits.push((r, Hit::Act(*a)));
         }
-        for a in acts {
-            let r = Rect { x: dp(self.scale, 8.0), y: ry, w: w - dp(self.scale, 16.0), h: row_h };
-            let ib = Rect { x: r.x + dp(self.scale, 12.0), y: r.y + (r.h - dp(self.scale, 24.0)) / 2, w: dp(self.scale, 24.0), h: dp(self.scale, 24.0) };
-            self.canvas.icon_in(a.icon(), ib, dp(self.scale, 20.0), c.text);
-            let ty = r.y + (r.h - self.ty.body.height) / 2;
-            let wx = (ib.x + ib.w + dp(self.scale, 18.0)) as f32;
-            self.canvas.text(&mut self.ty.body, a.word(), wx, ty, c.text, r);
-            self.hits.push((r, Hit::Act(a)));
-            ry += row_h;
+        let mut gy = ty0 + tile_h + dp(s, 8.0);
+        for (head, acts) in groups {
+            gy += dp(s, 10.0);
+            self.canvas.text(&mut self.ty.label, head, (pad + dp(s, 8.0)) as f32, gy, c.dim, panel);
+            gy += self.ty.label.height + dp(s, 8.0);
+            let card = Rect { x: pad, y: gy, w: w - 2 * pad, h: acts.len() as i32 * row_h };
+            self.canvas.round_fill(card, dp(s, 16.0), mix(ground, c.text, 16), 255);
+            for (i, a) in acts.iter().enumerate() {
+                let r = Rect { x: card.x, y: card.y + i as i32 * row_h, w: card.w, h: row_h };
+                self.action_row(r, *a, c);
+            }
+            gy += card.h;
         }
     }
+
+    /// A row of a group: its icon, its word, at its end a stepper (the
+    /// text size), › (a page follows) or what it is set to.
+    fn action_row(&mut self, r: Rect, a: input::Act, c: crate::theme::Chrome) {
+        let s = self.scale;
+        let ib = Rect { x: r.x + dp(s, 14.0), y: r.y + (r.h - dp(s, 22.0)) / 2, w: dp(s, 22.0), h: dp(s, 22.0) };
+        let body_h = self.ty.body.height;
+        let sub_h = self.ty.sub.height;
+        let (icon, word) = match a {
+            input::Act::Larger => (crate::canvas::icons::TEXT_SIZE, "Text size"),
+            other => (other.icon(), other.word()),
+        };
+        self.canvas.icon_in(icon, ib, dp(s, 18.0), c.dim);
+        let tx = ib.x + ib.w + dp(s, 14.0);
+        self.canvas.text(&mut self.ty.body, word, tx as f32, r.y + (r.h - body_h) / 2, c.text, r);
+        match a {
+            input::Act::Larger => {
+                // A− the step A+, each its own target.
+                let bw = dp(s, 40.0);
+                let bh = dp(s, 32.0);
+                let step = format!("{:+}", self.prefs.text_step).replace("+0", "0");
+                let sw = self.ty.sub.width(&step) + dp(s, 16.0);
+                let total = bw * 2 + sw;
+                let box_ = Rect { x: r.x + r.w - dp(s, 12.0) - total, y: r.y + (r.h - bh) / 2, w: total, h: bh };
+                self.canvas.round_fill(box_, dp(s, 10.0), mix(self.ground(), c.text, 34), 255);
+                let minus = Rect { x: box_.x, y: box_.y, w: bw, h: bh };
+                let plus = Rect { x: box_.x + bw + sw, y: box_.y, w: bw, h: bh };
+                for (rr, word) in [(minus, "A−"), (plus, "A+")] {
+                    let ww = self.ty.sub.width(word);
+                    self.canvas.text(&mut self.ty.sub, word, (rr.x + (rr.w - ww) / 2) as f32, rr.y + (bh - sub_h) / 2, c.text, rr);
+                }
+                self.canvas.text(&mut self.ty.sub, &step, (box_.x + bw + dp(s, 8.0)) as f32, box_.y + (bh - sub_h) / 2, c.dim, box_);
+                self.hits.push((minus, Hit::Act(input::Act::Smaller)));
+                self.hits.push((plus, Hit::Act(input::Act::Larger)));
+            }
+            input::Act::Find | input::Act::Machines | input::Act::Settings => {
+                if a == input::Act::Machines {
+                    let m = self.machine();
+                    let mw = self.ty.sub.width(&m);
+                    self.canvas.text(&mut self.ty.sub, &m, (r.x + r.w - dp(s, 40.0) - mw) as f32, r.y + (r.h - sub_h) / 2, c.dim, r);
+                }
+                let cb = Rect { x: r.x + r.w - dp(s, 34.0), y: r.y, w: dp(s, 22.0), h: r.h };
+                self.canvas.icon_in(crate::canvas::icons::CHEVRON_RIGHT, cb, dp(s, 14.0), c.dim);
+                self.hits.push((r, Hit::Act(a)));
+            }
+            _ => self.hits.push((r, Hit::Act(a))),
+        }
+    }
+
+    /// A word, path or link picked in the terminal: a dark bubble by the
+    /// finger (P1 on the canvas, dark as the rest, the user's note), Copy,
+    /// Type and, for a link, Open; above the finger, else below it.
+    fn draw_bubble(&mut self, p: f32, pick: &Pick) {
+        let c = self.theme.chrome();
+        let s = self.scale;
+        let w = self.canvas.width;
+        let mut acts = vec![input::Act::Copy, input::Act::Insert];
+        if pick.kind == PickKind::Link {
+            acts.push(input::Act::Open);
+        }
+        let sub_h = self.ty.sub.height;
+        let bh = dp(s, 44.0);
+        let widths: Vec<i32> = acts.iter().map(|a| self.ty.sub.width(a.short()) + dp(s, 28.0) + if *a == input::Act::Copy { dp(s, 22.0) } else { 0 }).collect();
+        let bw: i32 = widths.iter().sum::<i32>() + dp(s, 4.0);
+        let (fx, fy) = pick.at;
+        let x = (fx - bw / 2).clamp(dp(s, 8.0), (w - bw - dp(s, 8.0)).max(dp(s, 8.0)));
+        let above = fy - dp(s, 28.0) - bh;
+        let y = if above > self.top_inset() + dp(s, BAR) { above } else { fy + dp(s, 28.0) };
+        let alpha = (p.clamp(0.0, 1.0) * 255.0) as u32;
+        let ground = mix(self.theme.bg, c.text, 30);
+        let bubble = Rect { x, y, w: bw, h: bh };
+        // A shadow under it, then its edge and ground.
+        let shadow = Rect { x: x - dp(s, 2.0), y: y + dp(s, 3.0), w: bw + dp(s, 4.0), h: bh + dp(s, 4.0) };
+        self.canvas.round_fill(shadow, dp(s, 14.0), 0x000000, alpha * 90 / 255);
+        self.canvas.round_fill(bubble, dp(s, 12.0), mix(ground, c.text, 30), alpha);
+        let inner = Rect { x: x + 1, y: y + 1, w: bw - 2, h: bh - 2 };
+        self.canvas.round_fill(inner, dp(s, 11.0), ground, alpha);
+        let mut bx = x + dp(s, 2.0);
+        for (i, a) in acts.iter().enumerate() {
+            let r = Rect { x: bx, y, w: widths[i], h: bh };
+            if i > 0 {
+                self.canvas.fill(Rect { x: bx, y: y + dp(s, 10.0), w: 1.max(dp(s, 1.0)), h: bh - dp(s, 20.0) }, mix(ground, c.text, 40));
+            }
+            let mut tx = r.x + dp(s, 14.0);
+            if *a == input::Act::Copy {
+                let ib = Rect { x: tx, y: r.y, w: dp(s, 16.0), h: r.h };
+                self.canvas.icon_in(a.icon(), ib, dp(s, 15.0), c.text);
+                tx += dp(s, 22.0);
+            }
+            self.canvas.text(&mut self.ty.sub, a.short(), tx as f32, r.y + (bh - sub_h) / 2, c.text, r);
+            self.hits.push((r, Hit::Act(*a)));
+            bx += widths[i];
+        }
+    }
+
 
     /// A word said for a moment ("Copied"), over the bottom.
     fn draw_told(&mut self) {

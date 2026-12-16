@@ -86,6 +86,8 @@ pub(super) enum SheetOf {
 pub(super) struct Pick {
     pub text: String,
     pub kind: PickKind,
+    /// Where the finger was: the bubble shows by it.
+    pub at: (i32, i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

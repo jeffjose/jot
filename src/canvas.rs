@@ -4665,6 +4665,7 @@ pub mod icons {
     pub const CHEVRON_LEFT: char = '\u{e366}';
     /// On a phone: the keyboard, shown or put away.
     pub const KEYBOARD: char = '\u{e367}';
+    pub const TEXT_SIZE: char = '\u{e368}';
     /// A path's card (app::card): what the path is, by its name.
     pub const FILE: char = '\u{e340}';
     pub const FOLDER: char = '\u{e341}';
