@@ -18,6 +18,7 @@ mod finder;
 mod home;
 mod term_page;
 mod answers;
+mod fullscreen;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -304,6 +305,14 @@ pub struct Mobile {
     tfind_cache: (String, Vec<String>),
     /// The choices of a menu at the foot of the terminal shown (answers.rs).
     answers: Vec<(u8, String)>,
+    /// A full-screen program's view (fullscreen.rs): its zoom past fit, where
+    /// it is panned to, two fingers on it, its font at that size, the last
+    /// tap (a double tap fits it again).
+    zoom: f32,
+    pan: (f32, f32),
+    pinch: Option<fullscreen::Pinch>,
+    zfont: Option<(i32, Fonts)>,
+    last_tap: Option<Instant>,
     /// Settings' page shown, and its search: typed, and the keyboard its.
     set_page: settings::SetPage,
     set_query: String,
@@ -402,6 +411,11 @@ impl Mobile {
             tfind_on: false,
             tfind_cache: (String::new(), Vec::new()),
             answers: Vec::new(),
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            pinch: None,
+            zfont: None,
+            last_tap: None,
             set_page: settings::SetPage::Top,
             set_query: String::new(),
             set_searching: false,
@@ -726,6 +740,10 @@ impl Mobile {
 
     /// Terminal `id` shown.
     pub(super) fn show(&mut self, id: u64) {
+        if self.current != Some(id) {
+            self.zoom = 1.0;
+            self.pan = (0.0, 0.0);
+        }
         if self.prefs.last != Some(id) || self.prefs.recent.first() != Some(&id) {
             self.prefs.last = Some(id);
             self.prefs.recent.retain(|r| *r != id);

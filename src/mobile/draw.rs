@@ -121,6 +121,10 @@ impl Mobile {
             self.canvas.text(&mut self.ty.body, says, (a.x + (a.w - tw) / 2) as f32, a.y + a.h / 3, c.dim, a);
             return;
         };
+        // A full-screen program: drawn whole, never wrapped (fullscreen.rs).
+        if self.full_screen() {
+            return self.draw_full(a, id);
+        }
         let theme = self.theme;
         let Mobile { terms, canvas, tfont, wrapped, .. } = self;
         let Some(t) = terms.get_mut(&id) else { return };

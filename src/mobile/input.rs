@@ -174,6 +174,8 @@ pub(super) enum Gesture {
     List,
     /// The sheet, held.
     Sheet,
+    /// A full-screen program zoomed in: the view follows the finger.
+    Pan,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -197,6 +199,14 @@ impl Mobile {
         let slop = dp(self.scale, 8.0) as f32;
         let edge = dp(self.scale, 28.0) as f32;
         match phase {
+            // A second finger on a full-screen program: a pinch.
+            TouchPhase::Started if self.full_screen() && self.finger.is_some_and(|f| f.id != id) => {
+                if let Some(f) = self.finger.take() {
+                    self.pinch_start((f.id, f.last), (id, (x, y)));
+                }
+            }
+            TouchPhase::Moved if self.pinch.is_some() => self.pinch_move(id, (x, y)),
+            TouchPhase::Ended | TouchPhase::Cancelled if self.pinch.is_some() => self.pinch_end(),
             TouchPhase::Started => {
                 let now = Instant::now();
                 self.finger = Some(Finger { id, from: (x, y), last: (x, y), began: now, at: now, speed: 0.0, carry: 0.0, gesture: Gesture::Undecided });
@@ -219,6 +229,8 @@ impl Mobile {
                         if sideways { Gesture::Right(self.right.shown()) } else { Gesture::List }
                     } else if self.home {
                         Gesture::List
+                    } else if self.full_screen() && self.zoom > 1.0 && f.from.0 >= edge {
+                        Gesture::Pan
                     } else if sideways && f.from.0 < edge && dx > 0.0 {
                         Gesture::Back
                     } else if sideways && f.from.0 > w - edge && dx < 0.0 && self.current.is_some() {
@@ -232,6 +244,7 @@ impl Mobile {
                 let dt = f.at.elapsed().as_secs_f32().max(0.001);
                 let side = self.drawer_w().max(1) as f32;
                 match f.gesture {
+                    Gesture::Pan => self.pan_by(x - f.last.0, y - f.last.1),
                     Gesture::Right(start) => {
                         self.right.held = Some(start - dx / side);
                         self.dirty = true;
@@ -275,7 +288,15 @@ impl Mobile {
                 let dx = x - f.from.0;
                 match f.gesture {
                     Gesture::Undecided if f.began.elapsed() >= LONG => self.long_press(x, y),
-                    Gesture::Undecided => self.tap(x, y),
+                    // Two taps on a full-screen program: back to fit.
+                    Gesture::Undecided if self.full_screen() && self.term_area().contains(x as i32, y as i32) && self.last_tap.is_some_and(|t| t.elapsed() < Duration::from_millis(320)) => {
+                        self.last_tap = None;
+                        self.unzoom();
+                    }
+                    Gesture::Undecided => {
+                        self.last_tap = Some(Instant::now());
+                        self.tap(x, y);
+                    }
                     // In from the left edge, far enough: back to the list.
                     Gesture::Back => {
                         if dx > self.canvas.width as f32 / 5.0 {
