@@ -566,13 +566,13 @@ impl App {
         // The machine's chip.
         let k = self.foot_machine();
         let machine = self.machine_name(k);
-        let micon = icons::MONITOR;
+        let (micon, mtint) = self.machine_mark(k);
         let (ih, cih) = (px(16.0), px(12.0));
         let ch = px(24.0).min(h - px(6.0));
         let cw = px(9.0) + ih + px(7.0) + self.fonts.ui.width(&machine) + px(6.0) + cih + px(8.0);
         let chip = Rect { x: x0, y: (h - ch) / 2, w: cw.min((x1 - x0).max(0)), h: ch };
         self.canvas.round_fill(chip, px(6.0), mix(c.side, c.text, if lit == Some(TitleHit::Machine) { 18 } else { 9 }), 255);
-        self.canvas.icon_in(micon, Rect { x: chip.x + px(9.0), y: chip.y + (ch - ih) / 2, w: ih, h: ih }, ih, c.dim);
+        self.canvas.icon_in(micon, Rect { x: chip.x + px(9.0), y: chip.y + (ch - ih) / 2, w: ih, h: ih }, ih, mtint.unwrap_or(c.dim));
         let mx = chip.x + px(9.0) + ih + px(7.0);
         let after = self.canvas.text_fit(&mut self.fonts.ui, &machine, mx, ty, (chip.x + chip.w - mx - cih - px(14.0)).max(0), c.text, bar);
         self.canvas.icon_in(icons::CHEVRON_DOWN, Rect { x: after + px(6.0), y: chip.y + (ch - cih) / 2, w: cih, h: cih }, cih, c.dim);

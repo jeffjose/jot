@@ -481,7 +481,8 @@ impl App {
                     }
                     self.side_hits.push((row, hit));
                     let s = px(14.0);
-                    self.canvas.icon_in(icons::MONITOR, mark_at(row.x + px(16.0), s), s, c.dim);
+                    let (mark, tint) = self.machine_mark(*k);
+                    self.canvas.icon_in(mark, mark_at(row.x + px(16.0), s), s, tint.unwrap_or(c.dim));
                     let name = self.machine_name(*k);
                     let mut right = row.x + row.w - px(8.0);
                     if *k > 0 {

@@ -628,7 +628,9 @@ impl App {
             // a dot at its right (M3 on the "jot: not built yet" canvas).
             let tx = row.x + px(30.0);
             let ib = px(16.0);
-            self.canvas.icon_in(icons::MONITOR, Rect { x: row.x + px(7.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, c.dim);
+            // In its own color, as its panes' badges.
+            let (mark, tint) = self.machine_mark(k);
+            self.canvas.icon_in(mark, Rect { x: row.x + px(7.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, tint.unwrap_or(c.dim));
             if k > 0 && !row.contains(self.pointer.0, self.pointer.1) {
                 dot(self, row.x + row.w - px(16.0), y, hl.color());
             }
@@ -661,7 +663,7 @@ impl App {
             dot(self, row.x + row.w - px(16.0), y, Health::Idle.color());
             let tx = row.x + px(30.0);
             let ib = px(16.0);
-            self.canvas.icon_in(icons::MONITOR, Rect { x: row.x + px(7.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, c.faint);
+            self.canvas.icon_in(icons::PROJECT[2], Rect { x: row.x + px(7.0), y: y + (row_h - ib) / 2, w: ib, h: ib }, ib, mix(c.panel, self.host_color(h), 150));
             self.canvas.text_fit(&mut self.fonts.ui, h, tx, y + (row_h - uh) / 2, (row.x + row.w - px(22.0) - tx).max(0), c.dim, row);
             hits.push((row, HostHit::Use(h.clone())));
             y += row_h;

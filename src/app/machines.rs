@@ -148,6 +148,17 @@ impl App {
         self.split_with(Dir::Across, Start { cmd: format!("{editor}{at} {quoted}"), cwd, pane: None, host: None, key: None });
     }
 
+    /// Machine `k`'s mark where it is listed (the title bar's chip, the
+    /// machine panel, the sidebar): another one's as its panes' badges have
+    /// it, Solar's server in its own color; this one's, the monitor, with
+    /// no color (None: the list's own ink).
+    pub(super) fn machine_mark(&self, k: usize) -> (char, Option<u32>) {
+        match self.machines.get(k).filter(|_| k > 0).and_then(|m| m.host.as_deref()) {
+            Some(host) => (crate::canvas::icons::PROJECT[2], Some(self.host_color(host))),
+            None => (crate::canvas::icons::MONITOR, None),
+        }
+    }
+
     /// A machine's badge color, by its host as ssh is given it: the one
     /// Settings › Machines gives it (by host or by the name shown), else one
     /// picked by its name, the same every day (theme::machine_tint).
