@@ -214,6 +214,7 @@ impl Mobile {
                 if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
                     t.fling = 0.0;
                 }
+                self.list_v = 0.0;
             }
             TouchPhase::Moved => {
                 let Some(mut f) = self.finger.filter(|f| f.id == id) else { return };
@@ -256,6 +257,8 @@ impl Mobile {
                     Gesture::List => {
                         if self.home && !self.page.open() && !self.finder.open() && !self.sheet.open() {
                             self.list_y -= y - f.last.1;
+                            // Its speed, pixels a second, for the flick at the end.
+                            f.speed = 0.6 * f.speed + 0.4 * (-(y - f.last.1) / dt);
                         }
                         self.dirty = true;
                     }
@@ -312,11 +315,19 @@ impl Mobile {
                         self.sheet.go(keep);
                     }
                     Gesture::Scroll => {
-                        // A flick goes on, rows a frame.
+                        // A flick goes on (rows a second), slowing (draw::flow).
                         if f.at.elapsed() < Duration::from_millis(80) && f.speed.abs() > 4.0 {
                             if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
-                                t.fling = f.speed / 60.0 * 1.6;
+                                t.fling = (f.speed * 1.1).clamp(-600.0, 600.0);
                             }
+                            self.fling_at = Some(Instant::now());
+                        }
+                    }
+                    Gesture::List if self.home => {
+                        // The list too: pixels a second.
+                        if f.at.elapsed() < Duration::from_millis(80) && f.speed.abs() > 120.0 {
+                            self.list_v = (f.speed * 1.1).clamp(-12000.0, 12000.0);
+                            self.fling_at = Some(Instant::now());
                         }
                     }
                     // On the app bar: back to the terminal shown before, as Alt Tab.

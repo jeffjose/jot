@@ -9,6 +9,9 @@ use crate::vt::{self, Cell, RowEvent, ScrollCache};
 const GREEN: u32 = 0x3DDC84;
 const AMBER: u32 = 0xF0B43C;
 const RED: u32 = 0xE5484D;
+/// A flick's speed falls to 1/e in this many seconds (Android's lists
+/// glide about as long).
+const FRICTION: f32 = 0.45;
 
 impl Mobile {
     pub(super) fn draw(&mut self) {
@@ -41,20 +44,47 @@ impl Mobile {
         mix(self.theme.bg, self.theme.chrome().text, 14)
     }
 
-    /// A flick's scroll going on, slowing.
+    /// A flick's scroll going on, slowing as Android's lists do: by time,
+    /// not by frame (it lost 10% a frame, gone in a tenth of a second: the
+    /// user found it "highly friction"). The terminal in rows a second, the
+    /// list in pixels a second, each losing about two thirds a second.
     fn flow(&mut self) {
-        let Some(id) = self.current else { return };
-        let Some(t) = self.terms.get_mut(&id) else { return };
-        if t.fling.abs() <= 0.05 {
-            t.fling = 0.0;
-            return;
+        let Some(at) = self.fling_at else { return };
+        let now = Instant::now();
+        let dt = now.duration_since(at).as_secs_f32().min(0.05);
+        self.fling_at = Some(now);
+        let keep = (-dt / FRICTION).exp();
+        let mut moving = false;
+        if let Some(t) = self.current.filter(|_| !self.home).and_then(|c| self.terms.get_mut(&c)) {
+            if t.fling.abs() > 1.5 {
+                self.fling_carry += t.fling * dt;
+                let n = self.fling_carry.trunc();
+                if n != 0.0 {
+                    self.fling_carry -= n;
+                    t.vt.scroll(n as isize);
+                }
+                t.fling *= keep;
+                moving = true;
+            } else {
+                t.fling = 0.0;
+            }
         }
-        let n = t.fling.trunc() as isize;
-        if n != 0 {
-            t.vt.scroll(n);
-            t.fling -= n as f32;
+        if self.home && self.list_v.abs() > 20.0 {
+            let before = self.list_y;
+            self.list_y += self.list_v * dt;
+            self.list_v *= keep;
+            // Stopped at an end (draw_home clamps it): no more to slide.
+            if self.list_y <= 0.0 || self.list_y >= self.list_most || (self.list_y - before).abs() < 0.01 {
+                self.list_v = 0.0;
+            }
+            moving = true;
+        } else {
+            self.list_v = 0.0;
         }
-        t.fling *= 0.90;
+        if !moving {
+            self.fling_at = None;
+            self.fling_carry = 0.0;
+        }
     }
 
     /// The dark behind a panel, as far as it is out.
@@ -407,42 +437,7 @@ impl Mobile {
         let top = self.top_inset();
         let bar_h = dp(s, BAR);
         let px = dp(s, 20.0);
-        // The machine, as a button: its name, ⌄, and how it is.
-        let name = self.machine();
-        let ty = top + (bar_h - self.ty.title.height) / 2;
-        // As the desktop's sidebar has a machine (the user: the badge only
-        // where it is meant, most times the icon): its icon in its color,
-        // then its name.
-        let ms = dp(s, 22.0);
-        let (mark, tint) = (self.machine_mark(&name), self.machine_color(&name));
-        self.canvas.icon_in(mark, Rect { x: px, y: top + (bar_h - ms) / 2, w: ms, h: ms }, ms, tint);
-        let end = self.canvas.text(&mut self.ty.title, &name, (px + ms + dp(s, 10.0)) as f32, ty, c.text, Rect { x: 0, y: top, w, h: bar_h });
-        let chev = Rect { x: end + dp(s, 4.0), y: ty, w: dp(s, 20.0), h: self.ty.title.height };
-        self.canvas.icon_in(icons::CHEVRON_DOWN, chev, dp(s, 16.0), c.dim);
-        let (dot, _) = match &self.link {
-            Link::Up => (GREEN, ""),
-            Link::Reaching => (AMBER, ""),
-            Link::Down(_) => (RED, ""),
-        };
-        let dr = dp(s, 8.0);
-        self.canvas.round_fill(Rect { x: chev.x + chev.w + dp(s, 6.0), y: ty + (self.ty.title.height - dr) / 2, w: dr, h: dr }, dr / 2, dot, 255);
-        self.hits.push((Rect { x: 0, y: top, w: chev.x + chev.w + dp(s, 24.0), h: bar_h }, Hit::Machines));
-        let b = dp(s, 48.0);
-        let set = Rect { x: w - dp(s, 6.0) - b, y: top + (bar_h - b) / 2, w: b, h: b };
-        self.canvas.icon_in(icons::SETTINGS, set, dp(s, 22.0), c.text);
-        self.hits.push((set, Hit::Act(input::Act::Settings)));
-        let find = Rect { x: set.x - b, ..set };
-        self.canvas.icon_in(icons::SEARCH, find, dp(s, 22.0), c.text);
-        self.hits.push((find, Hit::Title));
-        let new = Rect { x: find.x - b, ..find };
-        self.canvas.icon_in(icons::PLUS, new, dp(s, 22.0), c.text);
-        self.hits.push((new, Hit::Act(input::Act::NewTerminal)));
-        if let Link::Down(why) = &self.link {
-            let why = why.clone();
-            self.canvas.text_fit(&mut self.ty.sub, &why, px, top + bar_h - dp(s, 4.0), w - 2 * px, RED, Rect { x: 0, y: top, w, h: bar_h + dp(s, 24.0) });
-        }
-        // The workspaces as chips, by last use, two rows at most.
-        let chips_h = self.draw_chips(top + bar_h + dp(s, 2.0));
+        let chips_h = self.draw_home_top();
         // The list.
         // No foot: a new terminal is the + in the bar (the user: not made often).
         // The foot: a field that narrows the list as it is typed in.
@@ -494,6 +489,7 @@ impl Mobile {
         let head_h = dp(s, 44.0);
         let total: i32 = groups.iter().map(|g| head_h + g.3.len() as i32 * row_h).sum::<i32>() + dp(s, 16.0);
         let most = (total - list.h).max(0) as f32;
+        self.list_most = most;
         self.list_y = self.list_y.clamp(0.0, most);
         let mut y = list.y - self.list_y as i32;
         for (name, tint, mark, panes) in groups {
@@ -530,6 +526,9 @@ impl Mobile {
                 y += row_h;
             }
         }
+        // The top again over rows that slid up under it.
+        self.canvas.fill(Rect { x: 0, y: 0, w, h: list.y }, self.theme.bg);
+        self.draw_home_top();
         // The field, by the thumb.
         let fy = h - foot_h;
         self.canvas.fill(Rect { x: 0, y: fy, w, h: foot_h }, self.theme.bg);
@@ -845,5 +844,55 @@ mod tests {
         let mut l = cells(s);
         fit_stretch(&mut l, 30);
         assert_eq!(text(&l), s);
+    }
+}
+
+impl Mobile {
+    /// The landing page's top: the machine, +, search, settings, the
+    /// workspace chips; their height. Drawn again over the list after it,
+    /// so rows sliding up under it do not show through.
+    fn draw_home_top(&mut self) -> i32 {
+        let c = self.theme.chrome();
+        let s = self.scale;
+        let w = self.canvas.width;
+        let top = self.top_inset();
+        let bar_h = dp(s, BAR);
+        let px = dp(s, 20.0);
+        // The machine, as a button: its name, ⌄, and how it is.
+        let name = self.machine();
+        let ty = top + (bar_h - self.ty.title.height) / 2;
+        // As the desktop's sidebar has a machine (the user: the badge only
+        // where it is meant, most times the icon): its icon in its color,
+        // then its name.
+        let ms = dp(s, 22.0);
+        let (mark, tint) = (self.machine_mark(&name), self.machine_color(&name));
+        self.canvas.icon_in(mark, Rect { x: px, y: top + (bar_h - ms) / 2, w: ms, h: ms }, ms, tint);
+        let end = self.canvas.text(&mut self.ty.title, &name, (px + ms + dp(s, 10.0)) as f32, ty, c.text, Rect { x: 0, y: top, w, h: bar_h });
+        let chev = Rect { x: end + dp(s, 4.0), y: ty, w: dp(s, 20.0), h: self.ty.title.height };
+        self.canvas.icon_in(icons::CHEVRON_DOWN, chev, dp(s, 16.0), c.dim);
+        let (dot, _) = match &self.link {
+            Link::Up => (GREEN, ""),
+            Link::Reaching => (AMBER, ""),
+            Link::Down(_) => (RED, ""),
+        };
+        let dr = dp(s, 8.0);
+        self.canvas.round_fill(Rect { x: chev.x + chev.w + dp(s, 6.0), y: ty + (self.ty.title.height - dr) / 2, w: dr, h: dr }, dr / 2, dot, 255);
+        self.hits.push((Rect { x: 0, y: top, w: chev.x + chev.w + dp(s, 24.0), h: bar_h }, Hit::Machines));
+        let b = dp(s, 48.0);
+        let set = Rect { x: w - dp(s, 6.0) - b, y: top + (bar_h - b) / 2, w: b, h: b };
+        self.canvas.icon_in(icons::SETTINGS, set, dp(s, 22.0), c.text);
+        self.hits.push((set, Hit::Act(input::Act::Settings)));
+        let find = Rect { x: set.x - b, ..set };
+        self.canvas.icon_in(icons::SEARCH, find, dp(s, 22.0), c.text);
+        self.hits.push((find, Hit::Title));
+        let new = Rect { x: find.x - b, ..find };
+        self.canvas.icon_in(icons::PLUS, new, dp(s, 22.0), c.text);
+        self.hits.push((new, Hit::Act(input::Act::NewTerminal)));
+        if let Link::Down(why) = &self.link {
+            let why = why.clone();
+            self.canvas.text_fit(&mut self.ty.sub, &why, px, top + bar_h - dp(s, 4.0), w - 2 * px, RED, Rect { x: 0, y: top, w, h: bar_h + dp(s, 24.0) });
+        }
+        // The workspaces as chips, by last use, two rows at most.
+        self.draw_chips(top + bar_h + dp(s, 2.0))
     }
 }

@@ -342,6 +342,13 @@ pub struct Mobile {
     sheet: Slide,
     /// The list, scrolled.
     list_y: f32,
+    /// Flicks going on: the list's speed (pixels a second), when they last
+    /// moved, the terminal's part of a row not yet scrolled, how far the
+    /// list can go.
+    list_v: f32,
+    fling_at: Option<Instant>,
+    fling_carry: f32,
+    list_most: f32,
     keyboard: bool,
     ctrl: bool,
     /// The key row's Alt, held for the next key.
@@ -452,6 +459,10 @@ impl Mobile {
             home: true,
             sheet: Slide::new(),
             list_y: 0.0,
+            list_v: 0.0,
+            fling_at: None,
+            fling_carry: 0.0,
+            list_most: 0.0,
             keyboard: false,
             ctrl: false,
             alt: false,
@@ -999,7 +1010,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
+        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.fling_at.is_some()
     }
 }
 
