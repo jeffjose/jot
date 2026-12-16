@@ -571,6 +571,9 @@ impl Mobile {
                 self.set_keyboard(on);
             }
             Act::Settings => {
+                self.set_page = super::settings::SetPage::Top;
+                self.set_query.clear();
+                self.set_searching = false;
                 self.page.go(true);
             }
             Act::CopyScreen => {
@@ -678,6 +681,9 @@ impl Mobile {
     /// Text from the keyboard (Android's, as a whole): with the key row's
     /// Ctrl held, its first letter as that control character.
     pub(super) fn type_text(&mut self, text: &str) {
+        if self.page.want && self.set_searching {
+            return self.settings_key(None, text);
+        }
         if self.finder.want {
             return self.finder_key(None, text);
         }
@@ -721,7 +727,7 @@ impl Mobile {
         let back = matches!(event.logical_key, WKey::Named(NamedKey::GoBack | NamedKey::BrowserBack)) || matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::BrowserBack));
         if back {
             if self.page.open() {
-                self.page.go(false);
+                self.settings_back();
             } else if self.finder.open() || self.sheet.open() || self.right.open() {
                 self.close_over();
             } else {
@@ -734,6 +740,14 @@ impl Mobile {
         // Its text, kept a moment: an input method may say it again.
         if !text.is_empty() {
             self.keyed = Some((text.to_string(), Instant::now()));
+        }
+        // Settings' search up: the keys are its field's.
+        if self.page.want && self.set_searching {
+            let named = match &event.logical_key {
+                WKey::Named(n) => Some(*n),
+                _ => None,
+            };
+            return self.settings_key(named.as_ref(), text);
         }
         // The switcher up: the keys are its field's.
         if self.finder.want {

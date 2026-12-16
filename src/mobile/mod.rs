@@ -283,6 +283,10 @@ pub struct Mobile {
     asked_close: bool,
     /// The landing page narrowed to one workspace (its chip).
     ws_filter: Option<usize>,
+    /// Settings' page shown, and its search: typed, and the keyboard its.
+    set_page: settings::SetPage,
+    set_query: String,
+    set_searching: bool,
     out_cache: (String, Vec<(u64, String)>),
     /// The terminal shown, as last drawn to the phone's width: its lines,
     /// and where each row on screen comes from in them (a tap is traced
@@ -371,6 +375,9 @@ impl Mobile {
             picks: Vec::new(),
             asked_close: false,
             ws_filter: None,
+            set_page: settings::SetPage::Top,
+            set_query: String::new(),
+            set_searching: false,
             out_cache: (String::from("\u{0}"), Vec::new()),
             wrapped: Wrapped::default(),
             terms: HashMap::new(),

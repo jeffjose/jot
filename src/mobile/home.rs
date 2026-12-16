@@ -150,7 +150,7 @@ impl Mobile {
 
     /// A machine's color, as the desktop's badges: the one config.toml
     /// gives it, else one picked by its name.
-    fn machine_color(&self, name: &str) -> u32 {
+    pub(super) fn machine_color(&self, name: &str) -> u32 {
         self.config
             .machine
             .iter()
