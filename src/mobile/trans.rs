@@ -92,3 +92,22 @@ impl Mobile {
         self.canvas.pixels = out;
     }
 }
+
+impl Mobile {
+    /// What the finger is on, a light over it as a button pressed; let go,
+    /// it fades in 160 ms.
+    pub(super) fn draw_pressed(&mut self) {
+        let Some((r, up)) = self.pressed else { return };
+        let k = match up {
+            None => 1.0,
+            Some(at) => 1.0 - at.elapsed().as_secs_f32() / 0.16,
+        };
+        if k <= 0.0 {
+            self.pressed = None;
+            return;
+        }
+        let c = self.theme.chrome();
+        let radius = dp(self.scale, 12.0).min(r.h / 2);
+        self.canvas.round_fill(r, radius, c.text, (k * 30.0) as u32);
+    }
+}

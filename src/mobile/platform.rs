@@ -175,3 +175,31 @@ pub fn buzz(kind: Buzz) {
     #[cfg(not(target_os = "android"))]
     let _ = kind;
 }
+
+/// The app to the background (Activity.moveTaskToBack), as Back does at
+/// an app's first screen.
+pub fn to_background() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = with_env(|env, activity| {
+            env.call_method(activity, "moveTaskToBack", "(Z)Z", &[true.into()])?;
+            Ok(())
+        });
+    }
+}
+
+/// Whether Android says "Copied" itself (13 and on show the clipboard's
+/// own note): then the app does not say it again.
+pub fn says_copied() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::OnceLock;
+        static SDK: OnceLock<i32> = OnceLock::new();
+        let sdk = *SDK.get_or_init(|| {
+            std::process::Command::new("getprop").arg("ro.build.version.sdk").output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0)
+        });
+        sdk >= 33
+    }
+    #[cfg(not(target_os = "android"))]
+    false
+}

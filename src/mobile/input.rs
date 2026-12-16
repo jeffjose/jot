@@ -213,6 +213,9 @@ impl Mobile {
             TouchPhase::Started => {
                 let now = Instant::now();
                 self.finger = Some(Finger { id, from: (x, y), last: (x, y), began: now, at: now, carry: 0.0, gesture: Gesture::Undecided });
+                // What is under the finger lights, as a button pressed.
+                self.pressed = self.hits.iter().rev().find(|(r, _)| r.contains(x as i32, y as i32)).filter(|(_, h)| !matches!(h, Hit::Panel | Hit::Scrim)).map(|(r, _)| (*r, None));
+                self.dirty = true;
                 // A touch stops a flick.
                 if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
                     t.fling = 0.0;
@@ -227,6 +230,8 @@ impl Mobile {
                 let Some(mut f) = self.finger.filter(|f| f.id == id) else { return };
                 let (dx, dy) = (x - f.from.0, y - f.from.1);
                 if f.gesture == Gesture::Undecided && (dx.abs() > slop || dy.abs() > slop) {
+                    // Moved: no press, a scroll or a swipe.
+                    self.pressed = None;
                     let sideways = dx.abs() > dy.abs();
                     let w = self.canvas.width as f32;
                     f.gesture = if self.page.open() || self.finder.open() {
@@ -300,6 +305,10 @@ impl Mobile {
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 let Some(f) = self.finger.take().filter(|f| f.id == id) else { return };
+                // Let go: the press fades.
+                if let Some(p) = &mut self.pressed {
+                    p.1 = Some(Instant::now());
+                }
                 if phase == TouchPhase::Cancelled {
                     // Whatever the finger held settles where it was going.
                     self.right.go(self.right.shown() > 0.5);
@@ -689,6 +698,10 @@ impl Mobile {
     }
 
     pub(super) fn say(&mut self, word: &str) {
+        // Android 13 and on say a copy themselves; once is enough.
+        if word.starts_with("Copied") && platform::says_copied() {
+            return;
+        }
         self.told = Some((word.to_string(), Instant::now()));
     }
 
@@ -887,8 +900,19 @@ impl Mobile {
                 self.settings_back();
             } else if self.finder.open() || self.sheet.open() || self.right.open() {
                 self.close_over();
-            } else {
+            } else if !self.home {
                 self.go_home();
+            } else if self.home_q_on || !self.home_q.is_empty() {
+                // On the list: its filter first.
+                self.home_q.clear();
+                self.home_q_on = false;
+                self.set_keyboard(false);
+            } else if self.ws_filter.is_some() {
+                self.ws_filter = None;
+            } else {
+                // Nothing left to close: the app to the background, as
+                // Android's own do (it did nothing).
+                platform::to_background();
             }
             self.dirty = true;
             return;

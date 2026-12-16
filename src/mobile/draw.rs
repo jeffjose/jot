@@ -33,6 +33,7 @@ impl Mobile {
         self.draw_settings();
         self.draw_finder();
         self.draw_told();
+        self.draw_pressed();
         self.page_blend();
     }
 

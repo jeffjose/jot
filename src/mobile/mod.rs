@@ -372,6 +372,8 @@ pub struct Mobile {
     over_most: f32,
     /// The list giving way to a terminal, or back (trans.rs).
     trans: Option<trans::Trans>,
+    /// What the finger is on, lit as pressed; when it let go (it fades).
+    pressed: Option<(Rect, Option<Instant>)>,
     slide: Option<(Instant, f32)>,
     keyboard: bool,
     ctrl: bool,
@@ -495,6 +497,7 @@ impl Mobile {
             over_v: 0.0,
             over_most: 0.0,
             trans: None,
+            pressed: None,
             slide: None,
             keyboard: false,
             ctrl: false,
@@ -1078,7 +1081,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.flick.is_some() || self.page_moving() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
+        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.flick.is_some() || self.page_moving() || self.pressed.is_some() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
     }
 }
 
