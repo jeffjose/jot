@@ -615,6 +615,9 @@ impl Filter {
         let mut prefix_mask = [0u64; 128];
         if ascii && needle_bytes.len() > 1 {
             for (idx, &b) in needle_bytes[..needle_bytes.len() - 1].iter().enumerate() {
+                // Only the x86_64 mask needs where it is (an ARM build, a phone).
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = idx;
                 if case_sensitive {
                     prefix_lut[b as usize] = true;
                     #[cfg(target_arch = "x86_64")]

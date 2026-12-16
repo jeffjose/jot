@@ -41,6 +41,17 @@ android_logger = "0.14"
 [build-dependencies]
 vergen-gitcl = "10.0.3"
 
+# build.rs is jot's: its bindgen switch (making src/ghostty_sys.rs again) is
+# the desktop crate's, named here so the build script's cfg is known.
+[features]
+bindgen = []
+
+# jot's desktop entry (main(), the session's server, the `jot` commands) is
+# never called on Android, so all that only it uses is dead here; the
+# desktop build still warns of what is dead there.
+[lints.rust]
+dead_code = "allow"
+
 [profile.release]
 opt-level = 3
 panic = "abort"
