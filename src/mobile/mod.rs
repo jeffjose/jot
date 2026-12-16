@@ -14,6 +14,7 @@ mod draw;
 mod input;
 pub(crate) mod platform;
 mod settings;
+mod finder;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -92,11 +93,13 @@ pub(super) struct Prefs {
     pub keyboard_on_tap: bool,
     /// The terminal last shown, shown again on opening.
     pub last: Option<u64>,
+    /// The terminals shown, the latest first: the switcher's Recent.
+    pub recent: Vec<u64>,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { text_step: 0, key_row: true, keyboard_on_tap: true, last: None }
+        Prefs { text_step: 0, key_row: true, keyboard_on_tap: true, last: None, recent: Vec::new() }
     }
 }
 
@@ -190,6 +193,11 @@ pub(super) enum Hit {
     /// A command of the right panel's list: gone back to.
     Command(usize),
     Set(settings::SetHit),
+    /// The app bar's title: the switcher.
+    Title,
+    /// The switcher's field, and a terminal it lists.
+    Search,
+    Found(u64),
 }
 
 /// The interface's type at its sizes (density-independent, times the
@@ -229,6 +237,9 @@ pub struct Mobile {
     resume: Option<u64>,
     /// A word copied, said for a moment.
     told: Option<(String, Instant)>,
+    /// The switcher, and what is typed in it.
+    finder: Slide,
+    query: String,
     /// The smaller text a wide terminal is shown in, by its columns and room.
     view: Option<((u16, i32), Fonts)>,
     /// How the terminal shown was last laid out: its cells and its first row.
@@ -250,6 +261,11 @@ pub struct Mobile {
     mods: winit::keyboard::ModifiersState,
     /// The desktop's pointer, where it is (a finger when pressed).
     pointer: (f32, f32),
+    /// The text of the key last typed, and when: an input method saying it
+    /// again is not typed twice.
+    keyed: Option<(String, Instant)>,
+    /// The frame last sent to the screen, to send only what changed.
+    shown: Vec<u32>,
 }
 
 /// dp: density-independent pixels, the phone's own measure.
@@ -285,6 +301,8 @@ impl Mobile {
             sheet_of: SheetOf::Actions,
             resume: None,
             told: None,
+            finder: Slide::new(),
+            query: String::new(),
             view: None,
             grid: (1, 1, 0),
             terms: HashMap::new(),
@@ -301,6 +319,8 @@ impl Mobile {
             dirty: true,
             mods: Default::default(),
             pointer: (0.0, 0.0),
+            keyed: None,
+            shown: Vec::new(),
         }
     }
 
@@ -608,11 +628,14 @@ impl Mobile {
 
     /// Terminal `id` shown.
     pub(super) fn show(&mut self, id: u64) {
-        self.current = Some(id);
-        if self.prefs.last != Some(id) {
+        if self.prefs.last != Some(id) || self.prefs.recent.first() != Some(&id) {
             self.prefs.last = Some(id);
+            self.prefs.recent.retain(|r| *r != id);
+            self.prefs.recent.insert(0, id);
+            self.prefs.recent.truncate(12);
             self.prefs.save();
         }
+        self.current = Some(id);
         if let Some(t) = self.terms.get_mut(&id) {
             t.vt.scroll_to_bottom();
             t.fling = 0.0;
@@ -660,10 +683,36 @@ impl Mobile {
 
     fn present(&mut self) {
         let whole = Rect { x: 0, y: 0, w: self.canvas.width, h: self.canvas.height };
+        // Only the rows that changed since the frame before go to the GPU:
+        // the whole of a phone's screen is 10 MB a frame.
+        let (w, h) = (self.canvas.width.max(1) as usize, self.canvas.height.max(1) as usize);
+        let mut damage = Vec::new();
+        if self.shown.len() != self.canvas.pixels.len() {
+            damage.push(whole);
+        } else {
+            let mut run: Option<usize> = None;
+            for y in 0..=h {
+                let changed = y < h && self.shown[y * w..(y + 1) * w] != self.canvas.pixels[y * w..(y + 1) * w];
+                match (changed, run) {
+                    (true, None) => run = Some(y),
+                    (false, Some(from)) => {
+                        damage.push(Rect { x: 0, y: from as i32, w: w as i32, h: (y - from) as i32 });
+                        run = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if damage.is_empty() {
+            return;
+        }
+        self.shown.clone_from(&self.canvas.pixels);
         if let Some(g) = self.gpu.as_mut() {
-            if g.present(&self.canvas, &[whole], &[]) {
+            if g.present(&self.canvas, &damage, &[]) {
                 return;
             }
+            // Not shown this time: all of it next time.
+            self.shown.clear();
         }
         let Some(surface) = self.surface.as_mut() else { return };
         let (w, h) = (self.canvas.width.max(1) as u32, self.canvas.height.max(1) as u32);
@@ -695,8 +744,13 @@ impl ApplicationHandler for Mobile {
             self.ty = Self::interface(&self.config, self.scale);
             let size = window.inner_size();
             self.canvas.resize(size.width.max(1) as i32, size.height.max(1) as i32);
-            self.gpu = unsafe { crate::gpu::Gpu::new(&window, event_loop.owned_display_handle(), size.width.max(1), size.height.max(1)) };
-            if self.gpu.is_none() && !cfg!(target_os = "android") {
+            // The Android emulator's GPU loses part of what is uploaded to
+            // it (rows of the last frame left on screen): there, the CPU's
+            // way. JOT_CPU=1 asks for it anywhere.
+            let cpu = std::env::var_os("JOT_CPU").is_some() || (cfg!(target_os = "android") && emulator());
+            self.gpu = if cpu { None } else { unsafe { crate::gpu::Gpu::new(&window, event_loop.owned_display_handle(), size.width.max(1), size.height.max(1)) } };
+            self.shown.clear();
+            if self.gpu.is_none() {
                 if let Ok(ctx) = softbuffer::Context::new(window.clone()) {
                     self.surface = softbuffer::Surface::new(&ctx, window.clone()).ok();
                 }
@@ -736,6 +790,7 @@ impl ApplicationHandler for Mobile {
                 if let Some(g) = self.gpu.as_mut() {
                     g.resize(s.width.max(1), s.height.max(1));
                 }
+                self.shown.clear();
                 self.fit();
                 self.redraw();
             }
@@ -766,7 +821,15 @@ impl ApplicationHandler for Mobile {
                 self.scroll_lines(lines);
             }
             WindowEvent::KeyboardInput { event, .. } => self.key(event),
-            WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.type_text(&text),
+
+
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                // The key just typed, said again by an input method: once.
+                let again = self.keyed.take().is_some_and(|(k, at)| k == text && at.elapsed() < Duration::from_millis(80));
+                if !again {
+                    self.type_text(&text);
+                }
+            }
             _ => {}
         }
         if self.dirty {
@@ -785,7 +848,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.drawer.moving() || self.sheet.moving() || self.right.moving() || self.page.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
+        self.drawer.moving() || self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
     }
 }
 
@@ -794,4 +857,9 @@ impl Mobile {
 pub fn run(event_loop: EventLoop<()>, host: Option<String>) {
     let mut m = Mobile::new(event_loop.create_proxy(), host);
     let _ = event_loop.run_app(&mut m);
+}
+
+/// Whether this is the Android emulator (its hardware is "ranchu").
+fn emulator() -> bool {
+    std::process::Command::new("getprop").arg("ro.hardware").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ranchu")
 }

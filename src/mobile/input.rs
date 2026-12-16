@@ -160,7 +160,7 @@ impl Mobile {
                 if f.gesture == Gesture::Undecided && (dx.abs() > slop || dy.abs() > slop) {
                     let sideways = dx.abs() > dy.abs();
                     let w = self.canvas.width as f32;
-                    f.gesture = if self.page.open() {
+                    f.gesture = if self.page.open() || self.finder.open() {
                         Gesture::List
                     } else if self.sheet.open() {
                         Gesture::Sheet
@@ -250,6 +250,12 @@ impl Mobile {
                             }
                         }
                     }
+                    // On the app bar: back to the terminal shown before, as Alt Tab.
+                    Gesture::Swipe if f.from.1 < (self.top_inset() + dp(self.scale, 56.0)) as f32 && dx.abs() > self.canvas.width as f32 / 6.0 => {
+                        if let Some(prev) = self.prefs.recent.iter().copied().find(|r| Some(*r) != self.current && self.terms.contains_key(r)) {
+                            self.show(prev);
+                        }
+                    }
                     Gesture::Swipe if dx.abs() > self.canvas.width as f32 / 5.0 => self.next(if dx < 0.0 { 1 } else { -1 }),
                     _ => {}
                 }
@@ -277,7 +283,9 @@ impl Mobile {
     }
 
     fn close_over(&mut self) {
-        if self.sheet.open() {
+        if self.finder.open() {
+            self.close_finder();
+        } else if self.sheet.open() {
             self.sheet.go(false);
         } else if self.right.open() {
             self.right.go(false);
@@ -319,6 +327,9 @@ impl Mobile {
                 self.right.go(false);
             }
             Some(Hit::Set(h)) => self.set_do(h),
+            Some(Hit::Title) => self.open_finder(),
+            Some(Hit::Search) => self.set_keyboard(true),
+            Some(Hit::Found(id)) => self.found(id),
             None => {
                 // On the terminal: a link, a path or a word there is picked, in
                 // its sheet; else the keyboard, to type.
@@ -544,6 +555,9 @@ impl Mobile {
     /// Text from the keyboard (Android's, as a whole): with the key row's
     /// Ctrl held, its first letter as that control character.
     pub(super) fn type_text(&mut self, text: &str) {
+        if self.finder.want {
+            return self.finder_key(None, text);
+        }
         if self.ctrl {
             if let Some(c) = text.chars().next().filter(|c| c.is_ascii_alphabetic() || "@[\\]^_ ".contains(*c)) {
                 self.ctrl = false;
@@ -572,7 +586,7 @@ impl Mobile {
         if back {
             if self.page.open() {
                 self.page.go(false);
-            } else if self.sheet.open() || self.right.open() || self.drawer.open() {
+            } else if self.finder.open() || self.sheet.open() || self.right.open() || self.drawer.open() {
                 self.close_over();
             } else {
                 self.drawer.go(true);
@@ -581,6 +595,18 @@ impl Mobile {
             return;
         }
         let text = event.text.as_deref().unwrap_or("");
+        // Its text, kept a moment: an input method may say it again.
+        if !text.is_empty() {
+            self.keyed = Some((text.to_string(), Instant::now()));
+        }
+        // The switcher up: the keys are its field's.
+        if self.finder.want {
+            let named = match &event.logical_key {
+                WKey::Named(n) => Some(*n),
+                _ => None,
+            };
+            return self.finder_key(named.as_ref(), text);
+        }
         if self.ctrl && !text.is_empty() {
             return self.type_text(text);
         }

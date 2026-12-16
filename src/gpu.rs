@@ -366,14 +366,22 @@ impl Gpu {
         // same horizontal span `[x0, x1)` (e.g. 60 consecutive dirty terminal rows)
         // into a single `queue.write_texture` staging upload.
         let mut pending: Option<(u32, u32, u32, u32)> = None;
+        // In slices of at most 256 rows: one upload of a whole phone's
+        // screen (10 MB) came through the Android emulator's GPU with rows
+        // missing, the last frame's left in them.
         let flush = |queue: &wgpu::Queue, tex: &wgpu::Texture, r: (u32, u32, u32, u32)| {
             let (x0, y0, x1, y1) = r;
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
-                bytes,
-                wgpu::TexelCopyBufferLayout { offset: (y0 * row + x0 * 4) as u64, bytes_per_row: Some(row), rows_per_image: None },
-                wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
-            );
+            let mut y = y0;
+            while y < y1 {
+                let h = (y1 - y).min(256);
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d { x: x0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    bytes,
+                    wgpu::TexelCopyBufferLayout { offset: (y * row + x0 * 4) as u64, bytes_per_row: Some(row), rows_per_image: None },
+                    wgpu::Extent3d { width: x1 - x0, height: h, depth_or_array_layers: 1 },
+                );
+                y += h;
+            }
         };
         for d in damage {
             let x0 = d.x.clamp(0, canvas.width) as u32;

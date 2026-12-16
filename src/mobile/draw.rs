@@ -26,6 +26,7 @@ impl Mobile {
         self.draw_right();
         self.draw_sheet();
         self.draw_settings();
+        self.draw_finder();
         self.draw_told();
     }
 
@@ -88,9 +89,17 @@ impl Mobile {
         let th = self.ty.title.height;
         let sh = self.ty.sub.height;
         let y0 = top + (h - th - sh) / 2;
-        self.canvas.text_fit(&mut self.ty.title, &title, x0, y0, room, c.text, bar);
+        let chev = dp(self.scale, 20.0);
+        let used = self.canvas.text_fit(&mut self.ty.title, &title, x0, y0, room - chev, c.text, bar);
         let tone = if matches!(self.link, Link::Down(_)) { RED } else { c.dim };
         self.canvas.text_fit(&mut self.ty.sub, &sub, x0, y0 + th, room, tone, bar);
+        // The title is the switcher's button: a ⌄ says so.
+        if self.client.is_some() {
+            let cb = Rect { x: used + dp(self.scale, 2.0), y: y0, w: chev, h: th };
+            self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(self.scale, 16.0), c.dim);
+            let whole = Rect { x: x0 - dp(self.scale, 4.0), y: top, w: room + dp(self.scale, 8.0), h };
+            self.hits.push((whole, Hit::Title));
+        }
     }
 
     fn draw_terminal(&mut self) {
@@ -210,7 +219,7 @@ impl Mobile {
     /// A row of a panel: an icon in its tile, a line and a dim one under it,
     /// lit when it is the one in use; `dot` at its end.
     #[allow(clippy::too_many_arguments)]
-    fn panel_row(&mut self, r: Rect, clip: Rect, icon: char, line: &str, under: &str, lit: bool, dot: Option<u32>) {
+    pub(super) fn panel_row(&mut self, r: Rect, clip: Rect, icon: char, line: &str, under: &str, lit: bool, dot: Option<u32>) {
         let c = self.theme.chrome();
         let ground = self.ground();
         if lit {
