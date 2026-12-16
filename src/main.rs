@@ -324,6 +324,34 @@ fn main() {
     std::process::exit(0);
 }
 
+/// jot on Android (first cut, android/README.md): Android's NativeActivity
+/// loads libjot.so and calls this. A window on the session of the machine
+/// named in JOT_HOST (woodwind), one pane at a time comes later: for now
+/// jot as it is, to try the stack (libghostty, jot's drawing, Vulkan, the
+/// session's protocol) on a phone.
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(android: winit::platform::android::activity::AndroidApp) {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("jot"));
+    std::panic::set_hook(Box::new(|p| log::error!("panic: {p}")));
+    // jot keeps its files where the app may write: its own folder.
+    let data = android.internal_data_path().unwrap_or_else(|| std::path::PathBuf::from("/data/local/tmp"));
+    for (var, sub) in [("HOME", ""), ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "share"), ("XDG_RUNTIME_DIR", "run")] {
+        let dir = data.join(sub);
+        let _ = std::fs::create_dir_all(&dir);
+        // SAFETY: before any thread of jot's starts.
+        unsafe { std::env::set_var(var, &dir) };
+    }
+    let host = std::env::var("JOT_HOST").unwrap_or_else(|_| "woodwind".into());
+    log::info!("jot {} on Android, a window on {host}'s session", version());
+    vt::set_up();
+    let config = persist::load_config();
+    let event_loop = EventLoop::<()>::with_user_event().with_android_app(android).build().expect("event loop");
+    let mut app = app::App::new(event_loop.create_proxy(), config, None, Some(host));
+    event_loop.run_app(&mut app).expect("event loop");
+}
+
 /// `jot setup`: jot in the desktop's list of programs, with its icon,
 /// for the user who runs it.
 fn setup() {

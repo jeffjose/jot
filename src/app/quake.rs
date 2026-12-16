@@ -12,11 +12,15 @@ use winit::window::WindowLevel;
 
 /// The quake window: no frame, kept hidden until it is placed.
 pub(super) fn attributes() -> winit::window::WindowAttributes {
-    use winit::platform::wayland::WindowAttributesExtWayland;
-    use winit::platform::x11::WindowAttributesExtX11;
     let attrs = window_attributes("jot", LogicalSize::new(1200.0, 400.0)).with_decorations(false).with_visible(false);
-    let attrs = WindowAttributesExtX11::with_name(attrs, "jot-quake", "jot-quake");
-    WindowAttributesExtWayland::with_name(attrs, "jot-quake", "jot-quake")
+    #[cfg(not(target_os = "android"))]
+    let attrs = {
+        use winit::platform::wayland::WindowAttributesExtWayland;
+        use winit::platform::x11::WindowAttributesExtX11;
+        let attrs = WindowAttributesExtX11::with_name(attrs, "jot-quake", "jot-quake");
+        WindowAttributesExtWayland::with_name(attrs, "jot-quake", "jot-quake")
+    };
+    attrs
 }
 
 /// How the quake window is to be, from the settings.

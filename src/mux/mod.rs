@@ -1397,8 +1397,24 @@ fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
     let remote = "exec env PATH=\"$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$PATH\" jot bridge";
     // Alive checks every 5 s, two missed: a dead connection is known in
     // about ten seconds, and reached again.
-    let mut child = Command::new("ssh")
-        .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", host, remote])
+    // On a phone (jot on Android, first cut): no ssh. Android's own nc
+    // reaches `jot bridge` on the session's machine through a port the
+    // machine gives it (android/README.md); pairing and sign-in come later.
+    #[cfg(target_os = "android")]
+    let mut cmd = {
+        let _ = remote;
+        let port = std::env::var("JOT_BRIDGE_PORT").unwrap_or_else(|_| "5690".into());
+        let mut c = Command::new("/system/bin/nc");
+        c.args(["127.0.0.1", port.as_str()]);
+        c
+    };
+    #[cfg(not(target_os = "android"))]
+    let mut cmd = {
+        let mut c = Command::new("ssh");
+        c.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", host, remote]);
+        c
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -24,8 +24,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
-    if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a != "wasm32") {
+    let mut root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    // Built as android/'s library (jot on Android): the repository is
+    // the folder above.
+    if !root.join("vendor/ghostty").exists() {
+        if let Some(up) = root.parent().filter(|p| p.join("vendor/ghostty").exists()) {
+            root = up.to_path_buf();
+        }
+    }
+    let android = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|o| o == "android");
+    if android {
+        // No browser half in the phone's jot.
+        std::fs::write(PathBuf::from(std::env::var("OUT_DIR")?).join("jot.wasm.gz"), [])?;
+    } else if std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a != "wasm32") {
         browser(&root)?;
     }
     let ghostty = root.join("vendor/ghostty");
@@ -45,12 +56,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         zig_args.pop();
         zig_args.extend(["-Dtarget=wasm32-freestanding", "-Dcpu=baseline+simd128+atomics+bulk_memory"]);
     }
+    // For a phone: Android's ABI, for the phone's kind of CPU.
+    let android_target = format!("-Dtarget={}-linux-android", std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default());
+    if android {
+        zig_args.push(&android_target);
+    }
 
     // Zig's cache is kept under target/, shared by debug and release, so
     // the library is compiled once (about a minute) and not again until
     // the submodule moves.
     let target_dir = root.join("target");
-    let prefix = target_dir.join(if web { "ghostty-vt-web" } else { "ghostty-vt" });
+    let prefix = if android {
+        target_dir.join(format!("ghostty-vt-android-{}", std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default()))
+    } else {
+        target_dir.join(if web { "ghostty-vt-web" } else { "ghostty-vt" })
+    };
 
     // `cargo install --git` has a new checkout, so an empty target/, for
     // every commit of jot, and Zig's cache is no use from another path. So

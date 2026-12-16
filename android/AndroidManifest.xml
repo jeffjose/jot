@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- jot on Android, first cut: jot itself (libjot.so) in a NativeActivity,
+     no Java of its own. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.jot.android"
+    android:versionCode="1"
+    android:versionName="0.1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="jot" android:hasCode="false" android:extractNativeLibs="true">
+        <activity android:name="android.app.NativeActivity"
+            android:label="jot"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|density|uiMode"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <meta-data android:name="android.app.lib_name" android:value="jot" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

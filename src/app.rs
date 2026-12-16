@@ -16,6 +16,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+#[cfg(not(target_os = "android"))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -2775,7 +2776,12 @@ impl App {
                 mods |= bit as u16;
             }
         }
-        let unshifted = match event.key_without_modifiers() {
+        // On Android winit gives the key only as pressed.
+        #[cfg(target_os = "android")]
+        let unmodified = event.logical_key.clone();
+        #[cfg(not(target_os = "android"))]
+        let unmodified = event.key_without_modifiers();
+        let unshifted = match unmodified {
             winit::keyboard::Key::Character(s) => s.chars().next().map_or(0, |c| c as u32),
             _ => 0,
         };
@@ -5913,8 +5919,12 @@ impl ApplicationHandler<()> for App {
             }
         };
         let window = Rc::new(event_loop.create_window(attrs).expect("failed to create window"));
-        let context = Context::new(window.clone()).expect("failed to connect to display");
-        self.surface = Some(Surface::new(&context, window.clone()).expect("failed to create surface"));
+        // On Android a window has one producer: the GPU's, from the start
+        // (the CPU's would keep it, and Vulkan could not have it after).
+        if !cfg!(target_os = "android") {
+            let context = Context::new(window.clone()).expect("failed to connect to display");
+            self.surface = Some(Surface::new(&context, window.clone()).expect("failed to create surface"));
+        }
         self.scale = window.scale_factor() as f32;
         if (self.scale - 1.0).abs() > 1e-4 {
             self.fonts = Fonts::new(&self.font_choice(), self.scale);
@@ -6040,6 +6050,16 @@ impl ApplicationHandler<()> for App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.mouse_press(button, event_loop),
             WindowEvent::MouseInput { state: ElementState::Released, .. } => self.mouse_release(),
+            // A finger (Android, first cut): the pointer and its left
+            // button, until the phone's own gestures are made.
+            WindowEvent::Touch(t) => {
+                self.mouse_move(t.location.x as i32, t.location.y as i32);
+                match t.phase {
+                    winit::event::TouchPhase::Started => self.mouse_press(winit::event::MouseButton::Left, event_loop),
+                    winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => self.mouse_release(),
+                    winit::event::TouchPhase::Moved => {}
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
                     // Three lines a notch, more the faster the wheel turns: a
@@ -6079,6 +6099,11 @@ impl ApplicationHandler<()> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Before the window (Android gives it only with its surface, after
+        // the loop starts): nothing to look after yet.
+        if self.workspaces.is_empty() {
+            return;
+        }
         // Busy until it waits for events again: the watchdog (fsprobe.rs)
         // tells a stall from a rest by this.
         crate::fsprobe::busy();
@@ -6472,11 +6497,15 @@ impl App {
 /// (the X11 class and the Wayland app id), so that a dock or a list of
 /// windows shows it as jot, with jot.desktop's icon.
 pub(super) fn window_attributes(title: &str, size: impl Into<winit::dpi::Size>) -> winit::window::WindowAttributes {
-    use winit::platform::wayland::WindowAttributesExtWayland;
-    use winit::platform::x11::WindowAttributesExtX11;
     let attrs = Window::default_attributes().with_title(title).with_inner_size(size).with_window_icon(app_icon());
-    let attrs = WindowAttributesExtX11::with_name(attrs, "jot", "jot");
-    WindowAttributesExtWayland::with_name(attrs, "jot", "jot")
+    #[cfg(not(target_os = "android"))]
+    let attrs = {
+        use winit::platform::wayland::WindowAttributesExtWayland;
+        use winit::platform::x11::WindowAttributesExtX11;
+        let attrs = WindowAttributesExtX11::with_name(attrs, "jot", "jot");
+        WindowAttributesExtWayland::with_name(attrs, "jot", "jot")
+    };
+    attrs
 }
 
 /// The icon built in: a prompt on tomato, at 64 pixels, as a window's is
