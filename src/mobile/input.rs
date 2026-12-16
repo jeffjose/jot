@@ -353,10 +353,25 @@ impl Mobile {
         match self.hit_at(x, y) {
             Some(Hit::Back) => self.go_home(),
             Some(Hit::Machines) => {
+                self.note_seen();
                 self.sheet_of = SheetOf::Machines;
                 self.sheet.go(true);
             }
+            Some(Hit::Chip(w)) => {
+                // A chip narrows the list to its workspace; again, or All,
+                // shows everything.
+                self.ws_filter = if w == self.ws_filter { None } else { w };
+                self.list_y = 0.0;
+                if self.sheet.open() {
+                    self.sheet.go(false);
+                }
+            }
+            Some(Hit::MoreWs) => {
+                self.sheet_of = SheetOf::Workspaces;
+                self.sheet.go(true);
+            }
             Some(Hit::Machine(i)) => {
+                self.note_seen();
                 self.sheet.go(false);
                 self.switch_machine(i);
             }

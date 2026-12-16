@@ -353,26 +353,35 @@ impl Mobile {
             let why = why.clone();
             self.canvas.text_fit(&mut self.ty.sub, &why, px, top + bar_h - dp(s, 4.0), w - 2 * px, RED, Rect { x: 0, y: top, w, h: bar_h + dp(s, 24.0) });
         }
+        // The workspaces as chips, by last use, two rows at most.
+        let chips_h = self.draw_chips(top + bar_h + dp(s, 2.0));
         // The list.
         let foot_h = dp(s, 80.0) + self.bottom_inset();
-        let list = Rect { x: 0, y: top + bar_h + dp(s, 4.0), w, h: h - top - bar_h - dp(s, 4.0) - foot_h };
-        let mut groups: Vec<(String, u32, Vec<u64>)> = Vec::new();
-        let waiting: Vec<u64> = self.terms.iter().filter(|(_, t)| t.waits.is_some()).map(|(id, _)| *id).collect();
-        if !waiting.is_empty() {
-            groups.push(("Waiting for you".into(), AMBER, waiting));
+        let list_top = top + bar_h + dp(s, 4.0) + chips_h;
+        let list = Rect { x: 0, y: list_top, w, h: h - list_top - foot_h };
+        // A group: its head, its tint (0: none), its mark, its terminals.
+        let mut groups: Vec<(String, u32, Option<char>, Vec<u64>)> = Vec::new();
+        if let Some(wi) = self.ws_filter.filter(|i| *i < self.workspaces.len()) {
+            let ws = &self.workspaces[wi];
+            groups.push((ws.name.clone(), ws.tint, Some(ws.mark), ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect()));
+        } else {
+            let waiting: Vec<u64> = self.terms.iter().filter(|(_, t)| t.waits.is_some()).map(|(id, _)| *id).collect();
+            if !waiting.is_empty() {
+                groups.push(("Waiting for you".into(), AMBER, None, waiting));
+            }
+            let recent: Vec<u64> = self.prefs.recent.iter().copied().filter(|r| self.terms.contains_key(r)).take(3).collect();
+            if !recent.is_empty() {
+                groups.push(("Recent".into(), 0, None, recent));
+            }
+            groups.extend(self.workspaces.iter().map(|ws| (ws.name.clone(), ws.tint, Some(ws.mark), ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect())));
+            let listed: Vec<u64> = self.workspaces.iter().flat_map(|w| w.panes.iter().copied()).collect();
+            let mut loose: Vec<u64> = self.terms.keys().copied().filter(|p| !listed.contains(p)).collect();
+            loose.sort();
+            if !loose.is_empty() {
+                groups.push(("Other terminals".into(), 0x8A8F98, None, loose));
+            }
         }
-        let recent: Vec<u64> = self.prefs.recent.iter().copied().filter(|r| self.terms.contains_key(r)).take(3).collect();
-        if !recent.is_empty() {
-            groups.push(("Recent".into(), 0, recent));
-        }
-        groups.extend(self.workspaces.iter().map(|ws| (ws.name.clone(), ws.tint, ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect())));
-        let listed: Vec<u64> = self.workspaces.iter().flat_map(|w| w.panes.iter().copied()).collect();
-        let mut loose: Vec<u64> = self.terms.keys().copied().filter(|p| !listed.contains(p)).collect();
-        loose.sort();
-        if !loose.is_empty() {
-            groups.push(("Other terminals".into(), 0x8A8F98, loose));
-        }
-        groups.retain(|g| !g.2.is_empty());
+        groups.retain(|g| !g.3.is_empty());
         if groups.is_empty() {
             let says = match &self.link {
                 Link::Reaching => "Connecting…",
@@ -384,15 +393,20 @@ impl Mobile {
         }
         let row_h = dp(s, 64.0);
         let head_h = dp(s, 44.0);
-        let total: i32 = groups.iter().map(|g| head_h + g.2.len() as i32 * row_h).sum::<i32>() + dp(s, 16.0);
+        let total: i32 = groups.iter().map(|g| head_h + g.3.len() as i32 * row_h).sum::<i32>() + dp(s, 16.0);
         let most = (total - list.h).max(0) as f32;
         self.list_y = self.list_y.clamp(0.0, most);
         let mut y = list.y - self.list_y as i32;
-        for (name, tint, panes) in groups {
+        for (name, tint, mark, panes) in groups {
             if y + head_h > list.y && y < list.y + list.h {
                 let ly = y + head_h - self.ty.label.height - dp(s, 10.0);
                 let mut lx = px;
-                if tint != 0 && ly >= list.y {
+                if let (Some(m), true) = (mark, ly >= list.y) {
+                    // The workspace's own mark, as on the desktop's tabs.
+                    let ms = dp(s, 16.0);
+                    self.glass(m, tint, Rect { x: px - dp(s, 2.0), y: ly + (self.ty.label.height - ms) / 2, w: ms, h: ms }, ms);
+                    lx += ms + dp(s, 8.0);
+                } else if tint != 0 && ly >= list.y {
                     let tr = dp(s, 8.0);
                     self.canvas.round_fill(Rect { x: px, y: ly + (self.ty.label.height - tr) / 2, w: tr, h: tr }, tr / 2, tint, 255);
                     lx += tr + dp(s, 10.0);
@@ -522,6 +536,9 @@ impl Mobile {
         self.scrim(p);
         if self.sheet_of == SheetOf::Machines {
             return self.draw_machines(p);
+        }
+        if self.sheet_of == SheetOf::Workspaces {
+            return self.draw_ws_sheet(p);
         }
         self.draw_actions(p, c);
     }
@@ -694,52 +711,6 @@ impl Mobile {
 }
 
 impl Mobile {
-    /// The machines sheet: each machine it can reach, the one shown ticked;
-    /// a tap goes to another.
-    fn draw_machines(&mut self, p: f32) {
-        let c = self.theme.chrome();
-        let s = self.scale;
-        let (w, h) = (self.canvas.width, self.canvas.height);
-        let row_h = dp(s, 60.0);
-        let machines = self.prefs.machines.clone();
-        let shown = self.machine();
-        let n = machines.len().max(1) as i32;
-        let sh = dp(s, 28.0) + self.ty.title.height + dp(s, 12.0) + n * row_h + dp(s, 16.0) + self.bottom_inset();
-        let y = h - (p * sh as f32).round() as i32;
-        let ground = mix(self.theme.bg, c.text, 14);
-        let panel = Rect { x: 0, y, w, h: sh + dp(s, 24.0) };
-        self.canvas.round_fill(panel, dp(s, 24.0), ground, 255);
-        self.hits.push((panel, Hit::Panel));
-        let grab = Rect { x: (w - dp(s, 36.0)) / 2, y: y + dp(s, 10.0), w: dp(s, 36.0), h: dp(s, 4.0) };
-        self.canvas.round_fill(grab, dp(s, 2.0), mix(ground, c.text, 70), 255);
-        self.canvas.text(&mut self.ty.title, "Machines", dp(s, 24.0) as f32, y + dp(s, 28.0), c.text, panel);
-        let mut ry = y + dp(s, 28.0) + self.ty.title.height + dp(s, 12.0);
-        if machines.is_empty() {
-            let says = "Only this one: start it with pnpm apk to list the others";
-            self.canvas.text_fit(&mut self.ty.sub, says, dp(s, 24.0), ry + dp(s, 8.0), w - dp(s, 48.0), c.dim, panel);
-        }
-        for (i, (name, _)) in machines.iter().enumerate() {
-            let r = Rect { x: dp(s, 10.0), y: ry, w: w - dp(s, 20.0), h: row_h - dp(s, 4.0) };
-            let here = *name == shown;
-            let under = if here {
-                match &self.link {
-                    Link::Up => "Connected".to_string(),
-                    Link::Reaching => "Connecting".to_string(),
-                    Link::Down(why) => why.clone(),
-                }
-            } else {
-                String::new()
-            };
-            let icon = icons::MONITOR;
-            self.panel_row(r, panel, icon, name, &under, here, None);
-            if here {
-                let cb = Rect { x: r.x + r.w - dp(s, 40.0), y: r.y, w: dp(s, 32.0), h: r.h };
-                self.canvas.icon_in(icons::CHECK, cb, dp(s, 20.0), c.text);
-            }
-            self.hits.push((r, Hit::Machine(i)));
-            ry += row_h;
-        }
-    }
 }
 
 /// Shortens `line` toward `width` where it only stretches: runs of three

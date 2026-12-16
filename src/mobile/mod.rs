@@ -15,6 +15,7 @@ mod input;
 pub(crate) mod platform;
 mod settings;
 mod finder;
+mod home;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -80,6 +81,8 @@ pub(super) enum SheetOf {
     Pick(Pick),
     /// The machines, to go to another.
     Machines,
+    /// Every workspace, two to a row: the landing page's "+N ⌄".
+    Workspaces,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -115,11 +118,13 @@ pub(super) struct Prefs {
     /// phone (pnpm apk:bridge), as `pnpm apk:run` says them; the one shown.
     pub machines: Vec<(String, u16)>,
     pub host: Option<String>,
+    /// What it saw of each machine last: when (ms) and how many terminals.
+    pub seen: Vec<(String, u64, u32)>,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { text_step: 0, key_row: true, two_rows: true, keyboard_on_tap: true, last: None, recent: Vec::new(), machines: Vec::new(), host: None }
+        Prefs { text_step: 0, key_row: true, two_rows: true, keyboard_on_tap: true, last: None, recent: Vec::new(), machines: Vec::new(), host: None, seen: Vec::new() }
     }
 }
 
@@ -224,6 +229,9 @@ pub(super) enum Hit {
     Search,
     /// A row of Ctrl K (finder::Pick, kept as drawn).
     Pick(usize),
+    /// A workspace chip on the landing page (None: All), and "+N ⌄".
+    Chip(Option<usize>),
+    MoreWs,
     /// A machine of the machines sheet: gone to.
     Machine(usize),
 }
@@ -273,6 +281,8 @@ pub struct Mobile {
     scope: finder::Scope,
     picks: Vec<finder::Pick>,
     asked_close: bool,
+    /// The landing page narrowed to one workspace (its chip).
+    ws_filter: Option<usize>,
     out_cache: (String, Vec<(u64, String)>),
     /// The terminal shown, as last drawn to the phone's width: its lines,
     /// and where each row on screen comes from in them (a tap is traced
@@ -360,6 +370,7 @@ impl Mobile {
             scope: finder::Scope::All,
             picks: Vec::new(),
             asked_close: false,
+            ws_filter: None,
             out_cache: (String::from("\u{0}"), Vec::new()),
             wrapped: Wrapped::default(),
             terms: HashMap::new(),
@@ -945,6 +956,7 @@ impl Mobile {
         while self.rx.try_recv().is_ok() {}
         self.home = true;
         self.list_y = 0.0;
+        self.ws_filter = None;
         let here = crate::mux::hostname();
         self.host = (!cfg!(not(target_os = "android")) || name != here).then(|| name.clone());
         self.prefs.host = Some(name);
