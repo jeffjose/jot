@@ -136,7 +136,9 @@ impl Mobile {
         self.fling_carry = 0.0;
         // Marks a touch or a jump clears to stop it.
         if self.flick.is_some() {
-            if self.home {
+            if self.overlay_open() {
+                self.over_v = 1.0;
+            } else if self.home {
                 self.list_v = 1.0;
             } else if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
                 t.fling = 1.0;
@@ -152,6 +154,19 @@ impl Mobile {
         let step = f.step();
         self.flick = step.map(|_| f);
         let d = step.unwrap_or(0.0);
+        if self.overlay_open() {
+            // Ctrl K, This terminal or Settings: their list.
+            if self.over_v == 0.0 {
+                self.flick = None;
+                return;
+            }
+            self.over_y += d;
+            if self.over_y <= 0.0 || self.over_y >= self.over_most {
+                self.flick = None;
+                self.over_v = 0.0;
+            }
+            return;
+        }
         if self.home {
             // Stopped by a touch, or at an end.
             if self.list_v == 0.0 {
@@ -201,5 +216,25 @@ mod tests {
         let fast = Flick::new(12000.0, 3.0).unwrap();
         assert!(fast.dist > slow.dist * 3.0 && fast.secs > slow.secs);
         assert!(Flick::new(100.0, 3.0).is_none());
+    }
+}
+
+impl Mobile {
+    /// Ctrl K, This terminal or Settings open: their list scrolls.
+    pub(super) fn overlay_open(&self) -> bool {
+        self.finder.open() || self.page.open() || self.right.open()
+    }
+
+    /// Their scroll back to the top (a new list).
+    pub(super) fn over_reset(&mut self) {
+        self.over_y = 0.0;
+        self.over_v = 0.0;
+    }
+
+    /// A list of an overlay drawn: how far it may scroll (content below
+    /// the room it has), its scroll held there.
+    pub(super) fn over_fit(&mut self, content: i32, room: i32) {
+        self.over_most = (content - room).max(0) as f32;
+        self.over_y = self.over_y.clamp(0.0, self.over_most);
     }
 }

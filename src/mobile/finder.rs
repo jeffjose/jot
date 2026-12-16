@@ -110,6 +110,7 @@ const BUSY: u32 = 0x3DDC84;
 impl Mobile {
     pub(super) fn open_finder(&mut self) {
         self.query.clear();
+        self.over_reset();
         self.scope = Scope::All;
         self.asked_close = false;
         self.finder.go(true);
@@ -437,6 +438,7 @@ impl Mobile {
                 self.sheet.go(true);
             }
             Pick::Scope(s) => {
+                self.over_reset();
                 self.scope = s;
                 self.query.clear();
             }
@@ -458,6 +460,8 @@ impl Mobile {
     /// to leave; > @ # $ first pick a scope, Backspace on nothing drops it.
     pub(super) fn finder_key(&mut self, named: Option<&winit::keyboard::NamedKey>, text: &str) {
         use winit::keyboard::NamedKey;
+        // A new query, a new list: from its top.
+        self.over_reset();
         match named {
             Some(NamedKey::Backspace) => {
                 if self.query.is_empty() {
@@ -583,12 +587,18 @@ impl Mobile {
         }
         let row_h = dp(s, 60.0);
         let mut first = true;
+        // The list scrolls under the field (over_y); what is above its top
+        // or below the screen is passed over, not drawn.
+        let list_top = y;
+        let room = h - self.bottom_inset() - list_top;
+        y -= self.over_y as i32;
+        let start = y;
+        let shows = |y: i32, hh: i32| y >= list_top && y + hh <= h;
         for sec in sections {
-            if y + dp(s, 30.0) > h {
-                break;
-            }
             y += dp(s, 6.0);
-            self.canvas.text(&mut self.ty.label, sec.head, dp(s, 26.0) as f32, y, c.dim, list);
+            if shows(y, self.ty.label.height) {
+                self.canvas.text(&mut self.ty.label, sec.head, dp(s, 26.0) as f32, y, c.dim, list);
+            }
             y += self.ty.label.height + dp(s, 6.0);
             if sec.marks {
                 // The workspaces as their marks in a line, a tap each.
@@ -599,31 +609,33 @@ impl Mobile {
                         break;
                     }
                     let r = Rect { x, y, w: t, h: t };
-                    self.canvas.round_fill(r, dp(s, 12.0), mix(ground, c.text, 24), 255);
-                    if let Glyph::Mark(m, color) = row.glyph {
-                        self.glass(m, color, r, dp(s, 20.0));
+                    if shows(y, t) {
+                        self.canvas.round_fill(r, dp(s, 12.0), mix(ground, c.text, 24), 255);
+                        if let Glyph::Mark(m, color) = row.glyph {
+                            self.glass(m, color, r, dp(s, 20.0));
+                        }
+                        self.picks.push(row.pick);
+                        self.hits.push((r, Hit::Pick(self.picks.len() - 1)));
                     }
-                    self.picks.push(row.pick);
-                    self.hits.push((r, Hit::Pick(self.picks.len() - 1)));
                     x += t + dp(s, 8.0);
                 }
                 y += t + dp(s, 6.0);
                 continue;
             }
             for row in sec.rows {
-                if y + row_h > h {
-                    break;
-                }
                 let r = Rect { x: dp(s, 10.0), y, w: w - dp(s, 20.0), h: row_h - dp(s, 4.0) };
                 // The first is where Enter goes.
                 let lit = first && !typed.is_empty();
                 first = false;
-                self.finder_row(r, list, &row, lit);
-                self.picks.push(row.pick);
-                self.hits.push((r, Hit::Pick(self.picks.len() - 1)));
+                if shows(y, row_h - dp(s, 4.0)) {
+                    self.finder_row(r, list, &row, lit);
+                    self.picks.push(row.pick);
+                    self.hits.push((r, Hit::Pick(self.picks.len() - 1)));
+                }
                 y += row_h;
             }
         }
+        self.over_fit(y - start + dp(s, 16.0), room);
     }
 
     /// A workspace's mark as the desktop's tabs draw it ("Glass"): its

@@ -219,6 +219,7 @@ impl Mobile {
                 }
                 self.list_v = 0.0;
                 self.flick = None;
+                self.over_v = 0.0;
                 self.samples.clear();
                 self.track_y(y);
             }
@@ -266,7 +267,11 @@ impl Mobile {
                         self.dirty = true;
                     }
                     Gesture::List => {
-                        if self.home && !self.page.open() && !self.finder.open() && !self.sheet.open() {
+                        if self.overlay_open() {
+                            // Ctrl K, This terminal, Settings: their own lists.
+                            self.over_y -= y - f.last.1;
+                            self.track_y(y);
+                        } else if self.home && !self.sheet.open() {
                             self.list_y -= y - f.last.1;
                             // Its speed, pixels a second, for the flick at the end.
                             self.track_y(y);
@@ -336,7 +341,7 @@ impl Mobile {
                     }
                     // A flick goes on, as Android's (fling.rs).
                     Gesture::Scroll => self.fling_start(),
-                    Gesture::List if self.home => self.fling_start(),
+                    Gesture::List if self.home || self.overlay_open() => self.fling_start(),
                     // Sideways: the next terminal of the workspace (or the one
                     // before, round), sliding in from the side the finger left
                     // (the user: instant was confusing); not far enough, the
@@ -394,6 +399,10 @@ impl Mobile {
 
     /// Back to the list (home), from a terminal.
     pub(super) fn go_home(&mut self) {
+        // Back: the terminal goes off to the right, the list under it.
+        if !self.home {
+            self.page_move(false);
+        }
         self.home = true;
         self.set_keyboard(false);
         self.right.go(false);

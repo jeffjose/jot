@@ -21,6 +21,7 @@ mod answers;
 mod fullscreen;
 mod menu;
 mod fling;
+mod trans;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -364,6 +365,13 @@ pub struct Mobile {
     /// A swipe to the next terminal: how far the finger has the terminal
     /// sideways, and its slide in (begun, from where) once let go.
     swipe_dx: f32,
+    /// The open overlay's list (Ctrl K, This terminal, Settings): scrolled,
+    /// a flick on it, how far it may go.
+    over_y: f32,
+    over_v: f32,
+    over_most: f32,
+    /// The list giving way to a terminal, or back (trans.rs).
+    trans: Option<trans::Trans>,
     slide: Option<(Instant, f32)>,
     keyboard: bool,
     ctrl: bool,
@@ -483,6 +491,10 @@ impl Mobile {
             fling_carry: 0.0,
             list_most: 0.0,
             swipe_dx: 0.0,
+            over_y: 0.0,
+            over_v: 0.0,
+            over_most: 0.0,
+            trans: None,
             slide: None,
             keyboard: false,
             ctrl: false,
@@ -819,6 +831,10 @@ impl Mobile {
 
     /// Terminal `id` shown.
     pub(super) fn show(&mut self, id: u64) {
+        // From the list: the terminal comes in from the right over it.
+        if self.home {
+            self.page_move(true);
+        }
         self.home_q_on = false;
         if self.current != Some(id) {
             self.zoom = 1.0;
@@ -1062,7 +1078,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.flick.is_some() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
+        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.flick.is_some() || self.page_moving() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
     }
 }
 
