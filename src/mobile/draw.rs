@@ -247,27 +247,38 @@ impl Mobile {
     fn draw_keys(&mut self) {
         let c = self.theme.chrome();
         let (w, h) = (self.canvas.width, self.canvas.height);
-        let kh = dp(self.scale, 52.0);
+        let kh = self.keys_h();
         let y = h - self.bottom_inset() - kh;
         self.canvas.fill(Rect { x: 0, y, w, h: kh + self.bottom_inset() }, self.theme.bg);
         let pad = dp(self.scale, 6.0);
-        let keys = input::KEYS;
-        let each = (w - pad) / keys.len() as i32;
-        for (i, k) in keys.iter().enumerate() {
-            let r = Rect { x: pad + i as i32 * each, y: y + pad, w: each - pad, h: kh - 2 * pad };
-            let lit = (*k == input::Key::Ctrl && self.ctrl) || (*k == input::Key::Keyboard && self.keyboard);
-            self.canvas.round_fill(r, dp(self.scale, 10.0), if lit { c.text } else { mix(self.theme.bg, c.text, 34) }, 255);
-            let ink = if lit { self.theme.bg } else { c.text };
-            match k.icon() {
-                Some(icon) => self.canvas.icon_in(icon, r, dp(self.scale, 18.0), ink),
-                None => {
-                    let word = k.word();
-                    let tw = self.ty.sub.width(word);
-                    let ty = r.y + (r.h - self.ty.sub.height) / 2;
-                    self.canvas.text(&mut self.ty.sub, word, (r.x + (r.w - tw) / 2) as f32, ty, ink, r);
+        let rows: Vec<&[input::Key]> = if self.prefs.two_rows { input::KEYS2.iter().map(|r| &r[..]).collect() } else { vec![&input::KEYS[..]] };
+        let row_h = (kh - pad) / rows.len() as i32;
+        for (j, keys) in rows.iter().enumerate() {
+            let each = (w - pad) / keys.len() as i32;
+            for (i, k) in keys.iter().enumerate() {
+                let r = Rect { x: pad + i as i32 * each, y: y + pad + j as i32 * row_h, w: each - pad, h: row_h - pad };
+                let lit = (*k == input::Key::Ctrl && self.ctrl) || (*k == input::Key::Alt && self.alt) || (*k == input::Key::Keyboard && self.keyboard);
+                // Enter a step brighter, as the key most pressed.
+                let ground = if lit {
+                    c.text
+                } else if *k == input::Key::Enter {
+                    mix(self.theme.bg, c.text, 60)
+                } else {
+                    mix(self.theme.bg, c.text, 34)
+                };
+                self.canvas.round_fill(r, dp(self.scale, 10.0), ground, 255);
+                let ink = if lit { self.theme.bg } else { c.text };
+                match k.icon() {
+                    Some(icon) => self.canvas.icon_in(icon, r, dp(self.scale, 18.0), ink),
+                    None => {
+                        let word = k.word();
+                        let tw = self.ty.sub.width(word);
+                        let ty = r.y + (r.h - self.ty.sub.height) / 2;
+                        self.canvas.text(&mut self.ty.sub, word, (r.x + (r.w - tw) / 2) as f32, ty, ink, r);
+                    }
                 }
+                self.hits.push((r, Hit::Key(*k)));
             }
-            self.hits.push((r, Hit::Key(*k)));
         }
     }
 

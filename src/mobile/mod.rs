@@ -102,6 +102,8 @@ pub(super) enum PickKind {
 pub(super) struct Prefs {
     pub text_step: i32,
     pub key_row: bool,
+    /// The key row in two rows (Alt, Enter, the hidden characters).
+    pub two_rows: bool,
     pub keyboard_on_tap: bool,
     /// The terminal last shown, shown again on opening.
     pub last: Option<u64>,
@@ -115,7 +117,7 @@ pub(super) struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { text_step: 0, key_row: true, keyboard_on_tap: true, last: None, recent: Vec::new(), machines: Vec::new(), host: None }
+        Prefs { text_step: 0, key_row: true, two_rows: true, keyboard_on_tap: true, last: None, recent: Vec::new(), machines: Vec::new(), host: None }
     }
 }
 
@@ -275,6 +277,8 @@ pub struct Mobile {
     list_y: f32,
     keyboard: bool,
     ctrl: bool,
+    /// The key row's Alt, held for the next key.
+    alt: bool,
     finger: Option<input::Finger>,
     hits: Vec<(Rect, Hit)>,
     dirty: bool,
@@ -350,6 +354,7 @@ impl Mobile {
             list_y: 0.0,
             keyboard: false,
             ctrl: false,
+            alt: false,
             finger: None,
             hits: Vec::new(),
             dirty: true,
@@ -606,9 +611,18 @@ impl Mobile {
     pub(super) fn term_area(&self) -> Rect {
         let (w, h) = (self.canvas.width, self.canvas.height);
         let top = self.top_inset() + dp(self.scale, BAR);
-        let bottom = if self.prefs.key_row { dp(self.scale, 52.0) } else { dp(self.scale, 8.0) } + self.bottom_inset();
+        let bottom = if self.prefs.key_row { self.keys_h() } else { dp(self.scale, 8.0) } + self.bottom_inset();
         let side = dp(self.scale, 10.0);
         Rect { x: side, y: top + dp(self.scale, 4.0), w: (w - 2 * side).max(1), h: (h - top - bottom - dp(self.scale, 8.0)).max(1) }
+    }
+
+    /// The key row's height: one row of 52, or two of 44 under a 6 margin.
+    pub(super) fn keys_h(&self) -> i32 {
+        if self.prefs.two_rows {
+            dp(self.scale, 6.0 + 2.0 * 44.0)
+        } else {
+            dp(self.scale, 52.0)
+        }
     }
 
     pub(super) fn top_inset(&self) -> i32 {

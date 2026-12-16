@@ -13,14 +13,29 @@ pub(crate) enum Key {
     Esc,
     Tab,
     Ctrl,
+    Alt,
     Up,
     Down,
     Left,
     Right,
     Keyboard,
+    Enter,
+    Home,
+    End,
+    /// A character the phone's keyboard keeps a page away.
+    Char(char),
 }
 
+/// The key row of one row (Settings › Terminal › Two rows off).
 pub(super) const KEYS: [Key; 8] = [Key::Esc, Key::Tab, Key::Ctrl, Key::Up, Key::Down, Key::Left, Key::Right, Key::Keyboard];
+
+/// The key row of two rows (K1 on the "jot: Android" canvas, the user's
+/// pick 2026-12-16, as Termux's): the keys a shell and Claude Code want,
+/// then the characters a phone's keyboard hides, the keyboard and Enter.
+pub(super) const KEYS2: [[Key; 8]; 2] = [
+    [Key::Esc, Key::Tab, Key::Ctrl, Key::Alt, Key::Left, Key::Up, Key::Down, Key::Right],
+    [Key::Char('/'), Key::Char('|'), Key::Char('-'), Key::Char('~'), Key::Home, Key::End, Key::Keyboard, Key::Enter],
+];
 
 impl Key {
     pub fn icon(self) -> Option<char> {
@@ -38,6 +53,15 @@ impl Key {
         match self {
             Key::Esc => "Esc",
             Key::Tab => "Tab",
+            Key::Alt => "Alt",
+            Key::Enter => "Enter",
+            Key::Home => "Home",
+            Key::End => "End",
+            Key::Char('/') => "/",
+            Key::Char('|') => "|",
+            Key::Char('-') => "-",
+            Key::Char('~') => "~",
+            Key::Char(_) => "?",
             _ => "Ctrl",
         }
     }
@@ -440,8 +464,22 @@ impl Mobile {
             Key::Down => b"\x1b[B",
             Key::Right => b"\x1b[C",
             Key::Left => b"\x1b[D",
+            Key::Enter => b"\r",
+            Key::Home => b"\x1b[H",
+            Key::End => b"\x1b[F",
+            Key::Char(ch) => {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf).to_string();
+                return self.type_text(&s);
+            }
             Key::Ctrl => {
                 self.ctrl = !self.ctrl;
+                self.dirty = true;
+                return;
+            }
+            Key::Alt => {
+                self.alt = !self.alt;
+                self.dirty = true;
                 return;
             }
             Key::Keyboard => {
@@ -568,14 +606,27 @@ impl Mobile {
         if self.finder.want {
             return self.finder_key(None, text);
         }
+        // Alt held: the text after Esc, as a terminal's Meta sends it.
+        let alt = std::mem::take(&mut self.alt);
         if self.ctrl {
             if let Some(c) = text.chars().next().filter(|c| c.is_ascii_alphabetic() || "@[\\]^_ ".contains(*c)) {
                 self.ctrl = false;
-                self.send(&[(c.to_ascii_uppercase() as u8) & 0x1f]);
+                let ctl = (c.to_ascii_uppercase() as u8) & 0x1f;
+                if alt {
+                    self.send(&[0x1b, ctl]);
+                } else {
+                    self.send(&[ctl]);
+                }
                 return;
             }
         }
-        self.send(text.as_bytes());
+        if alt {
+            let mut bytes = vec![0x1b];
+            bytes.extend_from_slice(text.as_bytes());
+            self.send(&bytes);
+        } else {
+            self.send(text.as_bytes());
+        }
     }
 
     pub(super) fn scroll_lines(&mut self, lines: f32) {
@@ -617,7 +668,7 @@ impl Mobile {
             };
             return self.finder_key(named.as_ref(), text);
         }
-        if self.ctrl && !text.is_empty() {
+        if (self.ctrl || self.alt) && !text.is_empty() {
             return self.type_text(text);
         }
         let Some(id) = self.current else { return };

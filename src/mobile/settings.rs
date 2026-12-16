@@ -13,6 +13,7 @@ pub(crate) enum SetHit {
     Smaller,
     Larger,
     KeyRow,
+    TwoRows,
     KeyboardOnTap,
 }
 
@@ -31,6 +32,11 @@ impl Mobile {
             SetHit::Smaller | SetHit::Larger => self.text_size(if h == SetHit::Larger { 1 } else { -1 }),
             SetHit::KeyRow => {
                 self.prefs.key_row = !self.prefs.key_row;
+                self.prefs.save();
+                self.fit();
+            }
+            SetHit::TwoRows => {
+                self.prefs.two_rows = !self.prefs.two_rows;
                 self.prefs.save();
                 self.fit();
             }
@@ -141,8 +147,8 @@ impl Mobile {
         let machine = self.machine();
         section(self, "Connection", &mut y, &[("Machine".into(), machine, None, None), ("Status".into(), status, None, None), ("Connect again".into(), String::new(), Some(SetHit::Reconnect), None)]);
         let size = format!("{:+}", self.prefs.text_step).replace("+0", "0");
-        let (keys, tap) = (self.prefs.key_row, self.prefs.keyboard_on_tap);
-        section(self, "Terminal", &mut y, &[("Text size".into(), size, Some(SetHit::Smaller), None), ("Key row".into(), String::new(), Some(SetHit::KeyRow), Some(keys)), ("Keyboard on a tap".into(), String::new(), Some(SetHit::KeyboardOnTap), Some(tap))]);
+        let (keys, two, tap) = (self.prefs.key_row, self.prefs.two_rows, self.prefs.keyboard_on_tap);
+        section(self, "Terminal", &mut y, &[("Text size".into(), size, Some(SetHit::Smaller), None), ("Key row".into(), String::new(), Some(SetHit::KeyRow), Some(keys)), ("Two rows".into(), String::new(), Some(SetHit::TwoRows), Some(two)), ("Keyboard on a tap".into(), String::new(), Some(SetHit::KeyboardOnTap), Some(tap))]);
         let version = crate::version();
         section(self, "About", &mut y, &[("jot".into(), version, None, None)]);
     }
