@@ -698,7 +698,7 @@ impl Fonts {
         let font = match TERM_BY_FILE.with(|m| m.borrow().get(&file).cloned()) {
             Some(f) => f,
             None => {
-                let f = Rc::new(Face::new(std::fs::read(&file).ok()?, 0)?);
+                let f = Rc::new(Face::new(read_font(&file)?, 0)?);
                 TERM_BY_FILE.with(|m| m.borrow_mut().insert(file.clone(), f.clone()));
                 f
             }
@@ -1555,6 +1555,21 @@ pub fn lcd_for(setting: &str) -> Option<Lcd> {
     })
 }
 
+/// Symbols no font a phone has: arrows, technical (⏵ ⏸ ⏺), shapes,
+/// dingbats (✻ ✶), a subset of Noto Sans Symbols 2 (OFL,
+/// assets/NotoSansSymbols2-LICENSE.txt), named by BUNDLED where a font's
+/// file would be.
+const SYMBOLS: &[u8] = include_bytes!("../assets/NotoSansSymbols2-subset.ttf");
+const BUNDLED: &str = "<jot>/NotoSansSymbols2-subset.ttf";
+
+/// A font file's bytes, the bundled one's too.
+fn read_font(file: &str) -> Option<Vec<u8>> {
+    if file == BUNDLED {
+        return Some(SYMBOLS.to_vec());
+    }
+    std::fs::read(file).ok()
+}
+
 /// A font file with character `c` in it, of a kind (`monospace`, `sans`):
 /// fontconfig's answer; on Android, which has none, the first of the
 /// system's own fonts that has it (symbols, then the rest).
@@ -1604,7 +1619,12 @@ fn font_file_with(c: char, kind: &str) -> Option<String> {
                     }
                 }
             }
-            None
+            // Last, the symbols jot carries itself.
+            if !faces.iter().any(|(p, _)| p == BUNDLED) {
+                faces.push((BUNDLED.to_string(), Face::new(SYMBOLS.to_vec(), 0)));
+            }
+            let has = faces.iter().find(|(p, _)| p == BUNDLED).and_then(|(_, f)| f.as_ref()).is_some_and(|f| f.glyph_index(c) != 0);
+            has.then(|| BUNDLED.to_string())
         })
     }
     #[cfg(not(target_os = "android"))]
@@ -1631,7 +1651,7 @@ fn ui_fallback(c: char) -> Option<std::rc::Rc<Face>> {
         let face = match BY_FILE.with(|m| m.borrow().get(&file).cloned()) {
             Some(f) => f,
             None => {
-                let f = std::rc::Rc::new(Face::new(std::fs::read(&file).ok()?, 0)?);
+                let f = std::rc::Rc::new(Face::new(read_font(&file)?, 0)?);
                 BY_FILE.with(|m| m.borrow_mut().insert(file, f.clone()));
                 f
             }

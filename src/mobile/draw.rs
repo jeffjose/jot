@@ -157,6 +157,18 @@ impl Mobile {
         }
         let last = lines.iter().rposition(|l| !l.is_empty()).max(at.map(|(l, _)| l)).unwrap_or(0);
         lines.truncate(last + 1);
+        // A line wider than the phone made to fit where it only stretches:
+        // a rule (Claude Code's ──── lines), a box's padding before its
+        // right border, the room before something put at the right edge.
+        // Words are left whole, to wrap.
+        for (i, line) in lines.iter_mut().enumerate() {
+            if line.len() > pcols {
+                let removed = fit_stretch(line, pcols);
+                if let Some((_, o)) = at.as_mut().filter(|(l, _)| *l == i) {
+                    *o -= removed.iter().filter(|(p, _)| *p < *o).map(|(_, n)| n).sum::<usize>().min(*o);
+                }
+            }
+        }
         // The phone's rows: each line in pieces of its width (a wide
         // character not split across two).
         let mut rows: Vec<(usize, usize)> = Vec::new();
@@ -610,5 +622,100 @@ impl Mobile {
             self.hits.push((r, Hit::Machine(i)));
             ry += row_h;
         }
+    }
+}
+
+/// Shortens `line` toward `width` where it only stretches: runs of three
+/// or more spaces inside it (not its indent), and runs of four or more of
+/// one rule character, the longest first, each kept at least one long.
+/// Where cells went (their place, how many), to move the cursor with them.
+fn fit_stretch(line: &mut Vec<Cell>, width: usize) -> Vec<(usize, usize)> {
+    const RULES: &[char] = &['─', '━', '═', '╌', '┄', '┈', '╍', '┅', '—', '·'];
+    let blank = |c: &Cell| c.ch == ' ' && c.bg.is_none();
+    let rule = |c: &Cell| RULES.contains(&c.ch);
+    // The runs: start, length.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let first_text = line.iter().position(|c| !blank(c)).unwrap_or(line.len());
+    let mut i = first_text;
+    while i < line.len() {
+        let c = line[i];
+        let same = |d: &Cell| if blank(&c) { blank(d) } else { rule(&c) && d.ch == c.ch && d.fg == c.fg };
+        if blank(&c) || rule(&c) {
+            let mut j = i;
+            while j < line.len() && same(&line[j]) {
+                j += 1;
+            }
+            let n = j - i;
+            // Spaces at the line's end are trimmed already; inside, three or more.
+            if (blank(&c) && n >= 3 && j < line.len()) || (rule(&c) && n >= 4) {
+                runs.push((i, n));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let mut excess = line.len().saturating_sub(width);
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    runs.sort_by(|a, b| b.1.cmp(&a.1));
+    for (start, n) in runs {
+        if excess == 0 {
+            break;
+        }
+        let k = excess.min(n - 1);
+        if k > 0 {
+            // From the run's end: what comes after it moves left.
+            cuts.push((start + n - k, k));
+            excess -= k;
+        }
+    }
+    cuts.sort_by(|a, b| b.0.cmp(&a.0));
+    for &(at, k) in &cuts {
+        line.drain(at..at + k);
+    }
+    cuts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(s: &str) -> Vec<Cell> {
+        s.chars().map(|ch| Cell { ch, ..Default::default() }).collect()
+    }
+
+    fn text(l: &[Cell]) -> String {
+        l.iter().map(|c| c.ch).collect()
+    }
+
+    #[test]
+    fn a_rule_is_cut_to_fit() {
+        let mut l = cells(&format!("{} woodwind > jot {}", "─".repeat(60), "─".repeat(3)));
+        fit_stretch(&mut l, 30);
+        assert_eq!(l.len(), 30);
+        assert!(text(&l).contains(" woodwind > jot "));
+    }
+
+    #[test]
+    fn a_box_keeps_its_border_and_text() {
+        let mut l = cells(&format!("│ > hello{}│", " ".repeat(80)));
+        fit_stretch(&mut l, 20);
+        assert_eq!(text(&l).chars().count(), 20);
+        assert!(text(&l).starts_with("│ > hello") && text(&l).ends_with('│'));
+    }
+
+    #[test]
+    fn what_sits_at_the_right_edge_comes_to_the_end() {
+        let mut l = cells(&format!("  ~/scripts/jot{}main 3s", " ".repeat(70)));
+        fit_stretch(&mut l, 30);
+        assert_eq!(text(&l), format!("  ~/scripts/jot{}main 3s", " ".repeat(30 - 15 - 7)));
+    }
+
+    #[test]
+    fn prose_is_left_to_wrap() {
+        let s = "The landing page is working, showing the machine selector and Recent.";
+        let mut l = cells(s);
+        fit_stretch(&mut l, 30);
+        assert_eq!(text(&l), s);
     }
 }
