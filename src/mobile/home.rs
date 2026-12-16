@@ -73,7 +73,7 @@ impl Mobile {
         let mut places = lay(n, None);
         while places.is_none() && shown > 0 {
             shown -= 1;
-            let more_w = width(self, &format!("+{} ⌄", n - shown), false);
+            let more_w = width(self, &format!("+{}", n - shown), true);
             places = lay(shown, Some(more_w));
         }
         let places = places.unwrap_or_default();
@@ -88,7 +88,7 @@ impl Mobile {
         self.canvas.text(&mut self.ty.sub, "All", (all.x + inner) as f32, all.y + (ch - sub_h) / 2, c.text, all);
         self.hits.push((all, Hit::Chip(None)));
         for (k, (x, row)) in places.iter().enumerate() {
-            let r = Rect { x: px + x, y: y + row * (ch + gap), w: if k < shown { widths[k] } else { width(self, &format!("+{} ⌄", n - shown), false) }, h: ch };
+            let r = Rect { x: px + x, y: y + row * (ch + gap), w: if k < shown { widths[k] } else { width(self, &format!("+{}", n - shown), true) }, h: ch };
             if k < shown {
                 let wi = order[k];
                 chip(self, r, self.ws_filter == Some(wi));
@@ -99,8 +99,11 @@ impl Mobile {
             } else {
                 let filtered_off = self.ws_filter.is_some_and(|f| !order[..shown].contains(&f));
                 chip(self, r, filtered_off);
-                let word = format!("+{} ⌄", n - shown);
-                self.canvas.text(&mut self.ty.sub, &word, (r.x + inner) as f32, r.y + (ch - sub_h) / 2, c.text, r);
+                // "+N", then Solar's chevron (the font has no ⌄: it drew a v).
+                let word = format!("+{}", n - shown);
+                let end = self.canvas.text(&mut self.ty.sub, &word, (r.x + inner) as f32, r.y + (ch - sub_h) / 2, c.text, r);
+                let cb = Rect { x: end + dp(s, 4.0), y: r.y, w: mark, h: ch };
+                self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(s, 13.0), c.dim);
                 self.hits.push((r, Hit::MoreWs));
             }
         }

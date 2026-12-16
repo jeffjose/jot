@@ -320,11 +320,9 @@ impl Mobile {
                         }
                     }
                     // On the app bar: back to the terminal shown before, as Alt Tab.
-                    Gesture::Swipe if f.from.1 < (self.top_inset() + dp(self.scale, BAR)) as f32 && dx.abs() > self.canvas.width as f32 / 6.0 => {
-                        if let Some(prev) = self.prefs.recent.iter().copied().find(|r| Some(*r) != self.current && self.terms.contains_key(r)) {
-                            self.show(prev);
-                        }
-                    }
+                    // On the app bar (the pane's header): the next terminal of its
+                    // workspace, or the one before, round (the user, 2026-12-16).
+                    Gesture::Swipe if f.from.1 < (self.top_inset() + dp(self.scale, BAR)) as f32 && dx.abs() > self.canvas.width as f32 / 8.0 => self.next_round(if dx < 0.0 { 1 } else { -1 }),
                     Gesture::Swipe if dx.abs() > self.canvas.width as f32 / 5.0 => self.next(if dx < 0.0 { 1 } else { -1 }),
                     _ => {}
                 }
@@ -534,6 +532,31 @@ impl Mobile {
     }
 
     /// The next terminal of its workspace (1), or the one before (-1).
+    /// The next terminal (`by` 1) or the one before (-1) of the shown one's
+    /// workspace, from the last round to the first; one in no workspace
+    /// goes along those in none. Its name said, as it changes.
+    fn next_round(&mut self, by: i32) {
+        let Some(id) = self.current else { return };
+        let panes: Vec<u64> = match self.workspaces.iter().find(|w| w.panes.contains(&id)) {
+            Some(ws) => ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect(),
+            None => {
+                let listed: Vec<u64> = self.workspaces.iter().flat_map(|w| w.panes.iter().copied()).collect();
+                let mut loose: Vec<u64> = self.terms.keys().copied().filter(|p| !listed.contains(p)).collect();
+                loose.sort();
+                loose
+            }
+        };
+        let Some(i) = panes.iter().position(|p| *p == id) else { return };
+        if panes.len() < 2 {
+            self.say("The only terminal here");
+            return;
+        }
+        let j = (i as i32 + by).rem_euclid(panes.len() as i32) as usize;
+        self.show(panes[j]);
+        let name = self.name_of(panes[j]);
+        self.say(&format!("{} · {} of {}", name, j + 1, panes.len()));
+    }
+
     fn next(&mut self, by: i32) {
         let Some(id) = self.current else { return };
         let Some(ws) = self.workspaces.iter().find(|w| w.panes.contains(&id)) else { return };
