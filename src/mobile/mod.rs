@@ -12,6 +12,8 @@
 
 mod draw;
 mod input;
+pub(crate) mod platform;
+mod settings;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -44,6 +46,75 @@ pub(super) struct Term {
     pub busy: bool,
     /// Rows scrolled up from the bottom, moving (a flick goes on).
     pub fling: f32,
+    /// The commands run in it, as its shell marked them: the right panel's
+    /// list, to go back to.
+    pub commands: Vec<Cmd>,
+    /// What an agent in it waits for you about (its program status).
+    pub waits: Option<String>,
+}
+
+/// A command run in a terminal: its line, where it started (the row, from
+/// the scrollback's top) and how it ended, when it has.
+pub(super) struct Cmd {
+    pub line: String,
+    pub row: u64,
+    pub ended: Option<Option<i32>>,
+}
+
+/// What a bottom sheet shows: the ⋮ menu's actions, or a word, a path, a
+/// link or a line from the terminal, tapped.
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum SheetOf {
+    Actions,
+    Pick(Pick),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(super) struct Pick {
+    pub text: String,
+    pub kind: PickKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum PickKind {
+    Link,
+    Path,
+    Word,
+    Line,
+}
+
+/// What the mobile client keeps between runs, on the phone.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(default)]
+pub(super) struct Prefs {
+    pub text_step: i32,
+    pub key_row: bool,
+    pub keyboard_on_tap: bool,
+    /// The terminal last shown, shown again on opening.
+    pub last: Option<u64>,
+}
+
+impl Default for Prefs {
+    fn default() -> Prefs {
+        Prefs { text_step: 0, key_row: true, keyboard_on_tap: true, last: None }
+    }
+}
+
+impl Prefs {
+    fn path() -> std::path::PathBuf {
+        crate::persist::state_dir().join("mobile.toml")
+    }
+
+    fn load() -> Prefs {
+        std::fs::read_to_string(Self::path()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let _ = std::fs::create_dir_all(crate::persist::state_dir());
+        if let Ok(t) = toml::to_string(self) {
+            let _ = std::fs::write(Self::path(), t);
+        }
+    }
 }
 
 /// A workspace of the session's, as the drawer lists it.
@@ -107,10 +178,18 @@ impl Slide {
 pub(super) enum Hit {
     Menu,
     More,
+    Info,
+    /// Over a panel, or the dark behind one: closes what is open, unless
+    /// on the panel itself.
     Scrim,
+    /// On a panel, where nothing is: nothing.
+    Panel,
     Row(u64),
     Key(input::Key),
-    Sheet(input::Act),
+    Act(input::Act),
+    /// A command of the right panel's list: gone back to.
+    Command(usize),
+    Set(settings::SetHit),
 }
 
 /// The interface's type at its sizes (density-independent, times the
@@ -140,7 +219,20 @@ pub struct Mobile {
     tfont: Fonts,
     ty: Type,
     /// The text size, steps over the usual (the sheet's Larger, Smaller).
-    step: i32,
+    prefs: Prefs,
+    /// The right panel (this terminal), the settings page, and what the
+    /// sheet shows.
+    right: Slide,
+    page: Slide,
+    sheet_of: SheetOf,
+    /// The terminal last shown, waited for (it comes after connecting).
+    resume: Option<u64>,
+    /// A word copied, said for a moment.
+    told: Option<(String, Instant)>,
+    /// The smaller text a wide terminal is shown in, by its columns and room.
+    view: Option<((u16, i32), Fonts)>,
+    /// How the terminal shown was last laid out: its cells and its first row.
+    grid: (i32, i32, u16),
     terms: HashMap<u64, Term>,
     workspaces: Vec<Ws>,
     current: Option<u64>,
@@ -187,7 +279,14 @@ impl Mobile {
             surface: None,
             canvas: Canvas::new(),
             scale,
-            step: 0,
+            prefs: Prefs::load(),
+            right: Slide::new(),
+            page: Slide::new(),
+            sheet_of: SheetOf::Actions,
+            resume: None,
+            told: None,
+            view: None,
+            grid: (1, 1, 0),
             terms: HashMap::new(),
             workspaces: Vec::new(),
             current: None,
@@ -207,8 +306,33 @@ impl Mobile {
 
     fn terminal_font(config: &Config, scale: f32, step: i32) -> Fonts {
         // 12.5 dp: about 46 columns on a phone held upright.
-        let size = (12.5 + step as f32).clamp(8.0, 24.0);
+        Self::font_at(config, scale, (12.5 + step as f32).clamp(8.0, 24.0))
+    }
+
+    fn font_at(config: &Config, scale: f32, size: f32) -> Fonts {
         Fonts::new(&crate::font::Choice { family: config.font_family.clone(), size, ui_family: config.ui_font_family.clone(), ui_size: 14.0, line_height: config.line_height, ligatures: config.ligatures, bold: config.bold_text, lcd: None }, scale)
+    }
+
+    /// A terminal wider than the phone's room (sized by a window it was
+    /// typed into last, on the desktop): its text made smaller to fit the
+    /// width, until it is typed into here and becomes the phone's size.
+    pub(super) fn view_font(&mut self, cols: u16, room: i32) -> bool {
+        let need = cols as i32 * self.tfont.cell_w;
+        if need <= room {
+            self.view = None;
+            return false;
+        }
+        if self.view.as_ref().is_some_and(|(k, _)| *k == (cols, room)) {
+            return true;
+        }
+        let size = (12.5 + self.prefs.text_step as f32).clamp(8.0, 24.0) * room as f32 / need as f32;
+        let mut f = Self::font_at(&self.config, self.scale, (size * 0.98).max(3.0));
+        // Never wider than the room, whatever the font rounds to.
+        while cols as i32 * f.cell_w > room && f.px > 3.0 {
+            f = Self::font_at(&self.config, self.scale, f.px / self.scale * 0.95);
+        }
+        self.view = Some(((cols, room), f));
+        true
     }
 
     fn interface(config: &Config, scale: f32) -> Type {
@@ -239,11 +363,15 @@ impl Mobile {
                 if let Ok(s) = toml::from_str::<crate::persist::Session>(&a.layout) {
                     self.take_workspaces(s.workspaces);
                 }
+                // The terminal last shown here, again when it comes; else
+                // nothing shown (nor made the phone's size) until one is
+                // picked: the drawer, to pick from.
+                self.resume = self.prefs.last;
+                if self.resume.is_none() {
+                    self.drawer.go(true);
+                }
                 self.hold(a.panes);
                 a.client.list();
-                // Nothing shown (nor made the phone's size) until one is picked:
-                // the drawer, to pick from.
-                self.drawer.go(true);
                 self.want_terminals();
             }
             Err(e) => self.link = Link::Down(e.to_string()),
@@ -314,10 +442,46 @@ impl Mobile {
                 c.mute.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let first = h.cmd.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
-            self.terms.insert(pane, Term { vt, cols, rows, cwd: String::new(), fg: first, busy: false, fling: 0.0 });
+            self.terms.insert(pane, Term { vt, cols, rows, cwd: String::new(), fg: first, busy: false, fling: 0.0, commands: Vec::new(), waits: None });
+            self.track(pane);
+        }
+        // The terminal last shown, again, once it has come.
+        if let Some(id) = self.resume.filter(|id| self.current.is_none() && self.terms.contains_key(id)) {
+            self.resume = None;
+            self.show(id);
+            self.drawer.go(false);
         }
         self.fit();
         self.dirty = true;
+    }
+
+    /// What its shell marked since: the commands run and how they ended,
+    /// and what an agent waits for.
+    fn track(&mut self, id: u64) {
+        let Some(t) = self.terms.get_mut(&id) else { return };
+        for (e, at) in t.vt.take_events_at() {
+            match e {
+                crate::vt::ShellEvent::Output(line) if !line.trim().is_empty() => {
+                    let row = at.map_or_else(|| t.vt.cursor_now().1, |p| p.1);
+                    // One before it that never said it ended: ended, how not said.
+                    if let Some(c) = t.commands.last_mut().filter(|c| c.ended.is_none()) {
+                        c.ended = Some(None);
+                    }
+                    t.commands.push(Cmd { line: line.trim().to_string(), row, ended: None });
+                    if t.commands.len() > 200 {
+                        t.commands.remove(0);
+                    }
+                }
+                crate::vt::ShellEvent::End(code) => {
+                    if let Some(c) = t.commands.last_mut().filter(|c| c.ended.is_none()) {
+                        c.ended = Some(code);
+                    }
+                }
+                crate::vt::ShellEvent::Status(3, what, _) => t.waits = Some(if what.is_empty() { "Waiting for you".into() } else { what }),
+                crate::vt::ShellEvent::Status(..) => t.waits = None,
+                _ => {}
+            }
+        }
     }
 
     /// Every workspace's terminals asked of the session, those it has not
@@ -340,7 +504,12 @@ impl Mobile {
                 Heard::Output(p, bytes) => {
                     if let Some(t) = self.terms.get_mut(&p) {
                         t.vt.write(&bytes);
+                        let marked = t.vt.has_events();
                         if Some(p) == self.current {
+                            self.dirty = true;
+                        }
+                        if marked {
+                            self.track(p);
                             self.dirty = true;
                         }
                     }
@@ -407,7 +576,7 @@ impl Mobile {
     pub(super) fn term_area(&self) -> Rect {
         let (w, h) = (self.canvas.width, self.canvas.height);
         let top = self.top_inset() + dp(self.scale, 56.0);
-        let bottom = dp(self.scale, 52.0) + self.bottom_inset();
+        let bottom = if self.prefs.key_row { dp(self.scale, 52.0) } else { dp(self.scale, 8.0) } + self.bottom_inset();
         let side = dp(self.scale, 10.0);
         Rect { x: side, y: top + dp(self.scale, 4.0), w: (w - 2 * side).max(1), h: (h - top - bottom - dp(self.scale, 8.0)).max(1) }
     }
@@ -440,6 +609,10 @@ impl Mobile {
     /// Terminal `id` shown.
     pub(super) fn show(&mut self, id: u64) {
         self.current = Some(id);
+        if self.prefs.last != Some(id) {
+            self.prefs.last = Some(id);
+            self.prefs.save();
+        }
         if let Some(t) = self.terms.get_mut(&id) {
             t.vt.scroll_to_bottom();
             t.fling = 0.0;
@@ -518,7 +691,7 @@ impl ApplicationHandler for Mobile {
             let Ok(window) = event_loop.create_window(attrs) else { return };
             let window = Rc::new(window);
             self.scale = window.scale_factor() as f32;
-            self.tfont = Self::terminal_font(&self.config, self.scale, self.step);
+            self.tfont = Self::terminal_font(&self.config, self.scale, self.prefs.text_step);
             self.ty = Self::interface(&self.config, self.scale);
             let size = window.inner_size();
             self.canvas.resize(size.width.max(1) as i32, size.height.max(1) as i32);
@@ -568,7 +741,7 @@ impl ApplicationHandler for Mobile {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;
-                self.tfont = Self::terminal_font(&self.config, self.scale, self.step);
+                self.tfont = Self::terminal_font(&self.config, self.scale, self.prefs.text_step);
                 self.ty = Self::interface(&self.config, self.scale);
                 self.fit();
             }
@@ -612,7 +785,7 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.drawer.moving() || self.sheet.moving() || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
+        self.drawer.moving() || self.sheet.moving() || self.right.moving() || self.page.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
     }
 }
 

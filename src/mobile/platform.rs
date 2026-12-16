@@ -1,0 +1,87 @@
+//! What the mobile client asks of the system it runs on: the clipboard,
+//! and opening a link. On Android, through Java (ClipboardManager, an
+//! ACTION_VIEW intent); on the desktop, arboard and xdg-open.
+
+#[cfg(target_os = "android")]
+pub static ANDROID: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn with_env<T>(f: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JObject) -> jni::errors::Result<T>) -> Option<T> {
+    let app = ANDROID.get()?;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut jni::sys::JavaVM) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr() as jni::sys::jobject) };
+    let out = f(&mut env, &activity);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+    out.ok()
+}
+
+/// Text put on the clipboard: true if it is there.
+pub fn copy(text: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        with_env(|env, activity| {
+            let name = env.new_string("clipboard")?;
+            let cm = env.call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[(&name).into()])?.l()?;
+            let label = env.new_string("jot")?;
+            let body = env.new_string(text)?;
+            let clip = env.call_static_method("android/content/ClipData", "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;", &[(&label).into(), (&body).into()])?.l()?;
+            env.call_method(&cm, "setPrimaryClip", "(Landroid/content/ClipData;)V", &[(&clip).into()])?;
+            Ok(())
+        })
+        .is_some()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())).is_ok()
+    }
+}
+
+/// What the clipboard holds, as text.
+pub fn paste() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        with_env(|env, activity| {
+            let name = env.new_string("clipboard")?;
+            let cm = env.call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[(&name).into()])?.l()?;
+            let clip = env.call_method(&cm, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?.l()?;
+            if clip.is_null() {
+                return Ok(None);
+            }
+            let item = env.call_method(&clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", &[0i32.into()])?.l()?;
+            let seq = env.call_method(&item, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", &[activity.into()])?.l()?;
+            let s = env.call_method(&seq, "toString", "()Ljava/lang/String;", &[])?.l()?;
+            let s: String = env.get_string(&s.into())?.into();
+            Ok(Some(s))
+        })
+        .flatten()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()
+    }
+}
+
+/// A link opened where the system opens them (the browser).
+pub fn open(url: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        with_env(|env, activity| {
+            let s = env.new_string(url)?;
+            let uri = env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&s).into()])?.l()?;
+            let action = env.new_string("android.intent.action.VIEW")?;
+            let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", &[(&action).into(), (&uri).into()])?;
+            env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[0x1000_0000i32.into()])?;
+            env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[(&intent).into()])?;
+            Ok(())
+        })
+        .is_some()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
+    }
+}

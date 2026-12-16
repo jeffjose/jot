@@ -1,7 +1,7 @@
-//! The mobile client's input: fingers (a tap, a drag that scrolls and
-//! flings, a swipe to the next terminal, the drawer pulled from the left
-//! edge and pushed back, the sheet pulled down), the key row, the sheet's
-//! actions, and keys typed.
+//! The mobile client's input: fingers (a tap, a long press, a drag that
+//! scrolls and flings, a swipe to the next terminal, the drawer pulled
+//! from the left edge and this terminal's panel from the right, the sheet
+//! pulled down), the key row, the actions, and keys typed.
 
 use super::*;
 use crate::canvas::icons;
@@ -43,48 +43,83 @@ impl Key {
     }
 }
 
-/// What the bottom sheet offers.
+/// What can be done, from a sheet, a panel or a button.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Act {
+    NewTerminal,
+    Paste,
+    CtrlC,
     Larger,
     Smaller,
     ToEnd,
     Keyboard,
+    Settings,
+    CopyScreen,
+    /// What a sheet shows, tapped in the terminal.
+    Copy,
+    Insert,
+    Open,
 }
 
-pub(super) const ACTS: [Act; 4] = [Act::Larger, Act::Smaller, Act::ToEnd, Act::Keyboard];
+/// The ⋮ sheet.
+pub(super) const ACTIONS: [Act; 6] = [Act::NewTerminal, Act::Paste, Act::Larger, Act::Smaller, Act::Keyboard, Act::Settings];
 
 impl Act {
     pub fn icon(self) -> char {
         match self {
+            Act::NewTerminal => icons::PLUS,
+            Act::Paste => icons::CLIPBOARD,
+            Act::CtrlC => icons::STOP,
             Act::Larger => icons::PLUS,
             Act::Smaller => icons::MINUS,
             Act::ToEnd => icons::ARROW_DOWN,
             Act::Keyboard => icons::KEYBOARD,
+            Act::Settings => icons::SETTINGS,
+            Act::CopyScreen | Act::Copy => icons::COPY,
+            Act::Insert => icons::TERMINAL,
+            Act::Open => icons::OPEN,
         }
     }
 
     pub fn word(self) -> &'static str {
         match self {
+            Act::NewTerminal => "New terminal",
+            Act::Paste => "Paste",
+            Act::CtrlC => "Stop (Ctrl C)",
             Act::Larger => "Larger text",
             Act::Smaller => "Smaller text",
             Act::ToEnd => "Jump to the end",
             Act::Keyboard => "Keyboard",
+            Act::Settings => "Settings",
+            Act::CopyScreen => "Copy the screen",
+            Act::Copy => "Copy",
+            Act::Insert => "Type it in the terminal",
+            Act::Open => "Open",
+        }
+    }
+
+    /// Under a button's icon.
+    pub fn short(self) -> &'static str {
+        match self {
+            Act::CopyScreen => "Copy",
+            Act::CtrlC => "Stop",
+            other => other.word(),
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Gesture {
-    /// Not told apart yet: a tap if it ends so.
+    /// Not told apart yet: a tap, or a long press, if it ends so.
     Undecided,
     /// The terminal scrolled with the finger.
     Scroll,
     /// Sideways over the terminal: the next one of its workspace.
     Swipe,
-    /// The drawer, held: from where it was.
+    /// A side panel, held: from where it was.
     Drawer(f32),
-    /// The drawer's list scrolled.
+    Right(f32),
+    /// A panel's list scrolled.
     List,
     /// The sheet, held.
     Sheet,
@@ -95,6 +130,7 @@ pub(crate) struct Finger {
     id: u64,
     from: (f32, f32),
     last: (f32, f32),
+    began: Instant,
     at: Instant,
     /// Rows a second, as the finger last moved (for the flick).
     speed: f32,
@@ -102,12 +138,17 @@ pub(crate) struct Finger {
     gesture: Gesture,
 }
 
+/// Held this long without moving: a long press.
+const LONG: Duration = Duration::from_millis(450);
+
 impl Mobile {
     pub(super) fn finger_event(&mut self, phase: TouchPhase, id: u64, x: f32, y: f32) {
         let slop = dp(self.scale, 8.0) as f32;
+        let edge = dp(self.scale, 28.0) as f32;
         match phase {
             TouchPhase::Started => {
-                self.finger = Some(Finger { id, from: (x, y), last: (x, y), at: Instant::now(), speed: 0.0, carry: 0.0, gesture: Gesture::Undecided });
+                let now = Instant::now();
+                self.finger = Some(Finger { id, from: (x, y), last: (x, y), began: now, at: now, speed: 0.0, carry: 0.0, gesture: Gesture::Undecided });
                 // A touch stops a flick.
                 if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
                     t.fling = 0.0;
@@ -118,12 +159,19 @@ impl Mobile {
                 let (dx, dy) = (x - f.from.0, y - f.from.1);
                 if f.gesture == Gesture::Undecided && (dx.abs() > slop || dy.abs() > slop) {
                     let sideways = dx.abs() > dy.abs();
-                    f.gesture = if self.sheet.open() {
+                    let w = self.canvas.width as f32;
+                    f.gesture = if self.page.open() {
+                        Gesture::List
+                    } else if self.sheet.open() {
                         Gesture::Sheet
                     } else if self.drawer.open() {
                         if sideways { Gesture::Drawer(self.drawer.shown()) } else { Gesture::List }
-                    } else if sideways && f.from.0 < dp(self.scale, 28.0) as f32 && dx > 0.0 {
+                    } else if self.right.open() {
+                        if sideways { Gesture::Right(self.right.shown()) } else { Gesture::List }
+                    } else if sideways && f.from.0 < edge && dx > 0.0 {
                         Gesture::Drawer(0.0)
+                    } else if sideways && f.from.0 > w - edge && dx < 0.0 && self.current.is_some() {
+                        Gesture::Right(0.0)
                     } else if sideways {
                         Gesture::Swipe
                     } else {
@@ -131,9 +179,14 @@ impl Mobile {
                     };
                 }
                 let dt = f.at.elapsed().as_secs_f32().max(0.001);
+                let side = self.drawer_w().max(1) as f32;
                 match f.gesture {
                     Gesture::Drawer(start) => {
-                        self.drawer.held = Some(start + dx / self.drawer_w().max(1) as f32);
+                        self.drawer.held = Some(start + dx / side);
+                        self.dirty = true;
+                    }
+                    Gesture::Right(start) => {
+                        self.right.held = Some(start - dx / side);
                         self.dirty = true;
                     }
                     Gesture::Sheet => {
@@ -141,7 +194,9 @@ impl Mobile {
                         self.dirty = true;
                     }
                     Gesture::List => {
-                        self.list_y -= y - f.last.1;
+                        if self.drawer.open() {
+                            self.list_y -= y - f.last.1;
+                        }
                         self.dirty = true;
                     }
                     Gesture::Scroll => {
@@ -168,14 +223,20 @@ impl Mobile {
                 let Some(f) = self.finger.take().filter(|f| f.id == id) else { return };
                 if phase == TouchPhase::Cancelled {
                     self.drawer.go(self.drawer.shown() > 0.5);
+                    self.right.go(self.right.shown() > 0.5);
                     return;
                 }
                 let dx = x - f.from.0;
                 match f.gesture {
+                    Gesture::Undecided if f.began.elapsed() >= LONG => self.long_press(x, y),
                     Gesture::Undecided => self.tap(x, y),
                     Gesture::Drawer(_) => {
                         let open = self.drawer.shown() > 0.5;
                         self.drawer.go(open);
+                    }
+                    Gesture::Right(_) => {
+                        let open = self.right.shown() > 0.5;
+                        self.right.go(open);
                     }
                     Gesture::Sheet => {
                         let keep = self.sheet.shown() > 0.6;
@@ -211,41 +272,121 @@ impl Mobile {
         self.finger_event(phase, u64::MAX, x, y);
     }
 
+    fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+    }
+
+    fn close_over(&mut self) {
+        if self.sheet.open() {
+            self.sheet.go(false);
+        } else if self.right.open() {
+            self.right.go(false);
+        } else if self.drawer.open() {
+            self.drawer.go(false);
+        }
+    }
+
     fn tap(&mut self, x: f32, y: f32) {
         let (x, y) = (x as i32, y as i32);
-        let hit = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
-        match hit {
+        match self.hit_at(x, y) {
             Some(Hit::Menu) => self.drawer.go(true),
-            Some(Hit::More) => self.sheet.go(true),
-            Some(Hit::Scrim) => {
-                // Over the drawer or the sheet themselves: nothing.
-                let on_drawer = self.drawer.open() && x < (self.drawer.shown() * self.drawer_w() as f32) as i32;
-                if self.sheet.open() {
-                    let top = self.canvas.height - dp(self.scale, 340.0);
-                    if y < top {
-                        self.sheet.go(false);
-                    }
-                } else if !on_drawer {
-                    self.drawer.go(false);
-                }
+            Some(Hit::More) => {
+                self.sheet_of = SheetOf::Actions;
+                self.sheet.go(true);
             }
+            Some(Hit::Info) => self.right.go(true),
+            Some(Hit::Scrim) => self.close_over(),
+            Some(Hit::Panel) => {}
             Some(Hit::Row(id)) => {
                 self.show(id);
                 self.drawer.go(false);
             }
             Some(Hit::Key(k)) => self.key_row(k),
-            Some(Hit::Sheet(a)) => {
+            Some(Hit::Act(a)) => {
+                let from_sheet = self.sheet.open();
                 self.act(a);
-                self.sheet.go(false);
+                if from_sheet {
+                    self.sheet.go(false);
+                }
             }
+            Some(Hit::Command(i)) => {
+                if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
+                    if let Some(row) = t.commands.get(i).map(|c| c.row) {
+                        t.vt.scroll_to(row);
+                        t.fling = 0.0;
+                    }
+                }
+                self.right.go(false);
+            }
+            Some(Hit::Set(h)) => self.set_do(h),
             None => {
-                // On the terminal: the keyboard, to type into it.
+                // On the terminal: a link, a path or a word there is picked, in
+                // its sheet; else the keyboard, to type.
                 if self.term_area().contains(x, y) {
-                    self.set_keyboard(true);
+                    if let Some(pick) = self.pick_at(x, y, false) {
+                        self.sheet_of = SheetOf::Pick(pick);
+                        self.sheet.go(true);
+                    } else if self.prefs.keyboard_on_tap {
+                        self.set_keyboard(true);
+                    }
                 }
             }
         }
         self.dirty = true;
+    }
+
+    /// Held on the terminal: its whole line, in the sheet.
+    fn long_press(&mut self, x: f32, y: f32) {
+        let (x, y) = (x as i32, y as i32);
+        if self.hit_at(x, y).is_none() && self.term_area().contains(x, y) {
+            if let Some(pick) = self.pick_at(x, y, true) {
+                self.sheet_of = SheetOf::Pick(pick);
+                self.sheet.go(true);
+            }
+        } else {
+            self.tap(x as f32, y as f32);
+        }
+    }
+
+    /// What is at a point of the terminal: the run of text without spaces
+    /// there (a link, a path or a word, as it looks), or its whole line.
+    fn pick_at(&self, x: i32, y: i32, line: bool) -> Option<Pick> {
+        let id = self.current?;
+        let t = self.terms.get(&id)?;
+        let a = self.term_area();
+        let (cw, ch, first) = self.grid;
+        let (col, row) = (((x - a.x) / cw.max(1)) as usize, ((y - a.y) / ch.max(1)) as u64 + first as u64);
+        let (_, offset, _) = t.vt.scrollbar();
+        let mut chars = Vec::new();
+        t.vt.screen_row_chars(offset + row, t.cols, &mut chars);
+        let text: Vec<char> = chars.iter().map(|c| if *c == '\0' { ' ' } else { *c }).collect();
+        if line {
+            let s: String = text.iter().collect::<String>().trim().to_string();
+            return (!s.is_empty()).then_some(Pick { text: s, kind: PickKind::Line });
+        }
+        if text.get(col).is_none_or(|c| c.is_whitespace()) {
+            return None;
+        }
+        let (mut i, mut j) = (col, col);
+        while i > 0 && !text[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while j + 1 < text.len() && !text[j + 1].is_whitespace() {
+            j += 1;
+        }
+        let raw: String = text[i..=j].iter().collect();
+        let s = raw.trim_matches(|c: char| "\"'`()[]{}<>,;:.".contains(c)).to_string();
+        if s.is_empty() {
+            return None;
+        }
+        let kind = if s.starts_with("http://") || s.starts_with("https://") {
+            PickKind::Link
+        } else if s.contains('/') || s.starts_with('~') {
+            PickKind::Path
+        } else {
+            PickKind::Word
+        };
+        Some(Pick { text: s, kind })
     }
 
     /// The next terminal of its workspace (1), or the one before (-1).
@@ -289,13 +430,28 @@ impl Mobile {
         self.send(bytes);
     }
 
+    fn say(&mut self, word: &str) {
+        self.told = Some((word.to_string(), Instant::now()));
+    }
+
     fn act(&mut self, a: Act) {
+        let picked = match &self.sheet_of {
+            SheetOf::Pick(p) => Some(p.text.clone()),
+            SheetOf::Actions => None,
+        };
         match a {
-            Act::Larger | Act::Smaller => {
-                self.step = (self.step + if a == Act::Larger { 1 } else { -1 }).clamp(-4, 10);
-                self.tfont = Self::terminal_font(&self.config, self.scale, self.step);
-                self.fit();
+            Act::NewTerminal => self.new_terminal(),
+            Act::Paste => {
+                if let Some(text) = platform::paste() {
+                    let bytes = self.current.and_then(|c| self.terms.get(&c)).map(|t| t.vt.encode_paste(&text)).unwrap_or_else(|| text.into_bytes());
+                    self.send(&bytes);
+                } else {
+                    self.say("Nothing to paste");
+                }
             }
+            Act::CtrlC => self.send(&[0x03]),
+            Act::Larger => self.text_size(1),
+            Act::Smaller => self.text_size(-1),
             Act::ToEnd => {
                 if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
                     t.vt.scroll_to_bottom();
@@ -306,6 +462,69 @@ impl Mobile {
                 let on = !self.keyboard;
                 self.set_keyboard(on);
             }
+            Act::Settings => {
+                self.drawer.go(false);
+                self.page.go(true);
+            }
+            Act::CopyScreen => {
+                let text = self.screen_text();
+                let ok = platform::copy(&text);
+                self.say(if ok { "Copied the screen" } else { "Could not copy" });
+                self.right.go(false);
+            }
+            Act::Copy => {
+                if let Some(t) = picked {
+                    let ok = platform::copy(&t);
+                    self.say(if ok { "Copied" } else { "Could not copy" });
+                }
+            }
+            Act::Insert => {
+                if let Some(t) = picked {
+                    self.send(format!("{t} ").as_bytes());
+                }
+            }
+            Act::Open => {
+                if let Some(t) = picked {
+                    if !platform::open(&t) {
+                        self.say("Could not open it");
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The terminal's screen, as text.
+    fn screen_text(&self) -> String {
+        let Some(t) = self.current.and_then(|c| self.terms.get(&c)) else { return String::new() };
+        let (_, offset, len) = t.vt.scrollbar();
+        let mut out = String::new();
+        let mut chars = Vec::new();
+        for r in offset..offset + len {
+            t.vt.screen_row_chars(r, t.cols, &mut chars);
+            let line: String = chars.iter().map(|c| if *c == '\0' { ' ' } else { *c }).collect();
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out.trim_end().to_string()
+    }
+
+    /// A new terminal on the machine, in the folder of the one shown (else
+    /// home), shown at once.
+    fn new_terminal(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        let cwd = self.current.and_then(|c| self.terms.get(&c)).map(|t| t.cwd.clone()).unwrap_or_default();
+        let a = self.term_area();
+        let (cw, ch) = (self.tfont.cell_w.max(1), self.tfont.cell_h.max(1));
+        let (cols, rows) = ((a.w / cw).max(10) as u16, (a.h / ch).max(4) as u16);
+        let key = format!("m{:x}", crate::mux::now_ms());
+        match client.spawn("", std::path::Path::new(&cwd), cols, rows, ((cols as i32 * cw) as u32, (rows as i32 * ch) as u32), &key) {
+            Ok((pane, _)) => {
+                self.hold(vec![Held { pane, pid: 0, cmd: String::new(), log: Vec::new(), tee: None, queue: Default::default() }]);
+                self.show(pane);
+                self.drawer.go(false);
+            }
+            Err(e) => self.say(&format!("Could not start one: {e}")),
         }
     }
 
@@ -351,10 +570,10 @@ impl Mobile {
         // Android's back: what is over the terminal goes; else the drawer.
         let back = matches!(event.logical_key, WKey::Named(NamedKey::GoBack | NamedKey::BrowserBack)) || matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::BrowserBack));
         if back {
-            if self.sheet.open() {
-                self.sheet.go(false);
-            } else if self.drawer.open() {
-                self.drawer.go(false);
+            if self.page.open() {
+                self.page.go(false);
+            } else if self.sheet.open() || self.right.open() || self.drawer.open() {
+                self.close_over();
             } else {
                 self.drawer.go(true);
             }

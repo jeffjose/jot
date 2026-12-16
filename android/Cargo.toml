@@ -37,6 +37,8 @@ jot-web-wire = { path = "../web/wire" }
 arboard = { path = "arboard", package = "jot-android-arboard" }
 log = "0.4"
 android_logger = "0.14"
+# Android's clipboard and opening links, through Java (src/mobile/platform.rs).
+jni = "0.21"
 
 [build-dependencies]
 vergen-gitcl = "10.0.3"

@@ -352,6 +352,9 @@ fn android_main(android: winit::platform::android::activity::AndroidApp) {
     let host = std::env::var("JOT_HOST").unwrap_or_else(|_| "woodwind".into());
     log::info!("jot {} on Android, a window on {host}'s session", version());
     vt::set_up();
+    // Kept for what the client asks of Android through Java (the clipboard,
+    // opening links).
+    let _ = mobile::platform::ANDROID.set(android.clone());
     let event_loop = EventLoop::<()>::with_user_event().with_android_app(android).build().expect("event loop");
     mobile::run(event_loop, Some(host));
 }
