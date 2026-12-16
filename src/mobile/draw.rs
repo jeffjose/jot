@@ -21,10 +21,12 @@ impl Mobile {
             self.draw_home();
         } else {
             self.draw_terminal();
+            self.see_answers();
             self.draw_app_bar();
             if self.prefs.key_row {
                 self.draw_keys();
             }
+            self.draw_answers();
         }
         self.draw_term_page();
         self.draw_sheet();

@@ -17,6 +17,7 @@ mod settings;
 mod finder;
 mod home;
 mod term_page;
+mod answers;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -231,6 +232,8 @@ pub(super) enum Hit {
     TFind,
     TLine(usize),
     RunNext,
+    /// A choice of Claude's, its number sent.
+    Answer(u8),
     Set(settings::SetHit),
     /// The app bar's title: the switcher.
     Title,
@@ -299,6 +302,8 @@ pub struct Mobile {
     tfind: String,
     tfind_on: bool,
     tfind_cache: (String, Vec<String>),
+    /// The choices of a menu at the foot of the terminal shown (answers.rs).
+    answers: Vec<(u8, String)>,
     /// Settings' page shown, and its search: typed, and the keyboard its.
     set_page: settings::SetPage,
     set_query: String,
@@ -396,6 +401,7 @@ impl Mobile {
             tfind: String::new(),
             tfind_on: false,
             tfind_cache: (String::new(), Vec::new()),
+            answers: Vec::new(),
             set_page: settings::SetPage::Top,
             set_query: String::new(),
             set_searching: false,
@@ -674,7 +680,7 @@ impl Mobile {
     pub(super) fn term_area(&self) -> Rect {
         let (w, h) = (self.canvas.width, self.canvas.height);
         let top = self.top_inset() + dp(self.scale, BAR);
-        let bottom = if self.prefs.key_row { self.keys_h() } else { dp(self.scale, 8.0) } + self.bottom_inset();
+        let bottom = if self.prefs.key_row { self.keys_h() } else { dp(self.scale, 8.0) } + self.bottom_inset() + self.answers_h();
         let side = dp(self.scale, 10.0);
         Rect { x: side, y: top + dp(self.scale, 4.0), w: (w - 2 * side).max(1), h: (h - top - bottom - dp(self.scale, 8.0)).max(1) }
     }

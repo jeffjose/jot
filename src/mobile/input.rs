@@ -422,6 +422,7 @@ impl Mobile {
                 }
             }
             Some(Hit::TCmdAct(a)) => self.cmd_act(a),
+            Some(Hit::Answer(n)) => self.send(n.to_string().as_bytes()),
             Some(Hit::TFind) => {
                 self.tfind_on = true;
                 self.set_keyboard(true);
