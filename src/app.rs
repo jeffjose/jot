@@ -5381,10 +5381,12 @@ impl App {
         if !crate::quake_mode() && self.phone.is_none() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
             x = self.draw_side_button(bar);
         }
-        // The roamer's first starts with a pin, its headers a step lighter:
-        // never taken for one of the workspace's own. The pin is where it is
+        // Each of the roamer's panes starts with a pin, before its machine's
+        // badge, its headers a step lighter: never taken for one of the
+        // workspace's own (the user, 2026-12-16: an ssh pane second in it
+        // showed skyfall's badge and no pin). The pin is where it is
         // docked, floated or put away from.
-        if roams && self.roam_drawn().first() == Some(&id) {
+        if roams {
             let r = Rect { x: x - self.px(6.0), y: bar.y + (h - b) / 2, w: b, h: b };
             let on = self.multi_lit == Some((id, watch::Tag::Pin));
             if on {
