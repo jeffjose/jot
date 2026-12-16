@@ -35,6 +35,19 @@ pub struct MenuTop {
     /// The chip under the pointer.
     pub lit: Option<usize>,
     pub caption: String,
+    /// Beside the menu's rows (or empty): a row that steps a size in place,
+    /// the menu staying open (its text sizes, P2 on the "Pane menu · text
+    /// size" board of the "jot: left panel" canvas).
+    pub steps: Vec<Option<MenuStep>>,
+}
+
+/// A row's stepper, at its right: −, its value (a click puts it back), +.
+#[derive(Clone, Debug)]
+pub struct MenuStep {
+    pub minus: Action,
+    pub reset: Action,
+    pub plus: Action,
+    pub value: String,
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +97,8 @@ const HEAD_ROOM: f32 = 200.0;
 thread_local! {
     /// Whether the pointer was on a menu row's cog, last it moved.
     static COG_LIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The stepper part the pointer was on (row, part), last it moved.
+    static STEP_LIT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 /// A row's hint that is one of jot's icons (a tick: canvas::icons::CHECK),
@@ -462,6 +477,8 @@ impl App {
             Action::WorkspaceRevert(wi) => self.revert_workspace(if wi == usize::MAX { self.current } else { wi }),
             Action::WorkspaceUndo(wi) => self.undo_layout(if wi == usize::MAX { self.current } else { wi }),
             Action::KeepPane(id) => self.keep_pane(id),
+            Action::WindowText(0) => self.set_font_size(self.config.font_size),
+            Action::WindowText(d) => self.set_font_size(self.font_size + d as f32),
             Action::PaneText(0) => self.pane_text_step(None),
             Action::PaneText(d) => self.pane_text_step(Some(d)),
             Action::WorkspaceSaveAsNew(wi) => self.copy_workspace(wi, true),
@@ -786,9 +803,6 @@ impl App {
             c(self.state_label(&Action::Zoom).unwrap_or_default(), "Alt Shift F", Action::Zoom),
             c("Minimize", "", Action::Minimize),
             c("Pop out", "Alt Shift O", Action::PopOut),
-            c("Text larger", "Ctrl Shift =", Action::PaneText(1)),
-            c("Text smaller", "Ctrl Shift −", Action::PaneText(-1)),
-            if focused.is_some_and(|f| self.panes.get(&f).is_some_and(|p| p.font_step != 0)) { c("Window's text size", "Ctrl Shift 0", Action::PaneText(0)) } else { None },
             c(&self.promote_label(), "Alt Shift R", Action::Promote),
             c("Swap terminal…", "Alt '", Action::PickTerminal),
             c("Make empty space", "", Action::MakeSpace),
@@ -810,9 +824,28 @@ impl App {
             TopChip { label: "Clear", key: "", action: Some(Action::Clear) },
         ];
         let caption = command.filter(|_| !on_selection).and_then(|(_, cmd)| cmd.lines().next().map(|l| l.trim().to_string())).or(file_caption).unwrap_or_default();
+        // Text size, each named for what it changes: this pane (its step
+        // over the window's), all panes (the window's size). P2 on the
+        // "Pane menu · text size" board.
+        let mut items = items;
+        let mut steps: Vec<Option<MenuStep>> = vec![None; items.len()];
+        let pane_step = focused.and_then(|f| self.panes.get(&f)).map(|p| p.font_step);
+        items.push(None);
+        steps.push(None);
+        if let Some(s) = pane_step {
+            items.push(c("This pane", "", Action::PaneText(0)));
+            let value = match s.cmp(&0) {
+                std::cmp::Ordering::Greater => format!("+{s}"),
+                std::cmp::Ordering::Less => format!("−{}", -s),
+                std::cmp::Ordering::Equal => "0".into(),
+            };
+            steps.push(Some(MenuStep { minus: Action::PaneText(-1), reset: Action::PaneText(0), plus: Action::PaneText(1), value }));
+        }
+        items.push(c("All panes", "", Action::WindowText(0)));
+        steps.push(Some(MenuStep { minus: Action::WindowText(-1), reset: Action::WindowText(0), plus: Action::WindowText(1), value: format!("{}", self.font_size.round() as i32) }));
         self.palette = None;
         self.menu_at = self.pointer;
-        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: [vec![split, more], file_kids].concat(), open: None, icons: Vec::new(), cogs: Vec::new(), top: Some(MenuTop { chips, lit: None, caption }), head: None });
+        self.menu = Some(Menu { items, at: self.pointer, hover: None, children: [vec![split, more], file_kids].concat(), open: None, icons: Vec::new(), cogs: Vec::new(), top: Some(MenuTop { chips, lit: None, caption, steps }), head: None });
         self.full = true;
         self.redraw();
     }
@@ -945,6 +978,46 @@ impl App {
         Rect { x: r.x + r.w - b.pad / 2 - b.row_h, y: top, w: b.row_h, h: b.row_h }
     }
 
+    /// A stepper row's three parts, at its right: −, the value, +.
+    fn step_rects(&self, b: &MenuBox, top: i32) -> [Rect; 3] {
+        let (side, mid, h) = (self.px(28.0), self.px(36.0), b.row_h - self.px(6.0));
+        let x = b.rect.x + b.rect.w - b.pad * 3 / 2 - (2 * side + mid);
+        let y = top + (b.row_h - h) / 2;
+        [Rect { x, y, w: side, h }, Rect { x: x + side, y, w: mid, h }, Rect { x: x + side + mid, y, w: side, h }]
+    }
+
+    /// The stepper part under the pointer: its row, which part (0 −, 1 the
+    /// value, 2 +), and what it does.
+    pub(super) fn menu_step_at(&mut self, x: i32, y: i32) -> Option<(usize, usize, Action)> {
+        let (main, _) = self.menu_boxes()?;
+        let m = self.menu.as_ref()?;
+        let steps = &m.top.as_ref()?.steps;
+        let tops = main.tops(&m.items);
+        for (i, s) in steps.iter().enumerate() {
+            let Some(s) = s else { continue };
+            let Some(&top) = tops.get(i) else { continue };
+            if let Some(part) = self.step_rects(&main, top).iter().position(|r| r.contains(x, y)) {
+                return Some((i, part, [&s.minus, &s.reset, &s.plus][part].clone()));
+            }
+        }
+        None
+    }
+
+    /// The steppers' values, as they are now: after a step, the menu open.
+    fn menu_steps_again(&mut self) {
+        let pane = self.focused().and_then(|f| self.panes.get(&f)).map(|p| p.font_step);
+        let window = self.font_size.round() as i32;
+        let Some(top) = self.menu.as_mut().and_then(|m| m.top.as_mut()) else { return };
+        for s in top.steps.iter_mut().flatten() {
+            s.value = match (&s.reset, pane) {
+                (Action::PaneText(_), Some(p)) if p > 0 => format!("+{p}"),
+                (Action::PaneText(_), Some(p)) if p < 0 => format!("−{}", -p),
+                (Action::PaneText(_), _) => "0".into(),
+                _ => window.to_string(),
+            };
+        }
+    }
+
     /// The menu row whose cog is under the pointer.
     pub(super) fn menu_cog_at(&mut self, x: i32, y: i32) -> Option<Action> {
         let (main, _) = self.menu_boxes()?;
@@ -982,8 +1055,37 @@ impl App {
         let lit_row = mix(c.panel, c.text, if self.cur_theme.dark { 36 } else { 22 });
         let dark = self.cur_theme.dark;
         let pointer = self.pointer;
+        // The rows that step a size: where their parts are, their values.
+        let steps: Vec<Option<([Rect; 3], String)>> = match self.menu.as_ref().filter(|_| own).and_then(|m| m.top.as_ref()) {
+            Some(t) => b.tops(items).into_iter().enumerate().map(|(i, top)| t.steps.get(i).cloned().flatten().map(|s| (self.step_rects(&b, top), s.value))).collect(),
+            None => Vec::new(),
+        };
         let ui = &mut self.fonts.ui;
         for (i, top) in b.tops(items).into_iter().enumerate() {
+            if let Some(Some((parts, value))) = steps.get(i) {
+                // A stepper: −, the value, +, at the row's right, as one
+                // pill (the row itself is not lit: its parts are).
+                let Some(item) = &items[i] else { continue };
+                let ty = top + (row_h - ui.height) / 2;
+                self.canvas.text(ui, &item.label, (r.x + pad * 3 / 2) as f32, ty, c.text, r);
+                let all = Rect { x: parts[0].x, y: parts[0].y, w: parts[2].x + parts[2].w - parts[0].x, h: parts[0].h };
+                self.canvas.round_fill(all, pad / 2, mix(c.panel, c.text, if dark { 22 } else { 14 }), 255);
+                for (k, p) in parts.iter().enumerate() {
+                    let over = p.contains(pointer.0, pointer.1);
+                    if over {
+                        self.canvas.round_fill(*p, pad / 2, mix(c.panel, c.text, if dark { 44 } else { 30 }), 255);
+                    }
+                    let ink = if over { c.text } else if k == 1 { c.text } else { c.dim };
+                    let words = match k {
+                        0 => "A−",
+                        2 => "A+",
+                        _ => value.as_str(),
+                    };
+                    let w = ui.width(words);
+                    self.canvas.text(ui, words, (p.x + (p.w - w) / 2) as f32, ty, ink, r);
+                }
+                continue;
+            }
             let Some(item) = &items[i] else {
                 self.canvas.fill(Rect { x: r.x + pad, y: top + sep_h / 2, w: r.w - 2 * pad, h: 1 }, c.edge);
                 continue;
@@ -1124,6 +1226,17 @@ impl App {
     pub(super) fn overlay_click(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) -> bool {
         let (x, y) = self.pointer;
         if self.menu.is_some() {
+            // A stepper's part: done, the menu left open to step again.
+            if let Some((.., action)) = self.menu_step_at(x, y) {
+                if button == MouseButton::Left {
+                    self.run(action, event_loop);
+                    self.menu_steps_again();
+                    self.menu_relit = true;
+                    self.full = true;
+                    self.redraw();
+                }
+                return true;
+            }
             // A row's cog: its own thing, not the row's.
             if let Some(action) = self.menu_cog_at(x, y) {
                 self.close_overlay();
@@ -1206,7 +1319,10 @@ impl App {
             // Onto a cog or off it, in the same row: that row again.
             let on_cog = self.menu_cog_at(x, y).is_some();
             let cog_changed = COG_LIT.with(|c| c.replace(on_cog) != on_cog);
-            if cog_changed {
+            // Onto a stepper's part or off it: its row again.
+            let on_step = self.menu_step_at(x, y).map(|(i, part, _)| (i, part));
+            let step_changed = STEP_LIT.with(|c| c.replace(on_step) != on_step);
+            if cog_changed || step_changed {
                 self.menu_relit = true;
                 self.redraw();
             }

@@ -114,6 +114,9 @@ pub enum Action {
     /// The pane you are in, its own text a step larger (1), smaller (-1),
     /// or (0) the window's again (textsize.rs).
     PaneText(i32),
+    /// The window's text, every pane's, a point larger (1), smaller (-1),
+    /// or (0) config.toml's size again (Ctrl = / Ctrl − / Ctrl 0).
+    WindowText(i32),
     WorkspaceSaveAsNew(usize),
     WorkspaceDuplicate(usize),
     WorkspaceMove(usize, i32),
