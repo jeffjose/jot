@@ -330,7 +330,6 @@ impl Mobile {
         let c = self.theme.chrome();
         let s = self.scale;
         let (w, h) = (self.canvas.width, self.canvas.height);
-        let ground = self.theme.bg;
         let top = self.top_inset();
         let bar_h = dp(s, BAR);
         let px = dp(s, 20.0);
@@ -355,6 +354,9 @@ impl Mobile {
         let find = Rect { x: set.x - b, ..set };
         self.canvas.icon_in(icons::SEARCH, find, dp(s, 22.0), c.text);
         self.hits.push((find, Hit::Title));
+        let new = Rect { x: find.x - b, ..find };
+        self.canvas.icon_in(icons::PLUS, new, dp(s, 22.0), c.text);
+        self.hits.push((new, Hit::Act(input::Act::NewTerminal)));
         if let Link::Down(why) = &self.link {
             let why = why.clone();
             self.canvas.text_fit(&mut self.ty.sub, &why, px, top + bar_h - dp(s, 4.0), w - 2 * px, RED, Rect { x: 0, y: top, w, h: bar_h + dp(s, 24.0) });
@@ -362,7 +364,8 @@ impl Mobile {
         // The workspaces as chips, by last use, two rows at most.
         let chips_h = self.draw_chips(top + bar_h + dp(s, 2.0));
         // The list.
-        let foot_h = dp(s, 80.0) + self.bottom_inset();
+        // No foot: a new terminal is the + in the bar (the user: not made often).
+        let foot_h = self.bottom_inset();
         let list_top = top + bar_h + dp(s, 4.0) + chips_h;
         let list = Rect { x: 0, y: list_top, w, h: h - list_top - foot_h };
         // A group: its head, its tint (0: none), its mark, its terminals.
@@ -437,18 +440,6 @@ impl Mobile {
                 y += row_h;
             }
         }
-        // The foot: a new terminal.
-        let fy = h - foot_h;
-        self.canvas.fill(Rect { x: 0, y: fy, w, h: foot_h }, ground);
-        let new = Rect { x: dp(s, 16.0), y: fy + dp(s, 14.0), w: w - dp(s, 32.0), h: dp(s, 52.0) };
-        self.canvas.round_fill(new, dp(s, 26.0), c.text, 255);
-        let label = "New terminal";
-        let tw = self.ty.body.width(label) + dp(s, 26.0);
-        let ix = new.x + (new.w - tw) / 2;
-        self.canvas.icon_in(icons::PLUS, Rect { x: ix, y: new.y, w: dp(s, 18.0), h: new.h }, dp(s, 18.0), ground);
-        let ny = new.y + (new.h - self.ty.body.height) / 2;
-        self.canvas.text(&mut self.ty.body, label, (ix + dp(s, 26.0)) as f32, ny, ground, new);
-        self.hits.push((new, Hit::Act(input::Act::NewTerminal)));
     }
 
     fn draw_sheet(&mut self) {
