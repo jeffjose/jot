@@ -358,8 +358,13 @@ impl Mobile {
         // The machine, as a button: its name, ⌄, and how it is.
         let name = self.machine();
         let ty = top + (bar_h - self.ty.title.height) / 2;
-        // As the desktop's title bar chip names its machine: a badge.
-        let end = self.draw_machine_badge(&name, px - dp(s, 4.0), top + bar_h / 2, Rect { x: 0, y: top, w, h: bar_h });
+        // As the desktop's sidebar has a machine (the user: the badge only
+        // where it is meant, most times the icon): its icon in its color,
+        // then its name.
+        let ms = dp(s, 22.0);
+        let (mark, tint) = (self.machine_mark(&name), self.machine_color(&name));
+        self.canvas.icon_in(mark, Rect { x: px, y: top + (bar_h - ms) / 2, w: ms, h: ms }, ms, tint);
+        let end = self.canvas.text(&mut self.ty.title, &name, (px + ms + dp(s, 10.0)) as f32, ty, c.text, Rect { x: 0, y: top, w, h: bar_h });
         let chev = Rect { x: end + dp(s, 4.0), y: ty, w: dp(s, 20.0), h: self.ty.title.height };
         self.canvas.icon_in(icons::CHEVRON_DOWN, chev, dp(s, 16.0), c.dim);
         let (dot, _) = match &self.link {
