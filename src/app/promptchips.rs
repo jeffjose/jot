@@ -168,6 +168,8 @@ pub struct PromptLine {
 pub enum Press {
     Left,
     Right,
+    // (Off for now: no key makes it; see prompt_key.)
+    #[allow(dead_code)]
     Backspace,
 }
 
@@ -1386,7 +1388,10 @@ impl App {
         let press = match code {
             KeyCode::ArrowLeft => Press::Left,
             KeyCode::ArrowRight => Press::Right,
-            KeyCode::Backspace => Press::Backspace,
+            // Backspace right after a chip picked it, its flyout open: off
+            // for now (the user, 2026-12-16: annoying; to come back done
+            // properly). Its code stays (chip_key's Press::Backspace).
+            // KeyCode::Backspace => Press::Backspace,
             _ => return false,
         };
         if !plain {
@@ -2297,7 +2302,10 @@ impl App {
         let press = match code {
             KeyCode::ArrowLeft => Press::Left,
             KeyCode::ArrowRight => Press::Right,
-            KeyCode::Backspace => Press::Backspace,
+            // Backspace right after a chip picked it, its flyout open: off
+            // for now (the user, 2026-12-16: annoying; to come back done
+            // properly). Its code stays (chip_key's Press::Backspace).
+            // KeyCode::Backspace => Press::Backspace,
             _ => return false,
         };
         if !plain || self.mods.shift_key() || has_sel {
