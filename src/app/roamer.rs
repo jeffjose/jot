@@ -107,7 +107,8 @@ impl App {
 
     /// Beside the panes, which make room for it.
     pub(super) fn roam_beside(&self) -> bool {
-        self.roamer.ws.is_some() && self.roamer.up && !self.roamer.floaty
+        // Not on a phone: one terminal at a time there (phone.rs).
+        self.phone.is_none() && self.roamer.ws.is_some() && self.roamer.up && !self.roamer.floaty
     }
 
     /// Over the panes, or on its way in or out.
@@ -187,7 +188,7 @@ impl App {
     /// Where its tab is, when it has one: without a title bar of jot's own,
     /// whose button says it (panel.rs).
     pub(super) fn roam_tab(&self) -> Option<Rect> {
-        (self.title_h() == 0 && self.roamer.ws.is_some() && self.roamer.tab && !self.roamer.up && !self.roamer.floaty).then(|| cut(self.whole_panes_area(), self.roamer.dock, self.roam_tab_w(), self.card_gap()).0)
+        (self.phone.is_none() && self.title_h() == 0 && self.roamer.ws.is_some() && self.roamer.tab && !self.roamer.up && !self.roamer.floaty).then(|| cut(self.whole_panes_area(), self.roamer.dock, self.roam_tab_w(), self.card_gap()).0)
     }
 
     /// What of the panes' room it leaves the workspace.

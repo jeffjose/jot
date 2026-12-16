@@ -211,6 +211,10 @@ impl App {
     }
 
     pub(super) fn draw_titlebar(&mut self, full: bool) {
+        // A phone has its header in the title bar's place (phone.rs).
+        if self.phone.is_some() {
+            return self.draw_phone(full);
+        }
         let h = self.title_h();
         if h == 0 || self.workspaces.is_empty() {
             return;

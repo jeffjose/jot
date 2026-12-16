@@ -73,6 +73,10 @@ impl App {
     /// How wide it is where it is shown: open, or over the panes for a
     /// moment (peek); none, tucked away.
     pub(super) fn sidebar_w(&self) -> i32 {
+        // A phone's home: the list, the whole screen wide (phone.rs).
+        if self.phone_list() {
+            return self.canvas.width;
+        }
         if self.sidebar_open || self.side_peek.is_some() {
             self.px(self.sidebar_width.max(NARROWEST))
         } else {
@@ -83,7 +87,9 @@ impl App {
     /// How much of the window's left it takes from the panes: open only
     /// (shown over them, it takes none).
     pub(super) fn side_layout_w(&self) -> i32 {
-        if self.sidebar_open {
+        // On a phone the terminal is laid out the screen's width, list or
+        // not: the list is over it.
+        if self.sidebar_open && self.phone.is_none() {
             self.sidebar_w()
         } else {
             0
@@ -261,7 +267,7 @@ impl App {
             // minimized row at the top left): it floats over that corner.
             // Not in the quake window, whose headers are the standalone
             // ones as they are (the palette shows its sidebar).
-            if self.side_toggle.is_none() && self.title_h() == 0 && !crate::quake_mode() {
+            if self.side_toggle.is_none() && self.phone.is_none() && self.title_h() == 0 && !crate::quake_mode() {
                 let a = self.area();
                 let bar = Rect { x: a.x, y: a.y, w: self.px(30.0), h: self.px(28.0) };
                 self.draw_side_button(bar);

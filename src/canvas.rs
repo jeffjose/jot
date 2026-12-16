@@ -3763,6 +3763,10 @@ pub mod icons {
     /// Open in the jot window, from the quake window's bar: Solar's
     /// square-arrow-right-up.
     pub const WINDOW_OPEN: char = '\u{e365}';
+    /// On a phone (app::phone): back to the list, and the key row's left.
+    pub const CHEVRON_LEFT: char = '\u{e366}';
+    /// On a phone: the keyboard, shown or put away.
+    pub const KEYBOARD: char = '\u{e367}';
     /// A path's card (app::card): what the path is, by its name.
     pub const FILE: char = '\u{e340}';
     pub const FOLDER: char = '\u{e341}';

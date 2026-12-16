@@ -51,6 +51,7 @@ mod links;
 mod away;
 mod textsize;
 mod ghost;
+mod phone;
 pub(crate) mod quake;
 mod float;
 mod foot;
@@ -619,6 +620,8 @@ pub struct App {
     pane_fonts: HashMap<i32, Fonts>,
     /// Paths typed for files still coming, their ghost chips (ghost.rs).
     ghosts: ghost::Ghosts,
+    /// On a phone: which screen, the finger, the key row (phone.rs).
+    phone: Option<phone::Phone>,
     card_thumbs: HashMap<(std::path::PathBuf, (u32, u32)), card::Thumb>,
     card_infos: HashMap<std::path::PathBuf, String>,
     card_info_asked: std::collections::HashSet<std::path::PathBuf>,
@@ -1139,6 +1142,7 @@ impl App {
             hop_fars: HashMap::new(),
             pane_fonts: HashMap::new(),
             ghosts: ghost::Ghosts::default(),
+            phone: phone::Phone::wanted(),
             card_thumbs: HashMap::new(),
             card_infos: HashMap::new(),
             card_info_asked: Default::default(),
@@ -1303,7 +1307,8 @@ impl App {
     }
 
     fn caption_h(&self) -> i32 {
-        if !self.config.captions {
+        // A phone's header stands for the pane's (phone.rs).
+        if !self.config.captions || self.phone.is_some() {
             return 0;
         }
         // A card's head: a little more air than a list row (P5a's cards).
@@ -1717,9 +1722,11 @@ impl App {
         let side = self.side_layout_w().min(self.canvas.width / 2);
         // The quake window's bar along its open edge.
         let bar = self.quake_bar_h();
-        let top = (if self.quake_bar_on_top() { bar } else { 0 }) + self.title_h();
+        // A phone's header over the terminal, its key row under it.
+        let (phone_top, phone_bottom) = (self.phone_bar_h(), self.phone_keys_h());
+        let top = (if self.quake_bar_on_top() { bar } else { 0 }) + self.title_h() + phone_top;
         // jot's own panel at the right (panel.rs).
-        Rect { x: side, y: top, w: (self.canvas.width - side - self.panel_w()).max(0), h: self.canvas.height - self.bottom_h() - bar - self.title_h() }
+        Rect { x: side, y: top, w: (self.canvas.width - side - self.panel_w()).max(0), h: self.canvas.height - self.bottom_h() - bar - self.title_h() - phone_top - phone_bottom }
     }
 
     /// The room between and around the panes, which are cards on the
@@ -2647,6 +2654,10 @@ impl App {
     }
 
     fn key(&mut self, event: winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
+        // On a phone: back, and a letter with the key row's Ctrl.
+        if self.phone_key_event(&event) {
+            return;
+        }
         let PhysicalKey::Code(code) = event.physical_key else { return };
         // A key typed (not a modifier alone): a selection's copy button goes.
         let modifier = matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight);
@@ -4196,7 +4207,8 @@ impl App {
         let floating = self.palette.is_some() || self.menu.is_some() || self.settings.is_some();
         // Panes drawn again this frame: their editors go over them again.
         let mut drawn: Vec<PaneId> = Vec::new();
-        if full || !floating {
+        // A phone on its list: the list alone, no terminal under it.
+        if (full || !floating) && !self.phone_list() {
             for (n, id) in ids.iter().enumerate() {
                 // Empty space: plain ground, no more.
                 if self.ws().spaces.contains(id) {
@@ -5018,7 +5030,7 @@ impl App {
     /// Pane `id`'s header drawn, as it is now; `damage`: drawn alone (its
     /// clock, once a second), the strip said changed, not the pane.
     fn draw_caption_of(&mut self, id: PaneId, n: usize, focused: bool, damage: bool) {
-        if !self.config.captions {
+        if !self.config.captions || self.phone.is_some() {
             return;
         }
         let Some(p) = self.panes.get(&id) else { return };
@@ -5341,7 +5353,7 @@ impl App {
         let _ = num;
         let mut x = bar.x + pad;
         let a = self.panes_area();
-        if !crate::quake_mode() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
+        if !crate::quake_mode() && self.phone.is_none() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
             x = self.draw_side_button(bar);
         }
         // The roamer's first starts with a pin, its headers a step lighter:
@@ -5925,6 +5937,7 @@ impl ApplicationHandler<()> for App {
             let context = Context::new(window.clone()).expect("failed to connect to display");
             self.surface = Some(Surface::new(&context, window.clone()).expect("failed to create surface"));
         }
+        self.phone_start();
         self.scale = window.scale_factor() as f32;
         if (self.scale - 1.0).abs() > 1e-4 {
             self.fonts = Fonts::new(&self.font_choice(), self.scale);
@@ -6040,6 +6053,13 @@ impl ApplicationHandler<()> for App {
                 self.update_link();
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.key(event, event_loop),
+            // Phone mode tried on the desktop: the left button is a finger.
+            WindowEvent::CursorMoved { position, .. } if self.phone_pressed() => self.phone_finger(winit::event::TouchPhase::Moved, 0, position.x, position.y, event_loop),
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if self.phone.is_some() => {
+                let (x, y) = (self.pointer.0 as f64, self.pointer.1 as f64);
+                let phase = if state == ElementState::Pressed { winit::event::TouchPhase::Started } else { winit::event::TouchPhase::Ended };
+                self.phone_finger(phase, 0, x, y, event_loop);
+            }
             WindowEvent::CursorMoved { position, .. } => self.mouse_move(position.x as i32, position.y as i32),
             WindowEvent::CursorLeft { .. } => {
                 self.title_leave();
@@ -6050,8 +6070,10 @@ impl ApplicationHandler<()> for App {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.mouse_press(button, event_loop),
             WindowEvent::MouseInput { state: ElementState::Released, .. } => self.mouse_release(),
-            // A finger (Android, first cut): the pointer and its left
-            // button, until the phone's own gestures are made.
+            // A finger on a phone: a tap, a scroll or a swipe (phone.rs).
+            WindowEvent::Touch(t) if self.phone.is_some() => self.phone_touch(t, event_loop),
+            // A finger elsewhere (a touch screen): the pointer and its left
+            // button.
             WindowEvent::Touch(t) => {
                 self.mouse_move(t.location.x as i32, t.location.y as i32);
                 match t.phase {
