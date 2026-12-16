@@ -351,7 +351,13 @@ impl Mobile {
     fn tap(&mut self, x: f32, y: f32) {
         let (x, y) = (x as i32, y as i32);
         match self.hit_at(x, y) {
-            Some(Hit::Back) => self.go_home(),
+            Some(Hit::Back) => {
+                if self.right.open() {
+                    self.close_term_page();
+                } else {
+                    self.go_home();
+                }
+            }
             Some(Hit::Machines) => {
                 self.note_seen();
                 self.sheet_of = SheetOf::Machines;
@@ -379,7 +385,7 @@ impl Mobile {
                 self.sheet_of = SheetOf::Actions;
                 self.sheet.go(true);
             }
-            Some(Hit::Info) => self.right.go(true),
+            Some(Hit::Info) => self.open_term_page(),
             Some(Hit::Scrim) => self.close_over(),
             Some(Hit::Panel) => {}
             Some(Hit::Row(id)) => {
@@ -395,14 +401,36 @@ impl Mobile {
                     self.sheet.go(false);
                 }
             }
-            Some(Hit::Command(i)) => {
-                if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
-                    if let Some(row) = t.commands.get(i).map(|c| c.row) {
-                        t.vt.scroll_to(row);
-                        t.fling = 0.0;
+            Some(Hit::Tab(t)) => {
+                self.tab = t;
+                self.lit_cmd = None;
+                self.tfind_on = t == super::term_page::Tab::Find;
+                self.set_keyboard(self.tfind_on);
+            }
+            Some(Hit::TCmd(i)) => {
+                if self.tab == super::term_page::Tab::Outline {
+                    // The outline: there.
+                    if let Some(t) = self.current.and_then(|c| self.terms.get_mut(&c)) {
+                        if let Some(row) = t.commands.get(i).map(|c| c.row) {
+                            t.vt.scroll_to(row);
+                            t.fling = 0.0;
+                        }
                     }
+                    self.close_term_page();
+                } else {
+                    self.lit_cmd = if self.lit_cmd == Some(i) { None } else { Some(i) };
                 }
-                self.right.go(false);
+            }
+            Some(Hit::TCmdAct(a)) => self.cmd_act(a),
+            Some(Hit::TFind) => {
+                self.tfind_on = true;
+                self.set_keyboard(true);
+            }
+            Some(Hit::TLine(i)) => self.tfind_pick(i),
+            Some(Hit::RunNext) => {
+                self.close_term_page();
+                self.open_finder();
+                self.pick(super::finder::Pick::Scope(super::finder::Scope::Run));
             }
             Some(Hit::Set(h)) => self.set_do(h),
             Some(Hit::Title) => self.open_finder(),
@@ -684,6 +712,9 @@ impl Mobile {
         if self.page.want && self.set_searching {
             return self.settings_key(None, text);
         }
+        if self.right.want && self.tfind_on {
+            return self.tfind_key(None, text);
+        }
         if self.finder.want {
             return self.finder_key(None, text);
         }
@@ -748,6 +779,14 @@ impl Mobile {
                 _ => None,
             };
             return self.settings_key(named.as_ref(), text);
+        }
+        // This terminal's Find up: the keys are its field's.
+        if self.right.want && self.tfind_on {
+            let named = match &event.logical_key {
+                WKey::Named(n) => Some(*n),
+                _ => None,
+            };
+            return self.tfind_key(named.as_ref(), text);
         }
         // The switcher up: the keys are its field's.
         if self.finder.want {

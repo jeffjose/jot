@@ -16,6 +16,7 @@ pub(crate) mod platform;
 mod settings;
 mod finder;
 mod home;
+mod term_page;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -220,8 +221,16 @@ pub(super) enum Hit {
     Row(u64),
     Key(input::Key),
     Act(input::Act),
-    /// A command of the right panel's list: gone back to.
-    Command(usize),
+
+    /// This terminal's page: a tab, a command (lit, or in the outline gone
+    /// to), a lit command's action, Find's field and a line it found,
+    /// Run next….
+    Tab(term_page::Tab),
+    TCmd(usize),
+    TCmdAct(term_page::CmdAct),
+    TFind,
+    TLine(usize),
+    RunNext,
     Set(settings::SetHit),
     /// The app bar's title: the switcher.
     Title,
@@ -283,6 +292,13 @@ pub struct Mobile {
     asked_close: bool,
     /// The landing page narrowed to one workspace (its chip).
     ws_filter: Option<usize>,
+    /// This terminal's page: its tab, the command lit, Find's field (typed,
+    /// its keyboard, its lines kept per query).
+    tab: term_page::Tab,
+    lit_cmd: Option<usize>,
+    tfind: String,
+    tfind_on: bool,
+    tfind_cache: (String, Vec<String>),
     /// Settings' page shown, and its search: typed, and the keyboard its.
     set_page: settings::SetPage,
     set_query: String,
@@ -375,6 +391,11 @@ impl Mobile {
             picks: Vec::new(),
             asked_close: false,
             ws_filter: None,
+            tab: term_page::Tab::Overview,
+            lit_cmd: None,
+            tfind: String::new(),
+            tfind_on: false,
+            tfind_cache: (String::new(), Vec::new()),
             set_page: settings::SetPage::Top,
             set_query: String::new(),
             set_searching: false,

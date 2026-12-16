@@ -26,7 +26,7 @@ impl Mobile {
                 self.draw_keys();
             }
         }
-        self.draw_right();
+        self.draw_term_page();
         self.draw_sheet();
         self.draw_settings();
         self.draw_finder();
@@ -443,80 +443,6 @@ impl Mobile {
         let ny = new.y + (new.h - self.ty.body.height) / 2;
         self.canvas.text(&mut self.ty.body, label, (ix + dp(s, 26.0)) as f32, ny, ground, new);
         self.hits.push((new, Hit::Act(input::Act::NewTerminal)));
-    }
-
-    /// This terminal, at the right: what it is, what to do with it, and
-    /// the commands run in it, to go back to.
-    fn draw_right(&mut self) {
-        let p = self.right.shown();
-        if p <= 0.001 {
-            return;
-        }
-        let Some(id) = self.current else { return };
-        let c = self.theme.chrome();
-        let (w, h) = (self.canvas.width, self.canvas.height);
-        let pw = self.drawer_w();
-        self.scrim(p);
-        let x = w - (p * pw as f32).round() as i32;
-        let panel = Rect { x, y: 0, w: pw, h };
-        let ground = self.ground();
-        self.canvas.round_fill(panel, 0, ground, 255);
-        self.hits.push((panel, Hit::Panel));
-        let px = x + dp(self.scale, 20.0);
-        let mut y = self.top_inset() + dp(self.scale, 20.0);
-        let name = self.name_of(id);
-        self.canvas.text_fit(&mut self.ty.title, &name, px, y, pw - dp(self.scale, 40.0), c.text, panel);
-        y += self.ty.title.height + dp(self.scale, 2.0);
-        let (cols, rows) = self.terms.get(&id).map_or((0, 0), |t| (t.cols, t.rows));
-        let facts = [self.folder_of(id), format!("{} · {cols} × {rows}", self.machine())];
-        for f in facts {
-            self.canvas.text_fit(&mut self.ty.sub, &f, px, y, pw - dp(self.scale, 40.0), c.dim, panel);
-            y += self.ty.sub.height + dp(self.scale, 2.0);
-        }
-        // Its actions, as buttons side by side.
-        y += dp(self.scale, 14.0);
-        let acts = [input::Act::CopyScreen, input::Act::Paste, input::Act::CtrlC];
-        let gap = dp(self.scale, 8.0);
-        let bw = (pw - dp(self.scale, 40.0) - gap * (acts.len() as i32 - 1)) / acts.len() as i32;
-        let bh = dp(self.scale, 64.0);
-        for (i, a) in acts.iter().enumerate() {
-            let r = Rect { x: px + i as i32 * (bw + gap), y, w: bw, h: bh };
-            self.canvas.round_fill(r, dp(self.scale, 14.0), mix(ground, c.text, 26), 255);
-            let ib = Rect { x: r.x, y: r.y + dp(self.scale, 8.0), w: r.w, h: dp(self.scale, 24.0) };
-            self.canvas.icon_in(a.icon(), ib, dp(self.scale, 18.0), c.text);
-            let word = a.short();
-            let tw = self.ty.label.width(word);
-            self.canvas.text(&mut self.ty.label, word, (r.x + (r.w - tw) / 2) as f32, r.y + dp(self.scale, 36.0), c.text, r);
-            self.hits.push((r, Hit::Act(*a)));
-        }
-        y += bh + dp(self.scale, 22.0);
-        self.canvas.text(&mut self.ty.label, "COMMANDS", px as f32, y, c.dim, panel);
-        y += self.ty.label.height + dp(self.scale, 8.0);
-        let list = Rect { x, y, w: pw, h: h - y - self.bottom_inset() };
-        let commands: Vec<(String, Option<Option<i32>>)> = self.terms.get(&id).map(|t| t.commands.iter().rev().take(60).map(|c| (c.line.clone(), c.ended)).collect()).unwrap_or_default();
-        if commands.is_empty() {
-            let says = "None marked by its shell yet";
-            self.canvas.text_fit(&mut self.ty.sub, says, px, y + dp(self.scale, 8.0), pw - dp(self.scale, 40.0), c.dim, list);
-        }
-        let n = self.terms.get(&id).map_or(0, |t| t.commands.len());
-        let row_h = dp(self.scale, 52.0);
-        for (i, (line, ended)) in commands.iter().enumerate() {
-            let r = Rect { x: x + dp(self.scale, 10.0), y: y + i as i32 * row_h, w: pw - dp(self.scale, 20.0), h: row_h - dp(self.scale, 4.0) };
-            if r.y + r.h > list.y + list.h {
-                break;
-            }
-            let (icon, tone) = match ended {
-                Some(Some(0)) | Some(None) => (icons::CHECK, c.dim),
-                Some(Some(_)) => (icons::DANGER, RED),
-                None => (icons::PLAY, GREEN),
-            };
-            let ib = Rect { x: r.x + dp(self.scale, 6.0), y: r.y, w: dp(self.scale, 28.0), h: r.h };
-            self.canvas.icon_in(icon, ib, dp(self.scale, 16.0), tone);
-            let ty = r.y + (r.h - self.tfont.mono.height) / 2;
-            let tx = ib.x + ib.w + dp(self.scale, 8.0);
-            self.canvas.text_fit(&mut self.tfont.mono, line, tx, ty, r.x + r.w - tx - dp(self.scale, 8.0), c.text, r);
-            self.hits.push((r, Hit::Command(n - 1 - i)));
-        }
     }
 
     fn draw_sheet(&mut self) {
