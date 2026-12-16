@@ -43,7 +43,7 @@ pub(super) fn icon_rows(typed: &str) -> Vec<IconRow> {
 
 /// One of Solar's bold set by its name ("cloud"), as jot's icon font has
 /// it (crate::solar_set).
-pub(super) fn solar_icon(name: &str) -> Option<char> {
+pub(crate) fn solar_icon(name: &str) -> Option<char> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     static BY_NAME: OnceLock<HashMap<&'static str, char>> = OnceLock::new();

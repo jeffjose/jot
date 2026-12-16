@@ -60,6 +60,7 @@ mod projects;
 mod switcher;
 pub(crate) use projects::told_for;
 pub(crate) use projects::workspace_marks;
+pub(crate) use machines::solar_icon;
 mod mouse;
 mod popout;
 mod restore;

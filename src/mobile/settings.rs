@@ -291,7 +291,7 @@ impl Mobile {
                     .iter()
                     .map(|(name, _)| {
                         let under = if *name == machine { self.status_words() } else { "change it in the desktop's Settings › Machines".into() };
-                        Line { glyph: Some((icons::MONITOR, self.machine_color(name))), mark: None, title: name.clone(), under, end: End::None, hit: None }
+                        Line { glyph: Some((self.machine_mark(name), self.machine_color(name))), mark: None, title: name.clone(), under, end: End::None, hit: None }
                     })
                     .collect();
                 vec![(String::new(), lines)]

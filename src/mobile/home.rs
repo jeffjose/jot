@@ -155,14 +155,43 @@ impl Mobile {
     /// A machine's color, as the desktop's badges: the one config.toml
     /// gives it, else one picked by its name.
     pub(super) fn machine_color(&self, name: &str) -> u32 {
-        self.config
-            .machine
-            .iter()
-            .find(|m| m.host == name || m.shown() == name)
-            .and_then(|m| m.color.as_deref())
-            .filter(|c| !c.trim().is_empty())
-            .map(crate::theme::accent)
-            .unwrap_or_else(|| crate::theme::machine_tint(name))
+        // As the desktop's host_color: the color the desktop's config gives
+        // it (sent with the machine), only one of MACHINE_COLORS (one that
+        // reads as a state is drawn as Auto), else one by its name.
+        let given = self.prefs.looks.iter().find(|l| l.0 == name).map(|l| l.1.clone()).filter(|c| crate::theme::MACHINE_COLORS.iter().any(|m| m.eq_ignore_ascii_case(c.trim())));
+        match given {
+            Some(c) => crate::theme::accent(c.trim()),
+            None => crate::theme::machine_tint(name),
+        }
+    }
+
+    /// A machine's mark, as the desktop's host_mark: the icon its config
+    /// gives it (any of Solar's bold set), else Solar's server.
+    pub(super) fn machine_mark(&self, name: &str) -> char {
+        self.prefs.looks.iter().find(|l| l.0 == name).and_then(|l| crate::app::solar_icon(&l.2)).unwrap_or(crate::canvas::icons::PROJECT[2])
+    }
+
+    /// The machine shown as a badge where it names what is shown (the
+    /// landing page's top), as the desktop's title bar chip: its mark on a
+    /// deep shade of its color, its name on the color. Where it ends.
+    pub(super) fn draw_machine_badge(&mut self, name: &str, x: i32, mid: i32, clip: Rect) -> i32 {
+        let s = self.scale;
+        let tint = self.machine_color(name);
+        let (white, black) = (0xFFFFFF, 0x000000);
+        let ink = if crate::theme::luma(tint) > 0.45 { mix(tint, black, 215) } else { mix(tint, white, 230) };
+        let (deep, mark_ink) = (mix(tint, black, 97), mix(tint, white, 140));
+        let th = self.ty.title.height;
+        let (h, r, ih, blk) = (th + dp(s, 8.0), dp(s, 7.0), dp(s, 18.0), dp(s, 34.0));
+        let w = blk + dp(s, 10.0) + self.ty.title.width(name) + dp(s, 12.0);
+        let all = Rect { x, y: mid - h / 2, w, h };
+        self.canvas.round_fill(all, r, tint, 255);
+        let block = Rect { x, y: all.y, w: blk, h };
+        self.canvas.round_fill(block, r, deep, 255);
+        self.canvas.fill(Rect { x: block.x + blk - r, w: r, ..block }, deep);
+        let mark = self.machine_mark(name);
+        self.canvas.icon_in(mark, Rect { x: x + (blk - ih) / 2, y: mid - ih / 2, w: ih, h: ih }, ih, mark_ink);
+        self.canvas.text(&mut self.ty.title, name, (x + blk + dp(s, 10.0)) as f32, mid - th / 2, ink, clip);
+        x + w
     }
 
     /// What the phone saw of the machine shown, kept for when it is not:
@@ -211,7 +240,8 @@ impl Mobile {
             }
             let color = self.machine_color(name);
             let ib = Rect { x: r.x + dp(s, 10.0), y: r.y, w: dp(s, 28.0), h: r.h };
-            self.canvas.icon_in(icons::MONITOR, ib, dp(s, 20.0), color);
+            let mark = self.machine_mark(name);
+            self.canvas.icon_in(mark, ib, dp(s, 20.0), color);
             let tx = ib.x + ib.w + dp(s, 12.0);
             // How it is, in words; a color only where it means something.
             let (state, state_ink, rest): (String, u32, String) = if here {

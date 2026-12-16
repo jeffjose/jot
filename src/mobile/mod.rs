@@ -123,11 +123,13 @@ pub(super) struct Prefs {
     pub host: Option<String>,
     /// What it saw of each machine last: when (ms) and how many terminals.
     pub seen: Vec<(String, u64, u32)>,
+    /// Each machine's color and icon by name, as the desktop's config has them.
+    pub looks: Vec<(String, String, String)>,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { text_step: 0, key_row: true, two_rows: true, keyboard_on_tap: true, last: None, recent: Vec::new(), machines: Vec::new(), host: None, seen: Vec::new() }
+        Prefs { text_step: 0, key_row: true, two_rows: true, keyboard_on_tap: true, last: None, recent: Vec::new(), machines: Vec::new(), host: None, seen: Vec::new(), looks: Vec::new() }
     }
 }
 
@@ -376,11 +378,23 @@ impl Mobile {
         let mut prefs = Prefs::load();
         // The machines, as `pnpm apk:run` starts it with them (name=port,
         // the first this one); on the desktop, this one and its config's.
+        // Each name=port:color:icon, the color and icon the desktop's
+        // config.toml gives it (none: picked as the desktop picks them).
         if let Some(list) = platform::intent_extra("jot.machines") {
-            prefs.machines = list.split(',').filter_map(|m| m.split_once('=')).filter_map(|(n, p)| Some((n.trim().to_string(), p.trim().parse().ok()?))).collect();
+            prefs.machines.clear();
+            prefs.looks.clear();
+            for m in list.split(',') {
+                let Some((name, rest)) = m.split_once('=') else { continue };
+                let mut parts = rest.split(':');
+                let Some(port) = parts.next().and_then(|p| p.trim().parse().ok()) else { continue };
+                let (color, icon) = (parts.next().unwrap_or("").trim().to_string(), parts.next().unwrap_or("").trim().to_string());
+                prefs.machines.push((name.trim().to_string(), port));
+                prefs.looks.push((name.trim().to_string(), color, icon));
+            }
             prefs.save();
         } else if !cfg!(target_os = "android") {
             prefs.machines = std::iter::once(crate::mux::hostname().to_string()).chain(config.machine.iter().map(|m| m.host.clone())).map(|h| (h, 0)).collect();
+            prefs.looks = config.machine.iter().map(|m| (m.host.clone(), m.color.clone().unwrap_or_default(), m.icon.clone().unwrap_or_default())).collect();
         }
         // The machine shown last, if it is still one of them.
         let host = prefs.host.clone().filter(|h| prefs.machines.iter().any(|m| &m.0 == h)).or(host);

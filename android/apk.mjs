@@ -91,14 +91,21 @@ function machines() {
   if (!jot) fail("jot is not on the PATH (its `jot bridge` is what the device reaches)");
   const conf = join(process.env.XDG_CONFIG_HOME || join(process.env.HOME, ".config"), "jot/config.toml");
   let hosts = [];
+  // Each machine's look as the desktop draws it: its color and icon from
+  // its [[machine]] block (none: the phone picks as the desktop does).
+  const looks = {};
   try {
     const text = readFileSync(conf, "utf8");
     for (const block of text.split(/^\[\[machine\]\]\s*$/m).slice(1)) {
       const m = block.match(/^\s*host\s*=\s*"([^"]+)"/m);
-      if (m) hosts.push(m[1]);
+      if (!m) continue;
+      hosts.push(m[1]);
+      const color = block.match(/^\s*color\s*=\s*"([^"]*)"/m);
+      const icon = block.match(/^\s*icon\s*=\s*"([^"]*)"/m);
+      looks[m[1]] = { color: color ? color[1] : "", icon: icon ? icon[1] : "" };
     }
   } catch {}
-  return [{ name: os, local: true, jot }, ...hosts.filter((h) => h !== os).map((h) => ({ name: h, local: false }))].map((m, i) => ({ ...m, port: 5690 + i }));
+  return [{ name: os, local: true, jot }, ...hosts.filter((h) => h !== os).map((h) => ({ name: h, local: false }))].map((m, i) => ({ ...m, port: 5690 + i, ...(looks[m.name] || { color: "", icon: "" }) }));
 }
 function run(cmd, argv, opts = {}) {
   const r = spawnSync(cmd, argv, { stdio: "inherit", ...opts });
@@ -151,7 +158,8 @@ const steps = {
     console.log(`bridge: ${d.name} -> ${ms.map((m) => `${m.name} (${m.port})`).join(", ")}`);
   },
   run(d) {
-    const list = machines().map((m) => `${m.name}=${m.port}`).join(",");
+    // name=port:color:icon, the first this computer.
+    const list = machines().map((m) => `${m.name}=${m.port}:${m.color}:${m.icon}`).join(",");
     adb(d, "shell", "am", "start", "-S", "-n", APP, "--es", "jot.machines", list);
   },
   logs(d) {
