@@ -97,7 +97,19 @@ const steps = {
     run(join(here, "build-apk.sh"), [abi]);
   },
   install(d) {
-    adb(d, "install", "-r", join(here, "target/apk/jot.apk"));
+    const apk = join(here, "target/apk/jot.apk");
+    const r = spawnSync(adbPath, ["-s", d.serial, "install", "-r", apk], { encoding: "utf8" });
+    process.stdout.write(r.stdout || "");
+    // Signed with another key (a build from elsewhere): Android takes no
+    // update over it, so it goes first (its settings with it).
+    if (/INSTALL_FAILED_UPDATE_INCOMPATIBLE|signatures do not match/.test((r.stdout || "") + (r.stderr || ""))) {
+      console.log("apk: the installed jot was signed with another key; uninstalling it first (its settings go with it)");
+      adb(d, "uninstall", "dev.jot.android");
+      adb(d, "install", apk);
+    } else if (r.status !== 0) {
+      process.stderr.write(r.stderr || "");
+      process.exit(r.status ?? 1);
+    }
   },
   // `jot bridge` behind a socket only you can open, given to the device.
   bridge(d) {

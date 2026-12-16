@@ -266,6 +266,10 @@ pub struct Mobile {
     keyed: Option<(String, Instant)>,
     /// The frame last sent to the screen, to send only what changed.
     shown: Vec<u32>,
+    /// The status bar's and the navigation bar's (or the keyboard's) heights,
+    /// and when they were last asked.
+    insets: (i32, i32),
+    insets_at: Instant,
 }
 
 /// dp: density-independent pixels, the phone's own measure.
@@ -321,6 +325,8 @@ impl Mobile {
             pointer: (0.0, 0.0),
             keyed: None,
             shown: Vec::new(),
+            insets: (0, 0),
+            insets_at: Instant::now(),
         }
     }
 
@@ -602,11 +608,33 @@ impl Mobile {
     }
 
     pub(super) fn top_inset(&self) -> i32 {
-        0
+        self.insets.0
     }
 
     pub(super) fn bottom_inset(&self) -> i32 {
-        0
+        self.insets.1
+    }
+
+    /// What the system draws over the window, asked again: laid out anew
+    /// when it changed (the keyboard up or down, turned sideways).
+    fn read_insets(&mut self) {
+        self.insets_at = Instant::now();
+        let Some((top, bottom, keyboard)) = platform::insets() else { return };
+        if (top, bottom) != self.insets {
+            self.insets = (top, bottom);
+            self.keyboard = keyboard || self.keyboard && bottom > 0;
+            self.fit();
+            self.dirty = true;
+        }
+    }
+
+    /// The terminal shown is the phone's size, whatever window sized it
+    /// before: as if typed into here (the session gives a terminal the size
+    /// of the window typed into last).
+    pub(super) fn claim(&mut self) {
+        if let (Some(id), Some(c)) = (self.current, &self.client) {
+            c.input(id, &[]);
+        }
     }
 
     /// The terminal shown made the size of its room, and the session told.
@@ -641,6 +669,7 @@ impl Mobile {
             t.fling = 0.0;
         }
         self.fit();
+        self.claim();
         self.dirty = true;
     }
 
@@ -761,7 +790,10 @@ impl ApplicationHandler for Mobile {
         if self.client.is_none() {
             self.connect();
         }
+        self.read_insets();
         self.fit();
+        // Back on the phone: the terminal shown is its size again.
+        self.claim();
         self.redraw();
     }
 
@@ -839,10 +871,18 @@ impl ApplicationHandler for Mobile {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.heard();
+        // The system's bars and keyboard: asked again now and then (the
+        // keyboard coming says nothing to the window), more often while
+        // it may be up.
+        let every = if self.keyboard { Duration::from_millis(250) } else { Duration::from_millis(1000) };
+        if cfg!(target_os = "android") && self.insets_at.elapsed() >= every {
+            self.read_insets();
+        }
         if self.dirty || self.animating() {
             self.redraw();
         }
-        event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        let flow = if cfg!(target_os = "android") { winit::event_loop::ControlFlow::WaitUntil(Instant::now() + every) } else { winit::event_loop::ControlFlow::Wait };
+        event_loop.set_control_flow(flow);
     }
 }
 

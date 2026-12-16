@@ -65,6 +65,39 @@ pub fn paste() -> Option<String> {
     }
 }
 
+/// What the system draws over the window, in pixels: the status bar and
+/// any cutout at the top, the navigation bar or the keyboard at the bottom
+/// (whichever is taller), and whether the keyboard is up. None where there
+/// is no such thing (the desktop).
+pub fn insets() -> Option<(i32, i32, bool)> {
+    #[cfg(target_os = "android")]
+    {
+        with_env(|env, activity| {
+            let window = env.call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?.l()?;
+            let decor = env.call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?.l()?;
+            let wi = env.call_method(&decor, "getRootWindowInsets", "()Landroid/view/WindowInsets;", &[])?.l()?;
+            if wi.is_null() {
+                return Ok(None);
+            }
+            let kind = |env: &mut jni::JNIEnv, name: &str| env.call_static_method("android/view/WindowInsets$Type", name, "()I", &[]).and_then(|v| v.i());
+            let bars = kind(env, "systemBars")? | kind(env, "displayCutout")?;
+            let ime = kind(env, "ime")?;
+            let get = |env: &mut jni::JNIEnv, mask: i32| -> jni::errors::Result<(i32, i32)> {
+                let ins = env.call_method(&wi, "getInsets", "(I)Landroid/graphics/Insets;", &[mask.into()])?.l()?;
+                Ok((env.get_field(&ins, "top", "I")?.i()?, env.get_field(&ins, "bottom", "I")?.i()?))
+            };
+            let (top, bottom) = get(env, bars)?;
+            let (_, kb) = get(env, ime)?;
+            Ok(Some((top, bottom.max(kb), kb > 0)))
+        })
+        .flatten()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 /// A link opened where the system opens them (the browser).
 pub fn open(url: &str) -> bool {
     #[cfg(target_os = "android")]
