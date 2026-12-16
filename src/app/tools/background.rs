@@ -319,24 +319,35 @@ impl App {
             }
         }
         // Timers for panes gone, gone.
-        let before = self.timers.len();
-        let live: Vec<PaneId> = self.panes.keys().copied().collect();
-        if !self.panes.is_empty() {
-            self.timers.retain(|t| live.contains(&t.pane));
+        if !self.timers.is_empty() && !self.panes.is_empty() {
+            let before = self.timers.len();
+            self.timers.retain(|t| self.panes.contains_key(&t.pane));
+            changed |= self.timers.len() != before;
         }
-        changed |= self.timers.len() != before;
         if changed {
             self.save_timers();
             self.tools_dirty = true;
             self.redraw();
         }
-        // Their countdowns move on in the panel.
+        // Their countdowns move on in the panel: throttle redraws to the cadence
+        // so opening the Background/Timers tab never spins at 100% CPU.
         let ticking = self.tools_rects.keys().any(|id| self.tools.get(id).is_some_and(|v| matches!(v.tab, Tab::Timers | Tab::Background)));
         if ticking && (any_running || !self.timers.is_empty()) {
-            self.tools_dirty = true;
-            self.redraw();
-            return Some(Duration::from_millis(if any_running { 250 } else { 1000 }));
+            let cadence = Duration::from_millis(if any_running { 250 } else { 1000 });
+            let now_i = Instant::now();
+            match self.bg_draw_at {
+                Some(last) if now_i.saturating_duration_since(last) < cadence => {
+                    return Some(cadence.saturating_sub(now_i.saturating_duration_since(last)));
+                }
+                _ => {
+                    self.bg_draw_at = Some(now_i);
+                    self.tools_dirty = true;
+                    self.redraw();
+                    return Some(cadence);
+                }
+            }
         }
+        self.bg_draw_at = None;
         any_running.then_some(Duration::from_millis(1000))
     }
 

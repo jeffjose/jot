@@ -143,9 +143,34 @@ impl App {
         if self.roam_beside() || self.roam_over() {
             return None;
         }
-        let of = self.roam_all();
-        let states: Vec<u8> = self.activity().iter().filter(|d| of.contains(&d.id)).map(|d| d.state).collect();
-        [(3, ACTIVITY), (4, 0xE5484D), (2, 0x3DBB7E)].into_iter().find(|(s, _)| states.contains(s)).map(|(_, c)| c)
+        let Some(ws) = self.roamer.ws.as_ref() else { return None };
+        fn walk(app: &App, n: &Node, mask: &mut u8) {
+            match n {
+                Node::Pane(id) => {
+                    if let Some((state, _, _)) = app.panes.get(id).and_then(|p| p.shell.need.as_ref()) {
+                        if *state <= 4 {
+                            *mask |= 1u8 << *state;
+                        }
+                    }
+                }
+                Node::Split { children, .. } => {
+                    for c in children {
+                        walk(app, c, mask);
+                    }
+                }
+            }
+        }
+        let mut mask = 0u8;
+        walk(self, &ws.root, &mut mask);
+        if mask & (1 << 3) != 0 {
+            Some(ACTIVITY)
+        } else if mask & (1 << 4) != 0 {
+            Some(0xE5484D)
+        } else if mask & (1 << 2) != 0 {
+            Some(0x3DBB7E)
+        } else {
+            None
+        }
     }
 }
 

@@ -228,14 +228,14 @@ impl App {
         let name = ws.name.clone();
         let folder = self.panes.get(&ws.focus).and_then(|p| p.pty.cwd()).map(|c| persist::shorten(&c)).unwrap_or_default();
         let accent = self.cur_accent;
-        let mark = self.cur_mark();
+        let tabs = self.ws_on_top();
+        let mark = if tabs { None } else { self.cur_mark() };
         let open_down = self.switcher.as_ref().is_some_and(|s| !s.up);
         // The workspace said once (5 on the "jot: pane header badge"
         // canvas, Workspaces page): at the foot. Here instead, what you are
         // looking at: the pane you are in, its project and its name. With no
         // foot bar, the workspace is said here after all.
         let once = self.foot_h() > 0;
-        let tabs = self.ws_on_top();
         let looking = if once && !tabs { self.title_looking() } else { None };
         // The tabs' say: each workspace's name, color, draft; a name being
         // typed; the machine.

@@ -31,6 +31,17 @@ pub(super) fn node_shape(n: &Node) -> String {
     }
 }
 
+/// Zero-allocation structural shape equality matching `node_shape(a) == node_shape(b)`.
+pub(super) fn node_shape_eq(a: &Node, b: &Node) -> bool {
+    match (a, b) {
+        (Node::Pane(x), Node::Pane(y)) => base_id(*x) == base_id(*y),
+        (Node::Split { dir: da, children: ca, .. }, Node::Split { dir: db, children: cb, .. }) => {
+            da == db && ca.len() == cb.len() && ca.iter().zip(cb).all(|(x, y)| node_shape_eq(x, y))
+        }
+        _ => false,
+    }
+}
+
 /// The layout with each pane as its terminal's base id.
 pub(super) fn base_node(n: &Node) -> Node {
     match n {
@@ -52,7 +63,7 @@ impl App {
     /// Whether workspace `wi` is not as it was saved.
     pub(super) fn is_draft(&self, wi: usize) -> bool {
         let Some(ws) = self.workspaces.get(wi) else { return false };
-        ws.saved.as_ref().is_some_and(|s| node_shape(s) != node_shape(&ws.root))
+        ws.saved.as_ref().is_some_and(|s| !node_shape_eq(s, &ws.root))
     }
 
     /// Workspace `wi` saved as it is now, its peeks kept.

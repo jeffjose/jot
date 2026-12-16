@@ -108,16 +108,18 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
             continue;
         }
         // Redirections: a digit or & before > or <, then >, >>, <, <<, >&N.
-        let mut rbuf = ['\0'; 5];
-        let rlen = (n - i).min(5);
-        for k in 0..rlen {
-            rbuf[k] = chars[i + k].0;
-        }
-        let redirect_len = redirect(&rbuf[..rlen]);
-        if redirect_len > 0 {
-            push(i, i + redirect_len, Kind::Redirect, &mut out);
-            i += redirect_len;
-            continue;
+        if matches!(c, '<' | '>' | '&' | '0'..='9') {
+            let mut rbuf = ['\0'; 5];
+            let rlen = (n - i).min(5);
+            for k in 0..rlen {
+                rbuf[k] = chars[i + k].0;
+            }
+            let redirect_len = redirect(&rbuf[..rlen]);
+            if redirect_len > 0 {
+                push(i, i + redirect_len, Kind::Redirect, &mut out);
+                i += redirect_len;
+                continue;
+            }
         }
         if matches!(c, '|' | ';' | '&' | '(' | ')') {
             push(i, i + 1, Kind::Op, &mut out);

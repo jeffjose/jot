@@ -57,6 +57,8 @@ pub fn launch(path: &Path) -> io::Result<()> {
 struct Log {
     entries: VecDeque<Kept>,
     bytes: usize,
+    /// Number of `Kept::Bytes` entries that contain an OSC (`\x1b]`) sequence.
+    osc_chunks: usize,
     /// The size before the first entry kept.
     base: (u16, u16),
     /// When the time was last put down.
@@ -64,13 +66,13 @@ struct Log {
 }
 
 enum Kept {
-    Bytes(Vec<u8>),
+    Bytes { buf: Vec<u8>, start: usize, has_osc: bool },
     Size(u16, u16),
     Time(u64),
 }
 
 impl Log {
-    fn push(&mut self, b: &[u8]) {
+    fn push(&mut self, b: &[u8], chunk_has_osc: bool) {
         // The time, a few times a second at most, so that replayed
         // commands take as long as they did.
         if self.timed.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
@@ -79,8 +81,19 @@ impl Log {
         }
         self.bytes += b.len();
         match self.entries.back_mut() {
-            Some(Kept::Bytes(last)) if last.len() < 64 << 10 => last.extend_from_slice(b),
-            _ => self.entries.push_back(Kept::Bytes(b.to_vec())),
+            Some(Kept::Bytes { buf, start, has_osc }) if buf.len() - *start < 64 << 10 => {
+                buf.extend_from_slice(b);
+                if chunk_has_osc && !*has_osc {
+                    *has_osc = true;
+                    self.osc_chunks += 1;
+                }
+            }
+            _ => {
+                if chunk_has_osc {
+                    self.osc_chunks += 1;
+                }
+                self.entries.push_back(Kept::Bytes { buf: b.to_vec(), start: 0, has_osc: chunk_has_osc });
+            }
         }
         if self.bytes > CAP {
             self.trim();
@@ -97,7 +110,12 @@ impl Log {
 
     fn drop_front(&mut self) -> bool {
         match self.entries.pop_front() {
-            Some(Kept::Bytes(b)) => self.bytes -= b.len(),
+            Some(Kept::Bytes { buf, start, has_osc }) => {
+                self.bytes -= buf.len() - start;
+                if has_osc {
+                    self.osc_chunks = self.osc_chunks.saturating_sub(1);
+                }
+            }
             Some(Kept::Size(c, r)) => self.base = (c, r),
             Some(Kept::Time(_)) => {}
             None => return false,
@@ -110,15 +128,36 @@ impl Log {
     fn trim(&mut self) {
         while self.bytes > CAP / 2 && self.drop_front() {}
         const PROMPT: &[u8] = b"\x1b]133;A";
-        let find_in = |entries: &VecDeque<Kept>, f: &dyn Fn(&[u8]) -> Option<usize>| entries.iter().enumerate().find_map(|(i, e)| if let Kept::Bytes(b) = e { f(b).map(|at| (i, at)) } else { None });
-        let cut = find_in(&self.entries, &|b| find(b, PROMPT)).or_else(|| find_in(&self.entries, &|b| b.iter().position(|&c| c == b'\n').map(|at| at + 1)));
+        let cut = if self.osc_chunks > 0 {
+            self.entries.iter().enumerate().find_map(|(i, e)| {
+                if let Kept::Bytes { buf, start, has_osc: true } = e {
+                    find(&buf[*start..], PROMPT).map(|at| (i, at))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.entries.iter().enumerate().find_map(|(i, e)| {
+                if let Kept::Bytes { buf, start, .. } = e {
+                    crate::app::finder::find_byte_fast(&buf[*start..], b'\n').map(|at| (i, at + 1))
+                } else {
+                    None
+                }
+            })
+        });
         let Some((i, at)) = cut else { return };
         for _ in 0..i {
             self.drop_front();
         }
-        if let Some(Kept::Bytes(b)) = self.entries.front_mut() {
-            b.drain(..at);
+        if let Some(Kept::Bytes { buf, start, .. }) = self.entries.front_mut() {
+            *start += at;
             self.bytes -= at;
+            if *start >= buf.len() {
+                self.drop_front();
+            }
         }
     }
 
@@ -132,10 +171,11 @@ impl Log {
         size(&mut o, self.base);
         for e in &self.entries {
             match e {
-                Kept::Bytes(b) => {
+                Kept::Bytes { buf, start, .. } => {
+                    let slice = &buf[*start..];
                     o.push(0);
-                    o.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                    o.extend_from_slice(b);
+                    o.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+                    o.extend_from_slice(slice);
                 }
                 Kept::Size(c, r) => size(&mut o, (*c, *r)),
                 Kept::Time(ms) => {
@@ -215,18 +255,6 @@ fn find(bytes: &[u8], which: &[u8]) -> Option<usize> {
     None
 }
 
-/// Fast check whether `tail` + `b` contains any OSC (`\x1b]`) sequence at all.
-#[inline]
-fn has_osc(tail: &[u8], b: &[u8]) -> bool {
-    if find(tail, b"\x1b]").is_some() {
-        return true;
-    }
-    if tail.ends_with(&[0x1b]) && b.first() == Some(&b']') {
-        return true;
-    }
-    find(b, b"\x1b]").is_some()
-}
-
 /// A shell mark: A, B, C, or D with the exit status if given.
 enum Mark {
     Prompt,
@@ -251,7 +279,10 @@ fn marks(bytes: &[u8], from: usize) -> Vec<Mark> {
             b'A' => out.push(Mark::Prompt),
             b'C' => out.push(Mark::Started),
             b'D' => {
-                let code = bytes[start + 1..].strip_prefix(b";").map(|r| r.iter().take_while(|c| c.is_ascii_digit() || **c == b'-').map(|c| *c as char).collect::<String>()).and_then(|s| s.parse().ok());
+                let code = bytes[start + 1..].strip_prefix(b";").and_then(|r| {
+                    let n = r.iter().take_while(|c| c.is_ascii_digit() || **c == b'-').count();
+                    std::str::from_utf8(&r[..n]).ok()?.parse::<i32>().ok()
+                });
                 out.push(Mark::Ended(code));
             }
             _ => {}
@@ -322,6 +353,8 @@ struct Pane {
     size: (u16, u16, (u32, u32)),
     /// The window typed into last, whose size it keeps (see size_for).
     owner: Option<u64>,
+    /// True when `owner`'s recorded size matches `self.size` (O(1) keystroke fast path).
+    owner_sized: bool,
     /// Its number, the same in every window (ToClient::Numbers): the
     /// lowest free when it started, unless renumbered.
     number: u32,
@@ -362,19 +395,32 @@ impl Pane {
     /// `afar`): what is done there does not reshape a terminal here under
     /// its own window unless it is typed into there.
     fn size_for(&mut self, c: u64, afar: &[u64], typed: bool) -> bool {
+        if typed && self.owner == Some(c) && self.owner_sized {
+            return false;
+        }
         if typed {
-            self.owner = Some(c);
+            if self.owner != Some(c) {
+                self.owner = Some(c);
+                self.owner_sized = false;
+            }
         }
         let owner = self.owner.filter(|o| self.sizes.contains_key(o));
         let others_here = || self.sizes.keys().any(|v| *v != c && !afar.contains(v));
         if owner.is_some_and(|o| o != c) || (owner.is_none() && afar.contains(&c) && others_here()) {
             return false;
         }
-        let Some(s) = self.sizes.get(&c).copied().filter(|s| *s != self.size) else { return false };
+        let Some(s) = self.sizes.get(&c).copied() else { return false };
+        if s == self.size {
+            if self.owner == Some(c) {
+                self.owner_sized = true;
+            }
+            return false;
+        }
         crate::debuglog::log(format!("session: pane {}: {}x{} -> {}x{}, window {c}'s", self.pty.pid, self.size.0, self.size.1, s.0, s.1));
         self.pty.resize(s.0, s.1, s.2);
         self.log.size(s.0, s.1);
         self.size = s;
+        self.owner_sized = self.owner == Some(c);
         true
     }
 
@@ -385,6 +431,7 @@ impl Pane {
         self.sizes.remove(&c);
         if self.owner == Some(c) {
             self.owner = None;
+            self.owner_sized = false;
         }
         if self.sizes.values().any(|s| *s == self.size) {
             return false;
@@ -484,15 +531,29 @@ impl Server {
 
     /// Said to every window showing a pane.
     fn tell(&mut self, pane: u64, m: ToClient) {
-        let viewers = self.panes.get(&pane).map(|p| p.viewers.clone()).unwrap_or_default();
-        if viewers.is_empty() {
+        let Some(p) = self.panes.get(&pane) else { return };
+        if p.viewers.is_empty() {
             return;
         }
         let frame = m.encode();
-        for c in viewers {
-            if let Some(s) = self.conns.get_mut(&c) {
-                if s.write_all(&frame).is_err() {
-                    let _ = s.shutdown(std::net::Shutdown::Both);
+        if p.viewers.len() <= 4 {
+            let mut ids = [0u64; 4];
+            let n = p.viewers.len();
+            ids[..n].copy_from_slice(&p.viewers);
+            for &c in &ids[..n] {
+                if let Some(s) = self.conns.get_mut(&c) {
+                    if s.write_all(&frame).is_err() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            }
+        } else {
+            let viewers = p.viewers.clone();
+            for c in viewers {
+                if let Some(s) = self.conns.get_mut(&c) {
+                    if s.write_all(&frame).is_err() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
                 }
             }
         }
@@ -547,23 +608,47 @@ impl Server {
         self.tell(id, ToClient::Ran { pane: id, cmd });
     }
 
-    fn output(&mut self, id: u64, b: Vec<u8>) {
+    fn output(&mut self, id: u64, b: &[u8]) {
         let Some(p) = self.panes.get_mut(&id) else { return };
-        p.log.push(&b);
-        // Marks and window titles (both start with OSC `\x1b]`): skip the
-        // `joined` allocation and scans completely when no `\x1b]` is present.
+        let b_has_osc = find(b, b"\x1b]").is_some();
+        let boundary_osc = p.tail.ends_with(&[0x1b]) && b.first() == Some(&b']');
+        let tail_has_esc = p.tail.contains(&0x1b);
+        p.log.push(b, b_has_osc || boundary_osc);
+        // Marks and window titles (both start with OSC `\x1b]`): skip scans
+        // completely when no `\x1b]` is present, and scan `b` in-place (zero copy)
+        // when `p.tail` has no pending ESC byte.
         let mut ended = None;
-        if has_osc(&p.tail, &b) {
-            let seen = p.tail.len();
-            let mut joined = std::mem::take(&mut p.tail);
-            joined.extend_from_slice(&b);
-            let found = marks(&joined, seen);
-            if let Some(t) = last_title(&joined) {
-                p.title = t;
+        if b_has_osc || boundary_osc || (tail_has_esc && find(&p.tail, b"\x1b]").is_some()) {
+            let found = if !tail_has_esc {
+                if let Some(t) = last_title(b) {
+                    p.title = t;
+                }
+                marks(b, 0)
+            } else {
+                let seen = p.tail.len();
+                let mut joined = std::mem::take(&mut p.tail);
+                joined.extend_from_slice(b);
+                let f = marks(&joined, seen);
+                if let Some(t) = last_title(&joined) {
+                    p.title = t;
+                }
+                let keep = joined.len().saturating_sub(15);
+                p.tail.clear();
+                p.tail.extend_from_slice(&joined[keep..]);
+                f
+            };
+            if !tail_has_esc {
+                if b.len() >= 15 {
+                    p.tail.clear();
+                    p.tail.extend_from_slice(&b[b.len() - 15..]);
+                } else {
+                    let total = p.tail.len() + b.len();
+                    if total > 15 {
+                        p.tail.drain(..total - 15);
+                    }
+                    p.tail.extend_from_slice(b);
+                }
             }
-            let keep = joined.len().saturating_sub(15);
-            p.tail.clear();
-            p.tail.extend_from_slice(&joined[keep..]);
             for m in found {
                 match m {
                     Mark::Prompt => p.at_prompt = true,
@@ -581,13 +666,13 @@ impl Server {
                 if total > 15 {
                     p.tail.drain(..total - 15);
                 }
-                p.tail.extend_from_slice(&b);
+                p.tail.extend_from_slice(b);
             }
         }
         // /tee: its part of the output to the file.
         let mut tee_end = None;
         if let Some(t) = &mut p.tee {
-            let (part, done) = t.take(&b);
+            let (part, done) = t.take(b);
             let text = crate::app::automate::plain(part);
             t.state.lines += text.matches('\n').count() as u64;
             use std::io::Write as _;
@@ -966,7 +1051,7 @@ impl Server {
         let mut out = std::collections::BTreeMap::new();
         for p in self.panes.values() {
             let Some(key) = p.key.clone().or_else(|| pane_key(p.pty.pid)) else { continue };
-            let pgrp = p.pty.proc().pgrp;
+            let pgrp = p.pty.pgrp();
             if let Some(cmd) = crate::resume::of_pane(p.pty.pid, pgrp, &key, &rules) {
                 out.insert(key, cmd);
             }
@@ -1145,7 +1230,7 @@ impl Server {
                 let keys = start_io(tx, pane, &pty);
                 let mut log = Log::default();
                 log.size(cols, rows);
-                self.panes.insert(pane, Pane { key: Some(key.clone()), pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: vec![c], windows: vec![self.names.get(&c).copied().unwrap_or(0)], sizes: HashMap::from([(c, (cols, rows, px))]), size: (cols, rows, px), owner: Some(c), number, title: String::new() });
+                self.panes.insert(pane, Pane { key: Some(key.clone()), pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: vec![c], windows: vec![self.names.get(&c).copied().unwrap_or(0)], sizes: HashMap::from([(c, (cols, rows, px))]), size: (cols, rows, px), owner: Some(c), owner_sized: true, number, title: String::new() });
                 pid
             }
             Err(e) => {
@@ -1231,6 +1316,8 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
     // another socket (a test's).
     let mut web = (path == super::socket()).then(crate::webhost::Host::default);
     let mut pending_ev: Option<Ev> = None;
+    let mut coalesce_buf: Vec<u8> = Vec::new();
+    let mut tick_ids: Vec<u64> = Vec::new();
     while let Some(ev) = pending_ev.take().or_else(|| rx.recv().ok()) {
         match ev {
             Ev::Conn(stream) => {
@@ -1304,7 +1391,7 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                 crate::pty::HOLD.store(true, Ordering::Release);
                 while let Ok(ev) = rx.recv_timeout(Duration::from_millis(30)) {
                     match ev {
-                        Ev::Out(id, b) => s.output(id, b),
+                        Ev::Out(id, b) => s.output(id, &b),
                         Ev::Ended(id) => {
                             s.tell(id, ToClient::Exit { pane: id });
                             s.panes.remove(&id);
@@ -1385,6 +1472,9 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                 ToServer::Resize { pane, cols, rows, px } => {
                     if let Some(p) = s.panes.get_mut(&pane) {
                         p.sizes.insert(c, (cols, rows, px));
+                        if p.owner == Some(c) {
+                            p.owner_sized = false;
+                        }
                         if p.size_for(c, &s.afar, false) {
                             let m = p.size_msg(pane);
                             s.tell(pane, m);
@@ -1520,23 +1610,37 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                     }
                 }
             }
-            Ev::Out(id, mut b) => {
+            Ev::Out(id, b) => {
                 // Coalesce immediately-available output chunks for the same pane
-                // up to 256 KB to slash framing, log, and socket syscalls under burst.
+                // up to 256 KB using a persistent buffer (zero reallocs under burst).
                 const COALESCE_CAP: usize = 256 * 1024;
-                while b.len() < COALESCE_CAP {
+                if b.len() < COALESCE_CAP {
                     match rx.try_recv() {
                         Ok(Ev::Out(next_id, next_b)) if next_id == id => {
-                            b.extend_from_slice(&next_b);
+                            coalesce_buf.clear();
+                            coalesce_buf.extend_from_slice(&b);
+                            coalesce_buf.extend_from_slice(&next_b);
+                            while coalesce_buf.len() < COALESCE_CAP {
+                                match rx.try_recv() {
+                                    Ok(Ev::Out(nid, nb)) if nid == id => coalesce_buf.extend_from_slice(&nb),
+                                    Ok(other) => {
+                                        pending_ev = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            s.output(id, &coalesce_buf);
                         }
                         Ok(other) => {
                             pending_ev = Some(other);
-                            break;
+                            s.output(id, &b);
                         }
-                        Err(_) => break,
+                        Err(_) => s.output(id, &b),
                     }
+                } else {
+                    s.output(id, &b);
                 }
-                s.output(id, b);
             }
             Ev::Ended(id) => {
                 s.tell(id, ToClient::Exit { pane: id });
@@ -1552,27 +1656,35 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                     w.check();
                 }
                 crate::pty::reap();
-                let ids: Vec<u64> = s.panes.keys().copied().collect();
-                for id in ids {
-                    s.fire(id);
-                    let Some(p) = s.panes.get_mut(&id) else { continue };
-                    if p.viewers.is_empty() {
-                        continue;
+                tick_ids.clear();
+                tick_ids.extend(s.panes.keys().copied());
+                for &id in &tick_ids {
+                    let (want_fire, mode, proc, lines) = {
+                        let Some(p) = s.panes.get_mut(&id) else { continue };
+                        let want_fire = p.at_prompt && !p.queue.paused && !p.queue.items.is_empty();
+                        if p.viewers.is_empty() {
+                            (want_fire, None, None, None)
+                        } else {
+                            let raw = p.pty.raw();
+                            let mode = (p.raw != Some(raw)).then(|| {
+                                p.raw = Some(raw);
+                                ToClient::Mode { pane: id, raw }
+                            });
+                            let now = p.pty.proc();
+                            let proc = (p.proc.as_ref() != Some(&now)).then(|| {
+                                p.proc = Some(now.clone());
+                                ToClient::Proc { pane: id, proc: now }
+                            });
+                            let lines = p.tee.as_mut().filter(|t| t.told != t.state.lines).map(|t| {
+                                t.told = t.state.lines;
+                                ToClient::TeeLines { pane: id, lines: t.state.lines }
+                            });
+                            (want_fire, mode, proc, lines)
+                        }
+                    };
+                    if want_fire {
+                        s.fire(id);
                     }
-                    let raw = p.pty.raw();
-                    let mode = (p.raw != Some(raw)).then(|| {
-                        p.raw = Some(raw);
-                        ToClient::Mode { pane: id, raw }
-                    });
-                    let now = p.pty.proc();
-                    let proc = (p.proc.as_ref() != Some(&now)).then(|| {
-                        p.proc = Some(now.clone());
-                        ToClient::Proc { pane: id, proc: now }
-                    });
-                    let lines = p.tee.as_mut().filter(|t| t.told != t.state.lines).map(|t| {
-                        t.told = t.state.lines;
-                        ToClient::TeeLines { pane: id, lines: t.state.lines }
-                    });
                     for m in [mode, proc, lines].into_iter().flatten() {
                         s.tell(id, m);
                     }
@@ -1743,7 +1855,11 @@ impl Log {
                 super::Entry::Time(ms) => log.entries.push_back(Kept::Time(ms)),
                 super::Entry::Bytes(b) => {
                     log.bytes += b.len();
-                    log.entries.push_back(Kept::Bytes(b.to_vec()));
+                    let has_osc = find(b, b"\x1b]").is_some();
+                    if has_osc {
+                        log.osc_chunks += 1;
+                    }
+                    log.entries.push_back(Kept::Bytes { buf: b.to_vec(), start: 0, has_osc });
                 }
             }
             first = false;
@@ -1876,7 +1992,7 @@ fn resume(file: &Path, tx: &Sender<Ev>) -> io::Result<(Server, i32)> {
         // Its /tee written on to the end of its file.
         let tee = tee.and_then(|(state, told)| std::fs::OpenOptions::new().create(true).append(true).open(&state.path).ok().map(|file| Tee { state, file, told }));
         let keys = start_io(tx, id, &pty);
-        panes.insert(id, Pane { key: None, pty, keys, cmd, log, raw: None, tail, at_prompt, queue, tee, proc: None, viewers: Vec::new(), windows, sizes: HashMap::new(), size, owner: None, number: 0, title: String::new() });
+        panes.insert(id, Pane { key: None, pty, keys, cmd, log, raw: None, tail, at_prompt, queue, tee, proc: None, viewers: Vec::new(), windows, sizes: HashMap::new(), size, owner: None, owner_sized: false, number: 0, title: String::new() });
     }
     // The shared workspaces, from a jot that shares them.
     let shared = (0..i.u32().unwrap_or(0)).map_while(|_| i.str().ok()).filter_map(|t| toml::from_str::<crate::persist::WorkspaceSpec>(&t).ok()).collect();
@@ -2287,12 +2403,26 @@ impl Server {
     fn tell_numbers(&mut self, to: Option<u64>) {
         let mut numbers: Vec<(u64, u32)> = self.panes.iter().map(|(id, p)| (*id, p.number)).collect();
         numbers.sort();
-        let windows: Vec<u64> = match to {
-            Some(c) => self.numbering.iter().copied().filter(|w| *w == c).collect(),
-            None => self.numbering.clone(),
-        };
-        for w in windows {
-            self.send(w, ToClient::Numbers { numbers: numbers.clone() });
+        let frame = ToClient::Numbers { numbers }.encode();
+        match to {
+            Some(c) => {
+                if self.numbering.contains(&c) {
+                    if let Some(s) = self.conns.get_mut(&c) {
+                        if s.write_all(&frame).is_err() {
+                            let _ = s.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
+                }
+            }
+            None => {
+                for &w in &self.numbering {
+                    if let Some(s) = self.conns.get_mut(&w) {
+                        if s.write_all(&frame).is_err() {
+                            let _ = s.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2419,7 +2549,7 @@ impl Server {
                         let ago = when.elapsed().map(ago).unwrap_or_default();
                         let mut b = text.into_bytes();
                         b.extend_from_slice(format!("\x1b[0m\r\n\x1b[2m── kept from the last run, {ago} ago ──\x1b[0m\r\n").as_bytes());
-                        self.output(pane, b);
+                        self.output(pane, &b);
                     }
                 }
             }
@@ -2472,7 +2602,7 @@ impl Server {
         let mut log = Log::default();
         log.size(cols, rows);
         let number = self.free_number();
-        self.panes.insert(pane, Pane { key: Some(key.to_string()), pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: Vec::new(), windows: Vec::new(), sizes: HashMap::new(), size: (cols, rows, px), owner: None, number, title: String::new() });
+        self.panes.insert(pane, Pane { key: Some(key.to_string()), pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: Vec::new(), windows: Vec::new(), sizes: HashMap::new(), size: (cols, rows, px), owner: None, owner_sized: false, number, title: String::new() });
         Some(pane)
     }
 }

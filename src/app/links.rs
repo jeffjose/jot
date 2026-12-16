@@ -1321,10 +1321,15 @@ impl App {
         }
         let free =self.palette.is_none() && self.settings.is_none() && self.menu.is_none() && self.drag.is_none() && self.mouse_held.is_none();
         let found = if free { self.link_at_point(self.pointer) } else { None };
-        let before = self.link.as_ref().map(|l| (l.pane, l.spans.clone()));
-        let after = found.as_ref().map(|l| (l.pane, l.spans.clone()));
-        if before != after {
-            for id in [before.map(|b| b.0), after.as_ref().map(|a| a.0)].into_iter().flatten() {
+        let same = match (&self.link, &found) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.pane == b.pane && a.spans == b.spans,
+            _ => false,
+        };
+        if !same {
+            let prev_pane = self.link.as_ref().map(|l| l.pane);
+            let next_pane = found.as_ref().map(|l| l.pane);
+            for id in [prev_pane, next_pane].into_iter().flatten() {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.full = true;
                 }

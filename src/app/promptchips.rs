@@ -1003,7 +1003,19 @@ pub fn deep_offers(typed: &str, below: &[(String, bool)]) -> Vec<Offer> {
             return Vec::new();
         }
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
+        if {
+            use std::sync::atomic::{AtomicU8, Ordering};
+            static AVX2: AtomicU8 = AtomicU8::new(0);
+            match AVX2.load(Ordering::Relaxed) {
+                1 => false,
+                2 => true,
+                _ => {
+                    let ok = is_x86_feature_detected!("avx2");
+                    AVX2.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                    ok
+                }
+            }
+        } {
             unsafe { deep_offers_filter_avx2(typed, q_lower, q_mask, below) }
         } else {
             let q0 = q_lower[0];

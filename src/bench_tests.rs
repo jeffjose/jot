@@ -1237,3 +1237,270 @@ fn bench_round4() {
 
     println!("===============================================================================\n");
 }
+
+#[test]
+#[ignore]
+fn bench_round5() {
+    println!("\n==================== JOT ROUND 5 (DEEP AUDIT HOT PATHS) BENCHMARK ====================");
+
+    let theme = Theme::by_name("dark");
+
+    // 1. Deep scrollback screen_row & screen_row_chars (active prompt row at bottom of 10k scrollback)
+    let mut deep_term = Terminal::new(200, 60, 10_000, theme, Box::new(|_| {}));
+    let mut bulk = Vec::with_capacity(10_500 * 96);
+    for i in 0..10_500 {
+        bulk.extend_from_slice(
+            format!("\x1b[32m[{i:05}]\x1b[0m \x1b[1;34mINFO\x1b[0m compiling crate_mod_{i} src/app/links.rs:{i} -> ok != err\r\n").as_bytes(),
+        );
+    }
+    deep_term.write(&bulk);
+    let (sb_total, _, _) = deep_term.scrollbar();
+    let active_row = sb_total.saturating_sub(2);
+    let mut cell_buf = Vec::new();
+    let deep_srow_ms = measure_median(3, 25, || {
+        deep_term.screen_row(active_row, 200, &mut cell_buf);
+        black_box(cell_buf.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       deep_screen_row (10k sb, 200 cols):  {:8.3} ms", deep_srow_ms);
+
+    let mut char_buf = Vec::new();
+    let deep_schar_ms = measure_median(3, 25, || {
+        deep_term.screen_row_chars(active_row, 200, &mut char_buf);
+        black_box(char_buf.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       deep_screen_row_chars (10k sb):      {:8.3} ms", deep_schar_ms);
+
+    // 2. mark_selected + selected_at on 10k scrollback with active selection
+    deep_term.select_rows((10, active_row.saturating_sub(5)), (150, active_row));
+    let mut sel_row = vec![Cell::default(); 200];
+    let mark_sel_ms = measure_median(2, 15, || {
+        deep_term.mark_selected(active_row.saturating_sub(2), &mut sel_row);
+        let hit = deep_term.selected_at((80, active_row.saturating_sub(2)));
+        black_box((sel_row[80].selected, hit));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       mark_selected + selected_at (10k):   {:8.3} ms", mark_sel_ms);
+
+    // 3. VT encode_paste (1 MB text with newlines & brackets)
+    let paste_1m = "cargo test --release --manifest-path ~/scripts/jot/Cargo.toml\r\n".repeat(16_384);
+    let paste_ms = measure_median(3, 20, || {
+        let enc = deep_term.encode_paste(&paste_1m);
+        black_box(enc.len());
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("VT       encode_paste (1 MB text):            {:8.3} ms", paste_ms);
+
+    // 4. Kitty RGB 1080p unpack
+    let rgb_1080p: Vec<u8> = (0..(1920 * 1080 * 3)).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+    let kitty_rgb_ms = measure_median(3, 15, || {
+        let px = crate::vt::unpack_kitty_pixels(&rgb_1080p, crate::vt::sys::GHOSTTY_KITTY_IMAGE_FORMAT_RGB).unwrap();
+        black_box(px[0] ^ px[px.len() - 1]);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("KITTY    picture_unpack_rgb (1080p RGB):      {:8.3} ms", kitty_rgb_ms);
+
+    // 5. Mixed per-pane text size glyph_solid (alternating 2 font_gens, 2 panes of 100x60 @ 1x)
+    {
+        let mut fa = Fonts::new(&default_choice(Some(Lcd::Rgb)), 1.0);
+        let mut choice_b = default_choice(Some(Lcd::Rgb));
+        choice_b.size = 15.0;
+        let mut fb = Fonts::new(&choice_b, 1.0);
+        let mut cv = Canvas::new();
+        cv.resize(1920, 1080);
+        let sample = b"pub fn render_pane(canvas: &mut Canvas, id: PaneId) -> Result<usize, Error> { total += 1; }";
+        for &b in sample {
+            if b != b' ' {
+                let _ = fa.glyph(b as char, 0);
+                let _ = fb.glyph(b as char, 0);
+            }
+        }
+        let mixed_ms = measure_median(3, 20, || {
+            for pane in 0..2 {
+                let f = if pane == 0 { &mut fa } else { &mut fb };
+                let (cw, ch, fgen) = (f.cell_w, f.cell_h, f.cache_gen);
+                let x_off = pane * 960;
+                for y in 0..40 {
+                    let top = y * ch;
+                    let clip = Rect { x: x_off, y: top, w: 960, h: ch };
+                    for (x, &b) in sample.iter().enumerate() {
+                        if b != b' ' {
+                            let g = f.glyph(b as char, 0);
+                            cv.glyph_solid(g, x_off + x as i32 * cw, top, 0xE6E6E8, 0x161618, fgen, clip);
+                        }
+                    }
+                }
+            }
+            black_box(cv.pixels[0]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("CANVAS   mixed_pane_fontsize_solid (2 panes): {:8.3} ms", mixed_ms);
+    }
+
+    // 6. Prefixed-token ligature shaping (tests low-bit multiplicative hash avalanche!)
+    {
+        let prefix_rows: Vec<Vec<char>> = [
+            "--color --count --check --clean --clone --close --clear --click --clamp --class --cache --cargo",
+            "0x123456 0xabcdef 0x000000 0xffff00 0x3e63dd 0x161618 0xe6e6e8 0x8ec8f6 0x98c379 0xe5c07b 0xe06c75",
+            "std::vec std::rc:: std::io:: std::fs:: std::fmt std::mem std::ptr std::env std::net std::ops std::cmp",
+            "->foo ->bar ->baz ->qux ->ok! ->err ->val ->len ->cap ->ptr ->ref ->mut ->box ->arc ->map ->set ->vec",
+        ]
+        .iter()
+        .cycle()
+        .take(60)
+        .map(|s| s.chars().collect())
+        .collect();
+        let mut f_lig = Fonts::new(&default_choice(Some(Lcd::Rgb)), 1.0);
+        let mut rbuf = String::with_capacity(200);
+        let lig_prefix_ms = measure_median(3, 25, || {
+            let mut hits = 0usize;
+            for row in &prefix_rows {
+                f_lig.shape_chars_row(row, false, &mut rbuf, |_, _| hits += 1);
+            }
+            black_box(hits);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("FONT     ligature_prefixed_tokens (60 rows):  {:8.3} ms", lig_prefix_ms);
+    }
+
+    // 7. Canvas::fill partial-width (sidebar open at 4K) & Canvas::fill_except (4K + 4 split panes)
+    {
+        let mut cv4 = Canvas::new();
+        cv4.resize(3840, 2160);
+        let sidebar_pane = Rect { x: 260, y: 40, w: 3580, h: 2120 };
+        let partial_fill_ms = measure_median(3, 20, || {
+            cv4.fill(sidebar_pane, 0x161618);
+            black_box(cv4.pixels[40 * 3840 + 260]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("CANVAS   fill_4k_sidebar_pane (3580x2120):    {:8.3} ms", partial_fill_ms);
+
+        let whole4 = Rect { x: 0, y: 0, w: 3840, h: 2160 };
+        let holes = [
+            Rect { x: 268, y: 72, w: 1770, h: 1020 },
+            Rect { x: 2050, y: 72, w: 1770, h: 1020 },
+            Rect { x: 268, y: 1120, w: 1770, h: 1020 },
+            Rect { x: 2050, y: 1120, w: 1770, h: 1020 },
+        ];
+        let fill_exc_ms = measure_median(3, 20, || {
+            cv4.fill_except(whole4, &holes, 0x101012);
+            black_box(cv4.pixels[0]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("CANVAS   fill_except_4k_4panes:               {:8.3} ms", fill_exc_ms);
+    }
+
+    // 8. Canvas::icon (200x 16px & 24px icons) + Canvas::text_fit (100 truncated labels)
+    {
+        let mut cv = Canvas::new();
+        cv.resize(1920, 1080);
+        cv.fill(Rect { x: 0, y: 0, w: 1920, h: 1080 }, 0x161618);
+        let clip = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let icons = [
+            crate::canvas::icons::PROG_CLAUDE,
+            crate::canvas::icons::PROG_RUST,
+            crate::canvas::icons::PROG_GIT,
+            crate::canvas::icons::PROG_NVIM,
+            crate::canvas::icons::PROG_PYTHON,
+            crate::canvas::icons::PROG_NODE,
+            crate::canvas::icons::PROG_DOCKER,
+            crate::canvas::icons::PROG_GO,
+        ];
+        // Warm icon masks
+        for &ic in &icons {
+            cv.icon(ic, 16, 10, 10, 0xE6E6E8, clip);
+            cv.icon(ic, 24, 40, 10, 0xE6E6E8, clip);
+        }
+        let icon_ms = measure_median(5, 30, || {
+            for i in 0..200 {
+                let ic = icons[i % icons.len()];
+                let sz = if i & 1 == 0 { 16 } else { 24 };
+                cv.icon(ic, sz, ((i * 28) % 1800) as i32, ((i / 60) * 30 + 20) as i32, 0xE6E6E8, clip);
+            }
+            black_box(cv.pixels[20 * 1920]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("CANVAS   icon_blit (200x 16px/24px icons):    {:8.3} ms", icon_ms);
+
+        let mut f_ui = Fonts::new(&default_choice(Some(Lcd::Rgb)), 1.0);
+        let text_fit_ms = measure_median(5, 30, || {
+            let mut sum = 0i32;
+            for i in 0..100 {
+                sum += cv.text_fit(&mut f_ui.ui, "woodwind: ~/scripts/jot/src/app/promptchips.rs — cargo test --release", 20, (i * 10) % 1040, 180, 0xE6E6E8, clip);
+            }
+            black_box(sum);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("CANVAS   text_fit_trunc (100 labels, LCD):    {:8.3} ms", text_fit_ms);
+    }
+
+    // 9. fsprobe::meta (1,000 local stats)
+    {
+        let cargo_toml = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let fs_ms = measure_median(3, 20, || {
+            let mut hits = 0usize;
+            for _ in 0..1000 {
+                if crate::fsprobe::meta(&cargo_toml) == crate::fsprobe::Meta::File {
+                    hits += 1;
+                }
+            }
+            black_box(hits);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("FSPROBE  local_meta (1,000 stats):            {:8.3} ms", fs_ms);
+    }
+
+    // 10. watch::Filter::pass on 1,000 small 4 KB PTY chunks (chunk-level setup overhead)
+    {
+        let small_chunk: Vec<u8> = (0..40)
+            .map(|i| format!("\x1b[32mINFO\x1b[0m line {i}: normal heartbeat ok latency=0.4ms seq={i}\n"))
+            .collect::<String>()
+            .into_bytes();
+        let watch_chunks_ms = measure_median(2, 10, || {
+            let mut f = crate::app::watch::Filter::new_active("error");
+            let mut total = 0usize;
+            for _ in 0..1000 {
+                let (out, _) = f.pass(&small_chunk);
+                total += out.len();
+            }
+            black_box(total);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("WATCH    filter_pass_1000_4k_chunks:          {:8.3} ms", watch_chunks_ms);
+    }
+
+    // 11. palette::score on 1,200 theme names (single-word miss-heavy query, Ctrl-K)
+    {
+        let themes: Vec<String> = (0..1200)
+            .map(|i| format!("Catppuccin Solarized Gruvbox Nord Tokyo Night Variant #{i}"))
+            .collect();
+        let pal_1200_ms = measure_median(5, 30, || {
+            let mut sum = 0i64;
+            for t in &themes {
+                if let Some(s) = crate::palette::score(t, "dracula", false) {
+                    sum += s as i64;
+                }
+            }
+            black_box(sum);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("SEARCH   palette_score_1200_miss:             {:8.3} ms", pal_1200_ms);
+    }
+
+    println!("======================================================================================\n");
+}

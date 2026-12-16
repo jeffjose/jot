@@ -105,8 +105,8 @@ impl TextField {
     /// text starts, as drawn in `font`.
     pub fn index_at(&self, font: &mut UiFont, dx: i32) -> usize {
         let mut x = 0;
-        for (i, c) in self.text.iter().enumerate() {
-            let w = font.width(&c.to_string());
+        for (i, &c) in self.text.iter().enumerate() {
+            let w = font.glyph(c).metrics.advance_width.round() as i32;
             if dx < x + w / 2 {
                 return i;
             }
@@ -171,7 +171,7 @@ impl TextField {
         // Alt works a word at a time as Ctrl does, as in a shell.
         let word = ctrl || mods.alt_key();
         let alt = mods.alt_key() && !ctrl;
-        let before = self.text.clone();
+        let mut changed = false;
         match code {
             KeyCode::KeyA if ctrl => {
                 self.anchor = Some(0);
@@ -187,37 +187,61 @@ impl TextField {
             KeyCode::KeyX if ctrl => {
                 if let Some(s) = self.selected() {
                     set(s);
-                    self.delete_selection();
+                    changed = self.delete_selection();
                 }
             }
             KeyCode::KeyV if ctrl => {
                 if let Some(s) = get() {
-                    self.insert(&s);
+                    let had_sel = self.selection().is_some();
+                    if had_sel || !s.is_empty() {
+                        let before_len = self.text.len();
+                        let before_sel = self.selected();
+                        self.insert(&s);
+                        changed = self.text.len() != before_len || before_sel.as_deref() != Some(s.as_str());
+                    }
                 }
             }
             KeyCode::KeyU if ctrl => {
-                self.text.drain(..self.cursor);
-                self.cursor = 0;
+                if self.cursor > 0 {
+                    self.text.drain(..self.cursor);
+                    self.cursor = 0;
+                    changed = true;
+                }
                 self.anchor = None;
             }
             KeyCode::KeyW if ctrl => {
-                if !self.delete_selection() {
+                if self.delete_selection() {
+                    changed = true;
+                } else {
                     let from = self.word_before(self.cursor);
-                    self.text.drain(from..self.cursor);
-                    self.cursor = from;
+                    if from < self.cursor {
+                        self.text.drain(from..self.cursor);
+                        self.cursor = from;
+                        changed = true;
+                    }
                 }
             }
             KeyCode::Backspace => {
-                if !self.delete_selection() && self.cursor > 0 {
+                if self.delete_selection() {
+                    changed = true;
+                } else if self.cursor > 0 {
                     let from = if word { self.part_before(self.cursor) } else { self.cursor - 1 };
-                    self.text.drain(from..self.cursor);
-                    self.cursor = from;
+                    if from < self.cursor {
+                        self.text.drain(from..self.cursor);
+                        self.cursor = from;
+                        changed = true;
+                    }
                 }
             }
             KeyCode::Delete => {
-                if !self.delete_selection() && self.cursor < self.text.len() {
+                if self.delete_selection() {
+                    changed = true;
+                } else if self.cursor < self.text.len() {
                     let to = if word { self.part_after(self.cursor) } else { self.cursor + 1 };
-                    self.text.drain(self.cursor..to);
+                    if to > self.cursor {
+                        self.text.drain(self.cursor..to);
+                        changed = true;
+                    }
                 }
             }
             KeyCode::ArrowLeft => {
@@ -250,7 +274,10 @@ impl TextField {
             }
             KeyCode::KeyD if alt => {
                 let to = self.part_after(self.cursor);
-                self.text.drain(self.cursor..to);
+                if to > self.cursor {
+                    self.text.drain(self.cursor..to);
+                    changed = true;
+                }
                 self.anchor = None;
             }
             KeyCode::Home => {
@@ -266,12 +293,16 @@ impl TextField {
                     return Outcome::Ignored;
                 }
                 match text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
-                    Some(t) => self.insert(t),
+                    Some(t) => {
+                        let before_sel = self.selected();
+                        self.insert(t);
+                        changed = before_sel.as_deref() != Some(t);
+                    }
                     None => return Outcome::Ignored,
                 }
             }
         }
-        if self.text != before {
+        if changed {
             Outcome::Changed
         } else {
             Outcome::Moved
@@ -282,34 +313,27 @@ impl TextField {
     /// at the cursor. Returns where the text ends.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&self, canvas: &mut Canvas, font: &mut UiFont, x: i32, y: i32, color: u32, selection: u32, caret: bool, clip: Rect) -> i32 {
-        let sel = self.selection();
-        let need_upto = sel.map_or(0, |(_, b)| b).max(if caret { self.cursor } else { 0 });
-        let mut sx = x;
-        let mut ex = x;
-        let mut cx = x;
-        if need_upto > 0 {
-            let mut acc = 0.0f32;
-            for (idx, &ch) in self.text[..need_upto].iter().enumerate() {
-                acc += font.glyph(ch).metrics.advance_width;
-                let pos = idx + 1;
-                if let Some((a, b)) = sel {
-                    if pos == a {
-                        sx = x + acc.round() as i32;
-                    }
-                    if pos == b {
-                        ex = x + acc.round() as i32;
-                    }
-                }
-                if caret && pos == self.cursor {
-                    cx = x + acc.round() as i32;
-                }
+        let Some((a, b)) = self.selection() else {
+            if caret {
+                let (end, cx) = canvas.text_chars_with_cursor_x(font, &self.text, x, y, color, clip, self.cursor);
+                canvas.fill(Rect { x: cx, y, w: 2, h: font.height }, color);
+                return end;
             }
+            return canvas.text_chars(font, &self.text, x as f32, y, color, clip);
+        };
+        let mut acc = 0.0f32;
+        for &ch in &self.text[..a] {
+            acc += font.glyph(ch).metrics.advance_width;
         }
-        if sel.is_some() {
-            canvas.round_fill(Rect { x: sx, y: y - 1, w: (ex - sx).max(1), h: font.height + 2 }, 3, selection, 255);
+        let sx = x + acc.round() as i32;
+        for &ch in &self.text[a..b] {
+            acc += font.glyph(ch).metrics.advance_width;
         }
+        let ex = x + acc.round() as i32;
+        canvas.round_fill(Rect { x: sx, y: y - 1, w: (ex - sx).max(1), h: font.height + 2 }, 3, selection, 255);
         let end = canvas.text_chars(font, &self.text, x as f32, y, color, clip);
         if caret {
+            let cx = if self.cursor == a { sx } else { ex };
             canvas.fill(Rect { x: cx, y, w: 2, h: font.height }, color);
         }
         end

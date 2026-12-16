@@ -65,14 +65,43 @@ impl App {
     }
 
     /// The first and last lines command `r` printed (none: nothing).
+    /// Scans forward for the first non-empty line and backward for the last
+    /// (typically 2 row lookups instead of up to 20,000).
     fn outline_said(&self, id: PaneId, r: &OutlineRow) -> Vec<String> {
+        let from = r.out.max(r.row + 1);
         let to = r.end.min(r.out + 20_000);
-        let lines: Vec<String> = (r.out.max(r.row + 1)..=to).map(|i| self.row_text(id, i)).filter(|l| !l.trim().is_empty()).collect();
-        match lines.len() {
-            0 => Vec::new(),
-            1 | 2 => lines,
-            _ => vec![lines[0].clone(), lines[lines.len() - 1].clone()],
+        if from > to {
+            return Vec::new();
         }
+        let Some(p) = self.panes.get(&id) else { return Vec::new() };
+        let cols = p.cols;
+        let mut cbuf = Vec::with_capacity(cols as usize);
+        let row_nonempty = |row_idx: u64, cbuf: &mut Vec<char>| -> Option<String> {
+            p.term.screen_row_chars(row_idx, cols, cbuf);
+            let mut end = cbuf.len();
+            while end > 0 && (cbuf[end - 1] == '\0' || cbuf[end - 1].is_whitespace()) {
+                end -= 1;
+            }
+            if end == 0 {
+                return None;
+            }
+            let s: String = cbuf[..end].iter().map(|&c| if c == '\0' { ' ' } else { c }).collect();
+            (!s.trim().is_empty()).then_some(s)
+        };
+        let mut first = None;
+        for i in from..=to {
+            if let Some(s) = row_nonempty(i, &mut cbuf) {
+                first = Some((i, s));
+                break;
+            }
+        }
+        let Some((fi, first_s)) = first else { return Vec::new() };
+        for i in (fi + 1..=to).rev() {
+            if let Some(last_s) = row_nonempty(i, &mut cbuf) {
+                return vec![first_s, last_s];
+            }
+        }
+        vec![first_s]
     }
 
     /// The filter on top; under it the commands, the newest at the foot,

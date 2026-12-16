@@ -402,10 +402,26 @@ unsafe fn find_nth_newline_avx2(buf: &[u8], need: usize) -> usize {
     len
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let ok = is_x86_feature_detected!("avx2");
+            CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
 #[inline]
 fn count_newlines(buf: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
-    if buf.len() >= 32 && is_x86_feature_detected!("avx2") {
+    if buf.len() >= 32 && has_avx2() {
         return unsafe { count_newlines_avx2(buf) };
     }
     buf.iter().filter(|&&b| b == b'\n').count()
@@ -414,7 +430,7 @@ fn count_newlines(buf: &[u8]) -> usize {
 #[inline]
 fn find_nth_newline(buf: &[u8], need: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    if buf.len() >= 32 && is_x86_feature_detected!("avx2") {
+    if buf.len() >= 32 && has_avx2() {
         return unsafe { find_nth_newline_avx2(buf, need) };
     }
     let mut seen = 0usize;
@@ -873,6 +889,9 @@ impl App {
         if self.card_thumbs.contains_key(&key) {
             return;
         }
+        if self.card_thumbs.len() >= 64 {
+            self.card_thumbs.clear();
+        }
         self.card_thumbs.insert(key, Thumb::Waiting);
         let (tx, proxy, path) = (self.card_tx.clone(), self.proxy.clone(), path.to_path_buf());
         std::thread::spawn(move || {
@@ -893,6 +912,10 @@ impl App {
     pub(super) fn card_info(&mut self, path: &Path) {
         if !jog() || self.card_infos.contains_key(path) || self.card_info_asked.contains(path) {
             return;
+        }
+        if self.card_infos.len() >= 256 {
+            self.card_infos.clear();
+            self.card_info_asked.clear();
         }
         self.card_info_asked.insert(path.to_path_buf());
         let (tx, proxy, path) = (self.card_tx.clone(), self.proxy.clone(), path.to_path_buf());

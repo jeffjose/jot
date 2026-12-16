@@ -82,21 +82,22 @@ impl App {
             }
         }
         let Some(m) = self.machines.get(k) else { return out };
-        let held: Vec<(usize, WorkspaceSpec)> = m
+        let held: Vec<(usize, &ListedMeta)> = m
             .listing
             .iter()
+            .zip(&m.listing_meta)
             .enumerate()
             // Its quake window's too, shown there: Quake, built in (below).
-            .filter(|(_, l)| l.label.is_empty() && (!l.elsewhere || quake_spec(&l.spec)))
-            .filter_map(|(i, l)| toml::from_str::<WorkspaceSpec>(&l.spec).ok().map(|s| (i, s)))
+            .filter(|(_, (l, meta))| meta.valid && l.label.is_empty() && (!l.elsewhere || meta.is_quake))
+            .map(|(i, (_, meta))| (i, meta))
             .collect();
         if !held.is_empty() {
             let mut named: Vec<(&str, Option<&str>)> = self.workspaces.iter().map(|w| (w.name.as_str(), w.accent.as_deref())).collect();
             let from = named.len();
-            named.extend(held.iter().map(|(_, s)| (s.name.as_str(), s.accent.as_deref())));
+            named.extend(held.iter().map(|(_, meta)| (meta.name.as_str(), meta.accent.as_deref())));
             let colors = crate::theme::workspace_accents(&named, self.accent, self.config.workspace_colors);
-            for (j, (i, spec)) in held.iter().enumerate() {
-                let name = if spec.name.is_empty() { "workspace".to_string() } else { spec.name.clone() };
+            for (j, (i, meta)) in held.iter().enumerate() {
+                let name = if meta.name.is_empty() { "workspace".to_string() } else { meta.name.clone() };
                 out.push((FootDot::There(k, *i), name, colors.get(from + j).map_or(self.accent, |c| c.0)));
             }
         }
@@ -586,7 +587,7 @@ impl App {
                 let quake = |i: usize| self.workspaces.get(i).is_some_and(|w| w.name == super::quake::QUAKE_WORKSPACE);
                 quake(*wi) && !(0..*wi).any(|i| quake(i) && self.ws_machine(i) == self.ws_machine(*wi))
             }
-            FootDot::There(k, i) => self.machines.get(*k).and_then(|m| m.listing.get(*i)).is_some_and(|l| quake_spec(&l.spec)),
+            FootDot::There(k, i) => self.machines.get(*k).and_then(|m| m.listing_meta.get(*i)).is_some_and(|meta| meta.is_quake),
         }
     }
 }

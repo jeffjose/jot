@@ -66,66 +66,66 @@ impl App {
         self.fonts.ui.height + self.px(12.0)
     }
 
-    /// The rows the bar takes at the bottom of a pane: its own rows (the
-    /// strip a waiting queue leaves, or the open bar's), the lines of
-    /// output it shows, which are set closer, as a terminal's, and whether
-    /// the job's row is on top. Over a program that takes the keyboard,
-    /// nothing but the open bar, which floats.
-    fn bar_rows(&self, id: PaneId) -> (usize, usize, bool) {
-        let Some(p) = self.panes.get(&id) else { return (0, 0, false) };
-        let s = &p.shell;
-        let floats = self.bar_floats(id);
-        if self.bar.as_ref().is_some_and(|b| b.pane == id) {
-            let (head, out) = s.ran.as_ref().map_or((0, 0), |(_, text, _)| (1, text.lines().count().clamp(1, OUTPUT_SHOWN)));
-            // (No job row: the header says what runs, with Stop.)
-            (1 + s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + head, out, false)
-        } else if floats || self.job_row_hidden(id) {
-            // Hidden (⌄): its queue goes with the row; the header says how
-            // many wait.
-            (0, 0, false)
-        } else {
-            // The waiting commands, and the line to type the next one in
-            // while a command that prints runs (where the job row was).
-            let line = usize::from(self.job_row_shown(id));
-            (s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + line, 0, false)
-        }
-    }
-
     /// The height of a line of output in the bar.
     fn bar_line_h(&self) -> i32 {
         self.fonts.mono.height + self.px(4.0)
     }
 
-    /// The height the bar is drawn, laid out or floating.
+    /// The height the bar is drawn, laid out or floating (computes `running_job_meta` once).
     fn bar_drawn_h(&self, id: PaneId) -> i32 {
-        match self.bar_rows(id) {
-            (0, 0, false) => 0,
-            (rows, out, _) => rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 14.0 } else { 10.0 }) + self.bar_box_extra(id),
+        let job = self.running_job_meta(id);
+        self.bar_drawn_h_with_job(id, job)
+    }
+
+    fn bar_drawn_h_with_job(&self, id: PaneId, job: Option<(super::jobrow::Job, Instant)>) -> i32 {
+        let Some(p) = self.panes.get(&id) else { return 0 };
+        let s = &p.shell;
+        let floats = matches!(job, Some((super::jobrow::Job::Keys { .. }, _)));
+        let is_open = self.bar.as_ref().is_some_and(|b| b.pane == id);
+        let (hidden, shown) = match job {
+            Some((super::jobrow::Job::Prints, since)) => {
+                let h = self.job_hidden.contains(&(id, since));
+                (h, !h && since.elapsed() >= super::jobrow::ROW_AFTER)
+            }
+            _ => (false, false),
+        };
+        let (rows, out) = if is_open {
+            let (head, out) = s.ran.as_ref().map_or((0, 0), |(_, text, _)| (1, text.lines().count().clamp(1, OUTPUT_SHOWN)));
+            (1 + s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + head, out)
+        } else if floats || hidden {
+            (0, 0)
+        } else {
+            (s.queue.len().min(QUEUE_SHOWN) + s.after.len().min(QUEUE_SHOWN) + usize::from(shown), 0)
+        };
+        if rows == 0 && out == 0 {
+            return 0;
         }
+        let box_shown = is_open || (!floats && !hidden && shown);
+        let extra = if box_shown {
+            let lines = self.bar.as_ref().filter(|b| b.pane == id).map_or(1, |b| b.lines.max(1));
+            let queued = !s.queue.is_empty() || !s.after.is_empty();
+            self.px(if queued { 16.0 } else { 10.0 }) + (lines as i32 - 1) * (self.fonts.mono.height + self.px(4.0))
+        } else {
+            0
+        };
+        rows as i32 * self.bar_row_h() + out as i32 * self.bar_line_h() + self.px(if out > 0 { 14.0 } else { 10.0 }) + extra
     }
 
     /// Whether the line to type the next command in shows on pane `id`.
     fn bar_box_shown(&self, id: PaneId) -> bool {
-        self.bar.as_ref().is_some_and(|b| b.pane == id) || (!self.bar_floats(id) && !self.job_row_hidden(id) && self.job_row_shown(id))
-    }
-
-    /// What the line's box takes past a row: a gap above it, from what
-    /// waits; its own room; the lines a long command wraps to.
-    fn bar_box_extra(&self, id: PaneId) -> i32 {
-        if !self.bar_box_shown(id) {
-            return 0;
+        if self.bar.as_ref().is_some_and(|b| b.pane == id) {
+            return true;
         }
-        let lines = self.bar.as_ref().filter(|b| b.pane == id).map_or(1, |b| b.lines.max(1));
-        let queued = self.panes.get(&id).is_some_and(|p| !p.shell.queue.is_empty() || !p.shell.after.is_empty());
-        self.px(if queued { 16.0 } else { 10.0 }) + (lines as i32 - 1) * (self.fonts.mono.height + self.px(4.0))
+        matches!(self.running_job_meta(id), Some((super::jobrow::Job::Prints, since)) if since.elapsed() >= super::jobrow::ROW_AFTER && !self.job_hidden.contains(&(id, since)))
     }
 
     /// The height the bar takes from a pane: none when it floats.
     pub(super) fn bar_height(&self, id: PaneId) -> i32 {
-        if self.bar_floats(id) {
+        let job = self.running_job_meta(id);
+        if matches!(job, Some((super::jobrow::Job::Keys { .. }, _))) {
             return 0;
         }
-        self.bar_drawn_h(id)
+        self.bar_drawn_h_with_job(id, job)
     }
 
     /// Alt ;: the focused pane's command line, open; open but without the
@@ -712,7 +712,6 @@ impl App {
     fn draw_bar_in(&mut self, id: PaneId, area: Rect, floating: bool) {
         let Some(p) = self.panes.get(&id) else { return };
         let (queue, paused, ran, after) = (p.shell.queue.clone(), p.shell.paused, p.shell.ran.clone(), p.shell.after.clone());
-        let history = p.shell.history.clone();
         let ground = if floating { self.cur_theme.chrome().panel } else { p.theme.bg };
         // Each pane waited on, named as @ names it.
         let after: Vec<(String, String)> = after.into_iter().map(|(t, cmd)| (self.pane_number(t), cmd)).collect();
@@ -874,7 +873,11 @@ impl App {
         // cursor: → takes it.
         let typed = field.string();
         let at_end = field.cursor == field.text.len() && field.selection().is_none();
-        let ghost = super::jobrow::ghost(&history, &typed).filter(|_| at_end && focused).map(str::to_string);
+        let ghost = if at_end && focused {
+            self.panes.get(&id).and_then(|p| super::jobrow::ghost(&p.shell.history, &typed)).map(str::to_string)
+        } else {
+            None
+        };
         use super::jobrow::Job;
         let (hint, place) = match self.running_job(id) {
             Some((Job::Keys { full_screen: true }, _, cmd)) => {
@@ -1014,11 +1017,30 @@ impl App {
         }
     }
 
-    /// Every pane's queue told, those changed.
+    /// Every pane's queue told, those changed (zero allocation on steady state).
     pub(super) fn sync_queues(&mut self) {
-        let ids: Vec<PaneId> = self.panes.keys().copied().collect();
-        for id in ids {
-            self.sync_queue(id);
+        for p in self.panes.values_mut() {
+            if !p.pty.speaks.get() {
+                continue;
+            }
+            if p.shell.queue.is_empty()
+                && p.shell.after.is_empty()
+                && !p.shell.paused
+                && !p.shell.restarting
+                && p.shell.synced.items.is_empty()
+                && p.shell.synced.after.is_empty()
+                && !p.shell.synced.paused
+                && !p.shell.synced.restarting
+            {
+                continue;
+            }
+            let m = p.pty.machine;
+            let after = p.shell.after.iter().map(|(t, c)| (crate::mux::split_id(*t), c)).filter(|((tm, _), _)| *tm == m).map(|((_, t), c)| (t, c.clone())).collect();
+            let now = crate::mux::Queue { items: p.shell.queue.clone(), paused: p.shell.paused, after, restarting: p.shell.restarting };
+            if now != p.shell.synced {
+                p.shell.synced = now.clone();
+                p.pty.mux.queue(p.pty.pane, now);
+            }
         }
     }
 

@@ -343,9 +343,29 @@ fn sha1(m: &[u8]) -> [u8; 20] {
     out
 }
 
+#[inline]
+fn unmask_ws(b: &mut [u8], mask: [u8; 4]) {
+    let m32 = u32::from_ne_bytes(mask);
+    let m64 = (m32 as u64) | ((m32 as u64) << 32);
+    let mut i = 0usize;
+    let n = b.len();
+    let ptr = b.as_mut_ptr();
+    while i + 8 <= n {
+        unsafe {
+            let p = ptr.add(i) as *mut u64;
+            p.write_unaligned(p.read_unaligned() ^ m64);
+        }
+        i += 8;
+    }
+    while i < n {
+        b[i] ^= mask[i & 3];
+        i += 1;
+    }
+}
+
 /// A WebSocket's messages. The browser's are masked, each piece by its own.
 fn message(r: &mut impl Read, pong: impl Fn(&[u8])) -> io::Result<Option<Vec<u8>>> {
-    let mut whole = Vec::new();
+    let mut whole: Option<Vec<u8>> = None;
     loop {
         let mut h = [0u8; 2];
         r.read_exact(&mut h)?;
@@ -362,24 +382,29 @@ fn message(r: &mut impl Read, pong: impl Fn(&[u8])) -> io::Result<Option<Vec<u8>
             }
             n => n as u64,
         };
-        if h[1] & 128 == 0 || n + whole.len() as u64 > LONGEST {
+        let have = whole.as_ref().map_or(0, Vec::len) as u64;
+        if h[1] & 128 == 0 || n + have > LONGEST {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut mask = [0u8; 4];
         r.read_exact(&mut mask)?;
         let mut b = vec![0u8; n as usize];
         r.read_exact(&mut b)?;
-        for (i, v) in b.iter_mut().enumerate() {
-            *v ^= mask[i & 3];
-        }
+        unmask_ws(&mut b, mask);
         match h[0] & 15 {
             8 => return Ok(None),
             9 => pong(&b),
             10 => {}
             _ => {
-                whole.append(&mut b);
-                if h[0] & 128 != 0 {
-                    return Ok(Some(whole));
+                let fin = h[0] & 128 != 0;
+                match (&mut whole, fin) {
+                    (None, true) => return Ok(Some(b)),
+                    (None, false) => whole = Some(b),
+                    (Some(w), true) => {
+                        w.extend_from_slice(&b);
+                        return Ok(whole);
+                    }
+                    (Some(w), false) => w.extend_from_slice(&b),
                 }
             }
         }
@@ -387,19 +412,25 @@ fn message(r: &mut impl Read, pong: impl Fn(&[u8])) -> io::Result<Option<Vec<u8>
 }
 
 fn frame(w: &Mutex<TcpStream>, op: u8, b: &[u8]) -> io::Result<()> {
-    let mut h = vec![0x80 | op];
-    match b.len() {
-        n if n < 126 => h.push(n as u8),
+    let mut h = [0u8; 10];
+    h[0] = 0x80 | op;
+    let hlen = match b.len() {
+        n if n < 126 => {
+            h[1] = n as u8;
+            2
+        }
         n if n < 65536 => {
-            h.push(126);
-            h.extend_from_slice(&(n as u16).to_be_bytes());
+            h[1] = 126;
+            h[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+            4
         }
         n => {
-            h.push(127);
-            h.extend_from_slice(&(n as u64).to_be_bytes());
+            h[1] = 127;
+            h[2..10].copy_from_slice(&(n as u64).to_be_bytes());
+            10
         }
-    }
-    crate::mux::write_all_pair(&mut *w.lock().unwrap(), &h, b)
+    };
+    crate::mux::write_all_pair(&mut *w.lock().unwrap(), &h[..hlen], b)
 }
 
 /// A process the browser started, waited for on a thread of its own.
@@ -414,7 +445,7 @@ struct Link {
     w: Arc<Mutex<TcpStream>>,
     files: Mutex<HashMap<u32, Arc<std::fs::File>>>,
     jobs: Mutex<HashMap<u32, Arc<Job>>>,
-    socks: Mutex<HashMap<u32, UnixStream>>,
+    socks: Mutex<HashMap<u32, Arc<UnixStream>>>,
     next: std::sync::atomic::AtomicU32,
 }
 
@@ -488,8 +519,8 @@ impl Link {
         let id = i.u32()?;
         match op {
             wire::SEND => {
-                let s = self.socks.lock().unwrap().get(&id)?.try_clone().ok()?;
-                (&s).write_all(i.bytes()?).ok()?;
+                let s = self.socks.lock().unwrap().get(&id)?.clone();
+                (&*s).write_all(i.bytes()?).ok()?;
             }
             wire::SHUT => {
                 let s = self.socks.lock().unwrap().remove(&id)?;
@@ -509,7 +540,7 @@ impl Link {
     fn pass(&self, id: u32, mut from: impl Read + Send + 'static) {
         let w = self.w.clone();
         std::thread::spawn(move || {
-            let mut b = vec![0u8; 64 << 10];
+            let mut b = vec![0u8; 256 << 10];
             b[..4].copy_from_slice(&id.to_le_bytes());
             b[4] = wire::DATA;
             loop {
@@ -524,7 +555,8 @@ impl Link {
                     Err(_) => break,
                 }
             }
-            let _ = frame(&w, 2, &Out::new(id, wire::END).0);
+            b[4] = wire::END;
+            let _ = frame(&w, 2, &b[..5]);
         });
     }
 
@@ -545,12 +577,12 @@ impl Link {
             }
             wire::LIST => {
                 let mut n = 0u32;
-                let mut l = Out::default();
+                o.u32(0);
                 for e in fs::read_dir(path(&mut i)?)?.flatten() {
-                    l.bytes(e.file_name().as_encoded_bytes()).u8(e.file_type().map_or(wire::KIND_OTHER, kind)).u64(std::os::unix::fs::DirEntryExt::ino(&e));
+                    o.bytes(e.file_name().as_encoded_bytes()).u8(e.file_type().map_or(wire::KIND_OTHER, kind)).u64(std::os::unix::fs::DirEntryExt::ino(&e));
                     n += 1;
                 }
-                o.u32(n).0.append(&mut l.0);
+                o.0[0..4].copy_from_slice(&n.to_le_bytes());
             }
             wire::MKDIR => fs::create_dir(path(&mut i)?)?,
             wire::UNLINK => fs::remove_file(path(&mut i)?)?,
@@ -586,7 +618,15 @@ impl Link {
             wire::PREAD => {
                 let f = file(i.u32())?;
                 let (at, n) = (i.u64().ok_or_else(bad)?, i.u32().ok_or_else(bad)?);
-                let mut b = vec![0u8; n.min(8 << 20) as usize];
+                let mut cap = n.min(8 << 20) as usize;
+                if cap > 64 * 1024 {
+                    if let Ok(m) = f.metadata() {
+                        if m.is_file() {
+                            cap = cap.min(m.len().saturating_sub(at) as usize);
+                        }
+                    }
+                }
+                let mut b = vec![0u8; cap];
                 // /proc's files, pipes: read on from where they are.
                 let k = match f.read_at(&mut b, at) {
                     Err(e) if e.raw_os_error() == Some(libc::ESPIPE) => (&*f).read(&mut b)?,
@@ -644,8 +684,9 @@ impl Link {
             }
             wire::CONNECT => {
                 let s = UnixStream::connect(path(&mut i)?)?;
+                crate::mux::tune_socket(&s);
                 let id = i.u32().ok_or_else(bad)?;
-                self.socks.lock().unwrap().insert(id, s.try_clone()?);
+                self.socks.lock().unwrap().insert(id, Arc::new(s.try_clone()?));
                 self.pass(id, s);
             }
             _ => return Err(bad()),

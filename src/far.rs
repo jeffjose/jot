@@ -79,12 +79,23 @@ enum Ask {
 }
 
 impl Ask {
-    fn line(&self) -> String {
+    fn write_line(&self, out: &mut String) {
+        use std::fmt::Write;
         match self {
-            Ask::Path(p) => format!("p {p}\n"),
-            Ask::Shell(f) => format!("s {}\n", f.age().unwrap_or(u64::MAX / 2)),
-            Ask::Folder(_, pid) => format!("w {pid}\n"),
-            Ask::Front(_, pid) => format!("f {pid}\n"),
+            Ask::Path(p) => {
+                out.push_str("p ");
+                out.push_str(p);
+                out.push('\n');
+            }
+            Ask::Shell(f) => {
+                let _ = writeln!(out, "s {}", f.age().unwrap_or(u64::MAX / 2));
+            }
+            Ask::Folder(_, pid) => {
+                let _ = writeln!(out, "w {pid}");
+            }
+            Ask::Front(_, pid) => {
+                let _ = writeln!(out, "f {pid}");
+            }
         }
     }
 }
@@ -175,27 +186,31 @@ impl Line {
     /// What a path there is: as last found, else Unknown (asked now).
     fn meta(self: &Arc<Self>, path: &str) -> Meta {
         let mut k = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, m)) = k.paths.get(path) {
+        let prev = k.paths.get(path).copied();
+        if let Some((at, m)) = prev {
             if at.elapsed() < KEEP {
-                return *m;
+                return m;
             }
         }
-        let was = k.paths.get(path).map(|(_, m)| *m);
         if k.down.as_ref().is_some_and(|(until, _)| *until > Instant::now()) {
             return Meta::Unknown;
         }
-        if k.asked.insert(path.to_string()) {
+        if !k.asked.contains(path) {
+            let owned = path.to_string();
+            k.asked.insert(owned.clone());
             drop(k);
-            self.send(Ask::Path(path.to_string()));
+            self.send(Ask::Path(owned));
         }
         // An old answer, while it is asked again.
-        was.unwrap_or(Meta::Unknown)
+        prev.map_or(Meta::Unknown, |(_, m)| m)
     }
 
     /// The thread that asks: the shell there started when needed, what is
     /// waiting sent at once and answered in order.
     fn work(self: Arc<Self>, rx: std::sync::mpsc::Receiver<Ask>) {
         let mut conn: Option<(std::process::Child, std::process::ChildStdin, BufReader<std::process::ChildStdout>)> = None;
+        let mut write_buf = String::with_capacity(4096);
+        let mut line_buf = String::with_capacity(256);
         loop {
             let first = match rx.recv_timeout(IDLE) {
                 Ok(a) => a,
@@ -208,7 +223,8 @@ impl Line {
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            let mut batch = vec![first];
+            let mut batch = Vec::with_capacity(16);
+            batch.push(first);
             while batch.len() < BATCH {
                 match rx.try_recv() {
                     Ok(a) => batch.push(a),
@@ -225,13 +241,16 @@ impl Line {
                 }
             }
             let Some((_, w, r)) = conn.as_mut() else { continue };
-            let text: String = batch.iter().map(Ask::line).collect();
+            write_buf.clear();
+            for a in &batch {
+                a.write_line(&mut write_buf);
+            }
             let mut answers = Vec::with_capacity(batch.len());
-            let mut ok = w.write_all(text.as_bytes()).and_then(|_| w.flush()).is_ok();
+            let mut ok = w.write_all(write_buf.as_bytes()).and_then(|_| w.flush()).is_ok();
             while ok && answers.len() < batch.len() {
-                let mut line = String::new();
-                ok = matches!(r.read_line(&mut line), Ok(n) if n > 0);
-                answers.push(line.trim_end_matches(['\n', '\r']).to_string());
+                line_buf.clear();
+                ok = matches!(r.read_line(&mut line_buf), Ok(n) if n > 0);
+                answers.push(line_buf.trim_end_matches(['\n', '\r']).to_string());
             }
             if !ok {
                 if let Some((mut c, ..)) = conn.take() {
@@ -419,14 +438,15 @@ impl Far {
     pub fn machine(host: &str) -> Arc<Far> {
         static M: OnceLock<Mutex<HashMap<String, Arc<Far>>>> = OnceLock::new();
         let mut m = M.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
-        m.entry(host.to_string())
-            .or_insert_with(|| {
-                let (line, who) = (OnceLock::new(), OnceLock::new());
-                let _ = line.set(Some(Line::get(host, Vec::new(), None)));
-                let _ = who.set((shown(host), Some(host.to_string())));
-                Arc::new(Far { who, line, pgrp: 0, born: None, front: Mutex::new(HashMap::new()), folder: Mutex::new(Folder::default()) })
-            })
-            .clone()
+        if let Some(existing) = m.get(host) {
+            return existing.clone();
+        }
+        let (line, who) = (OnceLock::new(), OnceLock::new());
+        let _ = line.set(Some(Line::get(host, Vec::new(), None)));
+        let _ = who.set((shown(host), Some(host.to_string())));
+        let far = Arc::new(Far { who, line, pgrp: 0, born: None, front: Mutex::new(HashMap::new()), folder: Mutex::new(Folder::default()) });
+        m.insert(host.to_string(), far.clone());
+        far
     }
 
     /// Somewhere jot cannot see into (ssh inside a jot machine's pane,
@@ -525,13 +545,19 @@ impl Far {
     /// and then while it is wanted.
     pub fn front(self: &Arc<Self>, pid: u32) -> Option<(u64, Vec<String>)> {
         let Some(Some(line)) = self.line.get() else { return None };
-        let mut m = self.front.lock().ok()?;
-        let e = m.entry(pid).or_insert((None, None, false));
-        if !e.2 && e.0.is_none_or(|t| t.elapsed() >= FRONT_EVERY) {
-            e.2 = true;
+        let (ask, out) = {
+            let mut m = self.front.lock().ok()?;
+            let e = m.entry(pid).or_insert((None, None, false));
+            let ask = !e.2 && e.0.is_none_or(|t| t.elapsed() >= FRONT_EVERY);
+            if ask {
+                e.2 = true;
+            }
+            (ask, e.1.clone())
+        };
+        if ask {
             line.send(Ask::Front(self.clone(), pid));
         }
-        e.1.clone()
+        out
     }
 
     fn front_answer(&self, pid: u32, said: Option<String>) {
@@ -591,22 +617,30 @@ impl Far {
             return None;
         }
         let Some(Some(line)) = self.line.get() else { return None };
-        let mut f = self.folder.lock().ok()?;
-        let due = !f.asking && f.at.is_none_or(|t| t.elapsed() >= CWD_EVERY);
-        if due {
-            match f.pid {
-                Some(pid) => {
-                    f.asking = true;
-                    line.send(Ask::Folder(self.clone(), pid));
+        let (ask, path) = {
+            let mut f = self.folder.lock().ok()?;
+            let due = !f.asking && f.at.is_none_or(|t| t.elapsed() >= CWD_EVERY);
+            let ask = if due {
+                match f.pid {
+                    Some(pid) => {
+                        f.asking = true;
+                        Some(Ask::Folder(self.clone(), pid))
+                    }
+                    None if f.tries < 3 => {
+                        f.asking = true;
+                        Some(Ask::Shell(self.clone()))
+                    }
+                    None => None,
                 }
-                None if f.tries < 3 => {
-                    f.asking = true;
-                    line.send(Ask::Shell(self.clone()));
-                }
-                None => {}
-            }
+            } else {
+                None
+            };
+            (ask, f.path.clone())
+        };
+        if let Some(a) = ask {
+            line.send(a);
         }
-        f.path.clone()
+        path
     }
 }
 
@@ -702,13 +736,18 @@ pub fn titled_folder(title: &str) -> Option<PathBuf> {
 }
 
 fn is_this_machine(host: &str) -> bool {
-    let first = |h: &str| h.split('.').next().unwrap_or(h).to_ascii_lowercase();
+    fn first(h: &str) -> &str {
+        h.split('.').next().unwrap_or(h)
+    }
     let me = first(crate::mux::hostname());
-    host == "localhost" || (!me.is_empty() && first(host) == me)
+    host == "localhost" || (!me.is_empty() && first(host).eq_ignore_ascii_case(me))
 }
 
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
+    if !b.contains(&b'%') {
+        return s.to_string();
+    }
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {

@@ -253,18 +253,102 @@ pub struct Proc {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn read_proc_stack(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut total = 0usize;
+    while total < out.len() {
+        let n = unsafe { libc::read(fd, out.as_mut_ptr().add(total) as *mut libc::c_void, out.len() - total) };
+        if n > 0 {
+            total += n as usize;
+        } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            break;
+        }
+    }
+    unsafe { libc::close(fd) };
+    Some(total)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn fmt_proc_path(buf: &mut [u8; 64], prefix: &[u8], pid: i32, suffix: &[u8]) -> usize {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = cur.write_all(prefix);
+    let _ = write!(cur, "{pid}");
+    let _ = cur.write_all(suffix);
+    let _ = cur.write_all(b"\0");
+    cur.position() as usize
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Local {
-    /// What its program is doing now, from /proc.
+    /// Foreground process group of this PTY (single `tcgetpgrp` syscall).
+    #[inline]
+    pub fn pgrp(&self) -> i32 {
+        unsafe { libc::tcgetpgrp(self.fd) }
+    }
+
+    /// What its program is doing now, from /proc (stack buffers, zero path allocs).
     pub fn proc(&self) -> Proc {
         let pgrp = unsafe { libc::tcgetpgrp(self.fd) };
-        let cwd = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).map(|p| p.display().to_string()).unwrap_or_default();
-        let kids = std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", self.pid)).unwrap_or_default();
-        let busy = (pgrp > 0 && pgrp != self.pid) || !kids.trim().is_empty();
-        let comm = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| script_name(pid, c.trim_end())).ok();
+        let mut pbuf = [0u8; 64];
+
+        // 1. /proc/{pid}/cwd via direct readlink into a stack buffer.
+        fmt_proc_path(&mut pbuf, b"/proc/", self.pid, b"/cwd");
+        let mut link_buf = [0u8; 4096];
+        let cwd = {
+            let n = unsafe { libc::readlink(pbuf.as_ptr() as *const libc::c_char, link_buf.as_mut_ptr() as *mut libc::c_char, link_buf.len()) };
+            if n > 0 {
+                String::from_utf8_lossy(&link_buf[..n as usize]).into_owned()
+            } else {
+                String::new()
+            }
+        };
+
+        // 2. Skip reading /proc/{pid}/task/{pid}/children when a foreground pgrp != self.pid
+        //    already proves the shell is busy and identifies the foreground process!
+        let mut kids_buf = [0u8; 256];
+        let mut kids_len = 0usize;
+        let busy = if pgrp > 0 && pgrp != self.pid {
+            true
+        } else {
+            use std::io::Write;
+            let mut cur = std::io::Cursor::new(&mut pbuf[..]);
+            let _ = write!(cur, "/proc/{0}/task/{0}/children\0", self.pid);
+            if let Some(n) = read_proc_stack(&pbuf, &mut kids_buf) {
+                kids_len = n;
+                kids_buf[..n].iter().any(|b| !b.is_ascii_whitespace())
+            } else {
+                false
+            }
+        };
+
+        let comm_of = |pid: i32| -> Option<String> {
+            let mut pb = [0u8; 64];
+            fmt_proc_path(&mut pb, b"/proc/", pid, b"/comm");
+            let mut cbuf = [0u8; 64];
+            let n = read_proc_stack(&pb, &mut cbuf)?;
+            let trimmed = std::str::from_utf8(&cbuf[..n]).ok()?.trim_end();
+            Some(script_name(pid, trimmed))
+        };
+
         let who = if pgrp > 0 { pgrp } else { self.pid };
         // A command run by `shell -c` has no job control: look for it
         // among the shell's children instead.
-        let fg = if who == self.pid { kids.split_whitespace().next().and_then(comm).or_else(|| comm(&who.to_string())) } else { comm(&who.to_string()) };
+        let fg = if who == self.pid {
+            let first_kid = std::str::from_utf8(&kids_buf[..kids_len])
+                .ok()
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|w| w.parse::<i32>().ok());
+            first_kid.and_then(comm_of).or_else(|| comm_of(who))
+        } else {
+            comm_of(who)
+        };
         Proc { cwd, fg: fg.unwrap_or_default(), pgrp, busy }
     }
 }
@@ -273,13 +357,20 @@ impl Local {
 /// script's name, not the shell's, which says nothing; any other program,
 /// or a shell given `-c` or nothing to run, as it is called.
 #[cfg(not(target_arch = "wasm32"))]
-fn script_name(pid: &str, comm: &str) -> String {
+fn script_name(pid: i32, comm: &str) -> String {
     const SHELLS: [&str; 8] = ["bash", "sh", "dash", "zsh", "ksh", "fish", "tcsh", "csh"];
     if !SHELLS.contains(&comm) {
         return comm.to_string();
     }
-    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    script_of(&line).unwrap_or_else(|| comm.to_string())
+    let mut pb = [0u8; 64];
+    fmt_proc_path(&mut pb, b"/proc/", pid, b"/cmdline");
+    let mut cmd_buf = [0u8; 1024];
+    if let Some(n) = read_proc_stack(&pb, &mut cmd_buf) {
+        if let Some(s) = script_of(&cmd_buf[..n]) {
+            return s;
+        }
+    }
+    comm.to_string()
 }
 
 /// The script a shell's command line (NUL-separated, as /proc has it)

@@ -30,7 +30,7 @@ pub enum Job {
 
 /// How long a command runs before its row comes: a quick `ls` never
 /// shows one.
-const ROW_AFTER: Duration = Duration::from_millis(1500);
+pub(super) const ROW_AFTER: Duration = Duration::from_millis(1500);
 /// How long ago it must have printed (10 s: a build prints now and then)
 /// for a key to be taken as meant for
 /// the command line (a build printing away), not for it (`cat`, `read`).
@@ -39,6 +39,20 @@ const CATCH_WITHIN: Duration = Duration::from_secs(10);
 const STATS_EVERY: Duration = Duration::from_secs(2);
 
 impl App {
+    /// Zero-allocation check for the running job's kind and start instant.
+    #[inline]
+    pub(super) fn running_job_meta(&self, id: PaneId) -> Option<(Job, Instant)> {
+        let p = self.panes.get(&id)?;
+        let s = &p.shell;
+        if s.at_prompt || !s.marked || !p.pty.busy() {
+            return None;
+        }
+        let (since, _, _) = s.running.as_ref()?;
+        let full_screen = p.term.alt_screen();
+        let kind = if full_screen || p.pty.raw { Job::Keys { full_screen } } else { Job::Prints };
+        Some((kind, *since))
+    }
+
     /// The job running in pane `id`, its start and its line; None at the
     /// prompt, or without the shell's marks to tell.
     pub(super) fn running_job(&self, id: PaneId) -> Option<(Job, Instant, String)> {
@@ -56,14 +70,14 @@ impl App {
     /// Whether the command line floats over the pane rather than taking
     /// rows from it: the program running takes the keyboard.
     pub(super) fn bar_floats(&self, id: PaneId) -> bool {
-        matches!(self.running_job(id), Some((Job::Keys { .. }, ..)))
+        matches!(self.running_job_meta(id), Some((Job::Keys { .. }, _)))
     }
 
     /// Whether pane `id` shows its job's row: a command that only prints,
     /// run a moment, not hidden.
     pub(super) fn job_row_shown(&self, id: PaneId) -> bool {
-        match self.running_job(id) {
-            Some((Job::Prints, since, _)) => since.elapsed() >= ROW_AFTER && !self.job_hidden.contains(&(id, since)),
+        match self.running_job_meta(id) {
+            Some((Job::Prints, since)) => since.elapsed() >= ROW_AFTER && !self.job_hidden.contains(&(id, since)),
             _ => false,
         }
     }
@@ -91,7 +105,7 @@ impl App {
 
     /// Whether the row of pane `id`'s job is hidden by hand.
     pub(super) fn job_row_hidden(&self, id: PaneId) -> bool {
-        matches!(self.running_job(id), Some((Job::Prints, since, _)) if self.job_hidden.contains(&(id, since)))
+        matches!(self.running_job_meta(id), Some((Job::Prints, since)) if self.job_hidden.contains(&(id, since)))
     }
 
     /// The tooltip on what a pane's header says it runs: the whole command,
@@ -205,7 +219,7 @@ impl App {
         if code != winit::keyboard::KeyCode::Tab || !plain || self.bar.is_some() || self.copy_mode.is_some() {
             return false;
         }
-        if !matches!(self.running_job(id), Some((Job::Prints, since, _)) if since.elapsed() >= ROW_AFTER) {
+        if !matches!(self.running_job_meta(id), Some((Job::Prints, since)) if since.elapsed() >= ROW_AFTER) {
             return false;
         }
         if self.job_row_hidden(id) {
@@ -229,7 +243,7 @@ impl App {
         }
         // Only once it has run long enough to have its row: typing ahead
         // of a quick command is for the shell, as ever.
-        if !matches!(self.running_job(id), Some((Job::Prints, since, _)) if since.elapsed() >= ROW_AFTER) {
+        if !matches!(self.running_job_meta(id), Some((Job::Prints, since)) if since.elapsed() >= ROW_AFTER) {
             return false;
         }
         let Some(p) = self.panes.get(&id) else { return false };

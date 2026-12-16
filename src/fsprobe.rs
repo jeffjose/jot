@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,10 +60,18 @@ fn remote_mounts() -> Vec<PathBuf> {
     m.remote.clone()
 }
 
-/// Whether `path` is on a network share (zero allocation on steady-state lookups).
+static MOUNTS_NEXT_MS: AtomicU64 = AtomicU64::new(0);
+static REMOTE_COUNT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Whether `path` is on a network share (lock-free fast path when no network
+/// mounts exist and the 10-second mount cache is fresh).
 pub fn is_remote(path: &Path) -> bool {
+    let now_ms = base().elapsed().as_millis() as u64 + 1;
+    if now_ms < MOUNTS_NEXT_MS.load(Ordering::Relaxed) && REMOTE_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     let Ok(mut m) = mounts().lock() else { return false };
-    if m.at.elapsed() > Duration::from_secs(10) {
+    if now_ms >= MOUNTS_NEXT_MS.load(Ordering::Relaxed) || m.at.elapsed() > Duration::from_secs(10) {
         m.at = Instant::now();
         m.remote = std::fs::read_to_string("/proc/mounts")
             .unwrap_or_default()
@@ -74,6 +82,8 @@ pub fn is_remote(path: &Path) -> bool {
                 NETWORK.contains(&kind).then(|| PathBuf::from(point.replace("\\040", " ")))
             })
             .collect();
+        REMOTE_COUNT.store(m.remote.len(), Ordering::Relaxed);
+        MOUNTS_NEXT_MS.store(now_ms + 10_000, Ordering::Relaxed);
     }
     m.remote.iter().any(|r| path.starts_with(r))
 }
@@ -98,6 +108,15 @@ fn look(path: &Path) -> Meta {
     }
 }
 
+/// Background-thread stat without touching the main thread's watchdog `doing()` slot.
+fn look_bg(path: &Path) -> Meta {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => Meta::Dir,
+        Ok(_) => Meta::File,
+        Err(_) => Meta::Missing,
+    }
+}
+
 /// What `path` is: at once for a local one; for a network one, as last
 /// found (looked at again apart from the window), else Unknown.
 pub fn meta(path: &Path) -> Meta {
@@ -105,15 +124,18 @@ pub fn meta(path: &Path) -> Meta {
         return look(path);
     }
     let Ok(mut c) = cache().lock() else { return Meta::Unknown };
-    if let Some((at, m)) = c.known.get(path) {
+    let prev = c.known.get(path).copied();
+    if let Some((at, m)) = prev {
         if at.elapsed() < KEEP {
-            return *m;
+            return m;
         }
     }
-    if c.asked.insert(path.to_path_buf()) {
+    if !c.asked.contains(path) {
         let p = path.to_path_buf();
+        c.asked.insert(p.clone());
+        drop(c);
         std::thread::spawn(move || {
-            let m = look(&p);
+            let m = look_bg(&p);
             if let Ok(mut c) = cache().lock() {
                 c.asked.remove(&p);
                 c.known.insert(p, (Instant::now(), m));
@@ -125,7 +147,7 @@ pub fn meta(path: &Path) -> Meta {
             }
         });
     }
-    c.known.get(path).map_or(Meta::Unknown, |(_, m)| *m)
+    prev.map_or(Meta::Unknown, |(_, m)| m)
 }
 
 pub fn exists(path: &Path) -> bool {
@@ -157,21 +179,54 @@ pub fn local_read(path: &Path) -> Option<String> {
     timed("read", path, || std::fs::read_to_string(path)).ok()
 }
 
-// What the window's thread is looking at, for the watchdog.
-fn doing() -> &'static Mutex<Option<(String, Instant)>> {
-    static D: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-    D.get_or_init(|| Mutex::new(None))
+struct DoingSlot {
+    active: bool,
+    at: Instant,
+    op_buf: [u8; 32],
+    op_len: usize,
+    path_buf: [u8; 512],
+    path_len: usize,
+}
+
+impl DoingSlot {
+    fn new() -> Self {
+        Self { active: false, at: Instant::now(), op_buf: [0; 32], op_len: 0, path_buf: [0; 512], path_len: 0 }
+    }
+
+    fn format(&self) -> Option<String> {
+        if !self.active {
+            return None;
+        }
+        let op = String::from_utf8_lossy(&self.op_buf[..self.op_len]);
+        let path = String::from_utf8_lossy(&self.path_buf[..self.path_len]);
+        Some(format!("{op} {path} (for {:.1} s)", self.at.elapsed().as_secs_f64()))
+    }
+}
+
+// What the window's thread is looking at, for the watchdog (preallocated slot: zero alloc per stat).
+fn doing() -> &'static Mutex<DoingSlot> {
+    static D: OnceLock<Mutex<DoingSlot>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(DoingSlot::new()))
 }
 
 /// `f` run, what it looks at named for the watchdog, written down when slow.
 pub fn timed<T>(op: &str, path: &Path, f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     if let Ok(mut d) = doing().try_lock() {
-        *d = Some((format!("{op} {}", path.display()), start));
+        let ob = op.as_bytes();
+        let ol = ob.len().min(d.op_buf.len());
+        d.op_buf[..ol].copy_from_slice(&ob[..ol]);
+        d.op_len = ol;
+        let pb = path.as_os_str().as_encoded_bytes();
+        let pl = pb.len().min(d.path_buf.len());
+        d.path_buf[..pl].copy_from_slice(&pb[..pl]);
+        d.path_len = pl;
+        d.at = start;
+        d.active = true;
     }
     let out = f();
     if let Ok(mut d) = doing().try_lock() {
-        *d = None;
+        d.active = false;
     }
     let took = start.elapsed();
     if took >= SLOW {
@@ -236,7 +291,7 @@ pub fn watch() {
                         told = None;
                     }
                     (s, None) if s != 0 && now - s >= STALL.as_millis() as u64 => {
-                        let what = doing().lock().ok().and_then(|d| d.clone()).map(|(w, at)| format!("{w} (for {:.1} s)", at.elapsed().as_secs_f64())).unwrap_or_else(|| "nothing it said".into());
+                        let what = doing().lock().ok().and_then(|d| d.format()).unwrap_or_else(|| "nothing it said".into());
                         stall_log(&format!("the window has not answered for {:.1} s; it was at: {what}", (now - s) as f64 / 1000.0));
                         told = Some(s);
                     }

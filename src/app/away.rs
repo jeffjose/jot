@@ -103,29 +103,33 @@ impl App {
     /// Where row `row` of pane `id` is (None: where its cursor is now).
     pub(super) fn place_at(&self, id: PaneId, row: Option<u64>) -> Place {
         let Some(p) = self.panes.get(&id) else { return Place { machine: 0, far: None, cwd: None, on: String::new() } };
-        let open = p.logins.last().filter(|l| l.to.is_none());
-        // Rows past the cursor were cleared since (`clear` there renumbers
-        // what is left): an ssh still running holds all of it from the top,
-        // and one that ended then is no row's now.
-        let (_, cursor) = p.term.cursor_now();
-        let login = match row {
-            // (A full-screen program's rows are not the scrollback's.)
-            Some(r) if !p.term.alt_screen() => p.logins.iter().rev().find(|l| match l.to {
-                None => r >= l.from.min(cursor) || l.from > cursor,
-                Some(t) => t <= cursor && r >= l.from && r <= t,
-            }),
-            _ => open,
-        };
-        if let Some(l) = login {
-            // (What the prompt reports, OSC 7 or the title, is the innermost
-            // machine's: for that one only.)
-            let innermost = open.is_some_and(|o| Arc::ptr_eq(&o.far, &l.far));
-            let cwd = match (l.to, innermost) {
-                (None, true) => self.login_cwd(p, &l.far),
-                (None, false) => l.far.cwd(),
-                _ => None,
+        if !p.logins.is_empty() {
+            let open = p.logins.last().filter(|l| l.to.is_none());
+            // Rows past the cursor were cleared since (`clear` there renumbers
+            // what is left): an ssh still running holds all of it from the top,
+            // and one that ended then is no row's now.
+            let login = match row {
+                // (A full-screen program's rows are not the scrollback's.)
+                Some(r) if !p.term.alt_screen() => {
+                    let (_, cursor) = p.term.cursor_now();
+                    p.logins.iter().rev().find(|l| match l.to {
+                        None => r >= l.from.min(cursor) || l.from > cursor,
+                        Some(t) => t <= cursor && r >= l.from && r <= t,
+                    })
+                }
+                _ => open,
             };
-            return Place { machine: self.machine_of_far(&l.far), far: Some(l.far.clone()), cwd, on: l.far.name() };
+            if let Some(l) = login {
+                // (What the prompt reports, OSC 7 or the title, is the innermost
+                // machine's: for that one only.)
+                let innermost = open.is_some_and(|o| Arc::ptr_eq(&o.far, &l.far));
+                let cwd = match (l.to, innermost) {
+                    (None, true) => self.login_cwd(p, &l.far),
+                    (None, false) => l.far.cwd(),
+                    _ => None,
+                };
+                return Place { machine: self.machine_of_far(&l.far), far: Some(l.far.clone()), cwd, on: l.far.name() };
+            }
         }
         let k = crate::mux::split_id(id).0;
         match self.machines.get(k).and_then(|m| m.host.clone()).filter(|_| p.pty.remote()) {
@@ -175,6 +179,9 @@ impl App {
             return;
         }
         self.hops_at = Instant::now();
+        if !self.panes.values().any(|p| p.pty.remote() || p.logins.iter().any(|l| l.to.is_none())) {
+            return;
+        }
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
             let Some(p) = self.panes.get(&id) else { continue };

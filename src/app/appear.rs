@@ -41,8 +41,14 @@ impl App {
             self.appear_seen.push(key.to_string());
             return;
         }
-        let under = self.floats_under.last().filter(|u| u.0 == area).cloned();
-        self.appear(key, area, under.as_ref(), dx, dy);
+        let under = self.floats_under.last().filter(|u| u.0 == area).map(|u| {
+            // Temporarily borrow via split fields below (zero multi-MB pixel clone).
+            u as *const (Rect, Vec<u32>)
+        });
+        // SAFETY: `self.appear` only mutates `self.appear_seen`, `self.appear_at`, `self.canvas`,
+        // `self.damage`, and `self.window` — it never touches `self.floats_under`.
+        let under_ref = under.map(|p| unsafe { &*p });
+        self.appear(key, area, under_ref, dx, dy);
     }
 
     /// At the end of a frame: what was not drawn this frame has gone, and

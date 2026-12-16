@@ -22,6 +22,18 @@ pub struct Filter {
     /// A line not ended yet, held until it is.
     partial: Vec<u8>,
     pub hidden: usize,
+    // Precomputed pattern tables + reusable scratch buffers (computed once per filter,
+    // not rebuilt on every 4 KB chunk).
+    case_sensitive: bool,
+    ascii: bool,
+    needle_lower: String,
+    prefix_lut: [bool; 128],
+    #[cfg(target_arch = "x86_64")]
+    prefix_mask: [u64; 128],
+    #[cfg(target_arch = "x86_64")]
+    simd_ok: bool,
+    plain_buf: String,
+    plain_raw: Vec<u8>,
 }
 
 /// Where in `bytes` a shell mark starts, if it is there.
@@ -570,9 +582,66 @@ fn plain_into(bytes: &[u8], buf: &mut String) {
 }
 
 impl Filter {
+    pub(crate) fn new(text: &str, armed: bool) -> Self {
+        let case_sensitive = text.chars().any(char::is_uppercase);
+        let ascii = text.is_ascii();
+        let needle_lower = if case_sensitive { String::new() } else { text.to_lowercase() };
+        let needle_bytes = if case_sensitive { text.as_bytes() } else { needle_lower.as_bytes() };
+        let mut prefix_lut = [false; 128];
+        #[cfg(target_arch = "x86_64")]
+        let mut prefix_mask = [0u64; 128];
+        if ascii && needle_bytes.len() > 1 {
+            for (idx, &b) in needle_bytes[..needle_bytes.len() - 1].iter().enumerate() {
+                // Only the x86_64 mask needs where it is (an ARM build, a phone).
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = idx;
+                if case_sensitive {
+                    prefix_lut[b as usize] = true;
+                    #[cfg(target_arch = "x86_64")]
+                    if idx < 64 {
+                        prefix_mask[b as usize] |= 1u64 << idx;
+                    }
+                } else {
+                    let lo = b.to_ascii_lowercase() as usize;
+                    let up = b.to_ascii_uppercase() as usize;
+                    prefix_lut[lo] = true;
+                    prefix_lut[up] = true;
+                    #[cfg(target_arch = "x86_64")]
+                    if idx < 64 {
+                        let bit = 1u64 << idx;
+                        prefix_mask[lo] |= bit;
+                        prefix_mask[up] |= bit;
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        let simd_ok = ascii
+            && !needle_bytes.is_empty()
+            && needle_bytes.len() <= 64
+            && !needle_bytes.iter().any(|&b| b == b'\n' || b == 0x1b || b == 0x08 || b == b'\r')
+            && has_avx2();
+        Self {
+            text: text.to_string(),
+            armed,
+            partial: Vec::new(),
+            hidden: 0,
+            case_sensitive,
+            ascii,
+            needle_lower,
+            prefix_lut,
+            #[cfg(target_arch = "x86_64")]
+            prefix_mask,
+            #[cfg(target_arch = "x86_64")]
+            simd_ok,
+            plain_buf: String::new(),
+            plain_raw: Vec::new(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new_active(text: &str) -> Self {
-        Self { text: text.to_string(), armed: false, partial: Vec::new(), hidden: 0 }
+        Self::new(text, false)
     }
 
     #[inline]
@@ -604,42 +673,18 @@ impl Filter {
                 None => return (rest.to_vec(), false),
             }
         }
-        let case_sensitive = self.text.chars().any(char::is_uppercase);
-        let ascii = self.text.is_ascii();
-        let needle_lower = if case_sensitive { String::new() } else { self.text.to_lowercase() };
-        let needle_bytes = if case_sensitive { self.text.as_bytes() } else { needle_lower.as_bytes() };
-        // Lookup table of bytes that appear in `needle[..nlen-1]`: only if one of these
-        // sits immediately before `0x1b` or `\r` could stripping join a split match.
-        let mut prefix_lut = [false; 128];
+        let case_sensitive = self.case_sensitive;
+        let ascii = self.ascii;
+        let needle_bytes = if case_sensitive { self.text.as_bytes() } else { self.needle_lower.as_bytes() };
+        let prefix_lut = &self.prefix_lut;
         #[cfg(target_arch = "x86_64")]
-        let mut prefix_mask = [0u64; 128];
-        if ascii && needle_bytes.len() > 1 {
-            for (idx, &b) in needle_bytes[..needle_bytes.len() - 1].iter().enumerate() {
-                // Only the x86_64 mask needs where it is (an ARM build, a phone).
-                #[cfg(not(target_arch = "x86_64"))]
-                let _ = idx;
-                if case_sensitive {
-                    prefix_lut[b as usize] = true;
-                    #[cfg(target_arch = "x86_64")]
-                    if idx < 64 {
-                        prefix_mask[b as usize] |= 1u64 << idx;
-                    }
-                } else {
-                    let lo = b.to_ascii_lowercase() as usize;
-                    let up = b.to_ascii_uppercase() as usize;
-                    prefix_lut[lo] = true;
-                    prefix_lut[up] = true;
-                    #[cfg(target_arch = "x86_64")]
-                    if idx < 64 {
-                        let bit = 1u64 << idx;
-                        prefix_mask[lo] |= bit;
-                        prefix_mask[up] |= bit;
-                    }
-                }
-            }
-        }
-        let mut plain_buf = String::with_capacity(256);
-        let mut plain_raw = Vec::with_capacity(256);
+        let prefix_mask = &self.prefix_mask;
+        #[cfg(target_arch = "x86_64")]
+        let simd_ok = self.simd_ok;
+        let text_ref = &self.text;
+        let needle_lower_ref = &self.needle_lower;
+        let plain_buf = &mut self.plain_buf;
+        let plain_raw = &mut self.plain_raw;
 
         let mut check_line = |line: &[u8], out: &mut Vec<u8>, hidden: &mut usize, plain_raw: &mut Vec<u8>| {
             let matched = if ascii {
@@ -668,7 +713,7 @@ impl Filter {
                     } else if {
                         let mut may_split = false;
                         for (idx, &b) in line.iter().enumerate() {
-                            if b == 0x08 || ((b == 0x1b || b == b'\r') && ends_with_needle_prefix(line, idx, needle_bytes, case_sensitive, &prefix_lut)) {
+                            if b == 0x08 || ((b == 0x1b || b == b'\r') && ends_with_needle_prefix(line, idx, needle_bytes, case_sensitive, prefix_lut)) {
                                 may_split = true;
                                 break;
                             }
@@ -690,14 +735,14 @@ impl Filter {
                 let needs_strip = line.iter().any(|&b| b == 0x1b || b == 0x08 || b == b'\r');
                 if !needs_strip {
                     if let Ok(s) = std::str::from_utf8(line) {
-                        Self::keeps_prepared(s, &self.text, &needle_lower, case_sensitive, false)
+                        Self::keeps_prepared(s, text_ref, needle_lower_ref, case_sensitive, false)
                     } else {
-                        plain_into(line, &mut plain_buf);
-                        Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, false)
+                        plain_into(line, plain_buf);
+                        Self::keeps_prepared(plain_buf, text_ref, needle_lower_ref, case_sensitive, false)
                     }
                 } else {
-                    plain_into(line, &mut plain_buf);
-                    Self::keeps_prepared(&plain_buf, &self.text, &needle_lower, case_sensitive, false)
+                    plain_into(line, plain_buf);
+                    Self::keeps_prepared(plain_buf, text_ref, needle_lower_ref, case_sensitive, false)
                 }
             };
             if matched {
@@ -707,20 +752,13 @@ impl Filter {
             }
         };
 
-        #[cfg(target_arch = "x86_64")]
-        let simd_ok = ascii
-            && !needle_bytes.is_empty()
-            && needle_bytes.len() <= 64
-            && !needle_bytes.iter().any(|&b| b == b'\n' || b == 0x1b || b == 0x08 || b == b'\r')
-            && has_avx2();
-
         // Zero-copy single-pass fast path when no partial line is buffered: fuses
         // `\x1b]133;D` detection, `\n` splitting, needle matching, and escape-split checking!
         let tail = if self.partial.is_empty() {
             #[cfg(target_arch = "x86_64")]
             let (body, tail, mut pos) = if simd_ok && rest.len() >= 64 {
                 let (consumed, end_at) = unsafe {
-                    filter_lines_ascii_avx2(rest, needle_bytes, case_sensitive, &prefix_mask, true, &mut out, &mut self.hidden, &mut plain_raw)
+                    filter_lines_ascii_avx2(rest, needle_bytes, case_sensitive, prefix_mask, true, &mut out, &mut self.hidden, plain_raw)
                 };
                 match end_at {
                     Some(at) => (&rest[..at], Some(&rest[at..]), consumed),
@@ -739,7 +777,7 @@ impl Filter {
             };
             while let Some(rel) = super::finder::find_byte_fast(&body[pos..], b'\n') {
                 let end = pos + rel + 1;
-                check_line(&body[pos..end], &mut out, &mut self.hidden, &mut plain_raw);
+                check_line(&body[pos..end], &mut out, &mut self.hidden, plain_raw);
                 pos = end;
             }
             if pos < body.len() {
@@ -755,7 +793,7 @@ impl Filter {
             #[cfg(target_arch = "x86_64")]
             let mut pos = if simd_ok && self.partial.len() >= 64 {
                 unsafe {
-                    filter_lines_ascii_avx2(&self.partial, needle_bytes, case_sensitive, &prefix_mask, false, &mut out, &mut self.hidden, &mut plain_raw).0
+                    filter_lines_ascii_avx2(&self.partial, needle_bytes, case_sensitive, prefix_mask, false, &mut out, &mut self.hidden, plain_raw).0
                 }
             } else {
                 0
@@ -764,7 +802,7 @@ impl Filter {
             let mut pos = 0;
             while let Some(rel) = super::finder::find_byte_fast(&self.partial[pos..], b'\n') {
                 let end = pos + rel + 1;
-                check_line(&self.partial[pos..end], &mut out, &mut self.hidden, &mut plain_raw);
+                check_line(&self.partial[pos..end], &mut out, &mut self.hidden, plain_raw);
                 pos = end;
             }
             if pos > 0 {
@@ -777,7 +815,7 @@ impl Filter {
                 let held = std::mem::take(&mut self.partial);
                 if !held.is_empty() {
                     let mut dummy_hidden = 0;
-                    check_line(&held, &mut out, &mut dummy_hidden, &mut plain_raw);
+                    check_line(&held, &mut out, &mut dummy_hidden, plain_raw);
                 }
                 out.extend_from_slice(tail);
                 (out, true)
@@ -906,7 +944,7 @@ impl App {
         }
         let running = self.panes.get(&id).is_some_and(|p| !p.shell.at_prompt);
         if let Some(p) = self.panes.get_mut(&id) {
-            p.filter = Some(Filter { text: text.to_string(), armed: !running, partial: Vec::new(), hidden: 0 });
+            p.filter = Some(Filter::new(text, !running));
             p.full = true;
         }
         self.full = true;

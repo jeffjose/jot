@@ -39,9 +39,28 @@ impl App {
         out
     }
 
-    /// Workspace `wi` has a pane waiting on you.
+    /// Workspace `wi` has a pane waiting on you (zero-allocation direct walk,
+    /// preserving `activity()`'s first-workspace deduplication by `base_id`).
     pub(super) fn ws_waiting(&self, wi: usize) -> bool {
-        self.activity().iter().any(|d| d.wi == wi && d.state == 3)
+        fn node_has_base(n: &Node, target: u64) -> bool {
+            match n {
+                Node::Pane(id) => crate::mux::base_id(*id) == target,
+                Node::Split { children, .. } => children.iter().any(|c| node_has_base(c, target)),
+            }
+        }
+        fn walk(app: &App, n: &Node, wi: usize) -> bool {
+            match n {
+                Node::Pane(id) => {
+                    if !app.panes.get(id).is_some_and(|p| p.shell.need.as_ref().is_some_and(|n| n.0 == 3)) {
+                        return false;
+                    }
+                    let bid = crate::mux::base_id(*id);
+                    !(0..wi).any(|prev| node_has_base(&app.workspaces[prev].root, bid))
+                }
+                Node::Split { children, .. } => children.iter().any(|c| walk(app, c, wi)),
+            }
+        }
+        self.workspaces.get(wi).is_some_and(|ws| walk(self, &ws.root, wi))
     }
 
     /// The pane you are in, the window in front: what it said that wanted

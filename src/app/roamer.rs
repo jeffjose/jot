@@ -638,8 +638,8 @@ impl App {
             // Between: as drawn, put back over what was under it, that far
             // along, as the sidebar is.
             let (pixels, pw, ph) = self.canvas.snapshot(area, area.w);
-            if let Some(under) = self.floats_under.last().cloned() {
-                self.canvas.restore(&under);
+            if let Some(under) = self.floats_under.last() {
+                self.canvas.restore(under);
             }
             let left = 1.0 - super::ease::SNAP.at(p);
             let by = |long: i32| (left * 0.2 * long as f32).round().max(0.0) as i32;

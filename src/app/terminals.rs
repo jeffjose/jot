@@ -400,14 +400,85 @@ impl App {
     }
 }
 
+/// Stack-allocated pane view list (zero heap allocation in the 99.9% single-view case).
+pub(super) enum Views {
+    One(PaneId),
+    Many(Vec<PaneId>),
+}
+
+impl Views {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[PaneId] {
+        match self {
+            Views::One(id) => std::slice::from_ref(id),
+            Views::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(super) fn first(&self) -> Option<&PaneId> {
+        self.as_slice().first()
+    }
+}
+
+impl std::ops::Deref for Views {
+    type Target = [PaneId];
+    #[inline]
+    fn deref(&self) -> &[PaneId] {
+        self.as_slice()
+    }
+}
+
+pub(super) enum ViewsIter {
+    One(Option<PaneId>),
+    Many(std::vec::IntoIter<PaneId>),
+}
+
+impl Iterator for ViewsIter {
+    type Item = PaneId;
+    #[inline]
+    fn next(&mut self) -> Option<PaneId> {
+        match self {
+            ViewsIter::One(x) => x.take(),
+            ViewsIter::Many(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for Views {
+    type Item = PaneId;
+    type IntoIter = ViewsIter;
+    #[inline]
+    fn into_iter(self) -> ViewsIter {
+        match self {
+            Views::One(id) => ViewsIter::One(Some(id)),
+            Views::Many(v) => ViewsIter::Many(v.into_iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Views {
+    type Item = &'a PaneId;
+    type IntoIter = std::slice::Iter<'a, PaneId>;
+    #[inline]
+    fn into_iter(self) -> std::slice::Iter<'a, PaneId> {
+        self.as_slice().iter()
+    }
+}
+
 impl App {
     /// The panes here showing the terminal `id` is (or is a view of): the
     /// one that answers the program first.
-    pub(super) fn views(&self, id: PaneId) -> Vec<PaneId> {
+    pub(super) fn views(&self, id: PaneId) -> Views {
         if let Some(p) = self.panes.get(&id) {
             let v = p.pty.views.borrow();
             if v.len() == 1 && v[0] == id {
-                return vec![id];
+                return Views::One(id);
             }
         }
         let base = crate::mux::base_id(id);
@@ -418,7 +489,7 @@ impl App {
                 v.swap(0, i);
             }
         }
-        v
+        Views::Many(v)
     }
 }
 
@@ -437,9 +508,10 @@ impl App {
         for (k, spec, _) in &self.taking {
             live.extend(spec.layout.as_ref().map(persist::ids_in_order).unwrap_or_default().into_iter().map(|sid| (*k, sid)));
         }
+        let live_set: std::collections::HashSet<(usize, u64)> = live.iter().copied().collect();
         let before = self.term_numbers.len();
-        self.term_numbers.retain(|t, _| live.contains(t));
-        self.term_seen.retain(|t, _| live.contains(t));
+        self.term_numbers.retain(|t, _| live_set.contains(t));
+        self.term_seen.retain(|t, _| live_set.contains(t));
         let mut changed = self.term_numbers.len() != before;
         // Each machine's numbered on their own: as its session numbers them,
         // the same in every window; a session that does not, here, the

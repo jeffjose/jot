@@ -341,7 +341,7 @@ pub struct App {
     window: Option<Rc<Window>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     canvas: Canvas,
-    fonts: Fonts,
+    fonts: Box<Fonts>,
     font_size: f32,
     /// The window where it was and how large while not maximized, in
     /// pixels: what is kept for it while it is.
@@ -409,6 +409,8 @@ pub struct App {
     /// notes (tools/).
     bg_runs: HashMap<PaneId, Vec<tools::Run>>,
     timers: Vec<tools::Timer>,
+    /// Last redraw instant for Background/Timers countdown ticking (throttles redraws).
+    bg_draw_at: Option<Instant>,
     timers_loaded: bool,
     pane_notes: tools::Kept<tools::NoteStore>,
     /// The to-dos, one held to be moved, how those started with Claude were
@@ -617,7 +619,7 @@ pub struct App {
     hops_at: Instant,
     hop_fars: HashMap<String, Arc<crate::far::Far>>,
     /// Fonts for panes at their own text size, by their step (textsize.rs).
-    pane_fonts: HashMap<i32, Fonts>,
+    pane_fonts: HashMap<i32, Box<Fonts>>,
     /// Paths typed for files still coming, their ghost chips (ghost.rs).
     ghosts: ghost::Ghosts,
     /// On a phone: which screen, the finger, the key row (phone.rs).
@@ -988,7 +990,7 @@ impl App {
         let theme = Theme::by_name(&config.theme);
         let accent = crate::theme::accent(&config.accent);
         App {
-            fonts: Fonts::new(&crate::font::Choice { family: config.font_family.clone(), size: font_size, ui_family: config.ui_font_family.clone(), ui_size: config.ui_font_size, line_height: config.line_height, ligatures: config.ligatures, bold: config.bold_text, lcd: crate::font::lcd_for(&config.subpixel) }, 1.0),
+            fonts: Box::new(Fonts::new(&crate::font::Choice { family: config.font_family.clone(), size: font_size, ui_family: config.ui_font_family.clone(), ui_size: config.ui_font_size, line_height: config.line_height, ligatures: config.ligatures, bold: config.bold_text, lcd: crate::font::lcd_for(&config.subpixel) }, 1.0)),
             font_size,
             normal: None,
             start_window,
@@ -1038,6 +1040,7 @@ impl App {
             tools_news: Default::default(),
             bg_runs: HashMap::new(),
             timers: Vec::new(),
+            bg_draw_at: None,
             timers_loaded: false,
             pane_notes: tools::Kept::load("notes.toml"),
             todos: tools::Kept::load("todo.toml"),
@@ -1190,7 +1193,7 @@ impl App {
             captions_at: Instant::now() - Duration::from_secs(10),
             clock: clock(),
             session,
-            machines: vec![Machine { host: host.clone(), client: attached.client.clone(), listing: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: true, restarting: false, why: None }],
+            machines: vec![Machine { host: host.clone(), client: attached.client.clone(), listing: Vec::new(), listing_meta: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: true, restarting: false, why: None }],
             target: 0,
             unreached: Vec::new(),
             tx: tx.clone(),
@@ -2261,7 +2264,7 @@ impl App {
 
     /// The fonts made again, after a setting of theirs changed.
     fn reload_fonts(&mut self) {
-        self.fonts = Fonts::new(&self.font_choice(), self.scale);
+        self.fonts = Box::new(Fonts::new(&self.font_choice(), self.scale));
         self.rebuild_pane_fonts();
         self.relayout();
     }
@@ -2277,7 +2280,7 @@ impl App {
             persist::save_quake_font(self.font_size);
         }
         self.unsaved = true;
-        self.fonts = Fonts::new(&self.font_choice(), self.scale);
+        self.fonts = Box::new(Fonts::new(&self.font_choice(), self.scale));
         self.rebuild_pane_fonts();
         // Its programs told the new size once the presses stop, not at each:
         // each telling has them draw all they show again.
@@ -3704,14 +3707,7 @@ impl App {
         let mut exited = Vec::new();
         // Panes a session did not give back on reconnecting (see taken_back).
         let mut lost: Vec<PaneId> = Vec::new();
-        let shown: Vec<PaneId> = {
-            let mut v = Vec::new();
-            if let Some(ws) = self.workspaces.get(self.current) {
-                ws.root.panes(&mut v);
-            }
-            v.extend(self.roam_all());
-            v
-        };
+        let mut shown: Option<Vec<PaneId>> = None;
         let mut any = false;
         let searched = self.find.as_ref().map(|f| f.pane);
         let mut search_again = false;
@@ -3738,6 +3734,14 @@ impl App {
             match out {
                 // What a terminal printed, to each pane showing it.
                 Output::Bytes(id, mut bytes) => {
+                    let shown_list = shown.get_or_insert_with(|| {
+                        let mut v = Vec::new();
+                        if let Some(ws) = self.workspaces.get(self.current) {
+                            ws.root.panes(&mut v);
+                        }
+                        v.extend(self.roam_all());
+                        v
+                    });
                     let views = self.views(id);
                     let single = views.len() == 1;
                     for (n, id) in views.into_iter().enumerate() {
@@ -3760,7 +3764,7 @@ impl App {
                             if !p.has_images && has_kitty_graphics(slice) {
                                 p.has_images = true;
                             }
-                            if !shown.contains(&id) && !p.activity && p.started.elapsed() > Duration::from_secs(3) && p.resized.elapsed() > Duration::from_secs(2) {
+                            if !shown_list.contains(&id) && !p.activity && p.started.elapsed() > Duration::from_secs(3) && p.resized.elapsed() > Duration::from_secs(2) {
                                 p.activity = true;
                                 self.full = true;
                             }
@@ -3834,8 +3838,10 @@ impl App {
                     }
                 }
                 Output::Proc(id, proc) => {
+                    let mut proc_changed = false;
                     for v in self.views(id) {
                         if let Some(p) = self.panes.get_mut(&v) {
+                            let changed = p.pty.proc != proc || p.fg_since.0 != proc.pgrp;
                             // Another program in front, or the shell again: its
                             // header says so now, and its clock starts.
                             if p.fg_since.0 != proc.pgrp || p.pty.proc.busy != proc.busy || p.pty.proc.fg != proc.fg {
@@ -3847,9 +3853,12 @@ impl App {
                             p.pty.proc = proc.clone();
                             // An ssh begun or ended: its rows are elsewhere.
                             Self::follow_logins(p);
+                            proc_changed |= changed;
                         }
                     }
-                    self.redraw();
+                    if proc_changed {
+                        self.redraw();
+                    }
                 }
                 Output::TeeLines(id, n) => self.views(id).into_iter().for_each(|v| self.tee_lines(v, n)),
                 Output::TeeEnd(id, n, e) => self.views(id).into_iter().for_each(|v| self.tee_ended(v, n, e.clone())),
@@ -3928,6 +3937,9 @@ impl App {
                     // Drawn again only when what it lists changed.
                     let changed = self.machines.get(k).is_some_and(|m| m.listing.len() != l.len() || m.listing.iter().zip(&l).any(|(a, b)| a.spec != b.spec || a.label != b.label || a.running != b.running));
                     if let Some(m) = self.machines.get_mut(k) {
+                        if changed || m.listing_meta.len() != l.len() {
+                            m.listing_meta = l.iter().map(|entry| ListedMeta::parse(&entry.spec)).collect();
+                        }
                         m.listing = l;
                     }
                     if changed {
@@ -4109,7 +4121,9 @@ impl App {
         if self.tip_shown.is_some() {
             self.tip_last = Some(Instant::now());
         }
-        self.tip_shown = self.tooltip();
+        let raw_tip = self.tooltip();
+        let had_raw_tip = raw_tip.is_some();
+        self.tip_shown = raw_tip;
         // No tooltip on what was just clicked (its menu opened and shut,
         // say), until the pointer has left it.
         if let (Some(q), Some((r, _))) = (self.tip_quiet, &self.tip_shown) {
@@ -4136,7 +4150,7 @@ impl App {
                 }
             }
             (None, _) => {
-                if self.tooltip().is_none() {
+                if !had_raw_tip {
                     self.tip_wait = None;
                 }
             }
@@ -4379,17 +4393,54 @@ impl App {
     fn draw_pane(&mut self, id: PaneId, n: usize, full: bool, focused: bool) {
         let swapped = self.swap_pane_fonts(id);
         self.draw_pane_inner(id, n, full, focused);
-        if swapped {
-            self.unswap_pane_fonts(id);
+        if let Some(step) = swapped {
+            self.unswap_pane_fonts(step);
         }
     }
 
     fn draw_pane_inner(&mut self, id: PaneId, n: usize, full: bool, focused: bool) {
         let (cw, ch) = (self.fonts.cell_w, self.fonts.cell_h);
+        // Fast idle early-exit BEFORE querying overlays, find spans, link spans,
+        // prompt chips, or scrollbars (avoids per-frame work for untouched split panes).
+        let stale_bar = self.panes.get(&id).is_some_and(|p| p.canvas_stale) && (self.scroll_up(id) || self.scrolled_back(id));
+        let (mut full, dirty, cursor, guessed, guess_was, guess_stale, content, above, caption_due, rows, cols) = {
+            let Some(p) = self.panes.get_mut(&id) else { return };
+            let mut full = full || p.full || stale_bar;
+            p.full = false;
+            if full {
+                p.canvas_stale = false;
+            }
+            let dirty = p.term.update();
+            // The cursor moved with nothing written, as a shell moves it back
+            // a word with backspaces: its old row and its new are drawn again.
+            let mut cursor = p.term.cursor();
+            let guessed = p.guess_drawn(&mut cursor);
+            let guess_was = p.guess.drawn.take();
+            p.guess.drawn = guessed.as_ref().map(|g| g.y);
+            let guess_stale = std::mem::take(&mut p.guess.stale) || guess_was != p.guess.drawn;
+            let cursor_now = cursor.visible.then_some((cursor.x, cursor.y));
+            // Where its grid goes in the pane: moved when its terminal is
+            // another window's size and that changed what of it is in view.
+            let (content, above) = Self::place(p, &cursor, cw, ch);
+            if content != p.content {
+                p.content = content;
+                full = true;
+            }
+            // Its header alone due (its clock): drawn here when nothing else
+            // is, else with the rest below.
+            let caption_due = std::mem::take(&mut p.caption_due) && !full;
+            if dirty == 0 && !full && cursor_now == p.cursor_was && !guess_stale {
+                if caption_due {
+                    self.draw_caption_of(id, n, focused, true);
+                }
+                return;
+            }
+            (full, dirty, cursor, guessed, guess_was, guess_stale, content, above, caption_due, p.rows, p.cols)
+        };
+        let _ = &mut full;
         let cap_h = self.caption_h();
         let (sel, tfg) = (self.cur_theme.selection, self.cur_theme.fg);
         let min_contrast = self.config.min_contrast;
-        let (rows, cols) = self.panes.get(&id).map_or((0, 0), |p| (p.rows, p.cols));
         let (hl_all, hl_pick) = self.find_spans(id, rows, cols);
         let (link_sp, link_color) = (self.link_spans(id), self.cur_accent);
         let color_marks = links::ColorMarks::from(self.config.color_marks.as_str());
@@ -4402,39 +4453,10 @@ impl App {
         let has_float_btn = self.float_pane == Some(id);
         let has_cmd_bars = self.config.command_bars;
         let prev_bar = self.scrollbars.get(&id).map(|b| (b.shown, b.down));
-        let bar_will_draw = self.scroll_up(id) || self.scrolled_back(id);
+        let bar_will_draw = stale_bar || self.scroll_up(id) || self.scrolled_back(id);
         let gpu_only_scroll = !self.has_any_overlay() && !bar_will_draw;
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let mut full = full || p.full || (p.canvas_stale && bar_will_draw);
-        p.full = false;
-        if full {
-            p.canvas_stale = false;
-        }
-        let dirty = p.term.update();
-        // The cursor moved with nothing written, as a shell moves it back
-        // a word with backspaces: its old row and its new are drawn again.
-        let mut cursor = p.term.cursor();
-        let guessed = p.guess_drawn(&mut cursor);
-        let guess_was = p.guess.drawn.take();
-        p.guess.drawn = guessed.as_ref().map(|g| g.y);
-        let guess_stale = std::mem::take(&mut p.guess.stale) || guess_was != p.guess.drawn;
         let cursor_now = cursor.visible.then_some((cursor.x, cursor.y));
-        // Where its grid goes in the pane: moved when its terminal is
-        // another window's size and that changed what of it is in view.
-        let (content, above) = Self::place(p, &cursor, cw, ch);
-        if content != p.content {
-            p.content = content;
-            full = true;
-        }
-        // Its header alone due (its clock): drawn here when nothing else
-        // is, else with the rest below.
-        let caption_due = std::mem::take(&mut p.caption_due) && !full;
-        if dirty == 0 && !full && cursor_now == p.cursor_was && !guess_stale {
-            if caption_due {
-                self.draw_caption_of(id, n, focused, true);
-            }
-            return;
-        }
         let (dfg, dbg) = p.term.colors();
         let rect = p.rect;
         let view = p.view;
@@ -4980,8 +5002,9 @@ impl App {
                 w.request_redraw();
             }
         }
-        // What of it is in view follows its last rows, as just drawn.
-        if Self::place(p, &cursor, cw, ch).0 != content {
+        // What of it is in view follows its last rows, as just drawn (only
+        // when the pane is shorter than its terminal can `lines` change `place`).
+        if (p.view.h / ch.max(1)).max(1) < p.rows as i32 && Self::place(p, &cursor, cw, ch).0 != content {
             p.full = true;
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -5940,7 +5963,7 @@ impl ApplicationHandler<()> for App {
         self.phone_start();
         self.scale = window.scale_factor() as f32;
         if (self.scale - 1.0).abs() > 1e-4 {
-            self.fonts = Fonts::new(&self.font_choice(), self.scale);
+            self.fonts = Box::new(Fonts::new(&self.font_choice(), self.scale));
             self.rebuild_pane_fonts();
         }
         let size = window.inner_size();
@@ -6222,16 +6245,19 @@ impl App {
             self.save();
         }
         // A queued command waiting for the shell's line editor: looked at
-        // again soon.
-        let due: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.shell.queue_due).map(|(id, _)| *id).collect();
-        for id in &due {
-            self.queue_tick(*id);
+        // again soon (zero allocation when no queue is due).
+        let has_due = self.panes.values().any(|p| p.shell.queue_due);
+        if has_due {
+            let due: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.shell.queue_due).map(|(id, _)| *id).collect();
+            for id in &due {
+                self.queue_tick(*id);
+            }
         }
         let printing = self.print_tick();
         // Scrollbars to go: when the soonest is.
         let bars = self.scrollbars_tick().map(|at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
         let holding = self.follow_desk_file();
-        let soon = if !due.is_empty() || printing || holding { Duration::from_millis(50) } else if self.unsaved { after } else { Duration::from_secs(1) };
+        let soon = if has_due || printing || holding { Duration::from_millis(50) } else if self.unsaved { after } else { Duration::from_secs(1) };
         let soon = bars.map_or(soon, |b| b.min(soon));
         // A sidebar row's card, due once the pointer has rested on it: drawn
         // then, the window woken for it.
@@ -6405,23 +6431,29 @@ fn coalesce_damage(damage: &mut Vec<Rect>, w: i32, h: i32) {
         }
     }
     damage.truncate(write + 1);
-    // Drop rects completely contained in another rect (e.g. caption/scrollbar inside pane).
+    // Drop rects completely contained in another rect in-place (zero Vec alloc).
     if damage.len() > 1 {
-        let mut kept: Vec<Rect> = Vec::with_capacity(damage.len());
-        for (i, &r) in damage.iter().enumerate() {
-            let contained = damage.iter().enumerate().any(|(j, o)| {
-                i != j
-                    && o.x <= r.x
-                    && o.y <= r.y
-                    && o.x + o.w >= r.x + r.w
-                    && o.y + o.h >= r.y + r.h
-                    && (o != &r || j < i)
-            });
+        let len = damage.len();
+        let mut out = 0usize;
+        for i in 0..len {
+            let r = damage[i];
+            let mut contained = false;
+            for j in 0..len {
+                if i == j {
+                    continue;
+                }
+                let o = damage[j];
+                if o.x <= r.x && o.y <= r.y && o.x + o.w >= r.x + r.w && o.y + o.h >= r.y + r.h && (o != r || j < i) {
+                    contained = true;
+                    break;
+                }
+            }
             if !contained {
-                kept.push(r);
+                damage[out] = r;
+                out += 1;
             }
         }
-        *damage = kept;
+        damage.truncate(out);
     }
 }
 
@@ -6697,6 +6729,27 @@ fn hearer(k: usize, tx: std::sync::mpsc::Sender<Output>, proxy: EventLoopProxy<(
     }
 }
 
+/// Pre-parsed metadata for a session's `Listed` workspace entry so `foot.rs`
+/// and `titlebar.rs` never re-parse TOML on every frame.
+pub struct ListedMeta {
+    pub name: String,
+    pub accent: Option<String>,
+    pub is_quake: bool,
+    pub valid: bool,
+}
+
+impl ListedMeta {
+    pub fn parse(spec: &str) -> Self {
+        match toml::from_str::<WorkspaceSpec>(spec) {
+            Ok(s) => {
+                let is_quake = s.name == quake::QUAKE_WORKSPACE;
+                Self { name: s.name, accent: s.accent, is_quake, valid: true }
+            }
+            Err(_) => Self { name: String::new(), accent: None, is_quake: false, valid: false },
+        }
+    }
+}
+
 /// A machine whose session the window shows workspaces of: this one
 /// (or, for `jot ssh`, the one it was opened on) first.
 pub struct Machine {
@@ -6704,6 +6757,8 @@ pub struct Machine {
     pub client: Arc<crate::mux::Client>,
     /// Its workspaces this window does not show, as its session last said.
     pub listing: Vec<crate::mux::Listed>,
+    /// Cached parsed `(name, accent, is_quake)` for each entry of `listing`.
+    pub listing_meta: Vec<ListedMeta>,
     /// What each of its terminals runs now, and where, as its session last
     /// said with that list: by its name there.
     pub procs: HashMap<u64, (String, bool, String)>,
@@ -6730,7 +6785,7 @@ impl App {
         }
         let k = self.machines.len();
         let hear = hearer(k, self.tx.clone(), self.proxy.clone(), self.woken.clone());
-        self.machines.push(Machine { host: Some(host.to_string()), client: crate::mux::Client::lazy(host, hear), listing: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: false, restarting: false, why: None });
+        self.machines.push(Machine { host: Some(host.to_string()), client: crate::mux::Client::lazy(host, hear), listing: Vec::new(), listing_meta: Vec::new(), procs: HashMap::new(), titles: HashMap::new(), added: false, restarting: false, why: None });
         k
     }
 

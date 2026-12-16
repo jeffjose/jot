@@ -529,17 +529,20 @@ pub fn score(name: &str, query: &str, loose: bool) -> Option<i32> {
             return Some(1000 - at as i32 + if word_start { 500 } else { 0 } - nb.len() as i32);
         }
         // Every word typed found somewhere, in any order (zero alloc).
-        let mut word_count = 0usize;
-        let mut all_found = true;
-        for w in qtrim.split_ascii_whitespace() {
-            word_count += 1;
-            if find_ascii_ci(nb, w.as_bytes()).is_none() {
-                all_found = false;
-                break;
+        // Skip completely for single-word queries (already missed `find_ascii_ci(nb, qb)`).
+        if qb.iter().any(u8::is_ascii_whitespace) {
+            let mut word_count = 0usize;
+            let mut all_found = true;
+            for w in qtrim.split_ascii_whitespace() {
+                word_count += 1;
+                if find_ascii_ci(nb, w.as_bytes()).is_none() {
+                    all_found = false;
+                    break;
+                }
             }
-        }
-        if word_count > 1 && all_found {
-            return Some(400 - nb.len() as i32);
+            if word_count > 1 && all_found {
+                return Some(400 - nb.len() as i32);
+            }
         }
         if !loose {
             return None;

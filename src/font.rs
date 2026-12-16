@@ -39,20 +39,41 @@ pub struct Choice {
 }
 
 /// A glyph's coverage, placed relative to the top left of its cell.
+/// Compact 40-byte layout (with combined normal + lifted coverage buffer) so
+/// all 96 regular ASCII glyphs fit in < 4 KB (100% L1d resident).
 pub struct Glyph {
     pub left: i32,
     pub top: i32,
-    pub width: usize,
-    pub height: usize,
-    /// Normal coverage (1 byte/pixel for gray, 4 bytes/pixel [B,G,R,0] for LCD).
-    pub coverage: Vec<u8>,
-    /// Pre-lifted coverage for light text on dark backgrounds (same layout).
-    pub coverage_lifted: Vec<u8>,
-    /// For an emoji, its own colors, alpha in the top byte; then the
-    /// coverage is not used.
-    pub color: Option<Vec<u32>>,
+    pub width: u16,
+    pub height: u16,
     /// Four coverages a pixel [B, G, R, 0] for subpixel text (matches 0x00RRGGBB LE).
     pub lcd: bool,
+    /// Combined `[normal + 32B pad, lifted + 32B pad]` in a single allocation.
+    cov_pair: Box<[u8]>,
+    /// For an emoji, its own colors, alpha in the top byte; then the
+    /// coverage is not used. Double-boxed to keep `Glyph` 40 bytes (99.99% None).
+    pub color: Option<Box<Box<[u32]>>>,
+}
+
+impl Glyph {
+    #[cfg(test)]
+    pub fn from_cov(left: i32, top: i32, width: usize, height: usize, cov: &[u8], lcd: bool) -> Self {
+        Self { left, top, width: width as u16, height: height as u16, lcd, cov_pair: crate::canvas::make_cov_pair(cov), color: None }
+    }
+
+    #[inline(always)]
+    pub fn cov(&self) -> &[u8] {
+        let half = self.cov_pair.len() >> 1;
+        // SAFETY: `half <= self.cov_pair.len()`.
+        unsafe { self.cov_pair.get_unchecked(..half) }
+    }
+
+    #[inline(always)]
+    pub fn cov_lifted(&self) -> &[u8] {
+        let half = self.cov_pair.len() >> 1;
+        // SAFETY: `half <= self.cov_pair.len()`.
+        unsafe { self.cov_pair.get_unchecked(half..) }
+    }
 }
 
 const SHAPE_SETS: usize = 2048;
@@ -177,22 +198,24 @@ pub struct Fonts {
     which: HashMap<char, Option<usize>>,
     /// Glyphs by character and style (bold 1, italic 2), and by glyph
     /// number for the ones ligatures make.
-    /// Direct O(1) cache for printable ASCII (0x20..0x7F) × (bold|italic 0..4).
-    ascii_cache: Vec<Option<Glyph>>,
+    /// Direct O(1) style-major cache for printable ASCII (0x20..0x7F) × (bold|italic 0..4).
+    /// Style-major layout packs all 96 regular glyphs contiguously in < 4 KB (L1d resident)
+    /// and fixed-size `[Option<Glyph>; 384]` eliminates runtime bounds checks.
+    ascii_cache: Box<[Option<Glyph>; 384]>,
     cache: HashMap<(char, u8), Glyph>,
     /// Fast direct-mapped cache for ligature glyphs by `(glyph_id, style)` (avoids
-    /// HashMap SipHash on every ligature cell), with `by_id_overflow` fallback.
+    /// HashMap SipHash on every ligature cell), with `by_id` fallback.
     by_id_vec: Vec<Glyph>,
-    by_id_lut: Vec<(u32, u32)>,
+    by_id_lut: Option<Box<[(u32, u32); 256]>>,
     by_id: HashMap<(u16, u8), usize>,
     /// Direct-mapped FxHash cache for shaped runs (by text and boldness).
     shaped: [Vec<ShapeSlot>; 2],
     /// Reusable rustybuzz shaping buffer (avoids per-call allocations).
     rb_buf: Option<rustybuzz::UnicodeBuffer>,
     pub ligatures: bool,
-    /// Rasterizes the terminal's glyphs, hinted: outlines snapped to the
-    /// pixel grid up and down, as FreeType's light hinting does.
-    scaler: ScaleContext,
+    /// Shared lazily-initialized swash rasterizer across terminal + all UI fonts
+    /// (1 `ScaleContext` instead of 7, and zero allocation during `Fonts::new`).
+    scaler: Rc<std::cell::RefCell<Option<ScaleContext>>>,
     lcd: Option<Lcd>,
     /// The interface: its text, headings, and the smaller words under
     /// a setting.
@@ -240,13 +263,13 @@ impl FontBytes {
     }
 }
 
-/// Metrics for an interface glyph (avoids pulling in `fontdue::Font` parsing).
+/// Metrics for an interface glyph (compact 12-byte layout).
 #[derive(Clone, Copy, Default)]
 pub struct UiMetrics {
-    pub xmin: i32,
-    pub ymin: i32,
-    pub width: usize,
-    pub height: usize,
+    pub xmin: i16,
+    pub ymin: i16,
+    pub width: u16,
+    pub height: u16,
     pub advance_width: f32,
 }
 
@@ -264,6 +287,10 @@ pub struct Face {
     shaped: std::cell::RefCell<Vec<ShapeSlot>>,
     bytes: FontBytes,
     index: u32,
+    /// Cached TrueType/TTC table offset + swash cache key so `swash_ref()` skips
+    /// header parsing on every lookup/rasterization.
+    swash_offset: u32,
+    swash_key: swash::CacheKey,
     /// Precomputed glyph indices for ASCII (0..128) to avoid repeated cmap lookups.
     ascii_ids: [u16; 128],
     /// Its name for swash's caches, the same for every glyph: without one
@@ -275,6 +302,8 @@ pub struct Face {
 impl Face {
     fn from_bytes(bytes: FontBytes, index: u32) -> Option<Face> {
         let font_ref = swash::FontRef::from_index(bytes.as_slice(), index as usize)?;
+        let swash_offset = font_ref.offset;
+        let swash_key = font_ref.key;
         let cmap = font_ref.charmap();
         let mut ascii_ids = [0u16; 128];
         for (i, slot) in ascii_ids.iter_mut().enumerate() {
@@ -288,6 +317,8 @@ impl Face {
             shaped: std::cell::RefCell::new(Vec::new()),
             bytes,
             index,
+            swash_offset,
+            swash_key,
             ascii_ids,
             key,
         })
@@ -301,9 +332,9 @@ impl Face {
         Self::from_bytes(FontBytes::Static(bytes), index)
     }
 
-    #[inline]
+    #[inline(always)]
     fn swash_ref(&self) -> Option<swash::FontRef<'_>> {
-        swash::FontRef::from_index(self.bytes.as_slice(), self.index as usize)
+        Some(swash::FontRef { data: self.bytes.as_slice(), offset: self.swash_offset, key: self.swash_key })
     }
 
     #[inline]
@@ -362,7 +393,7 @@ impl Face {
     /// pixel, one for each of its stripes, red first (or blue, for BGR).
     fn raster(&self, ctx: &mut ScaleContext, id: u16, px: f32, lcd: Option<Lcd>) -> Raster {
         let wide = if lcd.is_some() { 3.0 } else { 1.0 };
-        let image = swash::FontRef::from_index(self.bytes.as_slice(), self.index as usize).and_then(|font| {
+        let image = self.swash_ref().and_then(|font| {
             let mut scaler = ctx.builder_with_id(font, [self.key, self.index as u64]).size(px).hint(true).build();
             Render::new(&[Source::Outline]).format(Format::Alpha).transform(Some(swash::zeno::Transform::scale(wide, 1.0))).render(&mut scaler, id)
         });
@@ -397,67 +428,89 @@ fn lcd_filter(data: &[u8], left3: i32, w3: usize, h: usize, order: Lcd) -> (i32,
     let first = (left3 - 2).div_euclid(3);
     let last = (left3 + w3 as i32 + 2 + 2).div_euclid(3);
     let w = (last - first).max(0) as usize;
-    let mut out = vec![0u8; w * 4 * h];
-    for y in 0..h {
-        let row = &data[y * w3..(y + 1) * w3];
-        let at = |sub: i32| -> u32 {
-            let i = sub - left3;
-            if i < 0 || i >= w3 as i32 { 0 } else { row[i as usize] as u32 }
-        };
-        for p in 0..w {
-            for s in 0..3 {
-                let sub = (first + p as i32) * 3 + s as i32;
-                let v: u32 = (0..5).map(|k| TAPS[k] * at(sub - 2 + k as i32)).sum::<u32>() / 256;
-                // Store in [B, G, R, 0] order (0=B, 1=G, 2=R, 3=0).
-                // For RGB order: s=0 is R (byte 2), s=1 is G (byte 1), s=2 is B (byte 0).
-                // For BGR order: s=0 is B (byte 0), s=1 is G (byte 1), s=2 is R (byte 2).
-                let ch = if order == Lcd::Bgr { s } else { 2 - s };
-                out[(y * w + p) * 4 + ch] = v.min(255) as u8;
-            }
-        }
-    }
-    // Trim strictly all-zero left/right columns produced by the 5-tap LCD filter
-    // margin. Removing all-zero coverage columns is bit-for-bit identical when
-    // blended/blitted, shrinks glyph bounding boxes, and avoids false overhangs
-    // into neighboring terminal cells.
     if w == 0 || h == 0 {
         return (first, 0, Vec::new());
     }
-    let mut x0 = 0usize;
-    'left: while x0 < w {
-        for y in 0..h {
-            let o = (y * w + x0) * 4;
-            if (out[o] | out[o + 1] | out[o + 2]) != 0 {
-                break 'left;
+    let mut out = vec![0u8; w * 4 * h];
+    let mut min_x = w;
+    let mut max_x = 0usize;
+    let pad_start = (left3 - first * 3 + 2) as usize;
+    let total_subs = w * 3 + 4;
+    let use_stack = total_subs <= 512 && pad_start + w3 <= total_subs;
+    let mut stack_row = [0u8; 512];
+    let bgr = order == Lcd::Bgr;
+    for y in 0..h {
+        let row = &data[y * w3..(y + 1) * w3];
+        let out_row = &mut out[y * w * 4..(y + 1) * w * 4];
+        if use_stack {
+            stack_row[..total_subs].fill(0);
+            stack_row[pad_start..pad_start + w3].copy_from_slice(row);
+            for p in 0..w {
+                let s0 = p * 3;
+                let mut any = 0u8;
+                for s in 0..3 {
+                    let b = s0 + s;
+                    let v = (TAPS[0] * stack_row[b] as u32
+                        + TAPS[1] * stack_row[b + 1] as u32
+                        + TAPS[2] * stack_row[b + 2] as u32
+                        + TAPS[3] * stack_row[b + 3] as u32
+                        + TAPS[4] * stack_row[b + 4] as u32)
+                        >> 8;
+                    let ch = if bgr { s } else { 2 - s };
+                    let bv = v.min(255) as u8;
+                    out_row[p * 4 + ch] = bv;
+                    any |= bv;
+                }
+                if any != 0 {
+                    if p < min_x {
+                        min_x = p;
+                    }
+                    if p + 1 > max_x {
+                        max_x = p + 1;
+                    }
+                }
+            }
+        } else {
+            let at = |sub: i32| -> u32 {
+                let i = sub - left3;
+                if i < 0 || i >= w3 as i32 { 0 } else { row[i as usize] as u32 }
+            };
+            for p in 0..w {
+                let mut any = 0u8;
+                for s in 0..3 {
+                    let sub = (first + p as i32) * 3 + s as i32;
+                    let v: u32 = (0..5).map(|k| TAPS[k] * at(sub - 2 + k as i32)).sum::<u32>() / 256;
+                    let ch = if bgr { s } else { 2 - s };
+                    let bv = v.min(255) as u8;
+                    out_row[p * 4 + ch] = bv;
+                    any |= bv;
+                }
+                if any != 0 {
+                    if p < min_x {
+                        min_x = p;
+                    }
+                    if p + 1 > max_x {
+                        max_x = p + 1;
+                    }
+                }
             }
         }
-        x0 += 1;
     }
-    if x0 == w {
+    // Trim strictly all-zero left/right columns in-place (zero extra allocation).
+    if min_x >= max_x {
         return (first, 0, Vec::new());
     }
-    let mut x1 = w;
-    'right: while x1 > x0 {
-        let col = x1 - 1;
-        for y in 0..h {
-            let o = (y * w + col) * 4;
-            if (out[o] | out[o + 1] | out[o + 2]) != 0 {
-                break 'right;
-            }
-        }
-        x1 -= 1;
-    }
-    if x0 == 0 && x1 == w {
+    if min_x == 0 && max_x == w {
         return (first, w, out);
     }
-    let nw = x1 - x0;
-    let mut trimmed = vec![0u8; nw * 4 * h];
+    let nw = max_x - min_x;
     for y in 0..h {
-        let src = (y * w + x0) * 4;
+        let src = (y * w + min_x) * 4;
         let dst = y * nw * 4;
-        trimmed[dst..dst + nw * 4].copy_from_slice(&out[src..src + nw * 4]);
+        out.copy_within(src..src + nw * 4, dst);
     }
-    (first + x0 as i32, nw, trimmed)
+    out.truncate(nw * 4 * h);
+    (first + min_x as i32, nw, out)
 }
 
 /// A glyph's coverage as rasterized, before it is placed in a cell.
@@ -534,7 +587,7 @@ fn terminal_font(family: &str, with_bold: bool) -> (Rc<Face>, Rc<Face>) {
 /// The interface's font at a size of its own (the mobile client's titles,
 /// rows and labels), gray: no subpixel order on a phone.
 pub fn ui_font(family: &str, px: f32) -> UiFont {
-    UiFont::new(&interface_font(family), px, None)
+    UiFont::new(&interface_font(family), px, None, &Rc::new(std::cell::RefCell::new(None)))
 }
 
 fn interface_font(family: &str) -> Rc<Face> {
@@ -572,7 +625,8 @@ impl Fonts {
         let px = choice.size * scale;
         let ui_px = choice.ui_size * scale;
         let (regular, bold) = terminal_font(&choice.family, choice.bold);
-        let mono = UiFont::new(&regular, choice.size * scale, choice.lcd);
+        let scaler = Rc::new(std::cell::RefCell::new(None));
+        let mono = UiFont::new(&regular, choice.size * scale, choice.lcd, &scaler);
         let (ascent, descent, line_gap) = regular.line_metrics(px).expect("line metrics");
         let cell_w = regular.advance_width(regular.glyph_index('M'), px).round().max(1.0) as i32;
         let natural = ascent - descent + line_gap;
@@ -582,6 +636,11 @@ impl Fonts {
         let ui = interface_font(&choice.ui_family);
         static NEXT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let cache_gen = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let heading = UiFont::new(&ui, ui_px * 1.29, choice.lcd, &scaler);
+        let small = UiFont::new(&ui, ui_px * 0.9, choice.lcd, &scaler);
+        let side = UiFont::new(&ui, ui_px, choice.lcd, &scaler);
+        let side_small = UiFont::new(&ui, ui_px * 0.9, choice.lcd, &scaler);
+        let ui_font = UiFont::new(&ui, ui_px, choice.lcd, &scaler);
         Fonts {
             px,
             cell_w,
@@ -593,22 +652,22 @@ impl Fonts {
             fallback: Vec::new(),
             fallback_files: HashMap::new(),
             which: HashMap::new(),
-            ascii_cache: (0..96 * 4).map(|_| None).collect(),
+            ascii_cache: (0..384).map(|_| None).collect::<Vec<_>>().into_boxed_slice().try_into().ok().unwrap(),
             cache: HashMap::new(),
             by_id_vec: Vec::new(),
-            by_id_lut: Vec::new(),
+            by_id_lut: None,
             by_id: HashMap::new(),
             // Lazily allocated on first `shape()` call so `Fonts::new` stays ~0.01 ms.
             shaped: [Vec::new(), Vec::new()],
             rb_buf: None,
             ligatures: choice.ligatures,
-            scaler: ScaleContext::new(),
+            scaler,
             lcd: choice.lcd,
-            heading: UiFont::new(&ui, ui_px * 1.29, choice.lcd),
-            small: UiFont::new(&ui, ui_px * 0.9, choice.lcd),
-            side: UiFont::new(&ui, ui_px, choice.lcd),
-            side_small: UiFont::new(&ui, ui_px * 0.9, choice.lcd),
-            ui: UiFont::new(&ui, ui_px, choice.lcd),
+            heading,
+            small,
+            side,
+            side_small,
+            ui: ui_font,
             mono,
         }
     }
@@ -665,7 +724,15 @@ impl Fonts {
         let cells = if style & 4 != 0 { 1 } else { 2 };
         let side = self.cell_h.min(cells * self.cell_w) as u32;
         let (w, h, pixels) = crate::emoji::twemoji(&c.to_string(), side)?;
-        Some(Glyph { left: (cells * self.cell_w - w) / 2, top: (self.cell_h - h) / 2, width: w as usize, height: h as usize, coverage: Vec::new(), coverage_lifted: Vec::new(), color: Some(pixels), lcd: false })
+        Some(Glyph {
+            left: (cells * self.cell_w - w) / 2,
+            top: (self.cell_h - h) / 2,
+            width: w as u16,
+            height: h as u16,
+            lcd: false,
+            cov_pair: Box::new([]),
+            color: Some(Box::new(pixels.into_boxed_slice())),
+        })
     }
 
     /// A character's glyph in a style: 1 bold, 2 italic, 4 room for one
@@ -676,11 +743,13 @@ impl Fonts {
         let u = (c as u32).wrapping_sub(0x20);
         if u < 96 && (style & 8) == 0 {
             let s = (style & 3) as usize;
-            let idx = (u as usize) * 4 + s;
+            // Style-major: regular ASCII (`s == 0`) sits contiguously in slots 0..96 (< 4 KB).
+            let idx = s * 96 + (u as usize);
             if self.ascii_cache[idx].is_none() {
                 self.fill_ascii_glyph(c, u + 0x20, s, idx);
             }
-            return self.ascii_cache[idx].as_ref().unwrap();
+            // SAFETY: just populated above if `None`.
+            return unsafe { self.ascii_cache[idx].as_ref().unwrap_unchecked() };
         }
         self.glyph_non_ascii(c, style)
     }
@@ -691,7 +760,9 @@ impl Fonts {
         let face = if s & 1 != 0 { &self.bold } else { &self.regular };
         let gid = face.ascii_ids[u as usize];
         let r = if gid != 0 {
-            face.raster(&mut self.scaler, gid, self.px, self.lcd)
+            let mut guard = self.scaler.borrow_mut();
+            let ctx = guard.get_or_insert_with(ScaleContext::new);
+            face.raster(ctx, gid, self.px, self.lcd)
         } else {
             let which = self.font_for(c);
             let f = match which {
@@ -699,7 +770,9 @@ impl Fonts {
                 None if s & 1 != 0 => &self.bold,
                 None => &self.regular,
             };
-            f.raster(&mut self.scaler, f.glyph_index(c), self.px, self.lcd)
+            let mut guard = self.scaler.borrow_mut();
+            let ctx = guard.get_or_insert_with(ScaleContext::new);
+            f.raster(ctx, f.glyph_index(c), self.px, self.lcd)
         };
         self.ascii_cache[idx] = Some(self.place(r, s as u8));
     }
@@ -717,7 +790,11 @@ impl Fonts {
                         None if style & 1 != 0 => &self.bold,
                         None => &self.regular,
                     };
-                    let r = face.raster(&mut self.scaler, face.glyph_index(c), self.px, self.lcd);
+                    let r = {
+                        let mut guard = self.scaler.borrow_mut();
+                        let ctx = guard.get_or_insert_with(ScaleContext::new);
+                        face.raster(ctx, face.glyph_index(c), self.px, self.lcd)
+                    };
                     self.place(r, style)
                 }
             };
@@ -731,9 +808,9 @@ impl Fonts {
     pub fn glyph_id(&mut self, id: u16, style: u8) -> &Glyph {
         let style = style & 3;
         let key = ((id as u32) << 2) | (style as u32);
-        if !self.by_id_lut.is_empty() {
+        if let Some(ref lut) = self.by_id_lut {
             let slot = (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & 255;
-            let (k, idx) = self.by_id_lut[slot];
+            let (k, idx) = lut[slot];
             if k == key + 1 {
                 return &self.by_id_vec[idx as usize];
             }
@@ -744,14 +821,15 @@ impl Fonts {
     #[cold]
     #[inline(never)]
     fn glyph_id_slow(&mut self, id: u16, style: u8, key: u32) -> &Glyph {
-        if self.by_id_lut.is_empty() {
-            self.by_id_lut.resize(256, (0, 0));
-        }
         let idx = if let Some(&i) = self.by_id.get(&(id, style)) {
             i
         } else {
             let face = if style & 1 != 0 { &self.bold } else { &self.regular };
-            let r = face.raster(&mut self.scaler, id, self.px, self.lcd);
+            let r = {
+                let mut guard = self.scaler.borrow_mut();
+                let ctx = guard.get_or_insert_with(ScaleContext::new);
+                face.raster(ctx, id, self.px, self.lcd)
+            };
             let g = self.place(r, style);
             let i = self.by_id_vec.len();
             self.by_id_vec.push(g);
@@ -759,7 +837,8 @@ impl Fonts {
             i
         };
         let slot = (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize) & 255;
-        self.by_id_lut[slot] = (key + 1, idx as u32);
+        let lut = self.by_id_lut.get_or_insert_with(|| Box::new([(0u32, 0u32); 256]));
+        lut[slot] = (key + 1, idx as u32);
         &self.by_id_vec[idx]
     }
 
@@ -796,12 +875,8 @@ impl Fonts {
                     }
                 }
             }
-            let mut lifted = crate::canvas::apply_text_lift(&cov);
-            if !cov.is_empty() {
-                cov.resize(cov.len() + 32, 0);
-                lifted.resize(lifted.len() + 32, 0);
-            }
-            return Glyph { left: r.left, top, width: w, height: h, coverage: cov, coverage_lifted: lifted, color: None, lcd: r.lcd };
+            let cov_pair = crate::canvas::make_cov_pair(&cov);
+            return Glyph { left: r.left, top, width: w as u16, height: h as u16, lcd: r.lcd, cov_pair, color: None };
         }
         let stride = if r.lcd { 4 } else { 1 };
         let channels = if r.lcd { 3 } else { 1 };
@@ -830,12 +905,8 @@ impl Fonts {
                 }
             }
         }
-        let mut lifted = crate::canvas::apply_text_lift(&out);
-        if !out.is_empty() {
-            out.resize(out.len() + 32, 0);
-            lifted.resize(lifted.len() + 32, 0);
-        }
-        Glyph { left: r.left, top, width: w, height: r.height, coverage: out, coverage_lifted: lifted, color: None, lcd: r.lcd }
+        let cov_pair = crate::canvas::make_cov_pair(&out);
+        Glyph { left: r.left, top, width: w as u16, height: r.height as u16, lcd: r.lcd, cov_pair, color: None }
     }
 
     /// Shapes a single run via rustybuzz (GPOS disabled since terminal cells are
@@ -848,7 +919,8 @@ impl Fonts {
         let rb = face.rb_face()?;
         let mut buf = self.rb_buf.take().unwrap_or_default();
         buf.push_str(text);
-        if text.is_ascii() {
+        let ascii = text.is_ascii();
+        if ascii {
             buf.set_direction(rustybuzz::Direction::LeftToRight);
             buf.set_script(rustybuzz::script::LATIN);
         }
@@ -863,15 +935,31 @@ impl Fonts {
         });
         let out = rustybuzz::shape(rb, feats, buf);
         let infos = out.glyph_infos();
-        let diffs = if infos.len() == text.len() && text.is_ascii() {
-            let mut d = Vec::new();
+        let diffs = if ascii && infos.len() == text.len() {
+            let mut stack = [(0u16, 0u16); 64];
+            let mut n_stack = 0usize;
+            let mut heap: Vec<(u16, u16)> = Vec::new();
             for (k, (g, &b)) in infos.iter().zip(text.as_bytes()).enumerate() {
                 let id = g.glyph_id as u16;
                 if id != face.ascii_ids[b as usize] {
-                    d.push((k as u16, id));
+                    if heap.is_empty() && n_stack < stack.len() {
+                        stack[n_stack] = (k as u16, id);
+                        n_stack += 1;
+                    } else {
+                        if heap.is_empty() {
+                            heap.extend_from_slice(&stack[..n_stack]);
+                        }
+                        heap.push((k as u16, id));
+                    }
                 }
             }
-            (!d.is_empty()).then(|| Rc::from(d))
+            if !heap.is_empty() {
+                Some(Rc::from(heap))
+            } else if n_stack > 0 {
+                Some(Rc::from(&stack[..n_stack]))
+            } else {
+                None
+            }
         } else {
             let mut d = Vec::new();
             let mut n = 0usize;
@@ -902,7 +990,9 @@ impl Fonts {
         let slot = bold as usize;
         let bytes = text.as_bytes();
         let h = fx_hash_bytes(bytes);
-        let base = ((h as usize) & (SHAPE_SETS - 1)) * 2;
+        // Use the TOP 11 bits of the multiplicative hash (all input bytes avalanche
+        // upward into high bits; low bits only depend on the first 2 bytes!).
+        let base = ((h >> 53) as usize) * 2;
         if self.shaped[slot].len() == SHAPE_SLOTS {
             let hit = {
                 let e0 = unsafe { self.shaped[slot].get_unchecked(base) };
@@ -952,7 +1042,7 @@ impl Fonts {
                 } else if fcache[base + 1].hash == 0 {
                     base + 1
                 } else {
-                    base + ((h >> 16) as usize & 1)
+                    base + ((h >> 48) as usize & 1)
                 };
                 let fe = &mut fcache[victim];
                 fe.hash = h;
@@ -967,7 +1057,7 @@ impl Fonts {
         } else if table[base + 1].hash == 0 {
             base + 1
         } else {
-            base + ((h >> 16) as usize & 1)
+            base + ((h >> 48) as usize & 1)
         };
         let entry = &mut table[victim];
         entry.hash = h;
@@ -1041,32 +1131,55 @@ impl Fonts {
     }
 }
 
-/// A cached glyph for an interface font (normal + pre-lifted coverage).
+/// A cached glyph for an interface font (compact 32-byte layout with combined
+/// normal + pre-lifted coverage buffer).
 pub struct UiGlyph {
     pub metrics: UiMetrics,
-    pub coverage: Vec<u8>,
-    pub lifted: Vec<u8>,
+    cov_pair: Box<[u8]>,
+}
+
+impl UiGlyph {
+    #[inline(always)]
+    pub fn cov(&self) -> &[u8] {
+        let half = self.cov_pair.len() >> 1;
+        unsafe { self.cov_pair.get_unchecked(..half) }
+    }
+
+    #[inline(always)]
+    pub fn lifted(&self) -> &[u8] {
+        let half = self.cov_pair.len() >> 1;
+        unsafe { self.cov_pair.get_unchecked(half..) }
+    }
 }
 
 /// An interface font at one size, for jot's own words.
 pub struct UiFont {
     face: Rc<Face>,
-    scaler: ScaleContext,
+    scaler: Rc<std::cell::RefCell<Option<ScaleContext>>>,
     pub lcd: Option<Lcd>,
     pub px: f32,
     pub ascent: i32,
     pub height: i32,
-    ascii_cache: Vec<Option<UiGlyph>>,
+    ascii_cache: Box<[Option<UiGlyph>; 96]>,
     cache: HashMap<char, UiGlyph>,
 }
 
 impl UiFont {
-    fn new(face: &Rc<Face>, px: f32, lcd: Option<Lcd>) -> UiFont {
+    fn new(face: &Rc<Face>, px: f32, lcd: Option<Lcd>, scaler: &Rc<std::cell::RefCell<Option<ScaleContext>>>) -> UiFont {
         // The face shared, parsed once: only the size is its own.
         let face = face.clone();
         let (ascent, descent, _) = face.line_metrics(px).expect("line metrics");
         // The ascent on a whole pixel, as hinting puts the tops of letters.
-        UiFont { face, scaler: ScaleContext::new(), lcd, px, ascent: ascent.round() as i32, height: (ascent - descent).ceil() as i32, ascii_cache: (0..96).map(|_| None).collect(), cache: HashMap::new() }
+        UiFont {
+            face,
+            scaler: scaler.clone(),
+            lcd,
+            px,
+            ascent: ascent.round() as i32,
+            height: (ascent - descent).ceil() as i32,
+            ascii_cache: (0..96).map(|_| None).collect::<Vec<_>>().into_boxed_slice().try_into().ok().unwrap(),
+            cache: HashMap::new(),
+        }
     }
 
     fn make_glyph(&mut self, c: char) -> UiGlyph {
@@ -1077,37 +1190,34 @@ impl UiFont {
         if own || fallback.is_some() {
             let gid = if own { gid } else { face.glyph_index(c) };
             let adv = face.advance_width(gid, self.px);
-            let r = face.raster(&mut self.scaler, gid, self.px, self.lcd);
+            let r = {
+                let mut guard = self.scaler.borrow_mut();
+                let ctx = guard.get_or_insert_with(ScaleContext::new);
+                face.raster(ctx, gid, self.px, self.lcd)
+            };
             let m = UiMetrics {
-                xmin: r.left,
-                ymin: r.top - r.height as i32,
-                width: r.width,
-                height: r.height,
+                xmin: r.left as i16,
+                ymin: (r.top - r.height as i32) as i16,
+                width: r.width as u16,
+                height: r.height as u16,
                 advance_width: adv,
             };
-            let mut coverage = r.coverage;
-            let mut lifted = crate::canvas::apply_text_lift(&coverage);
-            // Append 32 zero bytes so AVX2 8-pixel masked loads never read past
-            // the end of the buffer on the last row of narrow (< 8px) glyphs.
-            if !coverage.is_empty() {
-                coverage.resize(coverage.len() + 32, 0);
-                lifted.resize(lifted.len() + 32, 0);
-            }
-            UiGlyph { metrics: m, coverage, lifted }
+            let cov_pair = crate::canvas::make_cov_pair(&r.coverage);
+            UiGlyph { metrics: m, cov_pair }
         } else {
-            UiGlyph { metrics: UiMetrics::default(), coverage: Vec::new(), lifted: Vec::new() }
+            UiGlyph { metrics: UiMetrics::default(), cov_pair: Box::new([]) }
         }
     }
 
     #[cold]
     #[inline(never)]
     fn glyph_miss(&mut self, c: char) -> &UiGlyph {
-        let u = c as u32;
-        if (0x20..0x80).contains(&u) {
-            let idx = (u - 0x20) as usize;
+        let u = (c as u32).wrapping_sub(0x20);
+        if u < 96 {
+            let idx = u as usize;
             let made = self.make_glyph(c);
             self.ascii_cache[idx] = Some(made);
-            return self.ascii_cache[idx].as_ref().unwrap();
+            return unsafe { self.ascii_cache[idx].as_ref().unwrap_unchecked() };
         }
         if !self.cache.contains_key(&c) {
             let made = self.make_glyph(c);
@@ -1124,11 +1234,11 @@ impl UiFont {
     /// font's box for a missing letter.
     #[inline(always)]
     pub fn glyph(&mut self, c: char) -> &UiGlyph {
-        let u = c as u32;
-        if u >= 0x20 && u < 0x80 {
-            let idx = (u - 0x20) as usize;
-            if self.ascii_cache[idx].is_some() {
-                return self.ascii_cache[idx].as_ref().unwrap();
+        let u = (c as u32).wrapping_sub(0x20);
+        if u < 96 {
+            let idx = u as usize;
+            if let Some(ref g) = self.ascii_cache[idx] {
+                return g;
             }
         }
         self.glyph_miss(c)
@@ -1262,8 +1372,8 @@ mod shapes {
                     }
                 }
             }
-            let lifted = crate::canvas::apply_text_lift(&b.cov);
-            return Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, coverage_lifted: lifted, color: None, lcd: false });
+            let cov_pair = crate::canvas::make_cov_pair(&b.cov);
+            return Some(Glyph { left: 0, top: 0, width: wu as u16, height: hu as u16, lcd: false, cov_pair, color: None });
         }
         // Rounded corners: a quarter of a circle from the middle of one
         // edge to the middle of the other, smoothed.
@@ -1306,8 +1416,8 @@ mod shapes {
             } else {
                 b.fill(0, ly, ox.ceil() as i32, ly + light, 255);
             }
-            let lifted = crate::canvas::apply_text_lift(&b.cov);
-            return Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, coverage_lifted: lifted, color: None, lcd: false });
+            let cov_pair = crate::canvas::make_cov_pair(&b.cov);
+            return Some(Glyph { left: 0, top: 0, width: wu as u16, height: hu as u16, lcd: false, cov_pair, color: None });
         }
         let eighth_h = |n: i32| (h * n + 4) / 8;
         let eighth_w = |n: i32| (w * n + 4) / 8;
@@ -1354,8 +1464,8 @@ mod shapes {
             '▟' => quad(&mut b, [false, true, true, true]),
             _ => return None,
         }
-        let lifted = crate::canvas::apply_text_lift(&b.cov);
-        Some(Glyph { left: 0, top: 0, width: wu, height: hu, coverage: b.cov, coverage_lifted: lifted, color: None, lcd: false })
+        let cov_pair = crate::canvas::make_cov_pair(&b.cov);
+        Some(Glyph { left: 0, top: 0, width: wu as u16, height: hu as u16, lcd: false, cov_pair, color: None })
     }
 }
 

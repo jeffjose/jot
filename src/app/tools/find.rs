@@ -9,8 +9,8 @@ use super::*;
 const ERROR_WORDS: [&str; 6] = ["error", "failed", "panicked", "exception", "fatal", "traceback"];
 
 pub(in crate::app) fn is_error(line: &str) -> bool {
-    let l = line.to_lowercase();
-    ERROR_WORDS.iter().any(|w| l.contains(w))
+    let b = line.as_bytes();
+    ERROR_WORDS.iter().any(|w| super::super::finder::find_ascii_ci(b, w.as_bytes()).is_some())
 }
 
 #[derive(Default)]
@@ -38,13 +38,18 @@ pub struct FindRow {
 }
 
 /// Where `q` is in `line`, ignoring case, in chars.
-fn find_in(line: &str, q: &str) -> Option<(usize, usize)> {
+/// Fast zero-alloc AVX2 SIMD path for ASCII queries; pre-lowered `ql` for Unicode.
+fn find_in_prepared(line: &str, q: &str, q_ascii: bool, ql: &[char]) -> Option<(usize, usize)> {
     if q.is_empty() {
         return None;
     }
+    if q_ascii {
+        let byte_pos = super::super::finder::find_ascii_ci(line.as_bytes(), q.as_bytes())?;
+        let char_pos = if line.is_ascii() { byte_pos } else { line[..byte_pos].chars().count() };
+        return Some((char_pos, char_pos + q.len()));
+    }
     let lower: Vec<char> = line.to_lowercase().chars().collect();
-    let ql: Vec<char> = q.to_lowercase().chars().collect();
-    (0..=lower.len().saturating_sub(ql.len())).find(|&i| lower[i..].starts_with(&ql)).map(|i| (i, i + ql.len()))
+    (0..=lower.len().saturating_sub(ql.len())).find(|&i| lower[i..].starts_with(ql)).map(|i| (i, i + ql.len()))
 }
 
 impl App {
@@ -54,22 +59,27 @@ impl App {
         let Some(v) = self.tools.get(&id) else { return };
         let (q, last, bg, errors) = (v.find.field.string(), v.find.last, v.find.bg, v.find.errors);
         let q = q.trim().to_string();
+        let q_ascii = q.is_ascii();
+        let ql: Vec<char> = if q_ascii || q.is_empty() { Vec::new() } else { q.to_lowercase().chars().collect() };
         let mut rows: Vec<FindRow> = Vec::new();
-        let keep = |rows: &mut Vec<FindRow>, head: &str, lines: Vec<(String, Option<u64>, Option<(usize, usize)>)>| {
-            let mut any = false;
-            for (line, row, run) in lines {
-                let err = is_error(&line);
-                let hit = find_in(&line, &q);
-                let wanted = if errors { err && (q.is_empty() || hit.is_some()) } else { hit.is_some() };
-                if !wanted || rows.len() > 600 {
-                    continue;
-                }
-                if !any && !head.is_empty() {
-                    rows.push(FindRow { head: true, text: head.to_string(), row: None, run: None, hit: None });
-                }
-                any = true;
-                rows.push(FindRow { head: false, text: line, row, run, hit });
+        let push_match = |rows: &mut Vec<FindRow>, any: &mut bool, head: &str, line: String, row: Option<u64>, run: Option<(usize, usize)>| -> bool {
+            if rows.len() > 600 {
+                return false;
             }
+            if errors && !is_error(&line) {
+                return true;
+            }
+            let hit = find_in_prepared(&line, &q, q_ascii, &ql);
+            let wanted = if errors { q.is_empty() || hit.is_some() } else { hit.is_some() };
+            if !wanted {
+                return true;
+            }
+            if !*any && !head.is_empty() {
+                rows.push(FindRow { head: true, text: head.to_string(), row: None, run: None, hit: None });
+            }
+            *any = true;
+            rows.push(FindRow { head: false, text: line, row, run, hit });
+            true
         };
         if let Some(p) = self.panes.get(&id) {
             // By command: its rows from where it was typed to where the next
@@ -85,16 +95,60 @@ impl App {
                 spans.push((String::new(), 0, total.saturating_sub(1)));
             }
             let spans: Vec<(String, u64, u64)> = if last { spans.into_iter().last().into_iter().collect() } else { spans };
-            for (head, from, to) in spans {
+            let cols = p.cols;
+            let mut cbuf = Vec::with_capacity(cols as usize);
+            let mut line_buf = String::with_capacity(cols as usize);
+            'outer: for (head, from, to) in spans {
                 let to = to.min(from + 20_000);
-                let lines: Vec<(String, Option<u64>, Option<(usize, usize)>)> = (from..=to).map(|r| (self.row_text(id, r), Some(r), None)).filter(|(l, _, _)| !l.trim().is_empty()).collect();
-                keep(&mut rows, &head, lines);
+                let mut any = false;
+                for r in from..=to {
+                    if rows.len() > 600 {
+                        break 'outer;
+                    }
+                    p.term.screen_row_chars(r, cols, &mut cbuf);
+                    let mut end = cbuf.len();
+                    while end > 0 && (cbuf[end - 1] == '\0' || cbuf[end - 1].is_whitespace()) {
+                        end -= 1;
+                    }
+                    if end == 0 {
+                        continue;
+                    }
+                    line_buf.clear();
+                    for &c in &cbuf[..end] {
+                        line_buf.push(if c == '\0' { ' ' } else { c });
+                    }
+                    if line_buf.trim().is_empty() {
+                        continue;
+                    }
+                    if errors && !is_error(&line_buf) {
+                        continue;
+                    }
+                    let hit = find_in_prepared(&line_buf, &q, q_ascii, &ql);
+                    let wanted = if errors { q.is_empty() || hit.is_some() } else { hit.is_some() };
+                    if !wanted {
+                        continue;
+                    }
+                    if !any && !head.is_empty() {
+                        rows.push(FindRow { head: true, text: head.clone(), row: None, run: None, hit: None });
+                    }
+                    any = true;
+                    rows.push(FindRow { head: false, text: line_buf.clone(), row: Some(r), run: None, hit });
+                }
             }
         }
-        if bg {
+        if bg && rows.len() <= 600 {
             let runs: Vec<(String, Vec<String>)> = self.bg_runs.get(&id).map(|rs| rs.iter().map(|r| (r.cmd.clone(), r.lines())).collect()).unwrap_or_default();
-            for (k, (cmd, lines)) in runs.iter().enumerate() {
-                keep(&mut rows, &format!("{cmd} · background"), lines.iter().enumerate().map(|(i, l)| (l.clone(), None, Some((k, i)))).collect());
+            for (k, (cmd, lines)) in runs.into_iter().enumerate() {
+                if rows.len() > 600 {
+                    break;
+                }
+                let head = format!("{cmd} · background");
+                let mut any = false;
+                for (i, l) in lines.into_iter().enumerate() {
+                    if !push_match(&mut rows, &mut any, &head, l, None, Some((k, i))) {
+                        break;
+                    }
+                }
             }
         }
         if let Some(v) = self.tools.get_mut(&id) {
@@ -142,19 +196,21 @@ impl App {
         }
         let Some(v) = self.tools.get(&id) else { return };
         let sel = v.find.sel;
-        let rows = v.find.results.clone();
+        let total_rows = v.find.results.len();
         let list = Rect { x: r.x, y: field.y + fh + px(6.0), w: r.w, h: r.y + r.h - (field.y + fh + px(6.0)) };
         if !typed && !errors {
             return;
         }
-        if rows.is_empty() {
+        if total_rows == 0 {
             self.canvas.text(&mut self.fonts.ui, "No matches", (field.x + px(2.0)) as f32, list.y + px(6.0), ink.faint, list);
             return;
         }
-        let (top, end_i, rh) = self.tools_window(id, list, rows.len());
+        let (top, end_i, rh) = self.tools_window(id, list, total_rows);
+        let rows: Vec<FindRow> = self.tools.get(&id).map(|v| v.find.results[top..end_i].to_vec()).unwrap_or_default();
         let mut y = list.y;
         let mono = self.fonts.mono.height;
-        for (k, row) in rows.iter().enumerate().take(end_i).skip(top) {
+        for (off, row) in rows.iter().enumerate() {
+            let k = top + off;
             let rr = Rect { x: r.x + px(6.0), y, w: r.w - px(12.0), h: rh };
             if row.head {
                 let uh = self.fonts.ui.height;

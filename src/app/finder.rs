@@ -1702,18 +1702,20 @@ impl App {
     /// the left, the chips at the foot. What is picked is shown by the
     /// window behind (behind.rs).
     pub(super) fn draw_finder(&mut self) {
-        let Some(p) = self.palette.as_ref() else { return };
+        let r = self.finder_rect();
+        let Some(mut pal) = self.palette.take() else { return };
         let c = self.cur_theme.chrome();
         let scale = self.scale;
         let px = move |v: f32| (v * scale).round() as i32;
         let (uh, sh, mh) = (self.fonts.ui.height, self.fonts.small.height, self.fonts.mono.height);
-        let r = self.finder_rect();
         let s = px(24.0);
         let area = Rect { x: r.x - s, y: r.y - s, w: r.w + 2 * s, h: r.h + 2 * s };
-        let (field, scope, step) = (p.field.clone(), p.scope, p.step.clone());
-        let items = p.matches.clone();
-        let looks = p.looks.clone();
-        let (selected, mut scroll, follow) = (p.selected, p.scroll, p.follow);
+        let field = &pal.field;
+        let scope = pal.scope;
+        let step = &pal.step;
+        let items = &pal.matches;
+        let looks = &pal.looks;
+        let (selected, mut scroll, follow) = (pal.selected, pal.scroll, pal.follow);
         self.float_save(area);
         self.canvas.panel(r, px(12.0), c.panel, c.edge);
         let mut hits: Vec<(Rect, PalHit)> = vec![(r, PalHit::Panel)];
@@ -1737,7 +1739,7 @@ impl App {
             x + w
         };
         let accent_chip = mix(c.panel, c.text, 30);
-        match (&step, scope) {
+        match (step, scope) {
             (Some(Step::Theme { .. }), _) => x = chip(self, x, "Theme", None, accent_chip, c.text) + px(10.0),
             (Some(Step::Confirm(..)), _) => x = chip(self, x, "Close", None, mix(c.panel, 0xE5484D, 90), c.text) + px(10.0),
             (None, Some(sc)) => x = chip(self, x, sc.name(), Some(sc.key()), accent_chip, c.text) + px(10.0),
@@ -1842,10 +1844,8 @@ impl App {
             }
         }
         scroll = scroll.clamp(0, (content - list.h).max(0));
-        if let Some(p) = &mut self.palette {
-            p.scroll = scroll;
-            p.follow = false;
-        }
+        pal.scroll = scroll;
+        pal.follow = false;
         for (ly, lh, item, n) in lines {
             let top = list.y + ly - scroll;
             // Only the rows whole in the list: one cut off would be drawn
@@ -1977,6 +1977,7 @@ impl App {
             self.canvas.text(&mut self.fonts.ui, msg, (list.x + pad) as f32, list.y + px(18.0), c.faint, list);
         }
         self.pal_hits = hits;
+        self.palette = Some(pal);
         self.damage.push(area);
         // In from 8 px above, fading (appear.rs).
         self.appear_float("palette", area, 0, -8);

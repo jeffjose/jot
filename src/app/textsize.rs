@@ -39,7 +39,7 @@ impl App {
         }
         let mut choice = self.font_choice();
         choice.size = (self.font_size + step as f32).clamp(6.0, 48.0);
-        self.pane_fonts.insert(step, Fonts::new(&choice, self.scale));
+        self.pane_fonts.insert(step, Box::new(Fonts::new(&choice, self.scale)));
     }
 
     /// The window's fonts made again (its size, its scale, a setting): each
@@ -52,25 +52,24 @@ impl App {
         }
     }
 
-    /// The pane's fonts in the window's place while it is drawn (true when
-    /// they were swapped: swapped back the same way).
-    pub(super) fn swap_pane_fonts(&mut self, id: PaneId) -> bool {
+    /// The pane's fonts in the window's place while it is drawn (Some(step) when
+    /// they were swapped: swapped back with an 8-byte Box pointer swap).
+    pub(super) fn swap_pane_fonts(&mut self, id: PaneId) -> Option<i32> {
         let step = self.panes.get(&id).map_or(0, |p| p.font_step);
         if step == 0 {
-            return false;
+            return None;
         }
         self.ensure_pane_fonts(step);
         match self.pane_fonts.get_mut(&step) {
             Some(f) => {
                 std::mem::swap(&mut self.fonts, f);
-                true
+                Some(step)
             }
-            None => false,
+            None => None,
         }
     }
 
-    pub(super) fn unswap_pane_fonts(&mut self, id: PaneId) {
-        let step = self.panes.get(&id).map_or(0, |p| p.font_step);
+    pub(super) fn unswap_pane_fonts(&mut self, step: i32) {
         if let Some(f) = self.pane_fonts.get_mut(&step) {
             std::mem::swap(&mut self.fonts, f);
         }

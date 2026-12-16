@@ -348,25 +348,33 @@ pub(crate) fn tune_socket(s: &UnixStream) {
 pub(crate) fn write_all_pair(w: &mut impl Write, hdr: &[u8], body: &[u8]) -> io::Result<()> {
     let total = hdr.len() + body.len();
     if total <= 512 {
-        let mut stack = [0u8; 512];
-        stack[..hdr.len()].copy_from_slice(hdr);
-        stack[hdr.len()..total].copy_from_slice(body);
-        return w.write_all(&stack[..total]);
+        let mut stack = std::mem::MaybeUninit::<[u8; 512]>::uninit();
+        let ptr = stack.as_mut_ptr() as *mut u8;
+        // SAFETY: `total <= 512`, `hdr` and `body` do not overlap `stack`, and we only read `..total`.
+        let slice = unsafe {
+            std::ptr::copy_nonoverlapping(hdr.as_ptr(), ptr, hdr.len());
+            std::ptr::copy_nonoverlapping(body.as_ptr(), ptr.add(hdr.len()), body.len());
+            std::slice::from_raw_parts(ptr, total)
+        };
+        return w.write_all(slice);
     }
     let mut h = hdr;
     let mut b = body;
     while !h.is_empty() || !b.is_empty() {
-        let n = if h.is_empty() {
-            w.write(b)?
+        let res = if h.is_empty() {
+            w.write(b)
         } else if b.is_empty() {
-            w.write(h)?
+            w.write(h)
         } else {
             let bufs = [io::IoSlice::new(h), io::IoSlice::new(b)];
-            w.write_vectored(&bufs)?
+            w.write_vectored(&bufs)
         };
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
-        }
+        let n = match res {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n < h.len() {
             h = &h[n..];
         } else {
@@ -1012,7 +1020,8 @@ impl Client {
 
 fn listen(r: Box<dyn Read + Send>, spawned: Sender<(u64, i32)>, hear: Arc<dyn Fn(Heard) + Send + Sync>) {
     use std::io::BufRead;
-    let mut r = io::BufReader::with_capacity(256 * 1024, r);
+    // 512 KB buffer so 256 KB coalesced Output frames always land whole on the zero-copy fast path.
+    let mut r = io::BufReader::with_capacity(512 * 1024, r);
     const COALESCE_CAP: usize = 256 * 1024;
     loop {
         // Fast zero-syscall-per-field path when a complete Output frame is already in BufReader:
@@ -1672,23 +1681,46 @@ pub fn bridge() -> i32 {
             }
         }
     };
+    tune_socket(&stream);
     let Ok(mut to_session) = stream.try_clone() else { return 1 };
     std::thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut to_session);
+        let mut stdin = io::stdin().lock();
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if to_session.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         let _ = to_session.shutdown(std::net::Shutdown::Both);
         std::process::exit(0);
     });
     let mut from_session = stream;
-    let mut out = io::stdout().lock();
     let mut buf = vec![0u8; 64 << 10];
     loop {
         match from_session.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => {
-                if out.write_all(&buf[..n]).and_then(|_| out.flush()).is_err() {
-                    break;
+                let mut written = 0usize;
+                while written < n {
+                    let w = unsafe { libc::write(libc::STDOUT_FILENO, buf.as_ptr().add(written) as *const libc::c_void, n - written) };
+                    if w > 0 {
+                        written += w as usize;
+                    } else if w < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    } else {
+                        return 0;
+                    }
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
     0

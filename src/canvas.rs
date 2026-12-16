@@ -10,37 +10,41 @@ const SOLID_CACHE_MASK: usize = SOLID_CACHE_SETS - 1;
 /// Maximum flat pixel arena capacity (2M u32 = 8 MB) before resetting the slab.
 const SOLID_SLAB_MAX: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct SolidGlyphSlot {
     cov_ptr: usize,
+    /// `[0..24] fg`, `[24..48] bg`, `[48] lcd`, `[49..64] font_gen & 0x7FFF`.
+    /// Packs `font_gen` into the unused top 15 bits so mixed per-pane font sizes
+    /// coexist in the cache with zero resets and zero extra comparisons/hashing.
     fg_bg: u64,
     offset: u32,
     cov_len: u32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct SolidGlyphSet {
     ways: [SolidGlyphSlot; 2],
     victim: u8,
 }
 
 struct SolidGlyphCache {
-    font_gen: u32,
-    sets: Box<[SolidGlyphSet]>,
+    sets: Box<[SolidGlyphSet; SOLID_CACHE_SETS]>,
     slab: Vec<u32>,
 }
 
 impl SolidGlyphCache {
-    fn new(font_gen: u32) -> Self {
+    fn new() -> Self {
+        let sets: Box<[SolidGlyphSet; SOLID_CACHE_SETS]> = vec![SolidGlyphSet::default(); SOLID_CACHE_SETS]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
         Self {
-            font_gen,
-            sets: vec![SolidGlyphSet::default(); SOLID_CACHE_SETS].into_boxed_slice(),
+            sets,
             slab: Vec::with_capacity(64 * 1024),
         }
     }
 
-    fn reset(&mut self, font_gen: u32) {
-        self.font_gen = font_gen;
+    fn reset(&mut self) {
         self.sets.fill(SolidGlyphSet::default());
         self.slab.clear();
     }
@@ -196,6 +200,19 @@ enum PoolJob {
         stream: bool,
         n_threads: usize,
     },
+    /// Parallel row-striped rectangle fill for partial-width multi-megapixel clears
+    /// (e.g. 4K pane with sidebar open or split panes).
+    FillRect {
+        ptr: usize,
+        stride: usize,
+        x0: usize,
+        span: usize,
+        y0: usize,
+        y1: usize,
+        color: u32,
+        stream: bool,
+        n_threads: usize,
+    },
     /// Column-striped vertical scroll: each thread owns a disjoint horizontal
     /// slice of columns `[col0..col1)` across all rows, making parallel in-place
     /// scrolling 100% race-free for ANY vertical shift `dy` (even `dy = ±1`).
@@ -210,6 +227,59 @@ enum PoolJob {
         stream: bool,
         n_threads: usize,
     },
+}
+
+/// Single-entry AVX2 2D rectangle fill (1 AVX2 entry / 1 `vzeroupper` for all rows).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_rect_avx2(base: *mut u32, stride: usize, x0: usize, span: usize, y0: usize, y1: usize, color: u32, stream: bool) {
+    use std::arch::x86_64::*;
+    let v = _mm256_set1_epi32(color as i32);
+    for y in y0..y1 {
+        let ptr = base.add(y * stride + x0);
+        let mut i = 0usize;
+        if stream {
+            while i < span && ((ptr.add(i) as usize) & 31) != 0 {
+                *ptr.add(i) = color;
+                i += 1;
+            }
+            while i + 32 <= span {
+                _mm256_stream_si256(ptr.add(i) as *mut __m256i, v);
+                _mm256_stream_si256(ptr.add(i + 8) as *mut __m256i, v);
+                _mm256_stream_si256(ptr.add(i + 16) as *mut __m256i, v);
+                _mm256_stream_si256(ptr.add(i + 24) as *mut __m256i, v);
+                i += 32;
+            }
+            while i + 8 <= span {
+                _mm256_stream_si256(ptr.add(i) as *mut __m256i, v);
+                i += 8;
+            }
+            while i < span {
+                *ptr.add(i) = color;
+                i += 1;
+            }
+        } else {
+            while i + 32 <= span {
+                _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+                _mm256_storeu_si256(ptr.add(i + 8) as *mut __m256i, v);
+                _mm256_storeu_si256(ptr.add(i + 16) as *mut __m256i, v);
+                _mm256_storeu_si256(ptr.add(i + 24) as *mut __m256i, v);
+                i += 32;
+            }
+            while i + 8 <= span {
+                _mm256_storeu_si256(ptr.add(i) as *mut __m256i, v);
+                i += 8;
+            }
+            while i < span {
+                *ptr.add(i) = color;
+                i += 1;
+            }
+        }
+    }
+    if stream {
+        _mm_sfence();
+    }
 }
 
 /// Fast AVX2 copy for a single horizontal row segment (uses non-temporal stores
@@ -268,41 +338,56 @@ unsafe fn copy_u32_span_avx2(src: *const u32, dst: *mut u32, len: usize, stream:
     }
 }
 
+/// Single-entry AVX2 vertical scroll for one column band (eliminates per-row `vzeroupper`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn scroll_band(base: *mut u32, stride: usize, col0: usize, band_w: usize, y0: usize, y1: usize, dy: i32, stream: bool) {
+unsafe fn scroll_band_avx2(base: *mut u32, stride: usize, col0: usize, band_w: usize, y0: usize, y1: usize, dy: i32, stream: bool) {
     let shift = dy.unsigned_abs() as usize;
-    #[cfg(target_arch = "x86_64")]
-    let avx2 = band_w >= 32 && has_avx2();
     if dy < 0 {
         for y in y0..(y1 - shift) {
             let s = base.add((y + shift) * stride + col0);
             let d = base.add(y * stride + col0);
-            #[cfg(target_arch = "x86_64")]
-            if avx2 {
-                copy_u32_span_avx2(s, d, band_w, stream);
-                continue;
-            }
-            let _ = stream;
+            copy_u32_span_avx2(s, d, band_w, stream);
+        }
+    } else {
+        for y in ((y0 + shift)..y1).rev() {
+            let s = base.add((y - shift) * stride + col0);
+            let d = base.add(y * stride + col0);
+            copy_u32_span_avx2(s, d, band_w, stream);
+        }
+    }
+    if stream {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn scroll_band(base: *mut u32, stride: usize, col0: usize, band_w: usize, y0: usize, y1: usize, dy: i32, stream: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if band_w >= 32 && has_avx2() {
+        scroll_band_avx2(base, stride, col0, band_w, y0, y1, dy, stream);
+        return;
+    }
+    let _ = stream;
+    let shift = dy.unsigned_abs() as usize;
+    if dy < 0 {
+        for y in y0..(y1 - shift) {
+            let s = base.add((y + shift) * stride + col0);
+            let d = base.add(y * stride + col0);
             std::ptr::copy_nonoverlapping(s, d, band_w);
         }
     } else {
         for y in ((y0 + shift)..y1).rev() {
             let s = base.add((y - shift) * stride + col0);
             let d = base.add(y * stride + col0);
-            #[cfg(target_arch = "x86_64")]
-            if avx2 {
-                copy_u32_span_avx2(s, d, band_w, stream);
-                continue;
-            }
-            let _ = stream;
             std::ptr::copy_nonoverlapping(s, d, band_w);
         }
     }
-    #[cfg(target_arch = "x86_64")]
-    if avx2 && stream {
-        std::arch::x86_64::_mm_sfence();
-    }
 }
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
 struct FillPool {
     caller: std::sync::Mutex<()>,
@@ -311,9 +396,9 @@ struct FillPool {
     /// the spawning there, so `dispatch` never waits on a worker that is not.
     workers: std::sync::atomic::AtomicUsize,
     job: std::cell::UnsafeCell<PoolJob>,
-    gen: std::sync::atomic::AtomicU64,
-    done: std::sync::atomic::AtomicUsize,
-    parked: std::sync::atomic::AtomicUsize,
+    gen: CachePadded<std::sync::atomic::AtomicU64>,
+    done: CachePadded<std::sync::atomic::AtomicUsize>,
+    parked: CachePadded<std::sync::atomic::AtomicUsize>,
     park_lock: std::sync::Mutex<u64>,
     park_cv: std::sync::Condvar,
 }
@@ -334,9 +419,9 @@ impl FillPool {
                 n_threads,
                 workers: std::sync::atomic::AtomicUsize::new(0),
                 job: std::cell::UnsafeCell::new(PoolJob::Fill { ptr: 0, len: 0, color: 0, stream: false, n_threads }),
-                gen: std::sync::atomic::AtomicU64::new(0),
-                done: std::sync::atomic::AtomicUsize::new(0),
-                parked: std::sync::atomic::AtomicUsize::new(0),
+                gen: CachePadded(std::sync::atomic::AtomicU64::new(0)),
+                done: CachePadded(std::sync::atomic::AtomicUsize::new(0)),
+                parked: CachePadded(std::sync::atomic::AtomicUsize::new(0)),
                 park_lock: std::sync::Mutex::new(0),
                 park_cv: std::sync::Condvar::new(),
             }
@@ -358,6 +443,28 @@ impl FillPool {
                         // neither RFOs nor evicts the top half from L3.
                         let chunk_stream = stream && start >= 4_000_000;
                         fill_u32_single(slice, color, chunk_stream);
+                    }
+                }
+            }
+            PoolJob::FillRect { ptr, stride, x0, span, y0, y1, color, stream, n_threads } => {
+                if tid < n_threads {
+                    let rows = y1 - y0;
+                    let chunk = (rows + n_threads - 1) / n_threads;
+                    let r0 = y0 + (tid * chunk).min(rows);
+                    let r1 = y0 + ((tid + 1) * chunk).min(rows);
+                    if r0 < r1 {
+                        let chunk_stream = stream;
+                        #[cfg(target_arch = "x86_64")]
+                        if span >= 32 && has_avx2() {
+                            unsafe { fill_rect_avx2(ptr as *mut u32, stride, x0, span, r0, r1, color, chunk_stream) };
+                            return;
+                        }
+                        let _ = chunk_stream;
+                        let base = ptr as *mut u32;
+                        for y in r0..r1 {
+                            let s = unsafe { std::slice::from_raw_parts_mut(base.add(y * stride + x0), span) };
+                            s.fill(color);
+                        }
                     }
                 }
             }
@@ -392,11 +499,11 @@ impl FillPool {
                     use std::sync::atomic::Ordering;
                     let mut last_gen = 0u64;
                     loop {
-                        let mut g = self.gen.load(Ordering::Acquire);
+                        let mut g = self.gen.0.load(Ordering::Acquire);
                         if g == last_gen {
                             for _ in 0..16_000 {
                                 std::hint::spin_loop();
-                                g = self.gen.load(Ordering::Acquire);
+                                g = self.gen.0.load(Ordering::Acquire);
                                 if g != last_gen {
                                     break;
                                 }
@@ -404,21 +511,21 @@ impl FillPool {
                         }
                         if g == last_gen {
                             let mut guard = self.park_lock.lock().unwrap();
-                            self.parked.fetch_add(1, Ordering::SeqCst);
+                            self.parked.0.fetch_add(1, Ordering::SeqCst);
                             loop {
-                                g = self.gen.load(Ordering::SeqCst);
+                                g = self.gen.0.load(Ordering::SeqCst);
                                 if g != last_gen {
                                     break;
                                 }
                                 guard = self.park_cv.wait(guard).unwrap();
                             }
-                            self.parked.fetch_sub(1, Ordering::Relaxed);
+                            self.parked.0.fetch_sub(1, Ordering::Relaxed);
                         }
                         last_gen = g;
                         // SAFETY: `job` is immutable while `gen == g` until all workers increment `done`.
                         let job = unsafe { *self.job.get() };
                         Self::run_slice(job, tid);
-                        self.done.fetch_add(1, Ordering::Release);
+                        self.done.0.fetch_add(1, Ordering::Release);
                     }
                 });
                 // A worker that did not start would never count itself done, and
@@ -442,16 +549,16 @@ impl FillPool {
         unsafe {
             *self.job.get() = job;
         }
-        self.done.store(0, Ordering::Relaxed);
-        let next_gen = self.gen.load(Ordering::Relaxed).wrapping_add(1);
-        self.gen.store(next_gen, Ordering::SeqCst);
-        if self.parked.load(Ordering::SeqCst) > 0 {
+        self.done.0.store(0, Ordering::Relaxed);
+        let next_gen = self.gen.0.load(Ordering::Relaxed).wrapping_add(1);
+        self.gen.0.store(next_gen, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) > 0 {
             let mut g = self.park_lock.lock().unwrap();
             *g = next_gen;
             self.park_cv.notify_all();
         }
         Self::run_slice(job, 0);
-        while self.done.load(Ordering::Acquire) < n_workers {
+        while self.done.0.load(Ordering::Acquire) < n_workers {
             std::hint::spin_loop();
         }
     }
@@ -463,6 +570,26 @@ impl FillPool {
             return;
         }
         self.dispatch(PoolJob::Fill { ptr: dst.as_mut_ptr() as usize, len: dst.len(), color, stream, n_threads });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rect(&'static self, pixels: &mut [u32], stride: usize, x0: usize, span: usize, y0: usize, y1: usize, color: u32, stream: bool) {
+        // 4 threads already saturate dual-channel DRAM write bandwidth while halving
+        // barrier/wakeup overhead and avoiding hybrid-CPU E-core stragglers.
+        let n_threads = self.threads().min(4);
+        if n_threads <= 1 || (y1 - y0) < n_threads {
+            #[cfg(target_arch = "x86_64")]
+            if span >= 32 && has_avx2() {
+                unsafe { fill_rect_avx2(pixels.as_mut_ptr(), stride, x0, span, y0, y1, color, stream) };
+                return;
+            }
+            for y in y0..y1 {
+                let row = y * stride;
+                pixels[row + x0..row + x0 + span].fill(color);
+            }
+            return;
+        }
+        self.dispatch(PoolJob::FillRect { ptr: pixels.as_mut_ptr() as usize, stride, x0, span, y0, y1, color, stream, n_threads });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -535,28 +662,46 @@ unsafe fn blit_rect_9_16_avx2(mut s: *const u32, src_stride: usize, mut d: *mut 
 }
 
 /// Fast 256-bit AVX2 rectangle blit for `span` in `17..=24` pixels (3 overlapping
-/// 32-byte loads+stores per row). Ideal for wide 4K HiDPI / ligature glyphs.
+/// 32-byte loads+stores per row, 2x unrolled). Ideal for wide 4K HiDPI / ligature glyphs.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn blit_rect_17_24_avx2(mut s: *const u32, src_stride: usize, mut d: *mut u32, dst_stride: usize, span: usize, rows: usize) {
     use std::arch::x86_64::*;
     let tail = span - 8;
-    for _ in 0..rows {
+    let mut r = rows;
+    while r >= 2 {
+        let s1 = s.add(src_stride);
+        let d1 = d.add(dst_stride);
+        let a0 = _mm256_loadu_si256(s as *const __m256i);
+        let a1 = _mm256_loadu_si256(s.add(8) as *const __m256i);
+        let a2 = _mm256_loadu_si256(s.add(tail) as *const __m256i);
+        let b0 = _mm256_loadu_si256(s1 as *const __m256i);
+        let b1 = _mm256_loadu_si256(s1.add(8) as *const __m256i);
+        let b2 = _mm256_loadu_si256(s1.add(tail) as *const __m256i);
+        _mm256_storeu_si256(d as *mut __m256i, a0);
+        _mm256_storeu_si256(d.add(8) as *mut __m256i, a1);
+        _mm256_storeu_si256(d.add(tail) as *mut __m256i, a2);
+        _mm256_storeu_si256(d1 as *mut __m256i, b0);
+        _mm256_storeu_si256(d1.add(8) as *mut __m256i, b1);
+        _mm256_storeu_si256(d1.add(tail) as *mut __m256i, b2);
+        s = s.add(src_stride * 2);
+        d = d.add(dst_stride * 2);
+        r -= 2;
+    }
+    if r == 1 {
         let a0 = _mm256_loadu_si256(s as *const __m256i);
         let a1 = _mm256_loadu_si256(s.add(8) as *const __m256i);
         let a2 = _mm256_loadu_si256(s.add(tail) as *const __m256i);
         _mm256_storeu_si256(d as *mut __m256i, a0);
         _mm256_storeu_si256(d.add(8) as *mut __m256i, a1);
         _mm256_storeu_si256(d.add(tail) as *mut __m256i, a2);
-        s = s.add(src_stride);
-        d = d.add(dst_stride);
     }
 }
 
 /// Fast 2D rectangle blit hoisting the `span` dispatch outside the row loop.
-/// Uses inline SSE2 for `4..=8` px (zero `vzeroupper`, 2x unrolled rows),
-/// 256-bit AVX2 for `9..=24` px (with SSE2 fallback), and `copy_nonoverlapping`
-/// for wider spans.
+/// Keeps a SINGLE branchless SSE2 path for all `4..=8` px widths (eliminating
+/// per-character branch mispredictions across variable glyph widths 4, 5, 6, 7, 8)
+/// and keeps `glyph_solid` compact in L1i cache.
 #[inline(always)]
 unsafe fn blit_u32_rect(mut s: *const u32, src_stride: usize, mut d: *mut u32, dst_stride: usize, span: usize, rows: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -1107,9 +1252,11 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
     for c in chars {
         let g = font.glyph(c);
         let m = g.metrics;
-        if m.width > 0 && m.height > 0 && g.lifted.len() == g.coverage.len() {
-            let gx = x.round() as i32 + m.xmin;
-            let gy = y + ascent - (m.height as i32 + m.ymin);
+        let gcov = g.cov();
+        let glift = g.lifted();
+        if m.width > 0 && m.height > 0 && glift.len() == gcov.len() {
+            let gx = x.round() as i32 + m.xmin as i32;
+            let gy = y + ascent - (m.height as i32 + m.ymin as i32);
             let gy0 = (cy0 - gy).max(0) as usize;
             let gy1 = (cy1 - gy).min(m.height as i32).max(0) as usize;
             let gx0 = (cx0 - gx).max(0) as usize;
@@ -1117,12 +1264,12 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
             if gy0 < gy1 && gx0 < gx1 {
                 let count = gx1 - gx0;
                 let x_off = (gx + gx0 as i32) as usize;
-                let w = m.width;
-                if count <= 8 && x_off + 8 <= width && g.coverage.len() >= gy1 * w * 4 + 32 {
+                let w = m.width as usize;
+                if count <= 8 && x_off + 8 <= width && gcov.len() >= gy1 * w * 4 + 32 {
                     let lane_mask = _mm256_loadu_si256(LANE_MASKS[count].as_ptr() as *const __m256i);
                     let inv_mask = _mm256_xor_si256(lane_mask, all_ones);
-                    let base_rcov = g.coverage.as_ptr();
-                    let base_lcov = g.lifted.as_ptr();
+                    let base_rcov = gcov.as_ptr();
+                    let base_lcov = glift.as_ptr();
                     let mut dst_ptr = base_dst.add((gy + gy0 as i32) as usize * width + x_off);
                     let mut row_off = (gy0 * w + gx0) * 4;
                     let row_step = w * 4;
@@ -1141,32 +1288,33 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
                             _mm256_movemask_epi8(_mm256_and_si256(c0, c1)) == -1
                         };
                         if fast_pair {
+                            // Sequential row-0 then row-1 cuts live YMMs from 19 to 12 (zero stack spills).
                             let cptr = if PREFER_LIFTED { base_lcov } else { base_rcov };
                             let a0 = _mm256_and_si256(_mm256_loadu_si256(cptr.add(row_off) as *const __m256i), lane_mask);
-                            let a1 = _mm256_and_si256(_mm256_loadu_si256(cptr.add(row_off + row_step) as *const __m256i), lane_mask);
                             let d0_lo = _mm256_unpacklo_epi8(d0, zero256);
                             let d0_hi = _mm256_unpackhi_epi8(d0, zero256);
                             let a0_lo = _mm256_unpacklo_epi8(a0, zero256);
                             let a0_hi = _mm256_unpackhi_epi8(a0, zero256);
+                            let b0_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_lo, 8), d0_lo), v128_256);
+                            let b0_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_hi, 8), d0_hi), v128_256);
+                            let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b0_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d0_lo), a0_lo)), v257_256);
+                            let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b0_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d0_hi), a0_hi)), v257_256);
+                            _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r0_lo, r0_hi));
+
+                            let a1 = _mm256_and_si256(_mm256_loadu_si256(cptr.add(row_off + row_step) as *const __m256i), lane_mask);
                             let d1_lo = _mm256_unpacklo_epi8(d1, zero256);
                             let d1_hi = _mm256_unpackhi_epi8(d1, zero256);
                             let a1_lo = _mm256_unpacklo_epi8(a1, zero256);
                             let a1_hi = _mm256_unpackhi_epi8(a1, zero256);
-                            let b0_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_lo, 8), d0_lo), v128_256);
-                            let b0_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_hi, 8), d0_hi), v128_256);
                             let b1_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d1_lo, 8), d1_lo), v128_256);
                             let b1_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d1_hi, 8), d1_hi), v128_256);
-                            let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b0_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d0_lo), a0_lo)), v257_256);
-                            let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b0_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d0_hi), a0_hi)), v257_256);
                             let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b1_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d1_lo), a1_lo)), v257_256);
                             let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b1_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d1_hi), a1_hi)), v257_256);
-                            _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r0_lo, r0_hi));
                             _mm256_storeu_si256(dst_ptr1 as *mut __m256i, _mm256_packus_epi16(r1_lo, r1_hi));
                         } else {
-                            for (dp, ro) in [(dst_ptr, row_off), (dst_ptr1, row_off + row_step)] {
+                            for (dp, d8, ro) in [(dst_ptr, d0, row_off), (dst_ptr1, d1, row_off + row_step)] {
                                 let rcov_ptr = base_rcov.add(ro);
                                 let lcov_ptr = base_lcov.add(ro);
-                                let d8 = _mm256_loadu_si256(dp as *const __m256i);
                                 let d_le = _mm256_and_si256(d8, lane_mask);
                                 let a8 = if PREFER_LIFTED {
                                     if _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d_le, vsrc_le256), vsrc_le256)) == -1 {
@@ -1196,10 +1344,8 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
                                     let a_hi = _mm256_unpackhi_epi8(a8, zero256);
                                     let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
                                     let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
-                                    let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
-                                    let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                                    let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
-                                    let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
+                                    let r_lo = _mm256_mulhi_epu16(_mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo)), v257_256);
+                                    let r_hi = _mm256_mulhi_epu16(_mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi)), v257_256);
                                     _mm256_storeu_si256(dp as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
                                 } else {
                                     for k in 0..count {
@@ -1245,10 +1391,8 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
                             let a_hi = _mm256_unpackhi_epi8(a8, zero256);
                             let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128_256);
                             let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128_256);
-                            let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo));
-                            let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi));
-                            let r_lo = _mm256_mulhi_epu16(p_lo, v257_256);
-                            let r_hi = _mm256_mulhi_epu16(p_hi, v257_256);
+                            let r_lo = _mm256_mulhi_epu16(_mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_lo), a_lo)), v257_256);
+                            let r_hi = _mm256_mulhi_epu16(_mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16_256, d_hi), a_hi)), v257_256);
                             _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
                         } else {
                             for k in 0..count {
@@ -1257,7 +1401,7 @@ unsafe fn text_iter_lcd_avx2<const PREFER_LIFTED: bool>(
                         }
                     }
                 } else {
-                    blend_ui_glyph_avx2::<PREFER_LIFTED>(pixels, width, &g.coverage, &g.lifted, w, gx, gy, gx0, gy0, gy1, count, color, text_l, lin, lift);
+                    blend_ui_glyph_avx2::<PREFER_LIFTED>(pixels, width, gcov, glift, w, gx, gy, gx0, gy0, gy1, count, color, text_l, lin, lift);
                 }
             }
         }
@@ -1566,12 +1710,14 @@ unsafe fn blend_span_alpha_avx2(dst: &mut [u32], color: u32, alpha: u32) {
 }
 
 /// `a` taken a share of the way to `b`, 0 to 255.
+#[inline]
 pub fn mix(a: u32, b: u32, share: u32) -> u32 {
     blend(a, b, share)
 }
 
 /// The color for words on `color`: white, or near black on one light
 /// enough that white would be lost on it.
+#[inline]
 pub fn on(color: u32) -> u32 {
     let c = |shift: u32| f64::from(color >> shift & 0xFF);
     if 0.299 * c(16) + 0.587 * c(8) + 0.114 * c(0) > 160.0 {
@@ -1622,10 +1768,23 @@ impl Canvas {
             return;
         }
         let x0u = x0 as usize;
-        let x1u = x1 as usize;
-        for y in y0..y1 {
-            let row = y as usize * width;
-            fill_u32_fast(&mut self.pixels[row + x0u..row + x1u], color);
+        let span = (x1 - x0) as usize;
+        let y0u = y0 as usize;
+        let y1u = y1 as usize;
+        let total = span * (y1u - y0u);
+        if total >= 1_000_000 {
+            let stream = total >= 4_000_000;
+            FillPool::global().fill_rect(&mut self.pixels, width, x0u, span, y0u, y1u, color, stream);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if span >= 32 && has_avx2() {
+            unsafe { fill_rect_avx2(self.pixels.as_mut_ptr(), width, x0u, span, y0u, y1u, color, false) };
+            return;
+        }
+        for y in y0u..y1u {
+            let row = y * width;
+            self.pixels[row + x0u..row + x0u + span].fill(color);
         }
     }
 
@@ -1709,24 +1868,145 @@ impl Canvas {
 
     /// `r` filled but for the holes in it (which are filled by what is
     /// drawn there): at 4K the whole canvas is 33 MB written for nothing
-    /// where panes paint their own.
+    /// where panes paint their own. Partitions `y0..y1` into horizontal bands
+    /// at unique hole Y-edges so cuts are sorted once per band instead of once
+    /// per scanline, and fills each band with AVX2 / `FillPool`.
     pub fn fill_except(&mut self, r: Rect, holes: &[Rect], color: u32) {
         let (x0, y0, x1, y1) = self.bounds(r);
-        let mut cuts: Vec<(i32, i32)> = Vec::with_capacity(holes.len());
-        for y in y0..y1 {
-            cuts.clear();
-            cuts.extend(holes.iter().filter(|h| h.y <= y && y < h.y + h.h).map(|h| (h.x.max(x0), (h.x + h.w).min(x1))));
-            cuts.sort_unstable();
-            let row = (y * self.width) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if holes.is_empty() {
+            self.fill(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, color);
+            return;
+        }
+        let mut stack_ys = [0i32; 66];
+        let mut heap_ys: Vec<i32> = Vec::new();
+        let ys_slice: &[i32] = if holes.len() <= 32 {
+            let mut n = 0usize;
+            stack_ys[n] = y0;
+            n += 1;
+            stack_ys[n] = y1;
+            n += 1;
+            for h in holes {
+                let hy0 = h.y.clamp(y0, y1);
+                let hy1 = (h.y + h.h).clamp(y0, y1);
+                if hy0 < hy1 {
+                    stack_ys[n] = hy0;
+                    n += 1;
+                    stack_ys[n] = hy1;
+                    n += 1;
+                }
+            }
+            stack_ys[..n].sort_unstable();
+            let mut u = 1usize;
+            for i in 1..n {
+                if stack_ys[i] != stack_ys[u - 1] {
+                    stack_ys[u] = stack_ys[i];
+                    u += 1;
+                }
+            }
+            &stack_ys[..u]
+        } else {
+            heap_ys.reserve(holes.len() * 2 + 2);
+            heap_ys.push(y0);
+            heap_ys.push(y1);
+            for h in holes {
+                let hy0 = h.y.clamp(y0, y1);
+                let hy1 = (h.y + h.h).clamp(y0, y1);
+                if hy0 < hy1 {
+                    heap_ys.push(hy0);
+                    heap_ys.push(hy1);
+                }
+            }
+            heap_ys.sort_unstable();
+            heap_ys.dedup();
+            &heap_ys
+        };
+        let mut stack_cuts = [(0i32, 0i32); 32];
+        let mut heap_cuts: Vec<(i32, i32)> = Vec::new();
+        for w in ys_slice.windows(2) {
+            let (by0, by1) = (w[0], w[1]);
+            if by0 >= by1 {
+                continue;
+            }
+            let cuts: &[(i32, i32)] = if holes.len() <= 32 {
+                let mut nc = 0usize;
+                for h in holes {
+                    if h.y <= by0 && by0 < h.y + h.h {
+                        let a = h.x.max(x0);
+                        let b = (h.x + h.w).min(x1);
+                        if a < b {
+                            stack_cuts[nc] = (a, b);
+                            nc += 1;
+                        }
+                    }
+                }
+                stack_cuts[..nc].sort_unstable();
+                &stack_cuts[..nc]
+            } else {
+                heap_cuts.clear();
+                for h in holes {
+                    if h.y <= by0 && by0 < h.y + h.h {
+                        let a = h.x.max(x0);
+                        let b = (h.x + h.w).min(x1);
+                        if a < b {
+                            heap_cuts.push((a, b));
+                        }
+                    }
+                }
+                heap_cuts.sort_unstable();
+                &heap_cuts
+            };
             let mut x = x0;
-            for &(a, b) in &cuts {
+            let width = self.width as usize;
+            let bh = (by1 - by0) as usize;
+            for &(a, b) in cuts {
                 if a > x {
-                    self.pixels[row + x as usize..row + a as usize].fill(color);
+                    let span = (a - x) as usize;
+                    let total = span * bh;
+                    if total >= 1_000_000 {
+                        FillPool::global().fill_rect(&mut self.pixels, width, x as usize, span, by0 as usize, by1 as usize, color, total >= 4_000_000);
+                    } else {
+                        #[cfg(target_arch = "x86_64")]
+                        if span >= 32 && has_avx2() {
+                            unsafe { fill_rect_avx2(self.pixels.as_mut_ptr(), width, x as usize, span, by0 as usize, by1 as usize, color, false) };
+                        } else {
+                            for y in by0 as usize..by1 as usize {
+                                let row = y * width;
+                                self.pixels[row + x as usize..row + a as usize].fill(color);
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        for y in by0 as usize..by1 as usize {
+                            let row = y * width;
+                            self.pixels[row + x as usize..row + a as usize].fill(color);
+                        }
+                    }
                 }
                 x = x.max(b);
             }
             if x < x1 {
-                self.pixels[row + x as usize..row + x1 as usize].fill(color);
+                let span = (x1 - x) as usize;
+                let total = span * bh;
+                if total >= 1_000_000 {
+                    FillPool::global().fill_rect(&mut self.pixels, width, x as usize, span, by0 as usize, by1 as usize, color, total >= 4_000_000);
+                } else {
+                    #[cfg(target_arch = "x86_64")]
+                    if span >= 32 && has_avx2() {
+                        unsafe { fill_rect_avx2(self.pixels.as_mut_ptr(), width, x as usize, span, by0 as usize, by1 as usize, color, false) };
+                    } else {
+                        for y in by0 as usize..by1 as usize {
+                            let row = y * width;
+                            self.pixels[row + x as usize..row + x1 as usize].fill(color);
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    for y in by0 as usize..by1 as usize {
+                        let row = y * width;
+                        self.pixels[row + x as usize..row + x1 as usize].fill(color);
+                    }
+                }
             }
         }
     }
@@ -1774,37 +2054,52 @@ impl Canvas {
                 return;
             }
             let s = &mut canvas.pixels[row + a as usize..row + b as usize];
-            blend_span_alpha(s, color, alpha);
+            if alpha >= 255 {
+                fill_u32_single(s, color, false);
+            } else {
+                blend_span_alpha(s, color, alpha);
+            }
         };
+        let outer2 = (rad + 0.5) * (rad + 0.5);
+        let inner2 = (rad - 0.5).max(0.0) * (rad - 0.5).max(0.0);
         for y in y0..y1 {
             let row = (y * self.width) as usize;
             let cov_y = covered(y);
             let dy = if y < r.y + radius { (r.y + radius) as f32 - (y as f32 + 0.5) } else if y >= r.y + r.h - radius { (y as f32 + 0.5) - (r.y + r.h - radius) as f32 } else { 0.0 };
-            // In a corner's rows, the pixels left and right of the straight
-            // stretch one by one; else the row is straight end to end.
-            let (left, right) = if dy > 0.0 { ((r.x + radius).clamp(x0, x1), (r.x + r.w - radius).clamp(x0, x1)) } else { (x0, x1) };
-            let outer2 = (rad + 0.5) * (rad + 0.5);
-            let inner2 = (rad - 0.5).max(0.0) * (rad - 0.5).max(0.0);
-            for x in (x0..left).chain(right..x1) {
-                let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 };
-                let cover = if dx > 0.0 {
-                    let d2 = dx * dx + dy * dy;
-                    if d2 >= outer2 {
-                        continue;
-                    } else if d2 <= inner2 {
-                        1.0
+            let (left, right) = if dy > 0.0 {
+                let dy2 = dy * dy;
+                let dx_out = (outer2 - dy2).max(0.0).sqrt();
+                let dx_in = (inner2 - dy2).max(0.0).sqrt();
+                let l_cx = (r.x + radius) as f32;
+                let r_cx = (r.x + r.w - radius) as f32;
+                let l_out = ((l_cx - 0.5 - dx_out).floor() as i32).clamp(x0, x1);
+                let l_in = ((l_cx - 0.5 - dx_in).ceil() as i32 + 1).min(r.x + radius).clamp(l_out, x1);
+                let r_in = ((r_cx - 0.5 + dx_in).floor() as i32).max(r.x + r.w - radius).clamp(l_in, x1);
+                let r_out = ((r_cx - 0.5 + dx_out).ceil() as i32 + 1).clamp(r_in, x1);
+                for x in (l_out..l_in).chain(r_in..r_out) {
+                    let dx = if x < r.x + radius { l_cx - (x as f32 + 0.5) } else { (x as f32 + 0.5) - r_cx };
+                    let cover = if dx > 0.0 {
+                        let d2 = dx * dx + dy2;
+                        if d2 >= outer2 {
+                            continue;
+                        } else if d2 <= inner2 {
+                            1.0
+                        } else {
+                            (rad + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
+                        }
                     } else {
-                        (rad + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
+                        1.0
+                    };
+                    let a = (cover * alpha as f32) as u32;
+                    if a > 0 && !cov_y.is_some_and(|(a0, b0)| x >= a0 && x < b0) {
+                        let p = &mut self.pixels[row + x as usize];
+                        *p = blend(*p, color, a);
                     }
-                } else {
-                    1.0
-                };
-                let a = (cover * alpha as f32) as u32;
-                if a > 0 && !cov_y.is_some_and(|(a0, b0)| x >= a0 && x < b0) {
-                    let p = &mut self.pixels[row + x as usize];
-                    *p = blend(*p, color, a);
                 }
-            }
+                (l_in, r_in)
+            } else {
+                (x0, x1)
+            };
             match cov_y {
                 Some((a0, b0)) => {
                     span(self, row, left, a0.clamp(left, right));
@@ -1825,10 +2120,14 @@ impl Canvas {
         }
         let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
         let rad = radius as f32;
+        let outer2 = (rad + 0.5) * (rad + 0.5);
+        let inner2 = (rad - 0.5).max(0.0) * (rad - 0.5).max(0.0);
         let (x0, y0, x1, y1) = self.bounds(r);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let l_cx = (r.x + radius) as f32;
+        let r_cx = (r.x + r.w - radius) as f32;
         for y in y0..y1 {
             let t = ((y - r.y) as f32 + 0.5) / r.h as f32;
             let mut color = blend(top, bottom, (t * 255.0) as u32);
@@ -1840,19 +2139,35 @@ impl Canvas {
             let dy = if y < r.y + radius { (r.y + radius) as f32 - (y as f32 + 0.5) } else if y >= r.y + r.h - radius { (y as f32 + 0.5) - (r.y + r.h - radius) as f32 } else { 0.0 };
             let row = (y * self.width) as usize;
             if dy > 0.0 {
-                let left = (r.x + radius).clamp(x0, x1);
-                let right = (r.x + r.w - radius).clamp(x0, x1);
-                for x in (x0..left).chain(right..x1) {
-                    let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 };
-                    let cover = if dx > 0.0 { (rad + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 };
+                let dy2 = dy * dy;
+                let dx_out = (outer2 - dy2).max(0.0).sqrt();
+                let dx_in = (inner2 - dy2).max(0.0).sqrt();
+                let l_out = ((l_cx - 0.5 - dx_out).floor() as i32).clamp(x0, x1);
+                let l_in = ((l_cx - 0.5 - dx_in).ceil() as i32 + 1).min(r.x + radius).clamp(l_out, x1);
+                let r_in = ((r_cx - 0.5 + dx_in).floor() as i32).max(r.x + r.w - radius).clamp(l_in, x1);
+                let r_out = ((r_cx - 0.5 + dx_out).ceil() as i32 + 1).clamp(r_in, x1);
+                for x in (l_out..l_in).chain(r_in..r_out) {
+                    let dx = if x < r.x + radius { l_cx - (x as f32 + 0.5) } else { (x as f32 + 0.5) - r_cx };
+                    let cover = if dx > 0.0 {
+                        let d2 = dx * dx + dy2;
+                        if d2 >= outer2 {
+                            continue;
+                        } else if d2 <= inner2 {
+                            1.0
+                        } else {
+                            (rad + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
+                        }
+                    } else {
+                        1.0
+                    };
                     let a = (cover * 255.0) as u32;
                     if a > 0 {
                         let p = &mut self.pixels[row + x as usize];
                         *p = blend(*p, color, a);
                     }
                 }
-                if left < right {
-                    self.pixels[row + left as usize..row + right as usize].fill(color);
+                if l_in < r_in {
+                    self.pixels[row + l_in as usize..row + r_in as usize].fill(color);
                 }
             } else {
                 self.pixels[row + x0 as usize..row + x1 as usize].fill(color);
@@ -1873,10 +2188,20 @@ impl Canvas {
         let reach = outer.ceil() as i32 + 1;
         let r = Rect { x: cx.floor() as i32 - reach, y: cy.floor() as i32 - reach, w: 2 * reach + 1, h: 2 * reach + 1 };
         let (x0, y0, x1, y1) = self.bounds(r);
+        let outer2 = (outer + 0.5) * (outer + 0.5);
+        let hole_r = (inner - 0.5).max(0.0);
+        let hole2 = if inner > 0.0 { hole_r * hole_r } else { -1.0 };
         for y in y0..y1 {
             let row = (y * self.width) as usize;
+            let dy = y as f32 + 0.5 - cy;
+            let dy2 = dy * dy;
             for x in x0..x1 {
-                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                let dx = x as f32 + 0.5 - cx;
+                let d2 = dx * dx + dy2;
+                if d2 >= outer2 || (inner > 0.0 && d2 <= hole2) {
+                    continue;
+                }
+                let d = d2.sqrt();
                 let cover = (outer + 0.5 - d).clamp(0.0, 1.0) * if inner > 0.0 { (d - inner + 0.5).clamp(0.0, 1.0) } else { 1.0 };
                 let a = (cover * 255.0) as u32;
                 if a > 0 {
@@ -1901,6 +2226,9 @@ impl Canvas {
         self.fill(Rect { x: r.x, y: r.y + radius, w: 1, h: r.h - 2 * radius }, edge);
         self.fill(Rect { x: r.x + r.w - 1, y: r.y + radius, w: 1, h: r.h - 2 * radius }, edge);
         let rad = radius as f32;
+        let outer2 = (rad + 0.5) * (rad + 0.5);
+        let inner_r = (rad - 1.5).max(0.0);
+        let inner2 = inner_r * inner_r;
         // Each corner's square, and the center of its curve.
         let corners = [
             (r.x, r.y, (r.x + radius) as f32, (r.y + radius) as f32),
@@ -1911,14 +2239,22 @@ impl Canvas {
         for (sx, sy, cx, cy) in corners {
             for y in sy.max(0)..(sy + radius).min(self.height) {
                 let row = (y * self.width) as usize;
+                let dy = (y as f32 + 0.5) - cy;
+                let dy2 = dy * dy;
                 for x in sx.max(0)..(sx + radius).min(self.width) {
-                    let (dx, dy) = ((x as f32 + 0.5) - cx, (y as f32 + 0.5) - cy);
-                    let d = (dx * dx + dy * dy).sqrt();
-                    // How much of the pixel is on the card, and how much
-                    // inside its edge line.
+                    let dx = (x as f32 + 0.5) - cx;
+                    let d2 = dx * dx + dy2;
+                    if d2 <= inner2 {
+                        continue;
+                    }
+                    let p = &mut self.pixels[row + x as usize];
+                    if d2 >= outer2 {
+                        *p = ground;
+                        continue;
+                    }
+                    let d = d2.sqrt();
                     let on = (rad + 0.5 - d).clamp(0.0, 1.0);
                     let inside = (rad - 0.5 - d).clamp(0.0, 1.0);
-                    let p = &mut self.pixels[row + x as usize];
                     *p = blend(*p, edge, ((1.0 - inside) * 255.0) as u32);
                     *p = blend(*p, ground, ((1.0 - on) * 255.0) as u32);
                 }
@@ -1954,13 +2290,30 @@ impl Canvas {
         if corner == 0 {
             return;
         }
-        let inside = |x: i32, y: i32, q: Rect, rad: i32| -> f32 {
+        let orad_f = orad as f32;
+        let o_out2 = (orad_f + 0.5) * (orad_f + 0.5);
+        let o_in2 = (orad_f - 0.5).max(0.0) * (orad_f - 0.5).max(0.0);
+        let irad_f = irad as f32;
+        let i_out2 = (irad_f + 0.5) * (irad_f + 0.5);
+        let i_in2 = (irad_f - 0.5).max(0.0) * (irad_f - 0.5).max(0.0);
+        let inside = |x: i32, y: i32, q: Rect, rad: i32, rad_f: f32, out2: f32, in2: f32| -> f32 {
             if x < q.x || x >= q.x + q.w || y < q.y || y >= q.y + q.h {
                 return 0.0;
             }
             let dx = if x < q.x + rad { (q.x + rad) as f32 - (x as f32 + 0.5) } else if x >= q.x + q.w - rad { (x as f32 + 0.5) - (q.x + q.w - rad) as f32 } else { 0.0 };
             let dy = if y < q.y + rad { (q.y + rad) as f32 - (y as f32 + 0.5) } else if y >= q.y + q.h - rad { (y as f32 + 0.5) - (q.y + q.h - rad) as f32 } else { 0.0 };
-            if dx > 0.0 && dy > 0.0 { (rad as f32 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) } else { 1.0 }
+            if dx > 0.0 && dy > 0.0 {
+                let d2 = dx * dx + dy * dy;
+                if d2 >= out2 {
+                    0.0
+                } else if d2 <= in2 {
+                    1.0
+                } else {
+                    (rad_f + 0.5 - d2.sqrt()).clamp(0.0, 1.0)
+                }
+            } else {
+                1.0
+            }
         };
         let corners = [
             Rect { x: r.x, y: r.y, w: corner, h: corner },
@@ -1973,7 +2326,11 @@ impl Canvas {
             for y in cy0..cy1 {
                 let row = (y * self.width) as usize;
                 for x in cx0..cx1 {
-                    let a = (inside(x, y, r, orad) - inside(x, y, inner, irad)).clamp(0.0, 1.0);
+                    let o = inside(x, y, r, orad, orad_f, o_out2, o_in2);
+                    if o == 0.0 {
+                        continue;
+                    }
+                    let a = (o - inside(x, y, inner, irad, irad_f, i_out2, i_in2)).clamp(0.0, 1.0);
                     if a > 0.0 {
                         let p = &mut self.pixels[row + x as usize];
                         *p = blend(*p, color, (a * 255.0) as u32);
@@ -1997,18 +2354,21 @@ impl Canvas {
         let max_y = self.height - 1;
         let stride = self.width as usize;
 
-        // Precompute `x -> sx` lookup table once (eliminates W*H divisions & clamps).
-        let mut stack_sx = [0i32; 1024];
+        // Precompute `x -> sx` lookup table once (uninitialized stack buffer avoids 4 KB memset).
+        let mut stack_sx = [std::mem::MaybeUninit::<i32>::uninit(); 1024];
         let mut heap_sx: Vec<i32> = Vec::new();
-        let sx_lut: &mut [i32] = if wu <= stack_sx.len() {
-            &mut stack_sx[..wu]
+        let sx_lut: &[i32] = if wu <= stack_sx.len() {
+            for x in 0..wu {
+                stack_sx[x].write((r.x + x as i32 * r.w / width).clamp(0, max_x));
+            }
+            unsafe { std::slice::from_raw_parts(stack_sx.as_ptr() as *const i32, wu) }
         } else {
-            heap_sx.resize(wu, 0);
-            &mut heap_sx
+            heap_sx.reserve(wu);
+            for x in 0..wu {
+                heap_sx.push((r.x + x as i32 * r.w / width).clamp(0, max_x));
+            }
+            &heap_sx
         };
-        for x in 0..wu {
-            sx_lut[x] = (r.x + x as i32 * r.w / width).clamp(0, max_x);
-        }
 
         let mut out: Vec<u32> = Vec::with_capacity(total);
         // SAFETY: `sx_lut[x] in [0, self.width)` and `sy in [0, self.height)`, so
@@ -2115,9 +2475,49 @@ impl Canvas {
         let pw_usize = pw as usize;
         let width = self.width as usize;
 
-        // 1:1 unscaled fast path (no gather or LUT needed).
+        // 1:1 unscaled fast path (single AVX2 entry for the entire rectangle).
         if sw == dw && sh == dh {
             let sx0 = (src.0 as i64 + (x0 - dest.x) as i64) as usize;
+            let sy0 = (src.1 as i64 + (y0 - dest.y) as i64) as usize;
+            let rows = (y1 - y0) as usize;
+            if sx0 < pw_usize {
+                let avail = (pw_usize - sx0).min(span_w);
+                let max_rows = if sy0 * pw_usize < pixels.len() {
+                    ((pixels.len() - sy0 * pw_usize) / pw_usize).min(rows)
+                } else {
+                    0
+                };
+                // Only the x86_64 path needs them (an ARM build, a phone).
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = (avail, max_rows);
+                #[cfg(target_arch = "x86_64")]
+                if max_rows > 0 && avail >= 8 && has_avx2() {
+                    unsafe {
+                        blend_argb_rect_avx2(
+                            self.pixels.as_mut_ptr().add(y0 as usize * width + x0 as usize),
+                            width,
+                            pixels.as_ptr().add(sy0 * pw_usize + sx0),
+                            pw_usize,
+                            avail,
+                            max_rows,
+                        );
+                    }
+                    if max_rows == rows {
+                        return;
+                    }
+                    for y in (y0 + max_rows as i32)..y1 {
+                        let sy = (src.1 as i64 + (y - dest.y) as i64) as usize;
+                        let srow = sy * pw_usize;
+                        if srow >= pixels.len() { continue; }
+                        let src_row_end = pixels.len().min(srow + pw_usize);
+                        if sx0 >= src_row_end - srow { continue; }
+                        let av = (src_row_end - srow - sx0).min(span_w);
+                        let drow = y as usize * width + x0 as usize;
+                        blend_argb_row_fast(&mut self.pixels[drow..drow + av], &pixels[srow + sx0..srow + sx0 + av]);
+                    }
+                    return;
+                }
+            }
             for y in y0..y1 {
                 let sy = (src.1 as i64 + (y - dest.y) as i64) as usize;
                 let srow = sy * pw_usize;
@@ -2137,53 +2537,69 @@ impl Canvas {
             return;
         }
 
-        // Precompute `x -> sx` lookup table on stack (zero heap alloc for <= 4096 px wide).
-        let mut stack_sx = [0i32; 4096];
+        // Precompute `x -> sx` lookup table on uninitialized stack buffer (eliminates 16 KB memset).
+        let mut stack_sx = [std::mem::MaybeUninit::<i32>::uninit(); 4096];
         let mut heap_sx: Vec<i32> = Vec::new();
-        let sx_lut: &mut [i32] = if span_w <= stack_sx.len() {
-            &mut stack_sx[..span_w]
-        } else {
-            heap_sx.resize(span_w, 0);
-            &mut heap_sx
-        };
         let mut valid_w = 0usize;
-        for (i, x) in (x0..x1).enumerate() {
-            let sx = (src.0 as i64 + (x - dest.x) as i64 * sw / dw) as usize;
-            if sx < pw_usize {
-                sx_lut[i] = sx as i32;
-                valid_w = i + 1;
-            } else {
-                break;
+        let sx_lut: &[i32] = if span_w <= stack_sx.len() {
+            for (i, x) in (x0..x1).enumerate() {
+                let sx = (src.0 as i64 + (x - dest.x) as i64 * sw / dw) as usize;
+                if sx < pw_usize {
+                    stack_sx[i].write(sx as i32);
+                    valid_w = i + 1;
+                } else {
+                    break;
+                }
             }
-        }
+            unsafe { std::slice::from_raw_parts(stack_sx.as_ptr() as *const i32, valid_w) }
+        } else {
+            heap_sx.reserve(span_w);
+            for x in x0..x1 {
+                let sx = (src.0 as i64 + (x - dest.x) as i64 * sw / dw) as usize;
+                if sx < pw_usize {
+                    heap_sx.push(sx as i32);
+                    valid_w += 1;
+                } else {
+                    break;
+                }
+            }
+            &heap_sx
+        };
         if valid_w == 0 {
             return;
         }
-        let sx_lut = &sx_lut[..valid_w];
 
         // Single-pass AVX2 scaled blit path (single AVX2 entry for the entire image,
         // precomputed `vpermd` relative shuffle indices for upscaling, 2x-unrolled).
         #[cfg(target_arch = "x86_64")]
         if valid_w >= 8 && has_avx2() {
-            let mut stack_rel = [0i32; 4096];
+            let mut stack_rel = [std::mem::MaybeUninit::<i32>::uninit(); 4096];
             let mut heap_rel: Vec<i32> = Vec::new();
             let upscaling = sw <= dw;
             let rel_lut: &[i32] = if upscaling {
-                let rel_buf: &mut [i32] = if valid_w <= stack_rel.len() {
-                    &mut stack_rel[..valid_w]
-                } else {
-                    heap_rel.resize(valid_w, 0);
-                    &mut heap_rel
-                };
-                let mut i = 0usize;
-                while i + 8 <= valid_w {
-                    let b = sx_lut[i];
-                    for k in 0..8 {
-                        rel_buf[i + k] = sx_lut[i + k] - b;
+                let aligned_w = valid_w & !7;
+                if valid_w <= stack_rel.len() {
+                    let mut i = 0usize;
+                    while i < aligned_w {
+                        let b = sx_lut[i];
+                        for k in 0..8 {
+                            stack_rel[i + k].write(sx_lut[i + k] - b);
+                        }
+                        i += 8;
                     }
-                    i += 8;
+                    unsafe { std::slice::from_raw_parts(stack_rel.as_ptr() as *const i32, aligned_w) }
+                } else {
+                    heap_rel.resize(aligned_w, 0);
+                    let mut i = 0usize;
+                    while i < aligned_w {
+                        let b = sx_lut[i];
+                        for k in 0..8 {
+                            heap_rel[i + k] = sx_lut[i + k] - b;
+                        }
+                        i += 8;
+                    }
+                    &heap_rel
                 }
-                rel_buf
             } else {
                 &[]
             };
@@ -2252,12 +2668,19 @@ impl Canvas {
 
     /// A floating panel, as jog draws its menus: a soft shadow, a thin
     /// edge, and a faint light along the top.
+    /// Uses a 1-pass bit-exact composed shadow LUT (touching every shadow pixel
+    /// once instead of 8 sequential RMW passes).
     pub fn panel(&mut self, r: Rect, radius: i32, fill: u32, edge: u32) {
         let spread = (radius * 3 / 2).clamp(6, 16);
-        for i in (1..=spread).step_by(2) {
-            let s = Rect { x: r.x - i, y: r.y - i + spread / 3, w: r.w + 2 * i, h: r.h + 2 * i };
-            // Not under the panel itself, which covers it whole.
-            self.round_fill_except(s, radius + i, 0x000000, (28 * (spread - i + 1) / spread) as u32, Some((r, radius)));
+        let drop_y = spread / 3;
+        if radius >= 0 && radius <= r.w / 2 && radius <= r.h / 2 {
+            self.panel_shadow_fast(r, radius, spread, drop_y);
+        } else {
+            for i in (1..=spread).step_by(2) {
+                let s = Rect { x: r.x - i, y: r.y - i + drop_y, w: r.w + 2 * i, h: r.h + 2 * i };
+                // Not under the panel itself, which covers it whole.
+                self.round_fill_except(s, radius + i, 0x000000, (28 * (spread - i + 1) / spread) as u32, Some((r, radius)));
+            }
         }
         let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
         if inner.w > 0 && inner.h > 0 && radius > 1 {
@@ -2269,6 +2692,210 @@ impl Canvas {
         self.round_fill(Rect { x: r.x + radius, y: r.y + 1, w: r.w - 2 * radius, h: 1 }, 0, 0xFFFFFF, 18);
     }
 
+    /// 1-pass bit-exact panel drop shadow: composes all `<= 8` sequential
+    /// `blend(dst, 0x000000, alpha_k)` passes into exact per-channel LUTs
+    /// (preserving every intermediate `div255` rounding step), visiting each
+    /// shadow pixel once instead of up to 8 times.
+    fn panel_shadow_fast(&mut self, r: Rect, radius: i32, spread: i32, drop_y: i32) {
+        let mut alphas = [0u32; 8];
+        let mut rads = [0.0f32; 8];
+        let mut outer2s = [0.0f32; 8];
+        let mut inner2s = [0.0f32; 8];
+        let mut n = 0usize;
+        let mut max_i = 0i32;
+        for i in (1..=spread).step_by(2) {
+            alphas[n] = (28 * (spread - i + 1) / spread) as u32;
+            let rad = (radius + i) as f32;
+            rads[n] = rad;
+            outer2s[n] = (rad + 0.5) * (rad + 0.5);
+            let ir = (rad - 0.5).max(0.0);
+            inner2s[n] = ir * ir;
+            max_i = i;
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        let outer = Rect { x: r.x - max_i, y: r.y - max_i + drop_y, w: r.w + 2 * max_i, h: r.h + 2 * max_i };
+        let (sx0, sy0, sx1, sy1) = self.bounds(outer);
+        if sx0 >= sx1 || sy0 >= sy1 {
+            return;
+        }
+        let mut luts = [[0u8; 256]; 8];
+        {
+            let inv = 255 - alphas[n - 1];
+            for c in 0..256 {
+                luts[n - 1][c] = div255(c as u32 * inv) as u8;
+            }
+        }
+        for k in (0..n - 1).rev() {
+            let inv = 255 - alphas[k];
+            for c in 0..256 {
+                let v = div255(c as u32 * inv) as usize;
+                luts[k][c] = luts[k + 1][v];
+            }
+        }
+        #[inline(always)]
+        fn apply_lut(px: u32, lut: &[u8; 256]) -> u32 {
+            unsafe {
+                let r = *lut.get_unchecked(((px >> 16) & 0xFF) as usize) as u32;
+                let g = *lut.get_unchecked(((px >> 8) & 0xFF) as usize) as u32;
+                let b = *lut.get_unchecked((px & 0xFF) as usize) as u32;
+                (r << 16) | (g << 8) | b
+            }
+        }
+        #[inline(always)]
+        fn apply_lut_span(pixels: &mut [u32], lut: &[u8; 256]) {
+            let len = pixels.len();
+            let ptr = pixels.as_mut_ptr();
+            let mut i = 0usize;
+            unsafe {
+                while i + 4 <= len {
+                    *ptr.add(i) = apply_lut(*ptr.add(i), lut);
+                    *ptr.add(i + 1) = apply_lut(*ptr.add(i + 1), lut);
+                    *ptr.add(i + 2) = apply_lut(*ptr.add(i + 2), lut);
+                    *ptr.add(i + 3) = apply_lut(*ptr.add(i + 3), lut);
+                    i += 4;
+                }
+                while i < len {
+                    *ptr.add(i) = apply_lut(*ptr.add(i), lut);
+                    i += 1;
+                }
+            }
+        }
+
+        let width = self.width as usize;
+        let l_cx = (r.x + radius) as f32;
+        let r_cx = (r.x + r.w - radius) as f32;
+        let t_cy = (r.y + drop_y + radius) as f32;
+        let b_cy = (r.y + r.h + drop_y - radius) as f32;
+        let left = (r.x + radius).clamp(sx0, sx1);
+        let right = (r.x + r.w - radius).clamp(sx0, sx1);
+        let max_outer2 = outer2s[n - 1];
+
+        for y in sy0..sy1 {
+            let row = y as usize * width;
+            let cov_y = if y >= r.y && y < r.y + r.h {
+                let inset = if y < r.y + radius || y >= r.y + r.h - radius { radius } else { 0 };
+                Some((r.x + inset, r.x + r.w - inset))
+            } else {
+                None
+            };
+            let dy = if y < r.y + drop_y + radius {
+                t_cy - (y as f32 + 0.5)
+            } else if y >= r.y + r.h + drop_y - radius {
+                (y as f32 + 0.5) - b_cy
+            } else {
+                0.0
+            };
+
+            if dy == 0.0 {
+                let apply_x_range = |pixels: &mut [u32], a: i32, b: i32| {
+                    if a >= b {
+                        return;
+                    }
+                    let lo_end = b.min(r.x);
+                    for x in a..lo_end {
+                        let k = ((r.x - x) as usize) >> 1;
+                        if k < n {
+                            let p = &mut pixels[row + x as usize];
+                            *p = apply_lut(*p, &luts[k]);
+                        }
+                    }
+                    let mid_a = a.max(r.x);
+                    let mid_b = b.min(r.x + r.w);
+                    if mid_a < mid_b {
+                        apply_lut_span(&mut pixels[row + mid_a as usize..row + mid_b as usize], &luts[0]);
+                    }
+                    let hi_start = a.max(r.x + r.w);
+                    for x in hi_start..b {
+                        let k = ((x - (r.x + r.w) + 1) as usize) >> 1;
+                        if k < n {
+                            let p = &mut pixels[row + x as usize];
+                            *p = apply_lut(*p, &luts[k]);
+                        }
+                    }
+                };
+                match cov_y {
+                    Some((a0, b0)) => {
+                        apply_x_range(&mut self.pixels, sx0, a0.clamp(sx0, sx1));
+                        apply_x_range(&mut self.pixels, b0.clamp(sx0, sx1), sx1);
+                    }
+                    None => apply_x_range(&mut self.pixels, sx0, sx1),
+                }
+                continue;
+            }
+
+            let d_y = if y < r.y + drop_y {
+                r.y + drop_y - y
+            } else if y >= r.y + r.h + drop_y {
+                y - (r.y + r.h + drop_y) + 1
+            } else {
+                0
+            };
+            let k_row = if d_y <= 0 { 0 } else { (d_y as usize) >> 1 };
+            if k_row < n {
+                let lut = &luts[k_row];
+                match cov_y {
+                    Some((a0, b0)) => {
+                        let e1 = a0.clamp(left, right);
+                        if left < e1 {
+                            apply_lut_span(&mut self.pixels[row + left as usize..row + e1 as usize], lut);
+                        }
+                        let s2 = b0.clamp(left, right);
+                        if s2 < right {
+                            apply_lut_span(&mut self.pixels[row + s2 as usize..row + right as usize], lut);
+                        }
+                    }
+                    None => {
+                        if left < right {
+                            apply_lut_span(&mut self.pixels[row + left as usize..row + right as usize], lut);
+                        }
+                    }
+                }
+            }
+
+            let dy2 = dy * dy;
+            if dy2 >= max_outer2 {
+                continue;
+            }
+            let dx_out = (max_outer2 - dy2).sqrt();
+            let l_out = ((l_cx - 0.5 - dx_out).floor() as i32).clamp(sx0, left);
+            let r_out = ((r_cx - 0.5 + dx_out).ceil() as i32 + 1).clamp(right, sx1);
+            for x in (l_out..left).chain(right..r_out) {
+                if cov_y.is_some_and(|(a0, b0)| x >= a0 && x < b0) {
+                    continue;
+                }
+                let dx = if x < r.x + radius { l_cx - (x as f32 + 0.5) } else { (x as f32 + 0.5) - r_cx };
+                let d2 = dx * dx + dy2;
+                if d2 >= max_outer2 {
+                    continue;
+                }
+                let mut k = 0usize;
+                while k < n && d2 >= outer2s[k] {
+                    k += 1;
+                }
+                if k >= n {
+                    continue;
+                }
+                let p = &mut self.pixels[row + x as usize];
+                let mut px = *p;
+                if d2 > inner2s[k] {
+                    let d = d2.sqrt();
+                    let a = ((rads[k] + 0.5 - d).clamp(0.0, 1.0) * alphas[k] as f32) as u32;
+                    if a > 0 {
+                        px = blend(px, 0x000000, a);
+                    }
+                    k += 1;
+                }
+                if k < n {
+                    px = apply_lut(px, &luts[k]);
+                }
+                *p = px;
+            }
+        }
+    }
+
     /// A glyph's coverage laid over the canvas in `color`, its cell's top
     /// left at `(x, y)`, kept inside `clip`.
     pub fn glyph(&mut self, g: &Glyph, x: i32, y: i32, color: u32, clip: Rect) {
@@ -2276,19 +2903,40 @@ impl Canvas {
             // An emoji: its own colors, laid over by their alpha.
             let (x0, y0, x1, y1) = self.bounds(clip);
             let (gx, gy) = (x + g.left, y + g.top);
-            for py in gy.max(y0)..(gy + g.height as i32).min(y1) {
-                for qx in gx.max(x0)..(gx + g.width as i32).min(x1) {
-                    let s = px[((py - gy) * g.width as i32 + (qx - gx)) as usize];
-                    let a = s >> 24;
-                    if a > 0 {
-                        let p = &mut self.pixels[(py * self.width + qx) as usize];
-                        *p = blend(*p, s & 0xFFFFFF, a);
+            let py0 = gy.max(y0);
+            let py1 = (gy + g.height as i32).min(y1);
+            let qx0 = gx.max(x0);
+            let qx1 = (gx + g.width as i32).min(x1);
+            if py0 < py1 && qx0 < qx1 {
+                let gw = g.width as usize;
+                let span = (qx1 - qx0) as usize;
+                let rows = (py1 - py0) as usize;
+                let width = self.width as usize;
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = rows;
+                #[cfg(target_arch = "x86_64")]
+                if span >= 8 && has_avx2() {
+                    unsafe {
+                        blend_argb_rect_avx2(
+                            self.pixels.as_mut_ptr().add(py0 as usize * width + qx0 as usize),
+                            width,
+                            px.as_ptr().add((py0 - gy) as usize * gw + (qx0 - gx) as usize),
+                            gw,
+                            span,
+                            rows,
+                        );
                     }
+                    return;
+                }
+                for py in py0..py1 {
+                    let srow = (py - gy) as usize * gw + (qx0 - gx) as usize;
+                    let drow = py as usize * width + qx0 as usize;
+                    blend_argb_row_fast(&mut self.pixels[drow..drow + span], &px[srow..srow + span]);
                 }
             }
             return;
         }
-        self.coverage_pair(&g.coverage, &g.coverage_lifted, g.width, g.height, x + g.left, y + g.top, color, clip, g.lcd);
+        self.coverage_pair(g.cov(), g.cov_lifted(), g.width as usize, g.height as usize, x + g.left, y + g.top, color, clip, g.lcd);
     }
 
     /// Fast pre-blended blit for a glyph known to sit cleanly on a uniform solid
@@ -2298,11 +2946,12 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub fn glyph_solid(&mut self, g: &Glyph, x: i32, y: i32, fg: u32, bg: u32, font_gen: u32, clip: Rect) {
-        if g.color.is_some() || g.coverage_lifted.len() != g.coverage.len() {
+        if g.color.is_some() {
             self.glyph(g, x, y, fg, clip);
             return;
         }
-        let (w, h) = (g.width, g.height);
+        let gcov = g.cov();
+        let (w, h) = (g.width as usize, g.height as usize);
         if w == 0 || h == 0 {
             return;
         }
@@ -2323,32 +2972,27 @@ impl Canvas {
         };
         let fg = fg & 0x00FF_FFFF;
         let bg = bg & 0x00FF_FFFF;
-        let cov_ptr = g.coverage.as_ptr() as usize;
-        let cov_len = g.coverage.len() as u32;
-        let fg_bg = (fg as u64) | ((bg as u64) << 24) | ((g.lcd as u64) << 48);
+        let cov_ptr = gcov.as_ptr() as usize;
+        let cov_len = gcov.len() as u32;
+        let fg_bg = (fg as u64) | ((bg as u64) << 24) | ((g.lcd as u64) << 48) | (((font_gen as u64) & 0x7FFF) << 49);
         let set_idx = solid_glyph_set(cov_ptr, fg_bg);
 
         let (cache_slab_ptr, offset) = if let Some(ref cache) = self.solid_cache {
-            if cache.font_gen == font_gen {
-                let set = &cache.sets[set_idx];
-                let e0 = set.ways[0];
-                if e0.cov_ptr == cov_ptr && e0.fg_bg == fg_bg && e0.cov_len == cov_len {
-                    (cache.slab.as_ptr(), e0.offset as usize)
-                } else {
-                    let e1 = set.ways[1];
-                    if e1.cov_ptr == cov_ptr && e1.fg_bg == fg_bg && e1.cov_len == cov_len {
-                        (cache.slab.as_ptr(), e1.offset as usize)
-                    } else {
-                        let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, font_gen, set_idx);
-                        (self.solid_cache.as_ref().unwrap().slab.as_ptr(), off)
-                    }
-                }
+            let set = &cache.sets[set_idx];
+            let e0 = set.ways[0];
+            if e0.cov_ptr == cov_ptr && e0.fg_bg == fg_bg && e0.cov_len == cov_len {
+                (cache.slab.as_ptr(), e0.offset as usize)
             } else {
-                let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, font_gen, set_idx);
-                (self.solid_cache.as_ref().unwrap().slab.as_ptr(), off)
+                let e1 = set.ways[1];
+                if e1.cov_ptr == cov_ptr && e1.fg_bg == fg_bg && e1.cov_len == cov_len {
+                    (cache.slab.as_ptr(), e1.offset as usize)
+                } else {
+                    let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, set_idx);
+                    (self.solid_cache.as_ref().unwrap().slab.as_ptr(), off)
+                }
             }
         } else {
-            let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, font_gen, set_idx);
+            let off = self.populate_solid_slot(g, fg, bg, fg_bg, cov_ptr, cov_len, set_idx);
             (self.solid_cache.as_ref().unwrap().slab.as_ptr(), off)
         };
 
@@ -2366,7 +3010,7 @@ impl Canvas {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn populate_solid_slot(&mut self, g: &Glyph, fg: u32, bg: u32, fg_bg: u64, cov_ptr: usize, cov_len: u32, font_gen: u32, set_idx: usize) -> usize {
+    fn populate_solid_slot(&mut self, g: &Glyph, fg: u32, bg: u32, fg_bg: u64, cov_ptr: usize, cov_len: u32, set_idx: usize) -> usize {
         let (lin, _) = tables();
         let is_light = if self.last_luma.0 == fg && self.last_luma.1 == bg {
             self.last_luma.3
@@ -2376,15 +3020,20 @@ impl Canvas {
             self.last_luma = (fg, bg, tl, light);
             light
         };
-        let fast_cov = if is_light { &g.coverage_lifted } else { &g.coverage };
-        let total = g.width * g.height;
-        let cache = self.solid_cache.get_or_insert_with(|| Box::new(SolidGlyphCache::new(font_gen)));
-        if cache.font_gen != font_gen || cache.slab.len() + total > SOLID_SLAB_MAX {
-            cache.reset(font_gen);
+        let fast_cov = if is_light { g.cov_lifted() } else { g.cov() };
+        let total = g.width as usize * g.height as usize;
+        let cache = self.solid_cache.get_or_insert_with(|| Box::new(SolidGlyphCache::new()));
+        if cache.slab.len() + total > SOLID_SLAB_MAX {
+            cache.reset();
         }
         let offset = cache.slab.len();
-        cache.slab.resize(offset + total, bg);
-        render_solid_glyph(&mut cache.slab[offset..offset + total], fast_cov, fg, bg, g.lcd);
+        cache.slab.reserve(total);
+        // SAFETY: `render_solid_glyph` overwrites every element in `0..total` before `set_len`.
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(cache.slab.as_mut_ptr().add(offset), total);
+            render_solid_glyph(dst, fast_cov, fg, bg, g.lcd);
+            cache.slab.set_len(offset + total);
+        }
         let set = &mut cache.sets[set_idx];
         let way = if set.ways[0].cov_ptr == 0 {
             0
@@ -2399,8 +3048,8 @@ impl Canvas {
         offset
     }
 
-    /// Grayscale coverage laid on in `color` (used by icons, 1 byte/pixel).
-    #[allow(clippy::too_many_arguments)]
+    /// Grayscale coverage laid on in `color` (1 byte/pixel).
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn coverage(&mut self, cov: &[u8], w: usize, h: usize, x: i32, y: i32, color: u32, clip: Rect, lcd: bool) {
         self.coverage_pair(cov, &[], w, h, x, y, color, clip, lcd);
     }
@@ -2686,8 +3335,8 @@ impl Canvas {
             let g = font.glyph(c);
             let m = g.metrics;
             if m.width > 0 && m.height > 0 {
-                let (gx, gy) = (x.round() as i32 + m.xmin, y + ascent - (m.height as i32 + m.ymin));
-                self.draw_ui_glyph(&g.coverage, &g.lifted, m.width, m.height, gx, gy, color, text_l, lin, lift, bounds, lcd);
+                let (gx, gy) = (x.round() as i32 + m.xmin as i32, y + ascent - (m.height as i32 + m.ymin as i32));
+                self.draw_ui_glyph(g.cov(), g.lifted(), m.width as usize, m.height as usize, gx, gy, color, text_l, lin, lift, bounds, lcd);
             }
             x += m.advance_width;
         }
@@ -2723,38 +3372,91 @@ impl Canvas {
             let g = font.glyph(c);
             let m = g.metrics;
             if m.width > 0 && m.height > 0 {
-                let (gx, gy) = (x.round() as i32 + m.xmin, y + ascent - (m.height as i32 + m.ymin));
-                self.draw_ui_glyph(&g.coverage, &g.lifted, m.width, m.height, gx, gy, color, text_l, lin, lift, bounds, lcd);
+                let (gx, gy) = (x.round() as i32 + m.xmin as i32, y + ascent - (m.height as i32 + m.ymin as i32));
+                self.draw_ui_glyph(g.cov(), g.lifted(), m.width as usize, m.height as usize, gx, gy, color, text_l, lin, lift, bounds, lcd);
             }
             x += m.advance_width;
         }
         x.round() as i32
     }
 
+    /// Zero-alloc text drawing for a `&[char]` slice that also returns the x
+    /// coordinate after character `cursor_idx` in one single pass (used by `TextField`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_chars_with_cursor_x(&mut self, font: &mut UiFont, chars: &[char], x0: i32, y: i32, color: u32, clip: Rect, cursor_idx: usize) -> (i32, i32) {
+        if cursor_idx == 0 {
+            let end = self.text_chars(font, chars, x0 as f32, y, color, clip);
+            return (end, x0);
+        }
+        if cursor_idx >= chars.len() {
+            let end = self.text_chars(font, chars, x0 as f32, y, color, clip);
+            return (end, end);
+        }
+        let mut acc = 0.0f32;
+        for &c in &chars[..cursor_idx] {
+            acc += font.glyph(c).metrics.advance_width;
+        }
+        let cx = x0 + acc.round() as i32;
+        let end = self.text_chars(font, chars, x0 as f32, y, color, clip);
+        (end, cx)
+    }
+
     /// Text cut to `room` pixels wide, with … where it was cut.
+    /// Single-pass width measurement + zero heap allocation when truncated.
     pub fn text_fit(&mut self, font: &mut UiFont, text: &str, x: i32, y: i32, room: i32, color: u32, clip: Rect) -> i32 {
+        let ell_w = font.glyph('…').metrics.advance_width;
         let mut total = 0.0f32;
-        for c in text.chars() {
-            total += font.glyph(c).metrics.advance_width;
+        let mut cut_end = 0usize;
+        let mut cutting = false;
+        for (idx, c) in text.char_indices() {
+            let w = font.glyph(c).metrics.advance_width;
+            total += w;
+            if !cutting {
+                if (total + ell_w).round() as i32 <= room {
+                    cut_end = idx + c.len_utf8();
+                } else {
+                    cutting = true;
+                }
+            }
         }
         if (total.round() as i32) <= room {
             return self.text(font, text, x as f32, y, color, clip);
         }
-        let ell_w = font.glyph('…').metrics.advance_width;
-        let mut acc = 0.0f32;
-        let mut end = 0usize;
-        for (idx, c) in text.char_indices() {
-            let w = font.glyph(c).metrics.advance_width;
-            if ((acc + w + ell_w).round() as i32) > room {
-                break;
+        let (ascent, lcd) = (font.ascent, font.lcd.is_some());
+        let (lin, _) = tables();
+        let color = color & 0x00FF_FFFF;
+        let text_l = luminance_fast(lin, color);
+        let lift = text_lift_fast();
+        let bounds = self.bounds(clip);
+        let mut xf = x as f32;
+        if bounds.0 >= bounds.2 || bounds.1 >= bounds.3 {
+            for c in text[..cut_end].chars().chain(std::iter::once('…')) {
+                xf += font.glyph(c).metrics.advance_width;
             }
-            acc += w;
-            end = idx + c.len_utf8();
+            return xf.round() as i32;
         }
-        let mut out = String::with_capacity(end + '…'.len_utf8());
-        out.push_str(&text[..end]);
-        out.push('…');
-        self.text(font, &out, x as f32, y, color, clip)
+        #[cfg(target_arch = "x86_64")]
+        if lcd && has_avx2() {
+            let width = self.width as usize;
+            let iter = text[..cut_end].chars().chain(std::iter::once('…'));
+            return unsafe {
+                if text_l > 1024.0 {
+                    text_iter_lcd_avx2::<true>(&mut self.pixels, width, font, iter, xf, y, color, text_l, lin, lift, bounds)
+                } else {
+                    text_iter_lcd_avx2::<false>(&mut self.pixels, width, font, iter, xf, y, color, text_l, lin, lift, bounds)
+                }
+            };
+        }
+        for c in text[..cut_end].chars().chain(std::iter::once('…')) {
+            let g = font.glyph(c);
+            let m = g.metrics;
+            if m.width > 0 && m.height > 0 {
+                let (gx, gy) = (xf.round() as i32 + m.xmin as i32, y + ascent - (m.height as i32 + m.ymin as i32));
+                self.draw_ui_glyph(g.cov(), g.lifted(), m.width as usize, m.height as usize, gx, gy, color, text_l, lin, lift, bounds, lcd);
+            }
+            xf += m.advance_width;
+        }
+        xf.round() as i32
     }
 }
 
@@ -2892,14 +3594,20 @@ unsafe fn round_fill_except_avx2(
             0.0
         };
         let (left, right) = if dy > 0.0 {
-            let left = (r.x + radius).clamp(x0, x1);
-            let right = (r.x + r.w - radius).clamp(x0, x1);
             let dy2 = dy * dy;
-            for x in (x0..left).chain(right..x1) {
+            let dx_out = (outer2 - dy2).max(0.0).sqrt();
+            let dx_in = (inner2 - dy2).max(0.0).sqrt();
+            let l_cx = (r.x + radius) as f32;
+            let r_cx = (r.x + r.w - radius) as f32;
+            let l_out = ((l_cx - 0.5 - dx_out).floor() as i32).clamp(x0, x1);
+            let l_in = ((l_cx - 0.5 - dx_in).ceil() as i32 + 1).min(r.x + radius).clamp(l_out, x1);
+            let r_in = ((r_cx - 0.5 + dx_in).floor() as i32).max(r.x + r.w - radius).clamp(l_in, x1);
+            let r_out = ((r_cx - 0.5 + dx_out).ceil() as i32 + 1).clamp(r_in, x1);
+            for x in (l_out..l_in).chain(r_in..r_out) {
                 if cov_y.is_some_and(|(a0, b0)| x >= a0 && x < b0) {
                     continue;
                 }
-                let dx = if x < r.x + radius { (r.x + radius) as f32 - (x as f32 + 0.5) } else { (x as f32 + 0.5) - (r.x + r.w - radius) as f32 };
+                let dx = if x < r.x + radius { l_cx - (x as f32 + 0.5) } else { (x as f32 + 0.5) - r_cx };
                 let cover = if dx > 0.0 {
                     let d2 = dx * dx + dy2;
                     if d2 >= outer2 {
@@ -2918,7 +3626,7 @@ unsafe fn round_fill_except_avx2(
                     *p = blend(*p, color, a);
                 }
             }
-            (left, right)
+            (l_in, r_in)
         } else {
             (x0, x1)
         };
@@ -3161,12 +3869,124 @@ unsafe fn blend_blit_rect_avx2(mut d: *mut u32, dst_stride: usize, mut s: *const
             _mm256_storeu_si256(d.add(i) as *mut __m256i, _mm256_or_si256(r0_rb, r0_g));
             i += 8;
         }
+        if i + 4 <= span {
+            let v128_128 = _mm256_castsi256_si128(v128);
+            let v257_128 = _mm256_castsi256_si128(v257);
+            let va_128 = _mm256_castsi256_si128(va);
+            let vinv_128 = _mm256_castsi256_si128(vinv);
+            let mask_rb_128 = _mm256_castsi256_si128(mask_rb);
+            let mask_g_128 = _mm256_castsi256_si128(mask_g);
+            let d0 = _mm_loadu_si128(d.add(i) as *const __m128i);
+            let s0 = _mm_loadu_si128(s.add(i) as *const __m128i);
+            let d0_rb = _mm_and_si128(d0, mask_rb_128);
+            let s0_rb = _mm_and_si128(s0, mask_rb_128);
+            let d0_g = _mm_and_si128(_mm_srli_epi16(d0, 8), mask_g_128);
+            let s0_g = _mm_and_si128(_mm_srli_epi16(s0, 8), mask_g_128);
+            let p0_rb = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(s0_rb, va_128), _mm_mullo_epi16(d0_rb, vinv_128)), v128_128);
+            let p0_g = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(s0_g, va_128), _mm_mullo_epi16(d0_g, vinv_128)), v128_128);
+            let r0_rb = _mm_mulhi_epu16(p0_rb, v257_128);
+            let r0_g = _mm_slli_epi16(_mm_mulhi_epu16(p0_g, v257_128), 8);
+            _mm_storeu_si128(d.add(i) as *mut __m128i, _mm_or_si128(r0_rb, r0_g));
+            i += 4;
+        }
         while i < span {
             *d.add(i) = blend(*d.add(i), *s.add(i), alpha);
             i += 1;
         }
         d = d.add(dst_stride);
         s = s.add(src_stride);
+    }
+}
+
+/// Single-entry 2x-unrolled AVX2 ARGB rectangle blender (eliminates per-row `vzeroupper`
+/// and uses 1-op `mulhi_epu16(p, 257)`). Used for 1:1 `Canvas::picture` and color emoji.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_argb_rect_avx2(mut dst: *mut u32, dst_stride: usize, mut src: *const u32, src_stride: usize, len: usize, rows: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let v128 = _mm256_set1_epi16(128);
+    let v257 = _mm256_set1_epi16(257);
+    let rgb_mask = _mm256_set1_epi32(0x00FF_FFFF);
+    let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let shuf_alpha = _mm256_setr_epi8(
+        3, 3, 3, -1, 7, 7, 7, -1, 11, 11, 11, -1, 15, 15, 15, -1,
+        3, 3, 3, -1, 7, 7, 7, -1, 11, 11, 11, -1, 15, 15, 15, -1,
+    );
+    for _ in 0..rows {
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let s0 = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let s1 = _mm256_loadu_si256(src.add(i + 8) as *const __m256i);
+            let a0_b = _mm256_and_si256(s0, alpha_mask);
+            let a1_b = _mm256_and_si256(s1, alpha_mask);
+            let both_op = _mm256_and_si256(_mm256_cmpeq_epi32(a0_b, alpha_mask), _mm256_cmpeq_epi32(a1_b, alpha_mask));
+            if _mm256_movemask_epi8(both_op) == -1 {
+                _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_and_si256(s0, rgb_mask));
+                _mm256_storeu_si256(dst.add(i + 8) as *mut __m256i, _mm256_and_si256(s1, rgb_mask));
+            } else {
+                for (s8, a_bytes, off) in [(s0, a0_b, i), (s1, a1_b, i + 8)] {
+                    if _mm256_movemask_epi8(_mm256_cmpeq_epi32(a_bytes, alpha_mask)) == -1 {
+                        _mm256_storeu_si256(dst.add(off) as *mut __m256i, _mm256_and_si256(s8, rgb_mask));
+                    } else if _mm256_testz_si256(a_bytes, a_bytes) == 0 {
+                        let d8 = _mm256_and_si256(_mm256_loadu_si256(dst.add(off) as *const __m256i), rgb_mask);
+                        let s_rgb = _mm256_and_si256(s8, rgb_mask);
+                        let a8 = _mm256_shuffle_epi8(s8, shuf_alpha);
+                        let d_lo = _mm256_unpacklo_epi8(d8, zero);
+                        let d_hi = _mm256_unpackhi_epi8(d8, zero);
+                        let s_lo = _mm256_unpacklo_epi8(s_rgb, zero);
+                        let s_hi = _mm256_unpackhi_epi8(s_rgb, zero);
+                        let a_lo = _mm256_unpacklo_epi8(a8, zero);
+                        let a_hi = _mm256_unpackhi_epi8(a8, zero);
+                        let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128);
+                        let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128);
+                        let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(s_lo, d_lo), a_lo));
+                        let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(s_hi, d_hi), a_hi));
+                        let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+                        let r_hi = _mm256_mulhi_epu16(p_hi, v257);
+                        _mm256_storeu_si256(dst.add(off) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+                    }
+                }
+            }
+            i += 16;
+        }
+        while i + 8 <= len {
+            let s8 = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let a_bytes = _mm256_and_si256(s8, alpha_mask);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi32(a_bytes, alpha_mask)) == -1 {
+                _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_and_si256(s8, rgb_mask));
+            } else if _mm256_testz_si256(a_bytes, a_bytes) == 0 {
+                let d8 = _mm256_and_si256(_mm256_loadu_si256(dst.add(i) as *const __m256i), rgb_mask);
+                let s_rgb = _mm256_and_si256(s8, rgb_mask);
+                let a8 = _mm256_shuffle_epi8(s8, shuf_alpha);
+                let d_lo = _mm256_unpacklo_epi8(d8, zero);
+                let d_hi = _mm256_unpackhi_epi8(d8, zero);
+                let s_lo = _mm256_unpacklo_epi8(s_rgb, zero);
+                let s_hi = _mm256_unpackhi_epi8(s_rgb, zero);
+                let a_lo = _mm256_unpacklo_epi8(a8, zero);
+                let a_hi = _mm256_unpackhi_epi8(a8, zero);
+                let base_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128);
+                let base_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128);
+                let p_lo = _mm256_add_epi16(base_lo, _mm256_mullo_epi16(_mm256_sub_epi16(s_lo, d_lo), a_lo));
+                let p_hi = _mm256_add_epi16(base_hi, _mm256_mullo_epi16(_mm256_sub_epi16(s_hi, d_hi), a_hi));
+                let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+                let r_hi = _mm256_mulhi_epu16(p_hi, v257);
+                _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
+            }
+            i += 8;
+        }
+        while i < len {
+            let s = *src.add(i);
+            let a = s >> 24;
+            if a >= 255 {
+                *dst.add(i) = s & 0x00FF_FFFF;
+            } else if a > 0 {
+                *dst.add(i) = blend(*dst.add(i), s & 0x00FF_FFFF, a);
+            }
+            i += 1;
+        }
+        dst = dst.add(dst_stride);
+        src = src.add(src_stride);
     }
 }
 
@@ -3288,6 +4108,7 @@ unsafe fn render_solid_lcd_avx2(out: &mut [u32], fast_cov: &[u8], fg: u32, bg: u
     let zero = _mm256_setzero_si256();
     let v255 = _mm256_set1_epi16(255);
     let v128 = _mm256_set1_epi16(128);
+    let v257 = _mm256_set1_epi16(257);
     let vsrc = _mm256_set1_epi32(fg as i32);
     let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
     let vbg = _mm256_set1_epi32(bg as i32);
@@ -3304,8 +4125,8 @@ unsafe fn render_solid_lcd_avx2(out: &mut [u32], fast_cov: &[u8], fg: u32, bg: u
         let a_hi = _mm256_unpackhi_epi8(a8, zero);
         let p_lo = _mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a_lo));
         let p_hi = _mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a_hi));
-        let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-        let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+        let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+        let r_hi = _mm256_mulhi_epu16(p_hi, v257);
         let packed = _mm256_packus_epi16(r_lo, r_hi);
         _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, packed);
         i += 8;
@@ -3330,6 +4151,7 @@ unsafe fn render_solid_gray_avx2(out: &mut [u32], fast_cov: &[u8], fg: u32, bg: 
     let zero = _mm256_setzero_si256();
     let v255 = _mm256_set1_epi16(255);
     let v128 = _mm256_set1_epi16(128);
+    let v257 = _mm256_set1_epi16(257);
     let vsrc = _mm256_set1_epi32(fg as i32);
     let vsrc16 = _mm256_unpacklo_epi8(vsrc, zero);
     let vbg = _mm256_set1_epi32(bg as i32);
@@ -3342,15 +4164,14 @@ unsafe fn render_solid_gray_avx2(out: &mut [u32], fast_cov: &[u8], fg: u32, bg: 
     let cov_ptr = fast_cov.as_ptr();
     let mut i = 0usize;
     while i + 8 <= len {
-        let a64 = (cov_ptr.add(i) as *const i64).read_unaligned();
-        let a_rep = _mm256_set1_epi64x(a64);
+        let a_rep = _mm256_broadcastq_epi64(_mm_loadl_epi64(cov_ptr.add(i) as *const __m128i));
         let a8 = _mm256_shuffle_epi8(a_rep, shuf_lo);
         let a_lo = _mm256_unpacklo_epi8(a8, zero);
         let a_hi = _mm256_unpackhi_epi8(a8, zero);
         let p_lo = _mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a_lo));
         let p_hi = _mm256_add_epi16(vbase, _mm256_mullo_epi16(vdiff, a_hi));
-        let r_lo = _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
-        let r_hi = _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+        let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+        let r_hi = _mm256_mulhi_epu16(p_hi, v257);
         let packed = _mm256_packus_epi16(r_lo, r_hi);
         _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, packed);
         i += 8;
@@ -3397,6 +4218,10 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
     let shuf_gray_128 = _mm_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1);
     let shuf_lo = _mm256_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1, 4, 4, 4, -1, 5, 5, 5, -1, 6, 6, 6, -1, 7, 7, 7, -1);
     let mut ground = (c.bg0, c.is_light0);
+    let vsrc_ge = _mm256_set1_epi32((c.color & 0x00FF_FFFF) as i32);
+    let vsrc_le = _mm256_set1_epi32(((c.color & 0x00FF_FFFF) | 0xFF00_0000) as i32);
+    let all_ones = _mm256_set1_epi32(-1);
+    let prefer_lifted = c.is_light0;
 
     let base_dst = pixels.as_mut_ptr();
     let base_fcov = fast_cov.as_ptr();
@@ -3433,10 +4258,8 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
                 let d1 = _mm256_loadu_si256(dst_ptr1 as *const __m256i);
                 let u_diff = _mm256_or_si256(_mm256_xor_si256(d0, vbg0), _mm256_xor_si256(d1, vbg0));
                 if _mm256_testz_si256(u_diff, lane_mask) != 0 {
-                    let raw0 = std::ptr::read_unaligned(base_fcov.add(row_off) as *const i64);
-                    let raw1 = std::ptr::read_unaligned(base_fcov.add(row_off + w) as *const i64);
-                    let c0 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw0), shuf_lo);
-                    let c1 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw1), shuf_lo);
+                    let c0 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(base_fcov.add(row_off) as *const __m128i)), shuf_lo);
+                    let c1 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(base_fcov.add(row_off + w) as *const __m128i)), shuf_lo);
                     let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c0, zero)), vbase), v257);
                     let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c0, zero)), vbase), v257);
                     let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c1, zero)), vbase), v257);
@@ -3495,8 +4318,9 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
             }
             return;
         }
-        // `9..=16` px wide grayscale glyph (4K HiDPI): 1 full + 1 masked 8-px vector.
+        // `9..=16` px wide grayscale glyph / 16px icon: 1 full + 1 masked 8-px vector.
         let lane_mask = _mm256_loadu_si256(LANE_MASKS[count - 8].as_ptr() as *const __m256i);
+        let inv_mask = _mm256_xor_si256(lane_mask, all_ones);
         let mut dst_ptr = base_dst.add((c.y + c.gy0 as i32) as usize * width + x_off);
         let mut row_off = c.gy0 * w + gx0;
         for _ in c.gy0..c.gy1 {
@@ -3504,15 +4328,42 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
             let d1 = _mm256_loadu_si256(dst_ptr.add(8) as *const __m256i);
             let u_diff = _mm256_or_si256(_mm256_xor_si256(d0, vbg0), _mm256_and_si256(_mm256_xor_si256(d1, vbg0), lane_mask));
             if _mm256_testz_si256(u_diff, u_diff) != 0 {
-                let raw0 = std::ptr::read_unaligned(base_fcov.add(row_off) as *const i64);
-                let raw1 = std::ptr::read_unaligned(base_fcov.add(row_off + 8) as *const i64);
-                let c0 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw0), shuf_lo);
-                let c1 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw1), shuf_lo);
+                let c0 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(base_fcov.add(row_off) as *const __m128i)), shuf_lo);
+                let c1 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(base_fcov.add(row_off + 8) as *const __m128i)), shuf_lo);
                 let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c0, zero)), vbase), v257);
                 let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c0, zero)), vbase), v257);
                 let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpacklo_epi8(c1, zero)), vbase), v257);
                 let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(vdiff, _mm256_unpackhi_epi8(c1, zero)), vbase), v257);
                 _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r0_lo, r0_hi));
+                _mm256_storeu_si256(dst_ptr.add(8) as *mut __m256i, _mm256_blendv_epi8(d1, _mm256_packus_epi16(r1_lo, r1_hi), lane_mask));
+            } else if {
+                if prefer_lifted {
+                    let ok0 = _mm256_cmpeq_epi8(_mm256_max_epu8(d0, vsrc_le), vsrc_le);
+                    let ok1 = _mm256_cmpeq_epi8(_mm256_max_epu8(_mm256_and_si256(d1, lane_mask), vsrc_le), vsrc_le);
+                    _mm256_movemask_epi8(_mm256_and_si256(ok0, ok1)) == -1
+                } else {
+                    let ok0 = _mm256_cmpeq_epi8(_mm256_min_epu8(d0, vsrc_ge), vsrc_ge);
+                    let ok1 = _mm256_cmpeq_epi8(_mm256_min_epu8(_mm256_or_si256(d1, inv_mask), vsrc_ge), vsrc_ge);
+                    _mm256_movemask_epi8(_mm256_and_si256(ok0, ok1)) == -1
+                }
+            } {
+                // Non-uniform background with monotone luminance vs fg (exact AVX2 blend).
+                let c0 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(base_fcov.add(row_off) as *const __m128i)), shuf_lo);
+                let d0_lo = _mm256_unpacklo_epi8(d0, zero);
+                let d0_hi = _mm256_unpackhi_epi8(d0, zero);
+                let b0_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_lo, 8), d0_lo), v128);
+                let b0_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d0_hi, 8), d0_hi), v128);
+                let r0_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b0_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16, d0_lo), _mm256_unpacklo_epi8(c0, zero))), v257);
+                let r0_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b0_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16, d0_hi), _mm256_unpackhi_epi8(c0, zero))), v257);
+                _mm256_storeu_si256(dst_ptr as *mut __m256i, _mm256_packus_epi16(r0_lo, r0_hi));
+
+                let c1 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(base_fcov.add(row_off + 8) as *const __m128i)), shuf_lo);
+                let d1_lo = _mm256_unpacklo_epi8(d1, zero);
+                let d1_hi = _mm256_unpackhi_epi8(d1, zero);
+                let b1_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d1_lo, 8), d1_lo), v128);
+                let b1_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d1_hi, 8), d1_hi), v128);
+                let r1_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b1_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16, d1_lo), _mm256_unpacklo_epi8(c1, zero))), v257);
+                let r1_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b1_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16, d1_hi), _mm256_unpackhi_epi8(c1, zero))), v257);
                 _mm256_storeu_si256(dst_ptr.add(8) as *mut __m256i, _mm256_blendv_epi8(d1, _mm256_packus_epi16(r1_lo, r1_hi), lane_mask));
             } else {
                 let rcov_ptr = base_rcov.add(row_off);
@@ -3544,18 +4395,32 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
             let d8 = _mm256_loadu_si256(dst_ptr.add(i) as *const __m256i);
             let same = _mm256_movemask_epi8(_mm256_cmpeq_epi32(d8, vbg0)) == -1;
             if same {
-                let raw8 = std::ptr::read_unaligned(fcov_ptr.add(i) as *const u64);
-                if raw8 != 0 {
-                    let c8 = _mm256_shuffle_epi8(_mm256_set1_epi64x(raw8 as i64), shuf_lo);
-                    let a_lo = _mm256_unpacklo_epi8(c8, zero);
-                    let a_hi = _mm256_unpackhi_epi8(c8, zero);
-                    let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_lo), vbase);
-                    let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_hi), vbase);
-                    let r_lo = _mm256_mulhi_epu16(p_lo, v257);
-                    let r_hi = _mm256_mulhi_epu16(p_hi, v257);
-                    let out = _mm256_packus_epi16(r_lo, r_hi);
-                    _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, out);
-                }
+                let c8 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(fcov_ptr.add(i) as *const __m128i)), shuf_lo);
+                let a_lo = _mm256_unpacklo_epi8(c8, zero);
+                let a_hi = _mm256_unpackhi_epi8(c8, zero);
+                let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_lo), vbase);
+                let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(vdiff, a_hi), vbase);
+                let r_lo = _mm256_mulhi_epu16(p_lo, v257);
+                let r_hi = _mm256_mulhi_epu16(p_hi, v257);
+                let out = _mm256_packus_epi16(r_lo, r_hi);
+                _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, out);
+                i += 8;
+                continue;
+            }
+            let mono_ok = if prefer_lifted {
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d8, vsrc_le), vsrc_le)) == -1
+            } else {
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d8, vsrc_ge), vsrc_ge)) == -1
+            };
+            if mono_ok {
+                let c8 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64(fcov_ptr.add(i) as *const __m128i)), shuf_lo);
+                let d_lo = _mm256_unpacklo_epi8(d8, zero);
+                let d_hi = _mm256_unpackhi_epi8(d8, zero);
+                let b_lo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_lo, 8), d_lo), v128);
+                let b_hi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(d_hi, 8), d_hi), v128);
+                let r_lo = _mm256_mulhi_epu16(_mm256_add_epi16(b_lo, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16, d_lo), _mm256_unpacklo_epi8(c8, zero))), v257);
+                let r_hi = _mm256_mulhi_epu16(_mm256_add_epi16(b_hi, _mm256_mullo_epi16(_mm256_sub_epi16(vsrc16, d_hi), _mm256_unpackhi_epi8(c8, zero))), v257);
+                _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, _mm256_packus_epi16(r_lo, r_hi));
                 i += 8;
                 continue;
             }
@@ -3617,24 +4482,30 @@ unsafe fn blend_gray_avx2(pixels: &mut [u32], cov: &[u8], fast_cov: &[u8], c: &A
     }
 }
 
-/// sRGB to linear light, 0 to 4095, and back: text is laid over its
-/// ground in linear light, as browsers and VS Code draw it, so light text
-/// on a dark ground keeps the weight its font gives it.
-fn tables() -> &'static ([u16; 256], [u8; 4096]) {
-    static T: std::sync::OnceLock<([u16; 256], [u8; 4096])> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let to_lin = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        let to_srgb = |l: f64| if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-        let mut lin = [0u16; 256];
-        for (i, v) in lin.iter_mut().enumerate() {
-            *v = (to_lin(i as f64 / 255.0) * 4095.0).round() as u16;
-        }
-        let mut srgb = [0u8; 4096];
-        for (i, v) in srgb.iter_mut().enumerate() {
-            *v = (to_srgb(i as f64 / 4095.0) * 255.0).round() as u8;
-        }
-        (lin, srgb)
-    })
+/// Compile-time sRGB to linear light LUT (0..=4095): zero startup `powf` work
+/// and zero runtime `OnceLock` check in hot rendering paths.
+const LIN_TABLE: [u16; 256] = [
+       0,    1,    2,    4,    5,    6,    7,    9,   10,   11,   12,   14,   15,   16,   18,   20,
+      21,   23,   25,   27,   29,   31,   33,   35,   37,   40,   42,   45,   48,   50,   53,   56,
+      59,   62,   66,   69,   72,   76,   79,   83,   87,   91,   95,   99,  103,  107,  112,  116,
+     121,  126,  131,  136,  141,  146,  151,  156,  162,  168,  173,  179,  185,  191,  197,  204,
+     210,  216,  223,  230,  237,  244,  251,  258,  265,  273,  280,  288,  296,  304,  312,  320,
+     329,  337,  346,  354,  363,  372,  381,  390,  400,  409,  419,  428,  438,  448,  458,  469,
+     479,  490,  500,  511,  522,  533,  544,  555,  567,  578,  590,  602,  614,  626,  639,  651,
+     664,  676,  689,  702,  715,  728,  742,  755,  769,  783,  797,  811,  825,  840,  854,  869,
+     884,  899,  914,  929,  945,  960,  976,  992, 1008, 1024, 1041, 1057, 1074, 1091, 1108, 1125,
+    1142, 1159, 1177, 1195, 1213, 1231, 1249, 1267, 1286, 1304, 1323, 1342, 1361, 1381, 1400, 1420,
+    1440, 1459, 1480, 1500, 1520, 1541, 1562, 1582, 1603, 1625, 1646, 1668, 1689, 1711, 1733, 1755,
+    1778, 1800, 1823, 1846, 1869, 1892, 1916, 1939, 1963, 1987, 2011, 2035, 2059, 2084, 2109, 2133,
+    2159, 2184, 2209, 2235, 2260, 2286, 2312, 2339, 2365, 2392, 2419, 2446, 2473, 2500, 2527, 2555,
+    2583, 2611, 2639, 2668, 2696, 2725, 2754, 2783, 2812, 2841, 2871, 2901, 2931, 2961, 2991, 3022,
+    3052, 3083, 3114, 3146, 3177, 3209, 3240, 3272, 3304, 3337, 3369, 3402, 3435, 3468, 3501, 3535,
+    3568, 3602, 3636, 3670, 3705, 3739, 3774, 3809, 3844, 3879, 3915, 3950, 3986, 4022, 4059, 4095,
+];
+
+#[inline(always)]
+fn tables() -> (&'static [u16; 256], ()) {
+    (&LIN_TABLE, ())
 }
 
 
@@ -3662,50 +4533,77 @@ pub fn readable(fg: u32, bg: u32, min: f32) -> u32 {
     let fg_bg = ((fg as u64) << 32) | (bg as u64);
     let min_bits = min.to_bits();
     let key = fg_bg ^ (min_bits as u64).rotate_left(17);
-    let slot = (((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize) & 63;
+    let slot = (((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize) & 255;
     thread_local! {
-        static CACHE: std::cell::UnsafeCell<[(u64, u32, u32); 64]> = const { std::cell::UnsafeCell::new([(u64::MAX, 0, 0); 64]) };
+        static CACHE: std::cell::UnsafeCell<[(u64, u32, u32); 256]> = const { std::cell::UnsafeCell::new([(u64::MAX, 0, 0); 256]) };
     }
-    let hit = CACHE.with(|c| {
-        // SAFETY: thread-local, non-reentrant single-slot read (avoids copying the 1 KB table).
-        let e = unsafe { (*c.get())[slot] };
-        if e.0 == fg_bg && e.1 == min_bits { Some(e.2) } else { None }
-    });
-    if let Some(res) = hit {
-        return res;
-    }
-    let (lin, _) = tables();
-    const OFFSET: f32 = 0.05 * 4095.0;
-    let lf = luminance_fast(lin, fg);
-    let lb = luminance_fast(lin, bg);
-    let res = if (lf.max(lb) + OFFSET) / (lf.min(lb) + OFFSET) >= min {
-        fg
-    } else {
-        let toward = if lb > 0.5 * 4095.0 { 0x000000 } else { 0xFFFFFF };
-        let mut share = 16;
-        let mut out = toward;
-        while share < 256 {
-            let c = blend(fg, toward, share);
-            let lc = luminance_fast(lin, c);
-            if (lc.max(lb) + OFFSET) / (lc.min(lb) + OFFSET) >= min {
-                out = c;
-                break;
-            }
-            share += 16;
-        }
-        out
-    };
     CACHE.with(|c| {
-        // SAFETY: thread-local, non-reentrant single-slot write.
-        unsafe { (*c.get())[slot] = (fg_bg, min_bits, res) };
-    });
-    res
+        // SAFETY: thread-local, non-reentrant single-slot read/write.
+        let table = unsafe { &mut *c.get() };
+        let e = table[slot];
+        if e.0 == fg_bg && e.1 == min_bits {
+            return e.2;
+        }
+        let lin = &LIN_TABLE;
+        const OFFSET: f32 = 0.05 * 4095.0;
+        let lf = luminance_fast(lin, fg);
+        let lb = luminance_fast(lin, bg);
+        let res = if (lf.max(lb) + OFFSET) / (lf.min(lb) + OFFSET) >= min {
+            fg
+        } else {
+            let toward = if lb > 0.5 * 4095.0 { 0x000000 } else { 0xFFFFFF };
+            let mut lo = 1u32;
+            let mut hi = 16u32;
+            let mut out = toward;
+            while lo < hi {
+                let mid = (lo + hi) >> 1;
+                let col = blend(fg, toward, mid * 16);
+                let lc = luminance_fast(lin, col);
+                if (lc.max(lb) + OFFSET) / (lc.min(lb) + OFFSET) >= min {
+                    out = col;
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            out
+        };
+        table[slot] = (fg_bg, min_bits, res);
+        res
+    })
 }
 
 /// Pre-apply the text lift LUT to a coverage buffer once at rasterization time.
+#[allow(dead_code)]
 pub fn apply_text_lift(cov: &[u8]) -> Vec<u8> {
     let lift = text_lift();
     cov.iter().map(|&v| lift[v as usize]).collect()
+}
+
+/// Build a single contiguous `[cov + 32B pad, lifted + 32B pad]` allocation for a
+/// glyph, cutting 4 allocations/reallocations per rasterized glyph down to 1.
+pub fn make_cov_pair(cov: &[u8]) -> Box<[u8]> {
+    if cov.is_empty() {
+        return Box::new([]);
+    }
+    let lift = text_lift();
+    let len = cov.len();
+    let half = len + 32;
+    let total = half * 2;
+    let mut out = Vec::with_capacity(total);
+    // SAFETY: we initialize every byte in `0..total` before `set_len(total)`.
+    unsafe {
+        let ptr = out.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(cov.as_ptr(), ptr, len);
+        std::ptr::write_bytes(ptr.add(len), 0, 32);
+        let lptr = ptr.add(half);
+        for i in 0..len {
+            *lptr.add(i) = *lift.get_unchecked(*cov.get_unchecked(i) as usize);
+        }
+        std::ptr::write_bytes(lptr.add(len), 0, 32);
+        out.set_len(total);
+    }
+    out.into_boxed_slice()
 }
 
 /// Coverage for light text: partly covered pixels taken further on, as
@@ -3833,14 +4731,47 @@ pub mod icons {
     pub const WORKSPACE: [char; 16] = ['\u{e320}', '\u{e321}', '\u{e322}', '\u{e323}', '\u{e324}', '\u{e325}', '\u{e326}', '\u{e327}', '\u{e328}', '\u{e329}', '\u{e32a}', '\u{e32b}', '\u{e32c}', '\u{e32d}', '\u{e32e}', '\u{e32f}'];
 }
 
+/// Cached pre-lifted & 32-byte zero-padded icon mask so `Canvas::icon` and
+/// `Canvas::icon_gradient` hit `blend_gray_avx2` instead of falling back to scalar.
+struct IconMask {
+    cov_pair: Box<[u8]>,
+    width: usize,
+    height: usize,
+    y_off: i32,
+}
+
+impl IconMask {
+    #[inline(always)]
+    fn cov(&self) -> &[u8] {
+        let half = self.cov_pair.len() >> 1;
+        unsafe { self.cov_pair.get_unchecked(..half) }
+    }
+
+    #[inline(always)]
+    fn lifted(&self) -> &[u8] {
+        let half = self.cov_pair.len() >> 1;
+        unsafe { self.cov_pair.get_unchecked(half..) }
+    }
+}
+
 /// An icon's mask at `size` pixels square: its letter drawn to fill the
 /// square, as Solar's 24 fill theirs, kept once made.
-fn icon_mask(icon: char, size: usize) -> std::rc::Rc<Vec<u8>> {
+fn icon_mask(icon: char, size: usize) -> std::rc::Rc<IconMask> {
     thread_local! {
         static FONT: Option<fontdue::Font> = fontdue::Font::from_bytes(&include_bytes!("../assets/solar.ttf")[..], fontdue::FontSettings::default()).ok();
-        static MADE: std::cell::RefCell<std::collections::HashMap<(char, usize), std::rc::Rc<Vec<u8>>>> = Default::default();
+        static FAST: std::cell::RefCell<[(u64, Option<std::rc::Rc<IconMask>>); 64]> = std::cell::RefCell::new([const { (0, None) }; 64]);
+        static MADE: std::cell::RefCell<std::collections::HashMap<(char, usize), std::rc::Rc<IconMask>>> = Default::default();
+    }
+    let key = ((icon as u64) << 16) | ((size as u64) & 0xFFFF);
+    let slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize) & 63;
+    if let Some(m) = FAST.with(|f| {
+        let f = f.borrow();
+        if f[slot].0 == key { f[slot].1.clone() } else { None }
+    }) {
+        return m;
     }
     if let Some(m) = MADE.with(|m| m.borrow().get(&(icon, size)).cloned()) {
+        FAST.with(|f| f.borrow_mut()[slot] = (key, Some(m.clone())));
         return m;
     }
     let mut out = vec![0u8; size * size];
@@ -3858,8 +4789,22 @@ fn icon_mask(icon: char, size: usize) -> std::rc::Rc<Vec<u8>> {
             }
         }
     });
-    let m = std::rc::Rc::new(out);
+    let mut y0 = 0usize;
+    while y0 < size && out[y0 * size..(y0 + 1) * size].iter().all(|&b| b == 0) {
+        y0 += 1;
+    }
+    let mut y1 = size;
+    while y1 > y0 && out[(y1 - 1) * size..y1 * size].iter().all(|&b| b == 0) {
+        y1 -= 1;
+    }
+    let (h, y_off, cov_pair) = if y0 >= y1 {
+        (0, 0, Box::new([]) as Box<[u8]>)
+    } else {
+        (y1 - y0, y0 as i32, make_cov_pair(&out[y0 * size..y1 * size]))
+    };
+    let m = std::rc::Rc::new(IconMask { cov_pair, width: size, height: h, y_off });
     MADE.with(|made| made.borrow_mut().insert((icon, size), m.clone()));
+    FAST.with(|f| f.borrow_mut()[slot] = (key, Some(m.clone())));
     m
 }
 
@@ -3870,7 +4815,10 @@ impl Canvas {
     pub fn icon(&mut self, icon: char, size: i32, x: i32, y: i32, color: u32, clip: crate::layout::Rect) {
         let size = size.max(1) as usize;
         let mask = icon_mask(icon, size);
-        self.coverage(&mask, size, size, x, y, color, clip, false);
+        if mask.height == 0 {
+            return;
+        }
+        self.coverage_pair(mask.cov(), mask.lifted(), mask.width, mask.height, x, y + mask.y_off, color, clip, false);
     }
 
     /// An icon in a gradient, `top` down to `bottom`, with `sheen` a white
@@ -3878,20 +4826,27 @@ impl Canvas {
     /// canvas): drawn a row at a time, each row its own color.
     #[allow(clippy::too_many_arguments)]
     pub fn icon_gradient(&mut self, icon: char, size: i32, x: i32, y: i32, top: u32, bottom: u32, sheen: bool, clip: crate::layout::Rect) {
-        let n = size.max(1) as usize;
+        let size = size.max(1);
+        let n = size as usize;
         let mask = icon_mask(icon, n);
-        for row in 0..size.max(1) {
-            let t = (row as f32 + 0.5) / size.max(1) as f32;
+        if mask.height == 0 {
+            return;
+        }
+        let cov = mask.cov();
+        let lifted = mask.lifted();
+        for r in 0..mask.height {
+            let row = mask.y_off + r as i32;
+            let ry = y + row;
+            if ry < clip.y || ry >= clip.y + clip.h {
+                continue;
+            }
+            let t = (row as f32 + 0.5) / size as f32;
             let mut color = blend(top, bottom, (t * 255.0) as u32);
             if sheen {
                 let a = if t < 0.48 { 0.38 - 0.30 * t / 0.48 } else if t < 0.52 { 0.08 * (0.52 - t) / 0.04 } else { 0.0 };
                 color = blend(color, 0xFFFFFF, (a * 255.0) as u32);
             }
-            let ry = y + row;
-            if ry < clip.y || ry >= clip.y + clip.h {
-                continue;
-            }
-            self.coverage(&mask, n, n, x, y, color, crate::layout::Rect { x: clip.x, y: ry, w: clip.w, h: 1 }, false);
+            self.coverage_pair(cov, lifted, mask.width, mask.height, x, y + mask.y_off, color, crate::layout::Rect { x: clip.x, y: ry, w: clip.w, h: 1 }, false);
         }
     }
 
@@ -4060,7 +5015,7 @@ mod program_mark_tests {
 
     #[test]
     fn solid_glyph_cache_matches_alpha_blend_bit_for_bit() {
-        use super::{apply_text_lift, Canvas};
+        use super::Canvas;
         use crate::font::Glyph;
         use crate::layout::Rect;
         for &(w, h, lcd) in &[(7, 13, true), (16, 28, true), (9, 15, false), (15, 24, false)] {
@@ -4076,8 +5031,7 @@ mod program_mark_tests {
             } else {
                 (0..w * h).map(|i| ((i * 53) % 256) as u8).collect()
             };
-            let coverage_lifted = apply_text_lift(&cov);
-            let g = Glyph { left: 1, top: 2, width: w, height: h, coverage: cov, coverage_lifted, lcd, color: None };
+            let g = Glyph::from_cov(1, 2, w, h, &cov, lcd);
             for &(bg, fg) in &[(0x161618u32, 0xE6E6E8u32), (0xF8F8FA, 0x1A1A1E), (0x1E293B, 0x8EC8F6)] {
                 let mut c1 = Canvas::new();
                 c1.resize(64, 48);
@@ -4125,19 +5079,22 @@ mod program_mark_tests {
                 let g = font.glyph(c);
                 let m = g.metrics;
                 if m.width > 0 && m.height > 0 {
-                    let (gx, gy) = (x.round() as i32 + m.xmin, y + ascent - (m.height as i32 + m.ymin));
-                    for row in 0..m.height {
+                    let gcov = g.cov();
+                    let (gx, gy) = (x.round() as i32 + m.xmin as i32, y + ascent - (m.height as i32 + m.ymin as i32));
+                    let mw = m.width as usize;
+                    let mh = m.height as usize;
+                    for row in 0..mh {
                         let py = gy + row as i32;
                         if py < 0 || py >= canvas.height {
                             continue;
                         }
-                        for col in 0..m.width {
+                        for col in 0..mw {
                             let px = gx + col as i32;
                             if px < 0 || px >= canvas.width {
                                 continue;
                             }
-                            let o = (row * m.width + col) * 4;
-                            let (ab, ag, ar) = (g.coverage[o], g.coverage[o + 1], g.coverage[o + 2]);
+                            let o = (row * mw + col) * 4;
+                            let (ab, ag, ar) = (gcov[o], gcov[o + 1], gcov[o + 2]);
                             if (ab | ag | ar) == 0 {
                                 continue;
                             }
@@ -4375,6 +5332,98 @@ mod program_mark_tests {
                 }
             }
             assert_eq!(c_fast.pixels, c_ref.pixels, "scroll_rect mismatch dy={dy} sub={sub:?}");
+        }
+    }
+
+    #[test]
+    fn round9_panel_fill_except_and_readable_match_bit_for_bit() {
+        use super::{blend, luminance_fast, readable, Canvas, LIN_TABLE};
+        use crate::layout::Rect;
+
+        // 1. 1-pass panel shadow matches original 8-pass round_fill_except bit-for-bit
+        for &(radius, rx, ry, rw, rh) in &[(4, 40, 30, 120, 80), (10, 50, 40, 220, 160), (16, 30, 30, 140, 120), (0, 20, 20, 100, 70)] {
+            let mut c_fast = Canvas::new();
+            let mut c_ref = Canvas::new();
+            c_fast.resize(320, 260);
+            c_ref.resize(320, 260);
+            for i in 0..c_fast.pixels.len() {
+                let v = ((i * 2654435761) as u32) & 0x00FF_FFFF;
+                c_fast.pixels[i] = v;
+                c_ref.pixels[i] = v;
+            }
+            let r = Rect { x: rx, y: ry, w: rw, h: rh };
+            let spread = (radius * 3 / 2).clamp(6, 16);
+            c_fast.panel(r, radius, 0x222226, 0x3A3A40);
+            for i in (1..=spread).step_by(2) {
+                let s = Rect { x: r.x - i, y: r.y - i + spread / 3, w: r.w + 2 * i, h: r.h + 2 * i };
+                c_ref.round_fill_except(s, radius + i, 0x000000, (28 * (spread - i + 1) / spread) as u32, Some((r, radius)));
+            }
+            let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
+            if inner.w > 0 && inner.h > 0 && radius > 1 {
+                c_ref.round_fill_except(r, radius, 0x3A3A40, 255, Some((inner, radius - 1)));
+            } else {
+                c_ref.round_fill(r, radius, 0x3A3A40, 255);
+            }
+            c_ref.round_fill(inner, radius - 1, 0x222226, 255);
+            c_ref.round_fill(Rect { x: r.x + radius, y: r.y + 1, w: r.w - 2 * radius, h: 1 }, 0, 0xFFFFFF, 18);
+            assert_eq!(c_fast.pixels, c_ref.pixels, "panel shadow mismatch for radius={radius}");
+        }
+
+        // 2. Band-partitioned fill_except matches scanline reference bit-for-bit
+        let mut c1 = Canvas::new();
+        let mut c2 = Canvas::new();
+        c1.resize(400, 300);
+        c2.resize(400, 300);
+        for i in 0..c1.pixels.len() {
+            c1.pixels[i] = 0x112233;
+            c2.pixels[i] = 0x112233;
+        }
+        let whole = Rect { x: 10, y: 15, w: 380, h: 270 };
+        let holes = [
+            Rect { x: 40, y: 30, w: 120, h: 100 },
+            Rect { x: 100, y: 80, w: 150, h: 120 },
+            Rect { x: 280, y: 50, w: 90, h: 180 },
+        ];
+        c1.fill_except(whole, &holes, 0xAABBCC);
+        for y in 15..285 {
+            for x in 10..390 {
+                if !holes.iter().any(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) {
+                    c2.pixels[(y * 400 + x) as usize] = 0xAABBCC;
+                }
+            }
+        }
+        assert_eq!(c1.pixels, c2.pixels, "fill_except mismatch");
+
+        // 3. Binary-search readable() matches linear-scan reference bit-for-bit
+        const OFFSET: f32 = 0.05 * 4095.0;
+        let bgs = [0x000000u32, 0x161618, 0x282C34, 0x808080, 0xE0E0E0, 0xFFFFFF];
+        for &bg in &bgs {
+            let lb = luminance_fast(&LIN_TABLE, bg);
+            for i in 0..256u32 {
+                let fg = ((i * 73) & 0xFF) << 16 | ((i * 151) & 0xFF) << 8 | ((i * 211) & 0xFF);
+                for &min in &[3.0f32, 4.5, 7.0] {
+                    let got = readable(fg, bg, min);
+                    let lf = luminance_fast(&LIN_TABLE, fg);
+                    let expected = if (lf.max(lb) + OFFSET) / (lf.min(lb) + OFFSET) >= min {
+                        fg
+                    } else {
+                        let toward = if lb > 0.5 * 4095.0 { 0x000000 } else { 0xFFFFFF };
+                        let mut share = 16;
+                        let mut out = toward;
+                        while share < 256 {
+                            let c = blend(fg, toward, share);
+                            let lc = luminance_fast(&LIN_TABLE, c);
+                            if (lc.max(lb) + OFFSET) / (lc.min(lb) + OFFSET) >= min {
+                                out = c;
+                                break;
+                            }
+                            share += 16;
+                        }
+                        out
+                    };
+                    assert_eq!(got, expected, "readable mismatch fg={fg:#x} bg={bg:#x} min={min}");
+                }
+            }
         }
     }
 }

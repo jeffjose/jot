@@ -240,8 +240,8 @@ impl App {
             // Between: the panel as drawn, put back over what was under it,
             // that far along.
             let (pixels, pw, ph) = self.canvas.snapshot(area, area.w);
-            if let Some(under) = self.floats_under.last().cloned() {
-                self.canvas.restore(&under);
+            if let Some(under) = self.floats_under.last() {
+                self.canvas.restore(under);
             }
             let moved = super::ease::SNAP.at(p);
             let dx = (-(1.0 - moved) * 0.2 * w as f32).round().min(0.0) as i32;
