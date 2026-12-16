@@ -64,70 +64,117 @@ impl Mobile {
         self.hits.push((whole, Hit::Scrim));
     }
 
+    /// The terminal's header (R7 on the "jot: Android" canvas, polished as
+    /// P1; the user's pick 2026-12-16): a bar of what it is, back, its
+    /// workspace's mark, workspace / terminal ⌄, (i) and ⋮, the terminal's
+    /// name the brightest; then a strip of where it is, the folder against
+    /// the left edge (its parents dim, its last part bright) and the machine
+    /// against the right (its icon in its color, its name dim), a hairline
+    /// under it.
     fn draw_app_bar(&mut self) {
         let c = self.theme.chrome();
+        let s = self.scale;
         let w = self.canvas.width;
         let top = self.top_inset();
-        let h = dp(self.scale, BAR);
+        let h = dp(s, BAR);
+        let strip_h = self.strip_h();
         let bar = Rect { x: 0, y: top, w, h };
-        self.canvas.fill(Rect { x: 0, y: 0, w, h: top + h }, self.theme.bg);
-        let b = dp(self.scale, 48.0);
-        let menu = Rect { x: dp(self.scale, 4.0), y: top + (h - b) / 2, w: b, h: b };
-        self.canvas.icon_in(icons::CHEVRON_LEFT, menu, dp(self.scale, 24.0), c.text);
-        self.hits.push((menu, Hit::Back));
-        let more = Rect { x: w - dp(self.scale, 4.0) - b, y: top + (h - b) / 2, w: b, h: b };
-        self.canvas.icon_in(icons::MORE, more, dp(self.scale, 22.0), c.text);
+        self.canvas.fill(Rect { x: 0, y: 0, w, h: top + h + strip_h }, self.theme.bg);
+        let quiet = mix(self.theme.bg, c.text, 150);
+        let b = dp(s, 44.0);
+        let back = Rect { x: dp(s, 4.0), y: top + (h - b) / 2, w: b, h: b };
+        self.canvas.icon_in(icons::CHEVRON_LEFT, back, dp(s, 22.0), c.text);
+        self.hits.push((back, Hit::Back));
+        let more = Rect { x: w - dp(s, 4.0) - b, y: top + (h - b) / 2, w: b, h: b };
+        self.canvas.icon_in(icons::MORE, more, dp(s, 20.0), quiet);
         self.hits.push((more, Hit::More));
         let info = Rect { x: more.x - b, ..more };
         if self.current.is_some() {
-            self.canvas.icon_in(icons::INFO, info, dp(self.scale, 22.0), c.text);
+            self.canvas.icon_in(icons::INFO, info, dp(s, 20.0), quiet);
             self.hits.push((info, Hit::Info));
         }
-        let x0 = menu.x + menu.w + dp(self.scale, 4.0);
-        let room = info.x - x0 - dp(self.scale, 8.0);
-        let (title, sub) = match (&self.link, self.current) {
-            (Link::Reaching, _) => ("jot".to_string(), format!("Connecting to {}…", self.machine())),
-            (Link::Down(why), _) => ("jot".to_string(), why.clone()),
-            (Link::Up, Some(id)) => (self.name_of(id), format!("{} · {}", self.folder_of(id), self.machine())),
-            (Link::Up, None) => ("jot".to_string(), self.machine()),
-        };
-        let th = self.ty.title.height;
-        let sh = self.ty.sub.height;
-        let y0 = top + (h - th - sh) / 2;
-        let chev = dp(self.scale, 20.0);
-        let used = self.canvas.text_fit(&mut self.ty.title, &title, x0, y0 + sh, room - chev, c.text, bar);
-        let tone = if matches!(self.link, Link::Down(_)) { RED } else { c.dim };
-        // Under the name: its workspace (its mark, its name, ⌄: a tap picks
-        // another, the user's ask 2026-12-16), then where it is.
-        let ws = match (&self.link, self.current) {
-            (Link::Up, Some(id)) => self.workspaces.iter().find(|w| w.panes.contains(&id)).map(|w| (w.mark, w.tint, w.name.clone())),
-            _ => None,
-        };
-        let mut ws_hit = None;
-        let mut sx = x0;
-        if let Some((m, tint, name)) = ws.clone() {
-            let ms = dp(self.scale, 13.0);
-            self.glass(m, tint, Rect { x: sx, y: y0 + (sh - ms) / 2, w: ms, h: ms }, ms);
-            sx += ms + dp(self.scale, 5.0);
-            let end = self.canvas.text_fit(&mut self.ty.sub, &name, sx, y0, room / 2, c.text, bar);
-            let cb = Rect { x: end + dp(self.scale, 1.0), y: y0, w: dp(self.scale, 14.0), h: sh };
-            self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(self.scale, 11.0), c.dim);
-            ws_hit = Some(Rect { x: x0 - dp(self.scale, 4.0), y: top, w: cb.x + cb.w - x0 + dp(self.scale, 10.0), h: y0 + sh + dp(self.scale, 2.0) - top });
-            sx = cb.x + cb.w + dp(self.scale, 4.0);
-        }
-        let rest = sub;
-        self.canvas.text_fit(&mut self.ty.sub, &rest, sx, y0, (x0 + room - sx).max(0), tone, bar);
-        // The title is the switcher's button: a ⌄ says so.
-        if self.client.is_some() {
-            let cb = Rect { x: used + dp(self.scale, 2.0), y: y0 + sh, w: chev, h: th };
-            self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(self.scale, 16.0), c.dim);
-            let whole = Rect { x: x0 - dp(self.scale, 4.0), y: top, w: room + dp(self.scale, 8.0), h };
-            self.hits.push((whole, Hit::Title));
-            if let Some(r) = ws_hit {
-                self.hits.push((r, Hit::MoreWs));
+        let mut x = back.x + back.w + dp(s, 2.0);
+        let room_end = info.x - dp(s, 6.0);
+        let (bh, sh) = (self.ty.body.height, self.ty.sub.height);
+        let ty = top + (h - bh) / 2;
+        // Not reached: what is going on, in place of the crumbs.
+        let id = match (&self.link, self.current) {
+            (Link::Up, Some(id)) => id,
+            (link, _) => {
+                let (words, tone) = match link {
+                    Link::Reaching => (format!("Connecting to {}…", self.machine()), c.dim),
+                    Link::Down(why) => (why.clone(), RED),
+                    Link::Up => (self.machine(), c.dim),
+                };
+                self.canvas.text_fit(&mut self.ty.body, &words, x, ty, room_end - x, tone, bar);
+                return;
             }
+        };
+        // workspace / terminal ⌄: the workspace a tap to change it, the
+        // terminal a tap for Ctrl K.
+        let ws = self.workspaces.iter().find(|w| w.panes.contains(&id)).map(|w| (w.mark, w.tint, w.name.clone()));
+        if let Some((m, tint, name)) = ws {
+            let ms = dp(s, 16.0);
+            self.glass(m, tint, Rect { x, y: top + (h - ms) / 2, w: ms, h: ms }, ms);
+            let wx = x;
+            x += ms + dp(s, 7.0);
+            x = self.canvas.text_fit(&mut self.ty.body, &name, x, ty, (room_end - x) / 2, quiet, bar);
+            self.hits.push((Rect { x: wx - dp(s, 4.0), y: top, w: x - wx + dp(s, 8.0), h }, Hit::MoreWs));
+            x += dp(s, 7.0);
+            self.canvas.text(&mut self.ty.body, "/", x as f32, ty, mix(self.theme.bg, c.text, 70), bar);
+            x += self.ty.body.width("/") + dp(s, 7.0);
         }
+        let name = self.name_of(id);
+        let nx = x;
+        let chev = dp(s, 16.0);
+        let end = self.canvas.text_fit(&mut self.ty.body, &name, x, ty, room_end - x - chev, c.text, bar);
+        // A step brighter than the workspace: drawn twice, a hair apart, it
+        // reads as the heavier weight the interface font has not loaded.
+        self.canvas.text_fit(&mut self.ty.body, &name, x + 1, ty, room_end - x - chev, c.text, bar);
+        let cb = Rect { x: end + dp(s, 3.0), y: top, w: chev, h };
+        self.canvas.icon_in(icons::CHEVRON_DOWN, cb, dp(s, 13.0), mix(self.theme.bg, c.text, 110));
+        if self.client.is_some() {
+            self.hits.push((Rect { x: nx - dp(s, 4.0), y: top, w: cb.x + cb.w - nx + dp(s, 8.0), h }, Hit::Title));
+        }
+        // The strip: where it is.
+        let sy = top + h;
+        let strip = Rect { x: 0, y: sy, w, h: strip_h };
+        let pad = dp(s, 16.0);
+        let my = sy + (strip_h - dp(s, 4.0) - sh) / 2;
+        // The machine, against the right edge: its icon in its color, its name.
+        let host = self.machine();
+        let hw = self.ty.sub.width(&host);
+        let ms = dp(s, 13.0);
+        let hx = w - pad - hw;
+        self.canvas.text(&mut self.ty.sub, &host, hx as f32, my, c.dim, strip);
+        let (mark, tint) = (self.machine_mark(&host), self.machine_color(&host));
+        let mx = hx - dp(s, 6.0) - ms;
+        self.canvas.icon_in(mark, Rect { x: mx, y: my + (sh - ms) / 2, w: ms, h: ms }, ms, tint);
+        self.hits.push((Rect { x: mx - dp(s, 8.0), y: sy, w: w - mx + dp(s, 8.0), h: strip_h }, Hit::Machines));
+        // The folder, against the left edge: its parents dim, its last part
+        // bright; shortened from the left when it does not fit.
+        let folder = self.folder_of(id);
+        let room = mx - dp(s, 16.0) - pad;
+        let mh = self.ty.mono_s.height;
+        let fy = sy + (strip_h - dp(s, 4.0) - mh) / 2;
+        let (parent, last) = match folder.rfind('/') {
+            Some(i) if i + 1 < folder.len() => (folder[..=i].to_string(), folder[i + 1..].to_string()),
+            _ => (String::new(), folder.clone()),
+        };
+        let lw = self.ty.mono_s.width(&last);
+        let mut parent = parent;
+        while !parent.is_empty() && self.ty.mono_s.width(&parent) + lw > room {
+            // Drop from the left, a character at a time, behind "…".
+            let rest: String = parent.trim_start_matches('…').chars().skip(1).collect();
+            parent = if rest.is_empty() { String::new() } else { format!("…{rest}") };
+        }
+        let px = self.canvas.text(&mut self.ty.mono_s, &parent, pad as f32, fy, mix(self.theme.bg, c.text, 105), strip);
+        let lx = if parent.is_empty() { pad } else { px };
+        self.canvas.text_fit(&mut self.ty.mono_s, &last, lx, fy, (pad + room - lx).max(0), c.text, strip);
+        // The hairline under the header.
+        self.canvas.fill(Rect { x: 0, y: sy + strip_h - 1, w, h: 1 }, mix(self.theme.bg, c.text, 22));
     }
+
 
     fn draw_terminal(&mut self) {
         let a = self.term_area();

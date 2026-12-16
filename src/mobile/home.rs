@@ -274,3 +274,15 @@ fn ago(at: u64) -> String {
         _ => format!("{}d ago", secs / 86400),
     }
 }
+
+impl Mobile {
+    /// The terminal header's strip of where it is (folder, machine): there
+    /// over a terminal, not on the list.
+    pub(super) fn strip_h(&self) -> i32 {
+        if self.home || self.current.is_none() || self.link != Link::Up {
+            0
+        } else {
+            dp(self.scale, 26.0)
+        }
+    }
+}

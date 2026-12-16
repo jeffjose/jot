@@ -263,6 +263,8 @@ pub(super) struct Type {
     pub label: UiFont,
     /// The terminal's font, for commands and output in lists.
     pub mono: UiFont,
+    /// The same, small: the header's folder.
+    pub mono_s: UiFont,
 }
 
 pub struct Mobile {
@@ -476,7 +478,7 @@ impl Mobile {
 
     fn interface(config: &Config, scale: f32) -> Type {
         let f = |px: f32| crate::font::ui_font(&config.ui_font_family, px * scale);
-        Type { title: f(18.0), body: f(16.0), sub: f(13.5), label: f(12.5), mono: crate::font::mono_font(&config.font_family, 15.0 * scale) }
+        Type { title: f(18.0), body: f(16.0), sub: f(13.5), label: f(12.5), mono: crate::font::mono_font(&config.font_family, 15.0 * scale), mono_s: crate::font::mono_font(&config.font_family, 12.5 * scale) }
     }
 
     /// The session reached, on a thread of its own: this machine's, or
@@ -715,7 +717,7 @@ impl Mobile {
     /// row, the side margins off.
     pub(super) fn term_area(&self) -> Rect {
         let (w, h) = (self.canvas.width, self.canvas.height);
-        let top = self.top_inset() + dp(self.scale, BAR);
+        let top = self.top_inset() + dp(self.scale, BAR) + self.strip_h();
         let bottom = if self.prefs.key_row { self.keys_h() } else { dp(self.scale, 8.0) } + self.bottom_inset() + self.answers_h();
         let side = dp(self.scale, 10.0);
         Rect { x: side, y: top + dp(self.scale, 4.0), w: (w - 2 * side).max(1), h: (h - top - bottom - dp(self.scale, 8.0)).max(1) }
