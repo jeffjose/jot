@@ -503,7 +503,7 @@ impl Page<'_> {
     /// A machine's badge as a pane's header has it: Solar's server on a deep
     /// shade of its color, then its name, dark or light, on the color.
     /// Where it ends.
-    fn machine_badge(&mut self, x: i32, mid: i32, name: &str, color: u32) -> i32 {
+    fn machine_badge(&mut self, x: i32, mid: i32, name: &str, color: u32, glyph: char) -> i32 {
         let (white, black) = (0xFFFFFF, 0x000000);
         let h = self.f.ui.height - self.px(1.0);
         let (blk, ih, r) = (self.px(18.0), self.px(12.0), self.px(4.0));
@@ -514,7 +514,7 @@ impl Page<'_> {
         let mark = Rect { x, y: all.y, w: blk, h };
         self.cv.round_fill(mark, r, mix(color, black, 97), 255);
         self.cv.fill(Rect { x: mark.x + blk - r, w: r, ..mark }, mix(color, black, 97));
-        self.icon(icons::PROJECT[2], Rect { x: x + (blk - ih) / 2, y: mid - ih / 2, w: ih, h: ih }, ih, mix(color, white, 140));
+        self.icon(glyph, Rect { x: x + (blk - ih) / 2, y: mid - ih / 2, w: ih, h: ih }, ih, mix(color, white, 140));
         let ink = if crate::theme::luma(color) > 0.45 { mix(color, black, 215) } else { mix(color, white, 230) };
         let ty = mid - self.f.ui.height / 2;
         self.cv.text(&mut self.f.ui, name, (x + blk + p6) as f32, ty, ink, self.view);
@@ -669,7 +669,7 @@ impl App {
         let r = self.settings_rect();
         // What it covers kept (see floats_off): its panel, or the whole
         // window while a list hangs off it, which can go past the panel.
-        let area = if st.dropdown.is_some() {
+        let area = if st.dropdown.is_some() || st.medit.as_ref().is_some_and(|e| e.icons.is_some()) {
             Rect { x: 0, y: 0, w: self.canvas.width, h: self.canvas.height }
         } else {
             let m = self.px(32.0);
@@ -891,6 +891,92 @@ impl App {
             }
             if shown.is_empty() {
                 self.canvas.text(&mut self.fonts.ui, "No matches", (list.x + px(16.0)) as f32, list.y + head + px(6.0), c.faint, list);
+            }
+        }
+
+        // A machine's More…: every Solar icon, by its groups, under its
+        // button ("Machines · icon picker" on the "jot: left panel" canvas).
+        st.icon_pop = None;
+        let more = hits.iter().find(|(_, h)| *h == Hit::MachineIcons).map(|(r, _)| *r);
+        if let (Some(anchor), Some(e)) = (more, st.medit.as_mut()) {
+            if let Some(find) = e.icons.clone() {
+                use super::machines::{icon_rows, IconRow, COMMON_ICONS, ICONS_A_ROW};
+                let pad = px(10.0);
+                let cell = px(36.0);
+                let w = 2 * pad + ICONS_A_ROW as i32 * cell;
+                let field_h = uh + px(14.0);
+                let (head_h, shown_rows) = (px(24.0), 7usize);
+                let foot_h = uh + px(12.0);
+                let typed = find.string();
+                let rows = icon_rows(&typed);
+                e.icons_at = e.icons_at.min(rows.len().saturating_sub(shown_rows));
+                let at = e.icons_at;
+                let list_h: i32 = rows.iter().skip(at).take(shown_rows).map(|r| if matches!(r, IconRow::Head(_)) { head_h } else { cell }).sum();
+                let h = pad + field_h + px(8.0) + list_h.max(cell) + px(6.0) + foot_h;
+                let below = anchor.y + anchor.h + px(4.0);
+                let top = if below + h <= canvas_h { below } else { (anchor.y - h - px(4.0)).max(0) };
+                let pop = Rect { x: (anchor.x + anchor.w - w).clamp(0, (self.canvas.width - w).max(0)), y: top, w, h };
+                self.canvas.panel(pop, px(8.0), c.panel, c.edge);
+                hits.push((pop, Hit::IconPop));
+                st.icon_pop = Some(pop);
+                // What is typed, and how many it finds.
+                let f = Rect { x: pop.x + pad, y: pop.y + pad, w: pop.w - 2 * pad, h: field_h };
+                self.canvas.round_fill(f, px(6.0), c.field, 255);
+                let s16 = px(14.0);
+                self.canvas.icon_in(icons::SEARCH, Rect { x: f.x + px(8.0), y: f.y + (f.h - s16) / 2, w: s16, h: s16 }, s16, c.dim);
+                let fx = f.x + px(30.0);
+                let ty = f.y + (field_h - uh) / 2;
+                if find.text.is_empty() {
+                    self.canvas.text(&mut self.fonts.ui, "Find an icon", fx as f32, ty, c.faint, f);
+                }
+                find.draw(&mut self.canvas, &mut self.fonts.ui, fx, ty, c.text, mix(c.panel, c.text, 60), true, f);
+                let n: usize = rows.iter().map(|r| if let IconRow::Cells(v) = r { v.len() } else { 0 }).sum();
+                let said = if n == 1 { "1 icon".to_string() } else { format!("{n} icons") };
+                let sw = self.fonts.small.width(&said);
+                self.canvas.text(&mut self.fonts.small, &said, (f.x + f.w - px(10.0) - sw) as f32, f.y + (field_h - sh) / 2, c.dim, f);
+                // The groups and their icons, from the row scrolled to.
+                let now = e.icon.clone().unwrap_or_else(|| "server".into());
+                let mut y = f.y + f.h + px(8.0);
+                let mut lit_name = None;
+                for row in rows.iter().skip(at).take(shown_rows) {
+                    match row {
+                        IconRow::Head(name) => {
+                            self.canvas.text(&mut self.fonts.small, name, (pop.x + pad + px(2.0)) as f32, y + head_h - sh - px(4.0), c.dim, pop);
+                            y += head_h;
+                        }
+                        IconRow::Cells(v) => {
+                            for (j, &i) in v.iter().enumerate() {
+                                let (name, glyph, _) = crate::solar_set::ICONS[i];
+                                let r = Rect { x: pop.x + pad + j as i32 * cell, y, w: cell - px(4.0), h: cell - px(4.0) };
+                                let hit = Hit::MachineIcon(COMMON_ICONS.len() + i);
+                                let on = now == name;
+                                let lit = hover == Some(hit);
+                                if lit {
+                                    lit_name = Some(name);
+                                }
+                                if on || lit {
+                                    self.canvas.round_fill(r, px(6.0), mix(c.panel, c.text, if on { 40 } else { 24 }), 255);
+                                }
+                                let g = px(18.0);
+                                self.canvas.icon_in(glyph, Rect { x: r.x + (r.w - g) / 2, y: r.y + (r.h - g) / 2, w: g, h: g }, g, if on || lit { c.text } else { c.dim });
+                                hits.push((r, hit));
+                            }
+                            y += cell;
+                        }
+                    }
+                }
+                if n == 0 {
+                    self.canvas.text(&mut self.fonts.ui, "None found", (pop.x + pad + px(4.0)) as f32, y + px(8.0), c.faint, pop);
+                }
+                // The one under the pointer, by name; the keys.
+                let fy = pop.y + pop.h - foot_h;
+                self.canvas.fill(Rect { x: pop.x + pad, y: fy, w: pop.w - 2 * pad, h: 1 }, c.edge);
+                let mid_y = fy + (foot_h - sh) / 2;
+                let shown_name = lit_name.unwrap_or(now.as_str());
+                self.canvas.text(&mut self.fonts.small, shown_name, (pop.x + pad + px(2.0)) as f32, mid_y, c.text, pop);
+                let keys = "Enter picks · Esc closes";
+                let kw = self.fonts.small.width(keys);
+                self.canvas.text(&mut self.fonts.small, keys, (pop.x + pop.w - pad - kw) as f32, mid_y, c.dim, pop);
             }
         }
 
@@ -1158,7 +1244,7 @@ fn machine_list(p: &mut Page, st: &Settings, rows: &[super::machines::MachineRow
         p.rule();
         let editing = st.medit.as_ref().filter(|e| !e.was.is_empty() && e.was == m.host);
         if editing.is_some() {
-            p.opened(8);
+            p.opened(9);
         }
         // A row as Workspaces has one (an accordion): the machine's badge as
         // its panes show it, in its color (the one being picked, while it is
@@ -1172,19 +1258,25 @@ fn machine_list(p: &mut Page, st: &Settings, rows: &[super::machines::MachineRow
         }
         p.hits.push((row_r, open_hit));
         let shown = editing.map(|e| e.name.string()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| m.name.clone());
-        // (Open: the color being picked, or Auto's by its name.)
-        let color = match editing {
-            Some(e) => match e.color.as_deref() {
-                Some(c) => crate::theme::accent(c),
-                None => crate::theme::machine_tint(m.host.rsplit('@').next().unwrap_or(&m.host)),
-            },
-            None => m.color,
+        // (Open: the color and icon being picked; Auto's by its name; a
+        // color outside the eight as Auto.)
+        let (color, mark) = match editing {
+            Some(e) => (
+                match e.color.as_deref().filter(|c| crate::theme::MACHINE_COLORS.iter().any(|n| n.eq_ignore_ascii_case(c.trim()))) {
+                    Some(c) => crate::theme::accent(c),
+                    None => crate::theme::machine_tint(m.host.rsplit('@').next().unwrap_or(&m.host)),
+                },
+                e.icon.as_deref().and_then(super::machines::solar_icon).unwrap_or(icons::PROJECT[2]),
+            ),
+            None => (m.color, m.mark),
         };
-        let end = p.machine_badge(p.x, mid, &shown, color) + p.px(12.0);
+        let end = p.machine_badge(p.x, mid, &shown, color, mark) + p.px(12.0);
         let ci = p.px(12.0);
         let chev = Rect { x: p.right - ci, y: mid - ci / 2, w: ci, h: ci };
         p.icon(if editing.is_some() { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, chev, ci, p.c.dim);
-        let mut right = p.ctl(&Ctl::Icon(icons::MORE, Hit::MachineMore(i)), chev.x - p.px(8.0), mid);
+        // (No ⋮: a click on the row opens it; Test, Open in config.toml and
+        // Remove are by its Save.)
+        let mut right = chev.x - p.px(4.0);
         match &m.why {
             Some(why) => {
                 let x = p.small(super::machines::reason(why), end, mid, RED);
@@ -1219,12 +1311,43 @@ fn machine_list(p: &mut Page, st: &Settings, rows: &[super::machines::MachineRow
                 let ink = if e.color.is_none() { p.c.text } else { p.c.dim };
                 p.label("Auto", r, ink);
                 p.hits.push((r, auto));
+                // The eight that read as no state (theme::MACHINE_COLORS).
                 let from = r.x + r.w + p.px(12.0);
-                let colors: Vec<u32> = ACCENTS.iter().map(|a| a.1).collect();
+                let colors: Vec<u32> = crate::theme::MACHINE_COLORS.iter().map(|n| crate::theme::accent(n)).collect();
                 let n = colors.len() as i32;
                 let gap = ((p.right - from - n * p.px(16.0)) / (n - 1)).clamp(1, p.px(7.0));
-                let at = e.color.as_deref().and_then(|a| ACCENTS.iter().position(|(name, _)| name.eq_ignore_ascii_case(a)));
+                let at = e.color.as_deref().and_then(|a| crate::theme::MACHINE_COLORS.iter().position(|name| name.eq_ignore_ascii_case(a.trim())));
                 p.dots(&colors, at, from, mid, gap, Hit::MachineColor);
+                // Its mark: ten likely ones, then More…, every Solar icon.
+                let (x, mid) = p.inner("Icon");
+                let t = p.px(26.0);
+                let now = e.icon.clone().unwrap_or_else(|| "server".into());
+                let mut tx = x;
+                for (j, name) in super::machines::COMMON_ICONS.iter().enumerate() {
+                    let Some(glyph) = super::machines::solar_icon(name) else { continue };
+                    let r = Rect { x: tx, y: mid - t / 2, w: t, h: t };
+                    let on = now == *name;
+                    let lit = p.hover == Some(Hit::MachineIcon(j));
+                    p.cv.round_fill(r, p.px(6.0), if on { mix(color, 0x000000, 97) } else if lit { p.c.hover } else { p.c.field }, 255);
+                    if on {
+                        p.cv.ring(r, p.px(6.0), p.px(1.5).max(1), p.c.text);
+                    }
+                    let ink = if on { mix(color, 0xFFFFFF, 140) } else { p.c.dim };
+                    p.icon(glyph, Rect { x: r.x + (t - p.px(15.0)) / 2, y: r.y + (t - p.px(15.0)) / 2, w: p.px(15.0), h: p.px(15.0) }, p.px(15.0), ink);
+                    p.hits.push((r, Hit::MachineIcon(j)));
+                    tx += t + p.px(6.0);
+                }
+                // One picked from More…: its own tile, after the ten.
+                if !super::machines::COMMON_ICONS.contains(&now.as_str()) {
+                    if let Some(glyph) = super::machines::solar_icon(&now) {
+                        let r = Rect { x: tx, y: mid - t / 2, w: t, h: t };
+                        p.cv.round_fill(r, p.px(6.0), mix(color, 0x000000, 97), 255);
+                        p.cv.ring(r, p.px(6.0), p.px(1.5).max(1), p.c.text);
+                        p.icon(glyph, Rect { x: r.x + (t - p.px(15.0)) / 2, y: r.y + (t - p.px(15.0)) / 2, w: p.px(15.0), h: p.px(15.0) }, p.px(15.0), mix(color, 0xFFFFFF, 140));
+                        tx += t + p.px(6.0);
+                    }
+                }
+                p.button(tx + p.px(2.0), mid, "More…", Hit::MachineIcons);
             }
             let (x, mid) = p.inner("Connect");
             let names = ["At startup", "On first use"];
@@ -1232,7 +1355,13 @@ fn machine_list(p: &mut Page, st: &Settings, rows: &[super::machines::MachineRow
             p.seg(&names, if e.start { 0 } else { 1 }, x + w, mid, |i| Hit::EditStart(i == 0));
             let (x, mid) = p.inner("");
             let r = p.button(x, mid, "Save", Hit::EditSave);
-            p.button(r.x + r.w + p.px(8.0), mid, "Cancel", Hit::EditCancel);
+            let r = p.button(r.x + r.w + p.px(8.0), mid, "Cancel", Hit::EditCancel);
+            // What its ⋮ held, by them.
+            let mut bx = r.x + r.w + p.px(24.0);
+            for (a, label) in ["Test", "Open in config.toml", "Remove"].iter().enumerate() {
+                let b = p.button(bx, mid, label, Hit::MachineAct(a as u8));
+                bx = b.x + b.w + p.px(8.0);
+            }
             p.y += p.px(8.0);
         }
         if let Some(steps) = tests.get(&m.host) {

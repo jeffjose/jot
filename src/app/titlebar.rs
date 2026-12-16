@@ -564,17 +564,16 @@ impl App {
         let ty = (h - uh) / 2;
         let hover = mix(c.side, c.text, 10);
         // The machine's chip.
+        // Its badge, as its panes' headers have it (this machine's gray,
+        // with the monitor), then the chevron ("jot: left panel" canvas,
+        // Place-2).
         let k = self.foot_machine();
-        let machine = self.machine_name(k);
-        let (micon, mtint) = self.machine_mark(k);
         let (ih, cih) = (px(16.0), px(12.0));
         let ch = px(24.0).min(h - px(6.0));
-        let cw = px(9.0) + ih + px(7.0) + self.fonts.ui.width(&machine) + px(6.0) + cih + px(8.0);
+        let cw = px(4.0) + self.machine_badge_w(k) + px(6.0) + cih + px(8.0);
         let chip = Rect { x: x0, y: (h - ch) / 2, w: cw.min((x1 - x0).max(0)), h: ch };
         self.canvas.round_fill(chip, px(6.0), mix(c.side, c.text, if lit == Some(TitleHit::Machine) { 18 } else { 9 }), 255);
-        self.canvas.icon_in(micon, Rect { x: chip.x + px(9.0), y: chip.y + (ch - ih) / 2, w: ih, h: ih }, ih, mtint.unwrap_or(c.dim));
-        let mx = chip.x + px(9.0) + ih + px(7.0);
-        let after = self.canvas.text_fit(&mut self.fonts.ui, &machine, mx, ty, (chip.x + chip.w - mx - cih - px(14.0)).max(0), c.text, bar);
+        let after = self.draw_machine_badge(k, chip.x + px(4.0), chip.y + ch / 2, bar);
         self.canvas.icon_in(icons::CHEVRON_DOWN, Rect { x: after + px(6.0), y: chip.y + (ch - cih) / 2, w: cih, h: cih }, cih, c.dim);
         // A machine that cannot be reached: a red dot on the chip.
         if self.any_down() {

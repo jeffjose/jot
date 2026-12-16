@@ -5,6 +5,14 @@ jot's icons).
     uv run --no-project --with fonttools --with picosvg \
         tools/solar_font.py ICONS_JSON tools/solar_icons.txt assets/solar.ttf [STROKE]
 
+    and, with Solar's whole bold set (machines' marks) and its table:
+
+        tools/solar_font.py ICONS_JSON tools/solar_icons.txt assets/solar.ttf 2.25 \
+            SOLAR_JSON src/solar_set.rs
+
+SOLAR_JSON is Iconify's collection file, with Solar's categories:
+https://unpkg.com/@iconify/json/json/solar.json
+
 ICONS_JSON is the set as Iconify publishes it:
 https://cdn.jsdelivr.net/npm/@iconify-json/solar/icons.json
 
@@ -140,6 +148,51 @@ def duotone(body, part):
     return "".join(ET.tostring(kid, encoding="unicode") for kid in root)
 
 
+# Every icon of Solar's bold set, after jot's own picks, from this code point
+# on, in their names' order: what a machine's mark is picked from
+# (Settings › Machines › Icon). The names and Solar's groups go to a Rust
+# table, src/solar_set.rs.
+ALL_FROM = 0xF0000
+
+
+def all_bold(collection, rs_out, glyphs, cmap, stroke):
+    """Solar's whole bold set into the font, and its table written."""
+    data = json.load(open(collection))
+    icons = data["icons"]
+    names = sorted(n for n in icons if n.endswith("-bold"))
+    groups = sorted(data.get("categories", {}))
+    group_of = {}
+    for g in groups:
+        for n in data["categories"][g]:
+            group_of.setdefault(n, g)
+    rows, skipped = [], []
+    for i, n in enumerate(names):
+        glyph = "all_" + n.replace("-", "_")
+        # (A few are drawn with what picosvg will not take, <use> or a
+        # mask: left out.)
+        try:
+            glyphs[glyph] = outline(icons[n]["body"], stroke)
+        except ValueError:
+            skipped.append(n)
+            continue
+        cmap[ALL_FROM + i] = glyph
+        g = group_of.get(n)
+        rows.append((n[: -len("-bold")], ALL_FROM + i, groups.index(g) if g else 255))
+    with open(rs_out, "w") as f:
+        f.write("// Made by tools/solar_font.py: do not edit by hand.\n")
+        f.write("//! Every icon of Solar's bold set jot's icon font carries, by name: the\n")
+        f.write("//! marks a machine may have (Settings › Machines › Icon).\n\n")
+        f.write("/// Solar's groups, as its collection names them.\n")
+        f.write("pub static GROUPS: &[&str] = &[" + ", ".join(json.dumps(g) for g in groups) + "];\n\n")
+        f.write("/// Each icon: its name (without -bold), its code point in the font, its\n")
+        f.write("/// group's place in GROUPS (255: none).\n")
+        f.write("pub static ICONS: &[(&str, char, u8)] = &[\n")
+        for n, cp, g in rows:
+            f.write(f'    ("{n}", \'\\u{{{cp:x}}}\', {g}),\n')
+        f.write("];\n")
+    print(f"{len(rows)} of Solar's bold set, {len(groups)} groups; left out: {', '.join(skipped) or 'none'}")
+
+
 def main():
     icons_json, consts, out = sys.argv[1:4]
     stroke = sys.argv[4] if len(sys.argv) > 4 else "2.25"
@@ -163,6 +216,10 @@ def main():
         cmap[int(point, 16)] = name
     if missing:
         sys.exit(f"Solar has no drawing for: {', '.join(missing)}")
+    # With Solar's collection (its categories) and where the table goes:
+    # its whole bold set too.
+    if len(sys.argv) > 6:
+        all_bold(sys.argv[5], sys.argv[6], glyphs, cmap, stroke)
 
     font = FontBuilder(EM, isTTF=True)
     font.setupGlyphOrder(list(glyphs))

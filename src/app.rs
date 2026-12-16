@@ -5406,12 +5406,12 @@ impl App {
         // to (ssh within ssh, away.rs), else a jot machine's own. Each in
         // its own color (Settings › Machines, else one by its name).
         let host = match self.login_badge(id) {
-            Some((name, key)) => Some((name, true, self.host_color(&key))),
+            Some((name, key)) => Some((name, true, (self.host_color(&key), self.host_mark(&key)))),
             None => self.machines.get(m).filter(|_| m > 0).map(|mach| {
                 let host = mach.host.clone().unwrap_or_default();
-                let color = self.host_color(&host);
+                let look = (self.host_color(&host), self.host_mark(&host));
                 let shown = self.config.machine.iter().find(|s| s.host == host).map(|s| s.shown().to_string()).unwrap_or_else(|| host.clone());
-                if mach.client.connected() { (shown, true, color) } else { (format!("{shown} · reconnecting"), false, color) }
+                if mach.client.connected() { (shown, true, look) } else { (format!("{shown} · reconnecting"), false, look) }
             }),
         };
         let project = self.badge_of(id);
@@ -5427,9 +5427,9 @@ impl App {
             // Each part: its width, fill, mark or name, ink; and whether it is
             // the project's.
             let mut parts: Vec<(i32, u32, Part, u32, bool)> = Vec::new();
-            if let Some((name, connected, tint)) = &host {
+            if let Some((name, connected, (tint, mark))) = &host {
                 let tint = *tint;
-                parts.push((blk, mix(tint, black, 97), Part::Mark(crate::canvas::icons::PROJECT[2]), mix(tint, white, 140), false));
+                parts.push((blk, mix(tint, black, 97), Part::Mark(*mark), mix(tint, white, 140), false));
                 let fill = if *connected { tint } else { mix(tint, bg, 110) };
                 // Dark words on a light color, light on a dark one.
                 let ink = if crate::theme::luma(tint) > 0.45 { mix(tint, black, 215) } else { mix(tint, white, 230) };

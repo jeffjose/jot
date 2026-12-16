@@ -8,6 +8,49 @@
 use super::*;
 use crate::persist::MachineSpec;
 
+/// The icons Settings › Machines › Icon offers first, by Solar's names:
+/// what a machine is likely to be. More… has the rest of Solar's bold set.
+pub(super) const COMMON_ICONS: [&str; 10] = ["server", "monitor", "laptop", "cpu", "cloud", "home", "database", "global", "box", "rocket"];
+
+/// A row of the popover of every icon (Settings › Machines › Icon ›
+/// More…): a group's name, or up to ICONS_A_ROW icons (by place in
+/// crate::solar_set::ICONS).
+pub(super) enum IconRow {
+    Head(&'static str),
+    Cells(Vec<usize>),
+}
+
+pub(super) const ICONS_A_ROW: usize = 10;
+
+/// The popover's rows: Solar's icons by its groups (those in none last),
+/// those whose name or group has what is typed.
+pub(super) fn icon_rows(typed: &str) -> Vec<IconRow> {
+    use crate::solar_set::{GROUPS, ICONS};
+    let q = typed.trim().to_lowercase();
+    let mut out = Vec::new();
+    for g in (0..GROUPS.len()).map(|g| g as u8).chain([255]) {
+        let group = GROUPS.get(g as usize).copied().unwrap_or("Other");
+        let in_group = q.is_empty() || group.to_lowercase().contains(&q);
+        let own: Vec<usize> = (0..ICONS.len()).filter(|&i| ICONS[i].2 == g && (in_group || ICONS[i].0.contains(&q))).collect();
+        if own.is_empty() {
+            continue;
+        }
+        out.push(IconRow::Head(group));
+        out.extend(own.chunks(ICONS_A_ROW).map(|c| IconRow::Cells(c.to_vec())));
+    }
+    out
+}
+
+/// One of Solar's bold set by its name ("cloud"), as jot's icon font has
+/// it (crate::solar_set).
+pub(super) fn solar_icon(name: &str) -> Option<char> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static BY_NAME: OnceLock<HashMap<&'static str, char>> = OnceLock::new();
+    let name = name.trim();
+    BY_NAME.get_or_init(|| crate::solar_set::ICONS.iter().map(|(n, c, _)| (*n, *c)).collect()).get(name.strip_suffix("-bold").unwrap_or(name)).copied()
+}
+
 impl App {
     /// A machine added: kept in config.toml, if it was not already.
     pub(super) fn remember_machine(&mut self, host: &str) {
@@ -61,7 +104,7 @@ impl App {
             let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
             format!("{}, {}", plural(w, "workspace"), plural(t, "terminal"))
         };
-        let mut rows = vec![MachineRow { host: String::new(), name: self.machine_name(0), state: "This computer".into(), why: None, counts: counts(0), k: Some(0), downloads: self.config.downloads.clone(), drop_folder: self.config.drop_folder.clone(), color: 0 }];
+        let mut rows = vec![MachineRow { host: String::new(), name: self.machine_name(0), state: "This computer".into(), why: None, counts: counts(0), k: Some(0), downloads: self.config.downloads.clone(), drop_folder: self.config.drop_folder.clone(), color: 0, mark: crate::canvas::icons::MONITOR }];
         for spec in &self.config.machine {
             let k = self.machines.iter().position(|m| m.host.as_deref() == Some(spec.host.as_str()));
             let m = k.and_then(|k| self.machines.get(k));
@@ -71,7 +114,7 @@ impl App {
                 Some(_) => ("Connecting…".to_string(), None),
                 None => ("Not connected".to_string(), None),
             };
-            rows.push(MachineRow { host: spec.host.clone(), name: spec.shown().to_string(), state, why, counts: k.map(counts).unwrap_or_default(), k, downloads: spec.downloads().to_string(), drop_folder: spec.drop_folder().to_string(), color: self.host_color(&spec.host) });
+            rows.push(MachineRow { host: spec.host.clone(), name: spec.shown().to_string(), state, why, counts: k.map(counts).unwrap_or_default(), k, downloads: spec.downloads().to_string(), drop_folder: spec.drop_folder().to_string(), color: self.host_color(&spec.host), mark: self.host_mark(&spec.host) });
         }
         rows
     }
@@ -93,6 +136,8 @@ pub(super) struct MachineRow {
     /// Its badge's color, as panes show it (the one being picked, while it
     /// is open).
     pub color: u32,
+    /// Its badge's mark, as panes show it.
+    pub mark: char,
 }
 
 /// The hosts ~/.ssh/config names (no patterns), for Add a machine.
@@ -148,34 +193,103 @@ impl App {
         self.split_with(Dir::Across, Start { cmd: format!("{editor}{at} {quoted}"), cwd, pane: None, host: None, key: None });
     }
 
-    /// Machine `k`'s mark where it is listed (the title bar's chip, the
-    /// machine panel, the sidebar): another one's as its panes' badges have
-    /// it, Solar's server in its own color; this one's, the monitor, with
-    /// no color (None: the list's own ink).
+    /// Machine `k`'s mark and color where it is listed (the machine panel,
+    /// the sidebar): another one's own icon in its own color; this one's,
+    /// the monitor, with no color (None: the list's own ink).
     pub(super) fn machine_mark(&self, k: usize) -> (char, Option<u32>) {
         match self.machines.get(k).filter(|_| k > 0).and_then(|m| m.host.as_deref()) {
-            Some(host) => (crate::canvas::icons::PROJECT[2], Some(self.host_color(host))),
+            Some(host) => (self.host_mark(host), Some(self.host_color(host))),
             None => (crate::canvas::icons::MONITOR, None),
         }
     }
 
+    /// The spec config.toml has for `host` (by host or by the name shown),
+    /// and that host bare of its user; the one being edited in Settings ›
+    /// Machines, when it is that one.
+    fn host_spec(&self, host: &str) -> (Option<&MachineSpec>, Option<&settings::MachineEdit>) {
+        let bare = host.rsplit('@').next().unwrap_or(host);
+        let spec = self.config.machine.iter().find(|s| s.host == host || s.host == bare || s.shown() == bare);
+        let edit = self.settings.as_ref().and_then(|s| s.medit.as_ref()).filter(|e| !e.was.is_empty() && (e.was == host || e.was == bare));
+        (spec, edit)
+    }
+
     /// A machine's badge color, by its host as ssh is given it: the one
-    /// Settings › Machines gives it (by host or by the name shown), else one
-    /// picked by its name, the same every day (theme::machine_tint).
+    /// Settings › Machines gives it, else one picked by its name, the same
+    /// every day (theme::machine_tint). Only theme::MACHINE_COLORS: one
+    /// written otherwise (red, amber) is drawn as Auto, the file left alone.
     pub(super) fn host_color(&self, host: &str) -> u32 {
         let bare = host.rsplit('@').next().unwrap_or(host);
+        let (spec, edit) = self.host_spec(host);
         // Being picked in Settings › Machines: shown at once, everywhere.
-        if let Some(e) = self.settings.as_ref().and_then(|s| s.medit.as_ref()).filter(|e| !e.was.is_empty() && (e.was == host || e.was == bare)) {
-            return match e.color.as_deref() {
-                Some(c) => crate::theme::accent(c),
-                None => crate::theme::machine_tint(bare),
-            };
-        }
-        let given = self.config.machine.iter().find(|s| s.host == host || s.host == bare || s.shown() == bare).and_then(|s| s.color.as_deref()).filter(|c| !c.trim().is_empty());
-        match given {
-            Some(c) => crate::theme::accent(c),
+        let given = match edit {
+            Some(e) => e.color.clone(),
+            None => spec.and_then(|s| s.color.clone()),
+        };
+        match given.filter(|c| crate::theme::MACHINE_COLORS.iter().any(|m| m.eq_ignore_ascii_case(c.trim()))) {
+            Some(c) => crate::theme::accent(&c),
             None => crate::theme::machine_tint(bare),
         }
+    }
+
+    /// A machine's mark, by its host: the icon Settings › Machines gives it
+    /// (any of Solar's bold set), else Solar's server.
+    pub(super) fn host_mark(&self, host: &str) -> char {
+        let (spec, edit) = self.host_spec(host);
+        let given = match edit {
+            Some(e) => e.icon.clone(),
+            None => spec.and_then(|s| s.icon.clone()),
+        };
+        given.and_then(|n| solar_icon(&n)).unwrap_or(crate::canvas::icons::PROJECT[2])
+    }
+
+    /// Machine `k` as a badge, where it names what is shown (the title
+    /// bar's chip, the quake bar): its pane headers' badge, its mark on a
+    /// deep shade of its color and its name on the color; this machine's
+    /// the same in gray with the monitor. Where it ends.
+    pub(super) fn draw_machine_badge(&mut self, k: usize, x: i32, mid: i32, clip: Rect) -> i32 {
+        let c = self.cur_theme.chrome();
+        let name = self.machine_name(k);
+        let (white, black) = (0xFFFFFF, 0x000000);
+        let (mark, look) = match self.machines.get(k).filter(|_| k > 0).and_then(|m| m.host.clone()) {
+            Some(host) => {
+                let tint = self.host_color(&host);
+                let ink = if crate::theme::luma(tint) > 0.45 { mix(tint, black, 215) } else { mix(tint, white, 230) };
+                (self.host_mark(&host), (tint, mix(tint, black, 97), mix(tint, white, 140), ink))
+            }
+            None => (crate::canvas::icons::MONITOR, (mix(c.side, c.text, 40), mix(c.side, c.text, 22), c.text, c.text)),
+        };
+        let (fill, deep, mark_ink, ink) = look;
+        let uh = self.fonts.ui.height;
+        let (h, r, ih, blk) = (uh - self.px(1.0), self.px(4.0), self.px(12.0), self.px(18.0));
+        let (p6, p7) = (self.px(6.0), self.px(7.0));
+        let w = blk + p6 + self.fonts.ui.width(&name) + p7;
+        let all = Rect { x, y: mid - h / 2, w, h };
+        self.canvas.round_fill(all, r, fill, 255);
+        let block = Rect { x, y: all.y, w: blk, h };
+        self.canvas.round_fill(block, r, deep, 255);
+        self.canvas.fill(Rect { x: block.x + blk - r, w: r, ..block }, deep);
+        self.canvas.icon_in(mark, Rect { x: x + (blk - ih) / 2, y: mid - ih / 2, w: ih, h: ih }, ih, mark_ink);
+        self.canvas.text(&mut self.fonts.ui, &name, (x + blk + p6) as f32, mid - uh / 2, ink, clip);
+        x + w
+    }
+
+    /// Machine `k`'s settings: Settings › Machines, its row opened.
+    pub(super) fn machine_settings(&mut self, k: usize) {
+        self.open_settings();
+        if let Some(s) = &mut self.settings {
+            s.section = settings::MACHINES;
+        }
+        let host = self.machines.get(k).and_then(|m| m.host.clone()).unwrap_or_default();
+        if let Some(i) = self.machine_rows().iter().position(|r| !r.host.is_empty() && r.host == host) {
+            self.machine_hit(settings::Hit::MachineEdit(i));
+        }
+        self.full = true;
+        self.redraw();
+    }
+
+    /// How wide machine `k`'s badge is.
+    pub(super) fn machine_badge_w(&mut self, k: usize) -> i32 {
+        self.px(18.0) + self.px(6.0) + { let n = self.machine_name(k); self.fonts.ui.width(&n) } + self.px(7.0)
     }
 
     /// Where files sent to machine `k` are saved (0: this computer).
@@ -224,7 +338,12 @@ impl App {
                     host: TextField::new(&row.host),
                     downloads: TextField::new(&row.downloads),
                     drop_folder: TextField::new(&row.drop_folder),
+                    // (One outside the eight kept as written, drawn as
+                    // Auto: saving the rest does not change it.)
                     color: spec.as_ref().and_then(|s| s.color.clone()),
+                    icon: spec.as_ref().and_then(|s| s.icon.clone()).filter(|n| solar_icon(n).is_some()),
+                    icons: None,
+                    icons_at: 0,
                     focus: if row.host.is_empty() { 3 } else { 1 },
                     start: spec.as_ref().is_none_or(|s| s.on_start()),
                 };
@@ -289,12 +408,34 @@ impl App {
                 }
             }
             Hit::MachineColor(i) => {
+                // (usize::MAX: Auto.)
                 if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
-                    e.color = crate::theme::ACCENTS.get(i).map(|(n, _)| n.to_string());
+                    e.color = crate::theme::MACHINE_COLORS.get(i).map(|n| n.to_string());
                 }
                 // Its badge in every pane's header, in the color picked now.
                 for p in self.panes.values_mut() {
                     p.full = true;
+                }
+            }
+            Hit::MachineIcon(i) => {
+                // One of the first ten, or of the popover: Solar's set past them.
+                let name = match COMMON_ICONS.get(i) {
+                    Some(n) => Some(n.to_string()),
+                    None => crate::solar_set::ICONS.get(i - COMMON_ICONS.len()).map(|(n, ..)| n.to_string()),
+                };
+                if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
+                    // The server is what none says.
+                    e.icon = name.filter(|n| n != "server");
+                    e.icons = None;
+                }
+                for p in self.panes.values_mut() {
+                    p.full = true;
+                }
+            }
+            Hit::MachineIcons => {
+                if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
+                    e.icons = if e.icons.is_some() { None } else { Some(TextField::default()) };
+                    e.icons_at = 0;
                 }
             }
             Hit::EditStart(start) => {
@@ -327,6 +468,7 @@ impl App {
                         downloads: (!downloads.is_empty() && downloads != "~/Downloads").then_some(downloads),
                         drop_folder: (!drop_folder.is_empty() && drop_folder != persist::DROP_FOLDER).then_some(drop_folder),
                         color: e.color.clone(),
+                        icon: e.icon.clone(),
                         connect: (!e.start).then(|| "use".to_string()),
                         host: host.clone(),
                     };
@@ -363,6 +505,36 @@ impl App {
         let adding = self.settings.as_ref().is_some_and(|s| s.madd.is_some());
         if !editing && !adding {
             return false;
+        }
+        // The popover of every icon open: the keys are its. Enter picks
+        // the first found, Escape closes it, the rest type.
+        let typed = self.settings.as_ref().and_then(|s| s.medit.as_ref()).and_then(|e| e.icons.as_ref()).map(|f| f.string());
+        if let Some(typed) = typed {
+            match code {
+                KeyCode::Escape => {
+                    if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
+                        e.icons = None;
+                    }
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    let first = icon_rows(&typed).into_iter().find_map(|r| match r {
+                        IconRow::Cells(c) => c.first().copied(),
+                        IconRow::Head(_) => None,
+                    });
+                    if let Some(i) = first {
+                        self.machine_hit(settings::Hit::MachineIcon(COMMON_ICONS.len() + i));
+                    }
+                }
+                _ => {
+                    self.settings_field(code, text, |s| s.medit.as_mut().and_then(|e| e.icons.as_mut()));
+                    if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
+                        e.icons_at = 0;
+                    }
+                }
+            }
+            self.full = true;
+            self.redraw();
+            return true;
         }
         match code {
             KeyCode::Enter | KeyCode::NumpadEnter => {

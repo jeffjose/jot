@@ -540,20 +540,17 @@ impl App {
         // At the far left, the machine whose terminals these are: a block
         // the bar's height, a click on it the machines (the "T6 matched"
         // board on the "jot: quake bar" canvas).
+        // Its badge, as the title bar's chip and its panes' headers have it.
         let k = self.foot_machine();
-        let machine = self.machine_name(k);
         let open = if self.quake_bar_on_top() { crate::canvas::icons::CHEVRON_DOWN } else { crate::canvas::icons::CHEVRON_UP };
-        let (mi, ci) = (px(13.0), px(10.0));
-        let hw_ = px(10.0) + mi + px(7.0) + self.fonts.ui.width(&machine) + px(7.0) + ci + px(10.0);
+        let ci = px(10.0);
+        let hw_ = px(8.0) + self.machine_badge_w(k) + px(7.0) + ci + px(10.0);
         let host = Rect { x: bar.x, y: bar.y, w: hw_, h };
         let on = lit == Some(QuakeHit::Machine);
         self.canvas.fill(host, mix(c.side, lift, if on { 30 } else { 14 }));
         let edge_x = host.x + host.w - 1;
         self.canvas.fill(Rect { x: edge_x, y: bar.y, w: 1, h }, c.edge);
-        let mut hx = host.x + px(10.0);
-        self.canvas.icon_in(crate::canvas::icons::MONITOR, Rect { x: hx, y: bar.y + (h - mi) / 2, w: mi, h: mi }, mi, c.dim);
-        hx += mi + px(7.0);
-        hx = self.canvas.text(&mut self.fonts.ui, &machine, hx as f32, ty, c.text, bar) + px(7.0);
+        let hx = self.draw_machine_badge(k, host.x + px(8.0), bar.y + h / 2, bar) + px(7.0);
         self.canvas.icon_in(open, Rect { x: hx, y: bar.y + (h - ci) / 2, w: ci, h: ci }, ci, c.dim);
         hits.push((host, QuakeHit::Machine));
         let tile = host;

@@ -870,6 +870,10 @@ pub struct MachineSpec {
     /// by its host's name when not said (theme::machine_tint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Its badge's mark, a name of app::machines::MACHINE_ICONS ("server",
+    /// "cloud", …); Solar's server when not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// "start": connected when jot starts (the default); "use": when first
     /// used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -913,6 +917,9 @@ impl MachineSpec {
         }
         if let Some(c) = self.color.as_deref().filter(|c| !c.trim().is_empty()) {
             out += &format!("color = {}\n", q(c));
+        }
+        if let Some(i) = self.icon.as_deref().filter(|i| !i.trim().is_empty() && *i != "server") {
+            out += &format!("icon = {}\n", q(i));
         }
         if !self.on_start() {
             out += "connect = \"use\"\n";

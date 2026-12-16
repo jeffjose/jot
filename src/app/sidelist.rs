@@ -476,16 +476,30 @@ impl App {
                 }
                 Line::Machine { k, ws, n } => {
                     let hit = SideHit::GoMachine(*k);
-                    if lit == Some(hit) {
+                    let cog_hit = SideHit::MachineCog(*k);
+                    let near = lit == Some(hit) || lit == Some(cog_hit);
+                    if near {
                         self.canvas.round_fill(row, px(6.0), hover, 255);
                     }
                     self.side_hits.push((row, hit));
+                    // Its icon in its color, its name in the list's ink: no
+                    // chip in a list ("jot: left panel" canvas, Place-4).
                     let s = px(14.0);
                     let (mark, tint) = self.machine_mark(*k);
                     self.canvas.icon_in(mark, mark_at(row.x + px(16.0), s), s, tint.unwrap_or(c.dim));
                     let name = self.machine_name(*k);
                     let mut right = row.x + row.w - px(8.0);
-                    if *k > 0 {
+                    if near {
+                        // Under the pointer: its settings, where the dot was.
+                        let b = Rect { x: row.x + row.w - px(26.0), y: row.y + (h - px(22.0)) / 2, w: px(24.0), h: px(22.0) };
+                        let on = lit == Some(cog_hit);
+                        if on {
+                            self.canvas.round_fill(b, px(5.0), mix(c.side, c.text, 24), 255);
+                        }
+                        self.canvas.icon_in(icons::SETTINGS, b, px(14.0), if on { c.text } else { c.dim });
+                        self.side_hits.push((b, cog_hit));
+                        right = b.x - px(4.0);
+                    } else if *k > 0 {
                         let d = px(7.0);
                         right -= d;
                         let up = self.machines[*k].client.connected();

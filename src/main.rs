@@ -35,6 +35,7 @@ mod palette;
 mod pty;
 mod remote;
 mod resume;
+mod solar_set;
 mod theme;
 mod themes;
 mod vt;

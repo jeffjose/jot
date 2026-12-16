@@ -67,8 +67,6 @@ pub enum Key {
     ProjTint,
     /// The debug log: a switch every jot on the machine shares, not a setting.
     Debug,
-    /// A machine's ⋮, its list.
-    Machine,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -130,8 +128,18 @@ pub enum Hit {
     MachineEdit(usize),
     /// A color picked for the machine being edited (usize::MAX: by its name).
     MachineColor(usize),
+    /// An icon picked for the machine being edited: one of COMMON_ICONS
+    /// (by place), or of Solar's whole set in the popover (crate::solar_set
+    /// place, past COMMON_ICONS' length).
+    MachineIcon(usize),
+    /// More…: the popover of every icon, opened or closed.
+    MachineIcons,
+    /// The popover of every icon itself: a click on it stays in it.
+    IconPop,
+    /// A button of the machine being edited: Test, Open in config.toml,
+    /// Remove (0, 1, 2), what its ⋮ held.
+    MachineAct(u8),
     MachineReconnect(usize),
-    MachineMore(usize),
     MachineWhy(usize),
     MachineAddField,
     MachineSuggest(usize),
@@ -184,6 +192,9 @@ impl Dropdown {
 pub struct Settings {
     /// How far the page is scrolled, in pixels.
     pub scroll: i32,
+    /// Where the popover of every icon (a machine's More…) was last drawn,
+    /// for the wheel over it.
+    pub icon_pop: Option<Rect>,
     pub hover: Option<Hit>,
     /// What can be clicked, where it was last drawn.
     pub hits: Vec<(Rect, Hit)>,
@@ -236,6 +247,12 @@ pub struct MachineEdit {
     pub drop_folder: TextField,
     /// Its badge's color as picked here; None: by its name.
     pub color: Option<String>,
+    /// Its badge's mark as picked here, by Solar's name; None: the server.
+    pub icon: Option<String>,
+    /// The popover of every icon (More…), open: what is typed to find one.
+    pub icons: Option<TextField>,
+    /// Its first row shown, scrolled.
+    pub icons_at: usize,
     pub focus: u8,
     pub start: bool,
 }
@@ -330,7 +347,7 @@ fn config_key(key: Key) -> &'static str {
         Key::QuakeHideOnBlur => "quake-hide-on-blur",
         Key::EditorColors => "editor-colors",
         Key::ColorMarks => "color-marks",
-        Key::Debug | Key::ProjTheme | Key::ProjTint | Key::Machine => "",
+        Key::Debug | Key::ProjTheme | Key::ProjTint => "",
     }
 }
 
@@ -454,7 +471,7 @@ impl App {
             Key::QuakeHideOnBlur => c.quake_hide_on_blur,
             Key::EditorColors => !c.editor_colors.eq_ignore_ascii_case(&persist::default_editor_colors()),
             Key::ColorMarks => !c.color_marks.eq_ignore_ascii_case(&persist::default_color_marks()),
-            Key::Debug | Key::ProjTheme | Key::ProjTint | Key::Machine => false,
+            Key::Debug | Key::ProjTheme | Key::ProjTint => false,
         }
     }
 
@@ -571,7 +588,7 @@ impl App {
             Key::QuakeMonitor => self.config.quake_monitor = persist::default_quake_monitor(),
             Key::QuakeAllWorkspaces => self.config.quake_all_workspaces = true,
             Key::QuakeHideOnBlur => self.config.quake_hide_on_blur = false,
-            Key::Debug | Key::Machine => return,
+            Key::Debug => return,
         }
         persist::unset_config_value(config_key(key));
         if matches!(key, Key::QuakeHeight | Key::QuakeWidth | Key::QuakePosition | Key::QuakeAlign | Key::QuakeMonitor | Key::QuakeAllWorkspaces | Key::QuakeHideOnBlur) {
@@ -824,12 +841,6 @@ impl App {
                 }
             }
             Key::Family | Key::UiFamily => self.set_family(d.key, name),
-            Key::Machine => match i {
-                0 => self.machine_hit(Hit::MachineEdit(d.ws)),
-                1 => self.machine_hit(Hit::MachineTest(d.ws)),
-                2 => self.machine_config(d.ws),
-                _ => self.machine_remove(d.ws),
-            },
             key => self.pick(key, i),
         }
     }
@@ -922,11 +933,19 @@ impl App {
                 self.open_in_editor(&crate::debuglog::log_path(), None);
             }
             Hit::WebPort | Hit::WebOpen | Hit::WebCopy => self.web_hit(hit),
-            Hit::MachineMore(i) => {
-                let anchor = self.hit_rect(hit);
-                self.open_list(Key::Machine, i, ["Edit", "Test", "Open in config.toml", "Remove"].map(String::from).to_vec(), None, true, anchor);
+            Hit::IconPop => {}
+            // The machine being edited: what its ⋮ held, now by its Save.
+            Hit::MachineAct(a) => {
+                let was = self.settings.as_ref().and_then(|s| s.medit.as_ref()).map(|e| e.was.clone()).unwrap_or_default();
+                if let Some(i) = self.machine_rows().iter().position(|r| !r.host.is_empty() && r.host == was) {
+                    match a {
+                        0 => self.machine_hit(Hit::MachineTest(i)),
+                        1 => self.machine_config(i),
+                        _ => self.machine_remove(i),
+                    }
+                }
             }
-            Hit::MachineEdit(_) | Hit::MachineColor(_) | Hit::MachineTest(_) | Hit::MachineFix(_) | Hit::MachineReconnect(_) | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditCancel | Hit::EditSave => self.machine_hit(hit),
+            Hit::MachineEdit(_) | Hit::MachineColor(_) | Hit::MachineIcon(_) | Hit::MachineIcons | Hit::MachineTest(_) | Hit::MachineFix(_) | Hit::MachineReconnect(_) | Hit::MachineAddField | Hit::MachineSuggest(_) | Hit::MachineAdd | Hit::EditField(_) | Hit::EditStart(_) | Hit::EditCancel | Hit::EditSave => self.machine_hit(hit),
             Hit::ProjIcon(i) => {
                 if let Some(name) = self.shown_project() {
                     super::projects::change(|b| b.looks.entry(name).or_default().icon = icons::PROJECT.get(i).copied());
@@ -1052,7 +1071,7 @@ impl App {
     }
 
     /// A field being typed in: given the key, with copy and paste.
-    fn settings_field(&mut self, code: KeyCode, text: Option<&str>, field: impl FnOnce(&mut Settings) -> Option<&mut TextField>) -> crate::field::Outcome {
+    pub(super) fn settings_field(&mut self, code: KeyCode, text: Option<&str>, field: impl FnOnce(&mut Settings) -> Option<&mut TextField>) -> crate::field::Outcome {
         let pasted = if self.mods.control_key() && code == KeyCode::KeyV { self.clip_get(false) } else { None };
         let copied: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
         let mods = self.mods;
@@ -1234,7 +1253,19 @@ impl App {
             self.redraw();
         }
         let list_open = self.settings.as_ref().is_some_and(|s| s.dropdown.is_some());
+        // The popover of every icon: a click off it closes it, and does
+        // nothing else.
+        let icons_open = self.settings.as_ref().and_then(|s| s.medit.as_ref()).is_some_and(|e| e.icons.is_some());
+        if icons_open && !matches!(hit, Some(Hit::IconPop | Hit::MachineIcon(_) | Hit::MachineIcons)) {
+            if let Some(e) = self.settings.as_mut().and_then(|s| s.medit.as_mut()) {
+                e.icons = None;
+            }
+            self.full = true;
+            self.redraw();
+            return true;
+        }
         match hit {
+            Some(Hit::IconPop) => {}
             Some(Hit::Item(i)) => self.settings_do(Hit::Item(i)),
             Some(Hit::Track) if list_open => {}
             _ if list_open => {
@@ -1346,6 +1377,17 @@ impl App {
     pub(super) fn settings_scroll(&mut self, lines: isize) -> bool {
         if self.settings.is_none() {
             return false;
+        }
+        // Over the popover of every icon: its rows (kept in its length when
+        // drawn).
+        let (x, y) = self.pointer;
+        if let Some(s) = self.settings.as_mut().filter(|s| s.icon_pop.is_some_and(|r| r.contains(x, y))) {
+            if let Some(e) = s.medit.as_mut().filter(|e| e.icons.is_some()) {
+                e.icons_at = (e.icons_at as isize + lines.signum()).max(0) as usize;
+                self.full = true;
+                self.redraw();
+                return true;
+            }
         }
         if let Some(d) = self.settings.as_mut().and_then(|s| s.dropdown.as_mut()) {
             let n = d.shown().len();

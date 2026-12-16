@@ -195,11 +195,17 @@ pub fn luma(c: u32) -> f32 {
     (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
 }
 
+/// The colors a machine's badge may have: none that reads as how it is
+/// (the user, 2026-12-16: red looked errored; no green, orange or red),
+/// which its dot says (green reached, amber trying, red down).
+pub static MACHINE_COLORS: [&str; 8] = ["indigo", "blue", "iris", "violet", "purple", "plum", "pink", "cyan"];
+
 /// The color a machine's badge has when it was not given one (Settings ›
-/// Machines): one of AUTO, by its host's name, the same from day to day.
+/// Machines): one of MACHINE_COLORS, by its host's name, the same from day
+/// to day.
 pub fn machine_tint(host: &str) -> u32 {
     let h = host.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    accent(AUTO[(h % AUTO.len() as u64) as usize])
+    accent(MACHINE_COLORS[(h % MACHINE_COLORS.len() as u64) as usize])
 }
 
 /// The accent of AUTO a workspace named `name` is given, the colors in
@@ -239,12 +245,17 @@ pub fn workspace_accents(workspaces: &[(&str, Option<&str>)], default: u32, auto
 mod machine_tint_tests {
     use super::*;
 
-    /// A machine's badge color is one of AUTO, by its name, the same each
-    /// time; and how light a color is tells dark words from light.
+    /// A machine's badge color is one of MACHINE_COLORS, by its name, the
+    /// same each time; and how light a color is tells dark words from light.
     #[test]
     fn a_machine_keeps_its_color() {
         assert_eq!(machine_tint("skyfall"), machine_tint("skyfall"));
-        assert!(AUTO.iter().any(|a| accent(a) == machine_tint("skyfall")));
+        for h in ["skyfall", "woodwind", "cinderblock", "gpu-01", "nas", "fakehost"] {
+            assert!(MACHINE_COLORS.iter().any(|a| accent(a) == machine_tint(h)), "{h}");
+        }
+        for status in ["red", "ruby", "crimson", "tomato", "orange", "amber", "grass", "green", "jade"] {
+            assert!(!MACHINE_COLORS.contains(&status), "{status}");
+        }
         let many: std::collections::HashSet<u32> = ["skyfall", "woodwind", "cinderblock", "gpu-01", "nas"].iter().map(|h| machine_tint(h)).collect();
         assert!(many.len() >= 3, "{many:?}");
         assert!(luma(0xFFC53D) > 0.45 && luma(0x6E56CF) < 0.45);
