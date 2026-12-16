@@ -108,7 +108,7 @@ mod hosts;
 mod looks;
 mod chip;
 mod update;
-mod ease;
+pub(crate) mod ease;
 mod guess;
 mod histpop;
 mod appear;

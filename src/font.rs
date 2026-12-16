@@ -531,6 +531,12 @@ fn terminal_font(family: &str, with_bold: bool) -> (Rc<Face>, Rc<Face>) {
     })
 }
 
+/// The interface's font at a size of its own (the mobile client's titles,
+/// rows and labels), gray: no subpixel order on a phone.
+pub fn ui_font(family: &str, px: f32) -> UiFont {
+    UiFont::new(&interface_font(family), px, None)
+}
+
 fn interface_font(family: &str) -> Rc<Face> {
     loaded(format!("interface|{family}"), || {
         if !family.eq_ignore_ascii_case(INTERFACE_DEFAULT) {

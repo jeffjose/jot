@@ -26,6 +26,7 @@ mod gpu;
 mod keys;
 mod debuglog;
 mod layout;
+mod mobile;
 mod login;
 mod boot;
 mod mux;
@@ -194,6 +195,13 @@ fn main() {
     if args.first().is_some_and(|a| a == "setup") {
         return setup();
     }
+    // `jot mobile [HOST]`: the mobile client in a phone-sized window, to
+    // try it (on Android it is the app itself).
+    if args.first().is_some_and(|a| a == "mobile") {
+        vt::set_up();
+        let event_loop = EventLoop::<()>::with_user_event().build().expect("no display to open a window on");
+        return mobile::run(event_loop, args.get(1).cloned());
+    }
     // `jot --quake`: the quake window, shown or hidden (started if none is).
     if args.first().is_some_and(|a| a == "--quake") {
         std::process::exit(remote::quake());
@@ -324,11 +332,9 @@ fn main() {
     std::process::exit(0);
 }
 
-/// jot on Android (first cut, android/README.md): Android's NativeActivity
-/// loads libjot.so and calls this. A window on the session of the machine
-/// named in JOT_HOST (woodwind), one pane at a time comes later: for now
-/// jot as it is, to try the stack (libghostty, jot's drawing, Vulkan, the
-/// session's protocol) on a phone.
+/// jot on Android (android/README.md): Android's NativeActivity loads
+/// libjot.so and calls this. The mobile client (src/mobile), a thin client
+/// of its own on the session of the machine named in JOT_HOST (woodwind).
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(android: winit::platform::android::activity::AndroidApp) {
@@ -346,10 +352,8 @@ fn android_main(android: winit::platform::android::activity::AndroidApp) {
     let host = std::env::var("JOT_HOST").unwrap_or_else(|_| "woodwind".into());
     log::info!("jot {} on Android, a window on {host}'s session", version());
     vt::set_up();
-    let config = persist::load_config();
     let event_loop = EventLoop::<()>::with_user_event().with_android_app(android).build().expect("event loop");
-    let mut app = app::App::new(event_loop.create_proxy(), config, None, Some(host));
-    event_loop.run_app(&mut app).expect("event loop");
+    mobile::run(event_loop, Some(host));
 }
 
 /// `jot setup`: jot in the desktop's list of programs, with its icon,

@@ -1,0 +1,624 @@
+//! jot's mobile client: a thin client of its own, mobile first, not the
+//! desktop window made small. The session runs on the machine at home
+//! (woodwind); this shows one of its terminals at a time, full screen,
+//! under an app bar, with a drawer of all of them behind the menu button
+//! (or a swipe from the left edge), a bottom sheet of what to do, and a row
+//! of the keys a phone's keyboard lacks. It shares with the desktop only
+//! what is not its look: the session's protocol (mux), the terminals
+//! (libghostty), drawing text and pictures (canvas, font) and the GPU.
+//!
+//! On Android it is the app (main.rs, android_main); on the desktop,
+//! `jot mobile [HOST]` opens it in a phone-sized window, to try it.
+
+mod draw;
+mod input;
+
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId};
+
+use crate::canvas::Canvas;
+use crate::font::{Fonts, UiFont};
+use crate::layout::Rect;
+use crate::mux::{Client, Heard, Held};
+use crate::persist::{Config, Spec, WorkspaceSpec};
+use crate::theme::Theme;
+use crate::vt::Terminal;
+
+/// One of the session's terminals, as this client holds it.
+pub(super) struct Term {
+    pub vt: Terminal,
+    pub cols: u16,
+    pub rows: u16,
+    pub cwd: String,
+    /// What is in the foreground: the shell, or a program.
+    pub fg: String,
+    pub busy: bool,
+    /// Rows scrolled up from the bottom, moving (a flick goes on).
+    pub fling: f32,
+}
+
+/// A workspace of the session's, as the drawer lists it.
+pub(super) struct Ws {
+    pub name: String,
+    pub tint: u32,
+    pub panes: Vec<u64>,
+}
+
+/// Where the session is.
+#[derive(Clone, PartialEq)]
+pub(super) enum Link {
+    Reaching,
+    Up,
+    Down(String),
+}
+
+/// A panel that slides: the drawer, the bottom sheet. `shown` 0 to 1,
+/// eased toward `want` (ease::SNAP over ease::QUICK), or held by a finger.
+#[derive(Clone, Copy)]
+pub(super) struct Slide {
+    pub want: bool,
+    pub from: f32,
+    pub at: Instant,
+    pub held: Option<f32>,
+}
+
+impl Slide {
+    fn new() -> Slide {
+        Slide { want: false, from: 0.0, at: Instant::now() - Duration::from_secs(1), held: None }
+    }
+
+    /// How far out it is now, 0 to 1.
+    pub fn shown(&self) -> f32 {
+        if let Some(h) = self.held {
+            return h.clamp(0.0, 1.0);
+        }
+        let t = crate::app::ease::SNAP.at(crate::app::ease::through(self.at.elapsed()));
+        let to = if self.want { 1.0 } else { 0.0 };
+        self.from + (to - self.from) * t
+    }
+
+    pub fn moving(&self) -> bool {
+        self.held.is_none() && self.at.elapsed() < crate::app::ease::QUICK + Duration::from_millis(20)
+    }
+
+    pub fn go(&mut self, want: bool) {
+        self.from = self.shown();
+        self.held = None;
+        self.want = want;
+        self.at = Instant::now();
+    }
+
+    pub fn open(&self) -> bool {
+        self.want || self.held.is_some() || self.shown() > 0.001
+    }
+}
+
+/// Things on the screen a tap does something to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Hit {
+    Menu,
+    More,
+    Scrim,
+    Row(u64),
+    Key(input::Key),
+    Sheet(input::Act),
+}
+
+/// The interface's type at its sizes (density-independent, times the
+/// screen's scale).
+pub(super) struct Type {
+    pub title: UiFont,
+    pub body: UiFont,
+    pub sub: UiFont,
+    pub label: UiFont,
+}
+
+pub struct Mobile {
+    host: Option<String>,
+    config: Config,
+    theme: &'static Theme,
+    tx: Sender<Heard>,
+    rx: Receiver<Heard>,
+    proxy: EventLoopProxy<()>,
+    client: Option<Arc<Client>>,
+    link: Link,
+    window: Option<Rc<Window>>,
+    gpu: Option<crate::gpu::Gpu>,
+    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    canvas: Canvas,
+    scale: f32,
+    /// The terminals' text, and the interface's.
+    tfont: Fonts,
+    ty: Type,
+    /// The text size, steps over the usual (the sheet's Larger, Smaller).
+    step: i32,
+    terms: HashMap<u64, Term>,
+    workspaces: Vec<Ws>,
+    current: Option<u64>,
+    /// Asked of the session already: not asked again.
+    asked: Vec<u64>,
+    drawer: Slide,
+    sheet: Slide,
+    /// The drawer's list, scrolled.
+    list_y: f32,
+    keyboard: bool,
+    ctrl: bool,
+    finger: Option<input::Finger>,
+    hits: Vec<(Rect, Hit)>,
+    dirty: bool,
+    mods: winit::keyboard::ModifiersState,
+    /// The desktop's pointer, where it is (a finger when pressed).
+    pointer: (f32, f32),
+}
+
+/// dp: density-independent pixels, the phone's own measure.
+pub(super) fn dp(scale: f32, v: f32) -> i32 {
+    (v * scale).round() as i32
+}
+
+impl Mobile {
+    fn new(proxy: EventLoopProxy<()>, host: Option<String>) -> Mobile {
+        let config = crate::persist::load_config();
+        let theme = Theme::by_name(&config.theme);
+        let (tx, rx) = channel();
+        let scale = 1.0;
+        Mobile {
+            tfont: Self::terminal_font(&config, scale, 0),
+            ty: Self::interface(&config, scale),
+            host,
+            theme,
+            config,
+            tx,
+            rx,
+            proxy,
+            client: None,
+            link: Link::Reaching,
+            window: None,
+            gpu: None,
+            surface: None,
+            canvas: Canvas::new(),
+            scale,
+            step: 0,
+            terms: HashMap::new(),
+            workspaces: Vec::new(),
+            current: None,
+            asked: Vec::new(),
+            drawer: Slide::new(),
+            sheet: Slide::new(),
+            list_y: 0.0,
+            keyboard: false,
+            ctrl: false,
+            finger: None,
+            hits: Vec::new(),
+            dirty: true,
+            mods: Default::default(),
+            pointer: (0.0, 0.0),
+        }
+    }
+
+    fn terminal_font(config: &Config, scale: f32, step: i32) -> Fonts {
+        // 12.5 dp: about 46 columns on a phone held upright.
+        let size = (12.5 + step as f32).clamp(8.0, 24.0);
+        Fonts::new(&crate::font::Choice { family: config.font_family.clone(), size, ui_family: config.ui_font_family.clone(), ui_size: 14.0, line_height: config.line_height, ligatures: config.ligatures, bold: config.bold_text, lcd: None }, scale)
+    }
+
+    fn interface(config: &Config, scale: f32) -> Type {
+        let f = |px: f32| crate::font::ui_font(&config.ui_font_family, px * scale);
+        Type { title: f(18.0), body: f(16.0), sub: f(13.5), label: f(12.5) }
+    }
+
+    /// The session reached, on a thread of its own: this machine's, or
+    /// another's by `jot bridge` (on Android, through the port the machine
+    /// gives it).
+    fn connect(&mut self) {
+        let tx = Mutex::new(self.tx.clone());
+        let proxy = self.proxy.clone();
+        let hear = move |h: Heard| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(h);
+            }
+            let _ = proxy.send_event(());
+        };
+        let attached = match &self.host {
+            Some(h) => Client::open_remote(h, hear),
+            None => Client::open(hear),
+        };
+        match attached {
+            Ok(a) => {
+                self.client = Some(a.client.clone());
+                self.link = Link::Up;
+                if let Ok(s) = toml::from_str::<crate::persist::Session>(&a.layout) {
+                    self.take_workspaces(s.workspaces);
+                }
+                self.hold(a.panes);
+                a.client.list();
+                // Nothing shown (nor made the phone's size) until one is picked:
+                // the drawer, to pick from.
+                self.drawer.go(true);
+                self.want_terminals();
+            }
+            Err(e) => self.link = Link::Down(e.to_string()),
+        }
+        self.dirty = true;
+    }
+
+    /// The session's workspaces, as the drawer lists them: their names,
+    /// colors and terminals, in order (the roamer's not).
+    fn take_workspaces(&mut self, specs: Vec<WorkspaceSpec>) {
+        fn panes(s: &Spec, out: &mut Vec<u64>) {
+            match s {
+                Spec::Pane { id: Some(id), .. } => {
+                    // A terminal shown twice is one row.
+                    let base = crate::mux::base_id(*id);
+                    if !out.contains(&base) {
+                        out.push(base);
+                    }
+                }
+                Spec::Across { v, .. } => v.iter().for_each(|s| panes(s, out)),
+                Spec::Down { h, .. } => h.iter().for_each(|s| panes(s, out)),
+                _ => {}
+            }
+        }
+        self.workspaces = specs
+            .into_iter()
+            .filter(|s| s.roamer.is_none())
+            .map(|s| {
+                let mut ids = Vec::new();
+                if let Some(l) = &s.layout {
+                    panes(l, &mut ids);
+                }
+                let tint = s.tint.as_deref().filter(|t| *t != "default").map(crate::theme::accent).unwrap_or(0x8A8F98);
+                Ws { name: if s.name.is_empty() { "Workspace".into() } else { s.name.clone() }, tint, panes: ids }
+            })
+            .collect();
+    }
+
+    /// Terminals the session gives this client: made, and what they printed
+    /// replayed.
+    fn hold(&mut self, held: Vec<Held>) {
+        for h in held {
+            let client = self.client.clone();
+            let pane = h.pane;
+            let reply: crate::vt::Reply = Box::new(move |b: &[u8]| {
+                if let Some(c) = &client {
+                    if !c.mute.load(std::sync::atomic::Ordering::Relaxed) {
+                        c.input(pane, b);
+                    }
+                }
+            });
+            let mut vt = Terminal::new(80, 24, 10_000, self.theme, reply);
+            let (mut cols, mut rows) = (80, 24);
+            if let Some(c) = &self.client {
+                c.mute.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            for e in crate::mux::log_entries(&h.log) {
+                match e {
+                    crate::mux::Entry::Size(c, r) => {
+                        (cols, rows) = (c, r);
+                        vt.resize(c, r, self.tfont.cell_w as u32, self.tfont.cell_h as u32);
+                    }
+                    crate::mux::Entry::Bytes(b) => vt.write(b),
+                    crate::mux::Entry::Time(_) => {}
+                }
+            }
+            if let Some(c) = &self.client {
+                c.mute.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            let first = h.cmd.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+            self.terms.insert(pane, Term { vt, cols, rows, cwd: String::new(), fg: first, busy: false, fling: 0.0 });
+        }
+        self.fit();
+        self.dirty = true;
+    }
+
+    /// Every workspace's terminals asked of the session, those it has not
+    /// given yet.
+    fn want_terminals(&mut self) {
+        let want: Vec<u64> = self.workspaces.iter().flat_map(|w| w.panes.iter().copied()).filter(|p| !self.terms.contains_key(p) && !self.asked.contains(p)).collect();
+        if want.is_empty() {
+            return;
+        }
+        self.asked.extend(&want);
+        if let Some(c) = &self.client {
+            c.take(want);
+        }
+    }
+
+    /// What the session said, since last asked.
+    fn heard(&mut self) {
+        while let Ok(h) = self.rx.try_recv() {
+            match h {
+                Heard::Output(p, bytes) => {
+                    if let Some(t) = self.terms.get_mut(&p) {
+                        t.vt.write(&bytes);
+                        if Some(p) == self.current {
+                            self.dirty = true;
+                        }
+                    }
+                }
+                Heard::Exit(p) => {
+                    self.terms.remove(&p);
+                    for w in &mut self.workspaces {
+                        w.panes.retain(|x| *x != p);
+                    }
+                    if self.current == Some(p) {
+                        self.current = self.workspaces.iter().flat_map(|w| w.panes.iter()).find(|x| self.terms.contains_key(x)).copied();
+                        self.fit();
+                    }
+                    self.dirty = true;
+                }
+                Heard::Proc(p, pr) => {
+                    if let Some(t) = self.terms.get_mut(&p) {
+                        if t.cwd != pr.cwd || t.fg != pr.fg || t.busy != pr.busy {
+                            (t.cwd, t.fg, t.busy) = (pr.cwd, pr.fg, pr.busy);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                Heard::Size(p, cols, rows) => {
+                    if let Some(t) = self.terms.get_mut(&p) {
+                        if (t.cols, t.rows) != (cols, rows) {
+                            (t.cols, t.rows) = (cols, rows);
+                            t.vt.resize(cols, rows, self.tfont.cell_w as u32, self.tfont.cell_h as u32);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                Heard::Workspaces(specs, held) => {
+                    let specs: Vec<WorkspaceSpec> = specs.iter().filter_map(|t| toml::from_str(t).ok()).collect();
+                    self.take_workspaces(specs);
+                    self.hold(held);
+                    self.want_terminals();
+                }
+                Heard::Taken(held) | Heard::Back(held) => {
+                    self.link = Link::Up;
+                    self.hold(held);
+                }
+                Heard::Failed(why) => {
+                    self.link = Link::Down(why);
+                    self.dirty = true;
+                }
+                Heard::Gone => {
+                    self.link = Link::Down("The session ended".into());
+                    if let Some(c) = &self.client {
+                        if c.host.is_some() {
+                            c.reconnect();
+                            self.link = Link::Reaching;
+                        }
+                    }
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The terminal's room on the screen: under the app bar, over the key
+    /// row, the side margins off.
+    pub(super) fn term_area(&self) -> Rect {
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        let top = self.top_inset() + dp(self.scale, 56.0);
+        let bottom = dp(self.scale, 52.0) + self.bottom_inset();
+        let side = dp(self.scale, 10.0);
+        Rect { x: side, y: top + dp(self.scale, 4.0), w: (w - 2 * side).max(1), h: (h - top - bottom - dp(self.scale, 8.0)).max(1) }
+    }
+
+    pub(super) fn top_inset(&self) -> i32 {
+        0
+    }
+
+    pub(super) fn bottom_inset(&self) -> i32 {
+        0
+    }
+
+    /// The terminal shown made the size of its room, and the session told.
+    fn fit(&mut self) {
+        let Some(id) = self.current else { return };
+        let a = self.term_area();
+        let (cw, ch) = (self.tfont.cell_w.max(1), self.tfont.cell_h.max(1));
+        let (cols, rows) = ((a.w / cw).clamp(10, 400) as u16, (a.h / ch).clamp(4, 200) as u16);
+        let Some(t) = self.terms.get_mut(&id) else { return };
+        if (t.cols, t.rows) != (cols, rows) {
+            (t.cols, t.rows) = (cols, rows);
+            t.vt.resize(cols, rows, cw as u32, ch as u32);
+            if let Some(c) = &self.client {
+                c.resize(id, cols, rows, ((cols as i32 * cw) as u32, (rows as i32 * ch) as u32));
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Terminal `id` shown.
+    pub(super) fn show(&mut self, id: u64) {
+        self.current = Some(id);
+        if let Some(t) = self.terms.get_mut(&id) {
+            t.vt.scroll_to_bottom();
+            t.fling = 0.0;
+        }
+        self.fit();
+        self.dirty = true;
+    }
+
+    /// The terminal's name, as the drawer and the app bar say it: the
+    /// program running, else its folder's name.
+    pub(super) fn name_of(&self, id: u64) -> String {
+        let Some(t) = self.terms.get(&id) else { return "Terminal".into() };
+        let shells = ["bash", "zsh", "fish", "sh", "tcsh", "csh", "nu", "dash"];
+        let fg = t.fg.trim_start_matches('-');
+        if !fg.is_empty() && !shells.contains(&fg) {
+            return fg.to_string();
+        }
+        let title = t.vt.title();
+        if !title.trim().is_empty() && title.len() < 40 {
+            return title.trim().to_string();
+        }
+        self.folder_of(id).rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("~").to_string()
+    }
+
+    /// Where it is, home as ~.
+    pub(super) fn folder_of(&self, id: u64) -> String {
+        let Some(t) = self.terms.get(&id) else { return String::new() };
+        let cwd = if t.cwd.is_empty() { t.vt.pwd() } else { t.cwd.clone() };
+        let cwd = cwd.strip_prefix("file://").map(|s| s.find('/').map_or(s, |i| &s[i..])).unwrap_or(&cwd).to_string();
+        match std::env::var("JOT_REMOTE_HOME").ok().or_else(|| home_of(&cwd)) {
+            Some(home) if cwd.starts_with(&home) => format!("~{}", &cwd[home.len()..]),
+            _ => cwd,
+        }
+    }
+
+    pub(super) fn machine(&self) -> String {
+        self.host.clone().unwrap_or_else(|| crate::mux::hostname().to_string())
+    }
+
+    fn redraw(&mut self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn present(&mut self) {
+        let whole = Rect { x: 0, y: 0, w: self.canvas.width, h: self.canvas.height };
+        if let Some(g) = self.gpu.as_mut() {
+            if g.present(&self.canvas, &[whole], &[]) {
+                return;
+            }
+        }
+        let Some(surface) = self.surface.as_mut() else { return };
+        let (w, h) = (self.canvas.width.max(1) as u32, self.canvas.height.max(1) as u32);
+        let _ = surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap());
+        if let Ok(mut buf) = surface.buffer_mut() {
+            if buf.len() == self.canvas.pixels.len() {
+                buf.copy_from_slice(&self.canvas.pixels);
+                let _ = buf.present();
+            }
+        }
+    }
+}
+
+/// /home/NAME or /Users/NAME at the start of a path: its home, for ~.
+fn home_of(path: &str) -> Option<String> {
+    let mut parts = path.splitn(4, '/');
+    let (_, top, name) = (parts.next()?, parts.next()?, parts.next()?);
+    matches!(top, "home" | "Users").then(|| format!("/{top}/{name}")).filter(|_| !name.is_empty())
+}
+
+impl ApplicationHandler for Mobile {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            let attrs = Window::default_attributes().with_title("jot").with_inner_size(winit::dpi::LogicalSize::new(400.0, 860.0));
+            let Ok(window) = event_loop.create_window(attrs) else { return };
+            let window = Rc::new(window);
+            self.scale = window.scale_factor() as f32;
+            self.tfont = Self::terminal_font(&self.config, self.scale, self.step);
+            self.ty = Self::interface(&self.config, self.scale);
+            let size = window.inner_size();
+            self.canvas.resize(size.width.max(1) as i32, size.height.max(1) as i32);
+            self.gpu = unsafe { crate::gpu::Gpu::new(&window, event_loop.owned_display_handle(), size.width.max(1), size.height.max(1)) };
+            if self.gpu.is_none() && !cfg!(target_os = "android") {
+                if let Ok(ctx) = softbuffer::Context::new(window.clone()) {
+                    self.surface = softbuffer::Surface::new(&ctx, window.clone()).ok();
+                }
+            }
+            crate::debuglog::log(format!("mobile: drawn with {}", self.gpu.as_ref().map_or("the CPU", |g| g.name.as_str())));
+            self.window = Some(window);
+        }
+        if self.client.is_none() {
+            self.connect();
+        }
+        self.fit();
+        self.redraw();
+    }
+
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        // Android takes the window's surface away: the GPU's goes with it,
+        // made again on resuming.
+        if cfg!(target_os = "android") {
+            self.gpu = None;
+            self.surface = None;
+            self.window = None;
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        self.heard();
+        if self.dirty {
+            self.redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(s) => {
+                self.canvas.resize(s.width.max(1) as i32, s.height.max(1) as i32);
+                if let Some(g) = self.gpu.as_mut() {
+                    g.resize(s.width.max(1), s.height.max(1));
+                }
+                self.fit();
+                self.redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale = scale_factor as f32;
+                self.tfont = Self::terminal_font(&self.config, self.scale, self.step);
+                self.ty = Self::interface(&self.config, self.scale);
+                self.fit();
+            }
+            WindowEvent::RedrawRequested => {
+                self.heard();
+                self.draw();
+                self.present();
+                self.dirty = false;
+                if self.animating() {
+                    self.redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::Touch(t) => self.finger_event(t.phase, t.id, t.location.x as f32, t.location.y as f32),
+            WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position.x as f32, position.y as f32),
+            WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => self.pointer_button(state),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => -y * 3.0,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.tfont.cell_h.max(1) as f32,
+                };
+                self.scroll_lines(lines);
+            }
+            WindowEvent::KeyboardInput { event, .. } => self.key(event),
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.type_text(&text),
+            _ => {}
+        }
+        if self.dirty {
+            self.redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.heard();
+        if self.dirty || self.animating() {
+            self.redraw();
+        }
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+    }
+}
+
+impl Mobile {
+    fn animating(&self) -> bool {
+        self.drawer.moving() || self.sheet.moving() || self.current.and_then(|c| self.terms.get(&c)).is_some_and(|t| t.fling.abs() > 0.05)
+    }
+}
+
+/// The mobile client, until its window closes. `host`: the machine whose
+/// session it shows; none for this one's.
+pub fn run(event_loop: EventLoop<()>, host: Option<String>) {
+    let mut m = Mobile::new(event_loop.create_proxy(), host);
+    let _ = event_loop.run_app(&mut m);
+}
