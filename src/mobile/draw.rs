@@ -140,7 +140,9 @@ impl Mobile {
         let sy = top + h;
         let strip = Rect { x: 0, y: sy, w, h: strip_h };
         let pad = dp(s, 16.0);
-        let my = sy + (strip_h - dp(s, 4.0) - sh) / 2;
+        // A band a shade off the bar (P3, the user's pick 2026-12-16): no line.
+        self.canvas.fill(strip, mix(self.theme.bg, c.text, 10));
+        let my = sy + (strip_h - sh) / 2;
         // The machine, against the right edge: its icon in its color, its name.
         let host = self.machine();
         let hw = self.ty.sub.width(&host);
@@ -154,9 +156,13 @@ impl Mobile {
         // The folder, against the left edge: its parents dim, its last part
         // bright; shortened from the left when it does not fit.
         let folder = self.folder_of(id);
-        let room = mx - dp(s, 16.0) - pad;
+        // A folder icon at its start, to balance the machine's (P3).
+        let fi = dp(s, 12.0);
+        let dim = mix(self.theme.bg, c.text, 105);
+        self.canvas.icon_in(icons::FOLDER, Rect { x: pad, y: sy + (strip_h - fi) / 2, w: fi, h: fi }, fi, dim);
+        let room = mx - dp(s, 16.0) - pad - fi - dp(s, 6.0);
         let mh = self.ty.mono_s.height;
-        let fy = sy + (strip_h - dp(s, 4.0) - mh) / 2;
+        let fy = sy + (strip_h - mh) / 2;
         let (parent, last) = match folder.rfind('/') {
             Some(i) if i + 1 < folder.len() => (folder[..=i].to_string(), folder[i + 1..].to_string()),
             _ => (String::new(), folder.clone()),
@@ -168,11 +174,10 @@ impl Mobile {
             let rest: String = parent.trim_start_matches('…').chars().skip(1).collect();
             parent = if rest.is_empty() { String::new() } else { format!("…{rest}") };
         }
-        let px = self.canvas.text(&mut self.ty.mono_s, &parent, pad as f32, fy, mix(self.theme.bg, c.text, 105), strip);
-        let lx = if parent.is_empty() { pad } else { px };
-        self.canvas.text_fit(&mut self.ty.mono_s, &last, lx, fy, (pad + room - lx).max(0), c.text, strip);
-        // The hairline under the header.
-        self.canvas.fill(Rect { x: 0, y: sy + strip_h - 1, w, h: 1 }, mix(self.theme.bg, c.text, 22));
+        let tx = pad + fi + dp(s, 6.0);
+        let px = self.canvas.text(&mut self.ty.mono_s, &parent, tx as f32, fy, mix(self.theme.bg, c.text, 105), strip);
+        let lx = if parent.is_empty() { tx } else { px };
+        self.canvas.text_fit(&mut self.ty.mono_s, &last, lx, fy, (tx + room - lx).max(0), c.text, strip);
     }
 
 
