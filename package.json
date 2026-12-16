@@ -1,0 +1,18 @@
+{
+  "name": "jot",
+  "private": true,
+  "description": "jot's Android app, day to day: pnpm emu, pnpm apk. The device is the emulator unless JOT_SERIAL names a phone (adb devices).",
+  "scripts": {
+    "emu": "npx -y crewdroid up --count 1",
+    "emu:gui": "A=\"$HOME/Android/Sdk/platform-tools/adb -s ${JOT_SERIAL:-emulator-5580}\"; S=${JOT_SERIAL:-emulator-5580}; $A emu kill >/dev/null 2>&1 && sleep 3; setsid $HOME/Android/Sdk/emulator/emulator -avd crew-android-34-google_atd -port ${S#emulator-} -gpu host -feature Vulkan -no-audio -no-boot-anim -read-only >/dev/null 2>&1 & $A wait-for-device && until [ \"$($A shell getprop sys.boot_completed | tr -d '\\r')\" = 1 ]; do sleep 1; done && echo \"emulator up in a window: $S\"",
+    "emu:down": "npx -y crewdroid down",
+    "apk": "pnpm apk:build && pnpm apk:install && pnpm apk:bridge && pnpm apk:run",
+    "apk:build": "abi=${JOT_ABI:-$($HOME/Android/Sdk/platform-tools/adb -s ${JOT_SERIAL:-emulator-5580} shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\\r')}; android/build-apk.sh ${abi:-x86_64}",
+    "apk:install": "$HOME/Android/Sdk/platform-tools/adb -s ${JOT_SERIAL:-emulator-5580} install -r android/target/apk/jot.apk",
+    "apk:bridge": "S=/run/user/$(id -u)/jot-android-bridge.sock; pgrep -f \"UNIX-LISTEN:$S\" >/dev/null || { rm -f $S; setsid socat \"UNIX-LISTEN:$S,mode=600,fork\" \"EXEC:$(command -v jot) bridge\" >/dev/null 2>&1 & sleep 0.3; }; $HOME/Android/Sdk/platform-tools/adb -s ${JOT_SERIAL:-emulator-5580} reverse tcp:5690 localfilesystem:$S && echo \"bridge: ${JOT_SERIAL:-emulator-5580} port 5690 -> jot bridge\"",
+    "apk:run": "$HOME/Android/Sdk/platform-tools/adb -s ${JOT_SERIAL:-emulator-5580} shell am start -S -n dev.jot.android/android.app.NativeActivity",
+    "apk:logs": "$HOME/Android/Sdk/platform-tools/adb -s ${JOT_SERIAL:-emulator-5580} logcat -s jot",
+    "apk:shot": "mkdir -p android/target && $HOME/Android/Sdk/platform-tools/adb -s ${JOT_SERIAL:-emulator-5580} exec-out screencap -p > android/target/shot.png && echo android/target/shot.png",
+    "apk:bridge:stop": "pkill -f \"UNIX-LISTEN:/run/user/$(id -u)/jot-android-bridge.sock\"; rm -f /run/user/$(id -u)/jot-android-bridge.sock; true"
+  }
+}

@@ -6,37 +6,44 @@ libghostty-vt (built by zig for Android). It opens a window on woodwind's
 session, as `jot ssh woodwind` does. To try the stack, not yet the phone's
 layout (see the "jot: Android" canvas).
 
-## Build
+## Day to day (pnpm, from the repository's root)
 
-Needs the Android SDK at `~/Android/Sdk` (platform 35, build-tools 35.0.0,
-an NDK), `cargo-ndk`, and the Rust targets `x86_64-linux-android` (emulator)
-and `aarch64-linux-android` (phone).
+    pnpm emu            # the emulator, headless (crewdroid)
+    pnpm emu:gui        # the emulator in a window instead
+    pnpm apk            # build, install, bridge, run: all of the below
+    pnpm apk:build      # the APK for the device's CPU (x86_64 emulator, arm64 phone)
+    pnpm apk:install
+    pnpm apk:bridge     # let the device reach this machine's session
+    pnpm apk:run
+    pnpm apk:logs       # jot's log (panics too)
+    pnpm apk:shot       # a screenshot, to android/target/shot.png
+    pnpm emu:down
 
-    android/build-apk.sh                 # x86_64, for the emulator
-    android/build-apk.sh arm64-v8a       # a phone
+The device is the emulator (emulator-5580) unless JOT_SERIAL names another,
+from `adb devices`. On a phone plugged in over USB (USB debugging on):
 
-The APK is `android/target/apk/jot.apk`.
+    env JOT_SERIAL=<serial> pnpm apk
+
+The phone reaches the session through the USB cable for now, so it stays
+plugged in.
+
+## Needs
+
+The Android SDK at `~/Android/Sdk` (platform 35, build-tools 35.0.0, an NDK),
+`cargo-ndk`, the Rust targets `x86_64-linux-android` and
+`aarch64-linux-android`, zig (for libghostty-vt), socat, and jot on the PATH
+(its `jot bridge`). `android/build-apk.sh ABI` makes the APK without Gradle.
 
 ## Reaching the session (for now)
 
 No ssh on the phone: jot runs Android's `nc 127.0.0.1 5690` where the
-desktop runs `ssh HOST jot bridge`. On woodwind, `jot bridge` behind a
-socket only you can open, given to the emulator by adb:
-
-    S=/run/user/$(id -u)/jot-android-bridge.sock
-    socat UNIX-LISTEN:$S,mode=600,fork EXEC:"$(which jot) bridge" &
-    adb -s emulator-5580 reverse tcp:5690 localfilesystem:$S
-
-Pairing and reaching woodwind from anywhere (Tailscale) come later.
-
-## Run
-
-    adb -s emulator-5580 install -r android/target/apk/jot.apk
-    adb -s emulator-5580 shell am start -n dev.jot.android/android.app.NativeActivity
-    adb -s emulator-5580 logcat -s jot
+desktop runs `ssh HOST jot bridge`. `pnpm apk:bridge` runs `jot bridge`
+behind a socket only you can open (mode 600) and gives it to the device with
+`adb reverse`. Pairing and reaching woodwind from anywhere (Tailscale) come
+later.
 
 ## Not yet
 
-The phone's layout (one terminal at a time), the soft keyboard (keys come
-from adb or a hardware keyboard), gestures (a finger is the mouse), the
-clipboard (kept in jot), notifications.
+The soft keyboard is asked for but untried (the emulator image has no
+keyboard app); gestures beyond scroll and swipe; the clipboard (kept in jot);
+notifications.

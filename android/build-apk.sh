@@ -9,6 +9,8 @@ bt=$sdk/build-tools/35.0.0
 export ANDROID_NDK_HOME=${JOT_NDK:-$(ls -d "$sdk"/ndk/* | sort -V | tail -1)}
 abis=${*:-x86_64}
 out=$here/target/apk
+# Only the ABIs asked for this time.
+rm -rf "$out/stage"
 mkdir -p "$out/stage/lib"
 cd "$here"
 for abi in $abis; do
