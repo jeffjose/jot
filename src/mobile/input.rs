@@ -487,6 +487,7 @@ impl Mobile {
             }
             Some(Hit::Tab(t)) => {
                 self.tab = t;
+                self.over_reset();
                 self.lit_cmd = None;
                 self.tfind_on = t == super::term_page::Tab::Find;
                 self.set_keyboard(self.tfind_on);
@@ -721,6 +722,7 @@ impl Mobile {
             }
             Act::Settings => {
                 self.set_page = super::settings::SetPage::Top;
+                self.over_reset();
                 self.set_query.clear();
                 self.set_searching = false;
                 self.page.go(true);

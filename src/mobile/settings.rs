@@ -140,6 +140,7 @@ impl Mobile {
             }
             SetHit::Open(p) => {
                 self.set_page = p;
+                self.over_reset();
                 self.set_query.clear();
                 self.set_searching = false;
                 self.set_keyboard(false);
@@ -314,7 +315,7 @@ impl Mobile {
         self.hits.push((page, Hit::Panel));
         let scale = self.scale;
         let d = move |v: f32| dp(scale, v);
-        let top = self.top_inset();
+        let top = self.top_inset() - self.over_y as i32;
         let bar_h = d(BAR);
         let mut y;
         let (body_h, sub_h, label_h) = (self.ty.body.height, self.ty.sub.height, self.ty.label.height);
@@ -450,9 +451,11 @@ impl Mobile {
                 ry += lh;
             }
             y += total + d(4.0);
-            if y > h {
-                break;
-            }
         }
+        // The whole page scrolls (its title too, as Android's Settings); the
+        // status bar's room kept clear over it.
+        let inset = self.top_inset();
+        self.over_fit(y + self.over_y as i32 - inset + d(24.0), h - inset - self.bottom_inset());
+        self.canvas.fill(Rect { x, y: 0, w, h: inset }, ground);
     }
 }

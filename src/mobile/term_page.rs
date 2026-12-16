@@ -57,6 +57,7 @@ const RUN: u32 = 0x8E7CF0;
 impl Mobile {
     pub(super) fn open_term_page(&mut self) {
         self.lit_cmd = None;
+        self.over_reset();
         self.tfind_on = false;
         self.asked_close = false;
         self.right.go(true);
@@ -235,6 +236,8 @@ impl Mobile {
         let card = mix(ground, c.text, 14);
         match self.tab {
             Tab::Overview => {
+                // It fits: no scroll.
+                self.over_fit(0, 1);
                 // What runs now.
                 let running = self.terms.get(&id).and_then(|t| t.commands.last().filter(|c| c.ended.is_none() && t.busy).map(|c| c.line.clone()));
                 if let Some(cmd) = running {
@@ -310,12 +313,17 @@ impl Mobile {
                 }
                 let row_h = if outline { dp(s, 56.0) } else { dp(s, 46.0) };
                 let acts_h = dp(s, 52.0);
+                let ltop = y;
+                y -= self.over_y as i32;
+                let start = y;
                 for k in 0..n {
                     let i = n - 1 - k;
                     let lit = !outline && self.lit_cmd == Some(i);
                     let rh = row_h + if lit { acts_h } else { 0 };
-                    if y + rh > list.y + list.h {
-                        break;
+                    // Scrolled (over_y): rows off its top or foot are passed over.
+                    if y < ltop || y + rh > list.y + list.h {
+                        y += rh + dp(s, 2.0);
+                        continue;
                     }
                     let r = Rect { x: x + dp(s, 8.0), y, w: w - dp(s, 16.0), h: rh };
                     if lit {
@@ -358,6 +366,7 @@ impl Mobile {
                     }
                     y += rh + dp(s, 2.0);
                 }
+                self.over_fit(y - start, list.h);
                 if !outline {
                     // Run next…: Ctrl K's Run, at the foot.
                     let r = Rect { x: px, y: area.y + area.h - dp(s, 52.0), w: w - 2 * dp(s, 14.0), h: dp(s, 44.0) };
@@ -392,15 +401,20 @@ impl Mobile {
                 self.hits.push((field, Hit::TFind));
                 y += field.h + dp(s, 10.0);
                 let row_h = dp(s, 40.0);
+                let ltop = y;
+                y -= self.over_y as i32;
+                let start = y;
                 for (i, line) in hits.iter().enumerate() {
-                    if y + row_h > area.y + area.h {
-                        break;
+                    if y < ltop || y + row_h > area.y + area.h {
+                        y += row_h;
+                        continue;
                     }
                     let r = Rect { x: x + dp(s, 8.0), y, w: w - dp(s, 16.0), h: row_h };
                     self.canvas.text_fit(&mut self.ty.mono, line, r.x + dp(s, 12.0), r.y + (row_h - mono_h) / 2, r.w - dp(s, 24.0), c.text, r);
                     self.hits.push((r, Hit::TLine(i)));
                     y += row_h;
                 }
+                self.over_fit(y - start, area.y + area.h - ltop);
                 if !q.is_empty() && hits.is_empty() {
                     self.canvas.text(&mut self.ty.sub, "It never printed that", (px + dp(s, 6.0)) as f32, y, c.dim, area);
                 }
