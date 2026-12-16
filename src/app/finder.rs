@@ -1183,8 +1183,10 @@ impl App {
             let from = rows.items.len();
             for f in frees {
                 let mark = icons::program_mark(&f.label).map(Mark::Icon).unwrap_or(Mark::Text("$".into()));
-                let look = Look { mark, right: if up { "not shown".into() } else { "as it was".into() }, off: !up, ctrl: Some(Action::ShowTerminal(f.k, f.sid)), ..Default::default() };
-                rows.push(&group, f.label, "", Action::SplitTerminal(f.k, f.sid), look);
+                // In the pane you are in, over what it showed (the user,
+                // 2026-12-16: "we should replace it"); with Ctrl, beside it.
+                let look = Look { mark, right: if up { "not shown".into() } else { "as it was".into() }, off: !up, ctrl: Some(Action::SplitTerminal(f.k, f.sid)), ..Default::default() };
+                rows.push(&group, f.label, "", Action::ShowTerminal(f.k, f.sid), look);
             }
             if !up {
                 rows.note(from, "offline".into());
@@ -1789,6 +1791,7 @@ impl App {
                 k
             }
             (None, Some(Action::OutputAt(..))) => "Enter show it · Ctrl C copy".into(),
+            (None, Some(Action::ShowTerminal(..))) => "Enter here · Ctrl Enter or Shift click beside".into(),
             (None, Some(Action::RunBeside(_))) => "Enter beside · Ctrl Enter here".into(),
             (None, Some(Action::PaneAt(_))) => "Enter new pane there · Ctrl Enter workspace".into(),
             (None, Some(Action::Open(_))) => "Enter open as a workspace".into(),
@@ -1992,7 +1995,19 @@ impl App {
                 if let Some(p) = &mut self.palette {
                     p.selected = i;
                 }
-                self.palette_run(event_loop);
+                // Ctrl or Shift: what Ctrl Enter does (a terminal beside the
+                // pane you are in, not in it).
+                let other = (self.mods.control_key() || self.mods.shift_key()).then(|| self.palette.as_ref().and_then(|p| p.look(i).and_then(|l| l.ctrl.clone()))).flatten();
+                match other {
+                    Some(a) => {
+                        if let Some(label) = self.palette.as_ref().and_then(|p| p.matches.get(i)).map(|m| m.label.clone()) {
+                            self.remember(&label);
+                        }
+                        self.close_overlay();
+                        self.run(a, event_loop);
+                    }
+                    None => self.palette_run(event_loop),
+                }
             }
             Some(PalHit::Scope(s)) => {
                 let now = self.palette.as_ref().and_then(|p| p.scope);
