@@ -10,7 +10,7 @@ layout (see the "jot: Android" canvas).
 
     pnpm emu            # the emulator, headless (crewdroid)
     pnpm emu:gui        # the emulator in a window instead
-    pnpm apk            # build, install, bridge, run: all of the below
+    pnpm apk            # build, install, bridge, run: asks which device
     pnpm apk:build      # the APK for the device's CPU (x86_64 emulator, arm64 phone)
     pnpm apk:install
     pnpm apk:bridge     # let the device reach this machine's session
@@ -19,10 +19,12 @@ layout (see the "jot: Android" canvas).
     pnpm apk:shot       # a screenshot, to android/target/shot.png
     pnpm emu:down
 
-The device is the emulator (emulator-5580) unless JOT_SERIAL names another,
-from `adb devices`. On a phone plugged in over USB (USB debugging on):
+Each asks which device when more than one is connected (the emulator
+first, phones by model); `-s SERIAL` or `--emu` says it, and so does
+JOT_SERIAL:
 
-    env JOT_SERIAL=<serial> pnpm apk
+    pnpm apk -s 51061FDCQ000GS     # a phone plugged in, USB debugging on
+    pnpm apk --emu
 
 The phone reaches the session through the USB cable for now, so it stays
 plugged in.
