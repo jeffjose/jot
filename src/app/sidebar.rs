@@ -30,11 +30,14 @@ pub enum SideHit {
     /// its name there).
     Kill(usize, u64),
     /// The list's own (sidelist.rs): the field; a workspace folded or
-    /// opened, by its id; those in no window (0) and in others' alone (1);
-    /// the idle shells among them closed.
+    /// opened, by its id; the idle shells of Unsorted closed.
     Find,
     FoldWs(u64),
-    FoldLoose(u8),
+    /// A workspace a machine's session holds that no pane here shows, by
+    /// its machine and its first terminal there: folded or opened.
+    FoldHeld(usize, u64),
+    /// Another machine's row at the list's foot: gone to.
+    GoMachine(usize),
     CloseIdle,
     Settings,
     /// A workspace's row in the list at the top (its menu on a right
@@ -502,7 +505,8 @@ impl App {
             // where it was, a click.
             Some(hit @ (SideHit::Free(..) | SideHit::Pane(_))) => self.drag = Some(Drag::Side(SideCarry { hit, from: (x, y), moving: false, over: None, slot: None })),
             Some(SideHit::Settings) => self.open_settings(),
-            Some(hit @ (SideHit::Find | SideHit::FoldWs(_) | SideHit::FoldLoose(_) | SideHit::CloseIdle)) => self.side_list_click(hit),
+            Some(hit @ (SideHit::Find | SideHit::FoldWs(_) | SideHit::FoldHeld(..) | SideHit::CloseIdle)) => self.side_list_click(hit),
+            Some(SideHit::GoMachine(k)) => self.show_machine(k),
             // A machine's heading: its terminals folded away, or back; its
             // menu is on a right click.
             Some(SideHit::Machine(k)) => self.fold_machine(k),
@@ -1206,7 +1210,7 @@ impl App {
             }
             // A machine: a new terminal on it; reached again, or taken out
             // of the sidebar; the terminals on it no pane shows, ended.
-            Some(SideHit::Machine(k)) => {
+            Some(SideHit::Machine(k) | SideHit::GoMachine(k)) => {
                 let up = self.machines.get(k).is_some_and(|m| m.client.connected());
                 let added = self.machines.get(k).is_some_and(|m| m.added);
                 let free = self.free_terminals().into_iter().filter(|f| f.k == k && !f.elsewhere).count();

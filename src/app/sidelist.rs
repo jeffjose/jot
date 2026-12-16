@@ -32,8 +32,9 @@ pub(super) struct SideList {
     open: HashMap<u64, bool>,
     /// The workspace last drawn as the one you are in.
     was: u64,
-    /// Those in no window listed; those other windows alone show.
-    loose: [bool; 2],
+    /// Workspaces a machine's session holds, opened in the list: by the
+    /// machine and their first terminal.
+    held: std::collections::HashSet<(usize, u64)>,
     /// Those found, as last drawn.
     found: Vec<SideHit>,
 }
@@ -105,17 +106,32 @@ impl Named {
     }
 }
 
+/// A workspace a machine's session holds, as its row says it.
+struct HeldWs {
+    i: usize,
+    first: u64,
+    name: String,
+    color: u32,
+    mark: char,
+    far: bool,
+}
+
 /// A row of the list, from the top.
 enum Line {
     Gap(f32),
     Head(String, String),
-    /// Another machine, by its place.
-    Machine(usize),
+    /// Another machine, by its place: how many workspaces, terminals.
+    Machine { k: usize, ws: usize, n: usize },
     Workspace { wi: usize, open: bool, marks: Vec<(char, bool)> },
+    /// One the machine's session holds that no pane here shows: its place
+    /// in the listing, its first terminal, its name, color and mark; shown
+    /// in another window (the phone, a browser).
+    Held { k: usize, first: u64, name: String, color: u32, mark: char, open: bool, far: bool, marks: Vec<(char, bool)> },
     /// A terminal, its workspace's name at its right where it is not under
     /// it.
     Term { at: usize, under: bool, end: String },
-    Loose { which: usize, n: usize, open: bool },
+    /// A quiet line under a head with nothing under it.
+    Empty(&'static str),
     /// Machine `k`'s Quake, not open here: its quake window's terminals, how
     /// many; a click shows them here.
     Quake { k: usize, i: usize, n: usize },
@@ -242,78 +258,132 @@ impl App {
             out.extend(roams.into_iter().map(|at| Line::Term { at, under: false, end: String::new() }));
             out.push(Line::Gap(10.0));
         }
-        // The machine whose tabs show first, the others under their names.
+        // One shape on every machine (the "jot: left panel" canvas, the
+        // user's pick 2026-12-16): the machine the tabs show, its
+        // workspaces, then its terminals in none (Unsorted); the other
+        // machines a row each at the foot.
         let shown = self.foot_machine();
-        let mut order: Vec<usize> = (0..self.machines.len()).collect();
-        order.sort_by_key(|k| *k != shown);
-        for k in order {
-            let mut mine: Vec<usize> = (0..self.workspaces.len()).filter(|wi| self.ws_machine(*wi) == k).collect();
-            // Quake first: this window's view of it, else the session's.
-            mine.sort_by_key(|wi| !self.is_quake_dot(&super::foot::FootDot::Here(*wi)));
-            let quake = self.machine_set(k).into_iter().find_map(|(d, ..)| match d {
-                super::foot::FootDot::There(m, i) if self.is_quake_dot(&d) => Some((m, i)),
-                _ => None,
-            });
-            if mine.is_empty() && quake.is_none() {
-                continue;
-            }
-            if k != shown {
-                out.push(Line::Gap(10.0));
-                out.push(Line::Machine(k));
-                if self.side_folded.contains(&self.fold_key(k)) {
-                    continue;
-                }
-            }
-            if let Some((m, i)) = quake {
-                let n = self.machines.get(m).and_then(|x| x.listing.get(i)).map_or(0, |l| l.panes.len());
-                out.push(Line::Quake { k: m, i, n });
-            }
-            for wi in mine {
-                let id = self.workspaces[wi].id;
-                let open = self.side_list.open.get(&id).copied().unwrap_or(wi == self.current);
-                let own: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.ws == Some(wi)).collect();
-                let marks = own.iter().map(|&i| (terms[i].icon(), agent(terms[i].t.prog).is_some())).collect();
-                out.push(Line::Workspace { wi, open, marks });
-                if open {
-                    out.extend(own.into_iter().map(|at| Line::Term { at, under: true, end: String::new() }));
-                }
+        let mut mine: Vec<usize> = (0..self.workspaces.len()).filter(|wi| self.ws_machine(*wi) == shown).collect();
+        // Quake first: this window's view of it, else the session's.
+        mine.sort_by_key(|wi| !self.is_quake_dot(&super::foot::FootDot::Here(*wi)));
+        let quake = self.machine_set(shown).into_iter().find_map(|(d, ..)| match d {
+            super::foot::FootDot::There(m, i) if self.is_quake_dot(&d) => Some((m, i)),
+            _ => None,
+        });
+        let held = self.held_workspaces(shown);
+        out.push(Line::Head("Workspaces".into(), (mine.len() + held.len() + usize::from(quake.is_some())).to_string()));
+        if let Some((m, i)) = quake {
+            let n = self.machines.get(m).and_then(|x| x.listing.get(i)).map_or(0, |l| l.panes.len());
+            out.push(Line::Quake { k: m, i, n });
+        }
+        for wi in mine {
+            let id = self.workspaces[wi].id;
+            let open = self.side_list.open.get(&id).copied().unwrap_or(wi == self.current);
+            let own: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.ws == Some(wi)).collect();
+            let marks = own.iter().map(|&i| (terms[i].icon(), agent(terms[i].t.prog).is_some())).collect();
+            out.push(Line::Workspace { wi, open, marks });
+            if open {
+                out.extend(own.into_iter().map(|at| Line::Term { at, under: true, end: String::new() }));
             }
         }
-        // In no window; and in others' alone (the quake window's).
-        // (Not Quake's, which are under its row.)
-        let quakes: std::collections::HashSet<(usize, u64)> = self.machines.iter().enumerate().flat_map(|(k, m)| m.listing.iter().filter(|l| super::foot::quake_spec(&l.spec)).flat_map(move |l| l.panes.iter().map(move |s| (k, *s)))).collect();
-        let elsewhere: std::collections::HashSet<(usize, u64)> = self.free_terminals().into_iter().filter(|f| f.elsewhere).map(|f| (f.k, f.sid)).collect();
-        for which in 0..2 {
-            let own: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.pane.is_none() && !quakes.contains(&(terms[i].t.k, terms[i].t.sid)) && elsewhere.contains(&(terms[i].t.k, terms[i].t.sid)) == (which == 1)).collect();
-            if own.is_empty() {
+        // Those its session holds that no pane here shows, as their tabs.
+        for h in held {
+            let panes = self.machines[shown].listing.get(h.i).map(|l| l.panes.clone()).unwrap_or_default();
+            let own: Vec<usize> = panes.iter().filter_map(|s| (0..terms.len()).find(|&i| terms[i].t.pane.is_none() && (terms[i].t.k, terms[i].t.sid) == (shown, *s))).collect();
+            let open = self.side_list.held.contains(&(shown, h.first));
+            let marks = own.iter().map(|&i| (terms[i].icon(), agent(terms[i].t.prog).is_some())).collect();
+            out.push(Line::Held { k: shown, first: h.first, name: h.name, color: h.color, mark: h.mark, open, far: h.far, marks });
+            if open {
+                out.extend(own.into_iter().map(|at| Line::Term { at, under: true, end: String::new() }));
+            }
+        }
+        // Its terminals in no workspace at all.
+        let loose = self.unsorted(shown);
+        let own: Vec<usize> = (0..terms.len()).filter(|&i| terms[i].t.pane.is_none() && loose.contains(&(terms[i].t.k, terms[i].t.sid))).collect();
+        out.push(Line::Gap(10.0));
+        out.push(Line::Head("Unsorted".into(), own.len().to_string()));
+        if own.is_empty() {
+            out.push(Line::Empty("None"));
+        }
+        let idle = |i: usize| terms[i].t.status != 1 && terms[i].name == "shell";
+        let mut told: Vec<usize> = Vec::new();
+        for &at in &own {
+            if told.contains(&at) {
                 continue;
             }
-            let open = self.side_list.loose[which];
-            out.push(Line::Gap(if which == 0 { 10.0 } else { 0.0 }));
-            out.push(Line::Loose { which, n: own.len(), open });
-            if !open {
-                continue;
+            let same: Vec<usize> = own.iter().copied().filter(|&o| idle(at) && idle(o) && terms[o].sub == terms[at].sub).collect();
+            if same.len() > 1 {
+                out.push(Line::Twins { at, n: same.len() });
+                told.extend(same);
+            } else {
+                out.push(Line::Term { at, under: true, end: String::new() });
             }
-            let idle = |i: usize| terms[i].t.status != 1 && terms[i].name == "shell";
-            let mut told: Vec<usize> = Vec::new();
-            for &at in &own {
-                if told.contains(&at) {
-                    continue;
-                }
-                let same: Vec<usize> = own.iter().copied().filter(|&o| idle(at) && idle(o) && terms[o].sub == terms[at].sub && terms[o].t.k == terms[at].t.k).collect();
-                if same.len() > 1 {
-                    out.push(Line::Twins { at, n: same.len() });
-                    told.extend(same);
-                } else {
-                    out.push(Line::Term { at, under: true, end: String::new() });
-                }
-            }
-            let n = own.iter().filter(|&&i| idle(i)).count();
-            if which == 0 && n > 1 {
-                out.push(Line::CloseIdle(n));
+        }
+        let n = own.iter().filter(|&&i| idle(i)).count();
+        if n > 1 {
+            out.push(Line::CloseIdle(n));
+        }
+        // The other machines: a row each, a click goes there.
+        let others: Vec<usize> = self.foot_machines().into_iter().filter(|&k| k != shown).collect();
+        if !others.is_empty() {
+            out.push(Line::Gap(10.0));
+            out.push(Line::Head("Other machines".into(), String::new()));
+            for k in others {
+                let ws = self.machine_set(k).len();
+                let n = terms.iter().filter(|t| t.t.k == k).count();
+                out.push(Line::Machine { k, ws, n });
             }
         }
         out
+    }
+
+    /// Machine `k`'s workspaces its session holds that no pane here shows,
+    /// in the tabs' order, those other windows show (the phone, a browser)
+    /// after them; not Quake, which has its own row.
+    fn held_workspaces(&self, k: usize) -> Vec<HeldWs> {
+        use super::foot::FootDot;
+        let Some(m) = self.machines.get(k) else { return Vec::new() };
+        let here: std::collections::HashSet<(usize, u64)> = self.panes.keys().map(|id| crate::mux::split_id(*id)).collect();
+        let shown = |i: usize| m.listing.get(i).is_some_and(|l| !l.panes.is_empty() && l.panes.iter().all(|s| here.contains(&(k, *s))));
+        let mut set = self.machine_set(k);
+        // Those in another window: the tabs leave them out.
+        let far: Vec<usize> = m.listing.iter().zip(&m.listing_meta).enumerate().filter(|(_, (l, meta))| meta.valid && l.label.is_empty() && l.elsewhere && !meta.is_quake).map(|(i, _)| i).collect();
+        if !far.is_empty() {
+            let mut named: Vec<(&str, Option<&str>)> = self.workspaces.iter().map(|w| (w.name.as_str(), w.accent.as_deref())).collect();
+            let from = named.len();
+            named.extend(far.iter().map(|&i| (m.listing_meta[i].name.as_str(), m.listing_meta[i].accent.as_deref())));
+            let colors = crate::theme::workspace_accents(&named, self.accent, self.config.workspace_colors);
+            for (j, &i) in far.iter().enumerate() {
+                let name = if m.listing_meta[i].name.is_empty() { "workspace".to_string() } else { m.listing_meta[i].name.clone() };
+                set.push((FootDot::There(k, i), name, colors.get(from + j).map_or(self.accent, |c| c.0)));
+            }
+        }
+        let marks = self.set_marks(&set);
+        set.iter()
+            .enumerate()
+            .filter_map(|(j, (d, name, color))| match d {
+                FootDot::There(_, i) if !self.is_quake_dot(d) && !shown(*i) => {
+                    let l = m.listing.get(*i)?;
+                    Some(HeldWs { i: *i, first: *l.panes.first()?, name: name.clone(), color: *color, mark: marks.get(j).copied().unwrap_or(icons::TERMINAL), far: l.elsewhere })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Machine `k`'s terminals in no workspace: in none this window has nor
+    /// any its session holds (Quake's are in one).
+    fn unsorted(&self, k: usize) -> std::collections::HashSet<(usize, u64)> {
+        let Some(m) = self.machines.get(k) else { return Default::default() };
+        let in_one: std::collections::HashSet<u64> = m.listing.iter().filter(|l| l.label.is_empty()).flat_map(|l| l.panes.iter().copied()).collect();
+        self.free_terminals().into_iter().filter(|f| f.k == k && !in_one.contains(&f.sid)).map(|f| (f.k, f.sid)).collect()
+    }
+
+    /// The workspace machine `k`'s session holds with terminal `sid` in it,
+    /// by its place in the listing: not Quake's.
+    fn held_with(&self, k: usize, sid: u64) -> Option<usize> {
+        let m = self.machines.get(k)?;
+        m.listing.iter().zip(&m.listing_meta).position(|(l, meta)| meta.valid && l.label.is_empty() && !l.elsewhere && !meta.is_quake && l.panes.contains(&sid))
     }
 
     /// The list drawn, from `top` down to `bottom`: the field, then the rows,
@@ -404,17 +474,66 @@ impl App {
                     let nw = self.fonts.side_small.width(n);
                     self.canvas.text(&mut self.fonts.side_small, n, (row.x + row.w - px(8.0) - nw) as f32, sy, c.dim, clip);
                 }
-                Line::Machine(k) => {
+                Line::Machine { k, ws, n } => {
+                    let hit = SideHit::GoMachine(*k);
+                    if lit == Some(hit) {
+                        self.canvas.round_fill(row, px(6.0), hover, 255);
+                    }
+                    self.side_hits.push((row, hit));
                     let s = px(14.0);
-                    self.canvas.icon_in(icons::MONITOR, mark_at(row.x + px(8.0), s), s, c.dim);
+                    self.canvas.icon_in(icons::MONITOR, mark_at(row.x + px(16.0), s), s, c.dim);
                     let name = self.machine_name(*k);
-                    let x = self.canvas.text(&mut self.fonts.side_small, &name, (row.x + px(30.0)) as f32, sy, c.dim, clip) + px(8.0);
+                    let mut right = row.x + row.w - px(8.0);
                     if *k > 0 {
                         let d = px(7.0);
+                        right -= d;
                         let up = self.machines[*k].client.connected();
-                        self.canvas.round_fill(mark_at(x, d), d / 2, if up { 0x3DBB7E } else { 0xF0B43C }, 255);
+                        self.canvas.round_fill(mark_at(right, d), d / 2, if up { 0x3DBB7E } else { 0xF0B43C }, 255);
+                        right -= px(8.0);
                     }
-                    self.side_hits.push((row, SideHit::Machine(*k)));
+                    let what = format!("{ws} · {n}");
+                    let ww = self.fonts.side_small.width(&what);
+                    right -= ww;
+                    self.canvas.text(&mut self.fonts.side_small, &what, right as f32, sy, c.dim, clip);
+                    let x = row.x + px(38.0);
+                    self.canvas.text_fit(&mut self.fonts.side, &name, x, ty, (right - px(8.0) - x).max(0), mix(c.dim, c.text, 150), clip);
+                }
+                Line::Empty(words) => {
+                    self.canvas.text_fit(&mut self.fonts.side_small, words, row.x + px(38.0), sy, row.w - px(46.0), quiet, clip);
+                }
+                Line::Held { k, first, name, color, mark, open, far, marks } => {
+                    let hit = SideHit::FoldHeld(*k, *first);
+                    if lit == Some(hit) {
+                        self.canvas.round_fill(row, px(6.0), hover, 255);
+                    }
+                    self.side_hits.push((row, hit));
+                    chevron(self, *open);
+                    self.glass_tile(mark_at(row.x + px(16.0), px(14.0)), *color, Some(*mark));
+                    let mut right = row.x + row.w - px(8.0);
+                    let s = px(12.0);
+                    if !*open {
+                        let more = marks.len().saturating_sub(6);
+                        if more > 0 {
+                            let words = format!("+{more}");
+                            right -= self.fonts.side_small.width(&words);
+                            self.canvas.text(&mut self.fonts.side_small, &words, right as f32, sy, c.dim, clip);
+                            right -= px(4.0);
+                        }
+                        for (icon, bright) in marks.iter().take(6).rev() {
+                            right -= s;
+                            self.canvas.icon_in(*icon, mark_at(right, s), s, if *bright { c.dim } else { mix(c.side, c.dim, 110) });
+                            right -= px(4.0);
+                        }
+                    }
+                    // Shown in another window: a mark for it, the rest as
+                    // any other.
+                    if *far {
+                        right -= s + px(2.0);
+                        self.canvas.icon_in(icons::EYE, mark_at(right, s), s, c.dim);
+                        right -= px(4.0);
+                    }
+                    let x = row.x + px(38.0);
+                    self.canvas.text_fit(&mut self.fonts.side, name, x, ty, (right - px(4.0) - x).max(0), mix(c.dim, c.text, 150), clip);
                 }
                 Line::Workspace { wi, open, marks } => {
                     let Some((id, name)) = self.workspaces.get(*wi).map(|w| (w.id, w.name.clone())) else { continue };
@@ -514,21 +633,6 @@ impl App {
                     if *under && !n.sub.is_empty() && right > after + px(16.0) {
                         self.canvas.text_fit(&mut self.fonts.side_small, &n.sub, after, sy, right - after, quiet, clip);
                     }
-                }
-                Line::Loose { which, n, open } => {
-                    let hit = SideHit::FoldLoose(*which as u8);
-                    if lit == Some(hit) {
-                        self.canvas.round_fill(row, px(6.0), hover, 255);
-                    }
-                    self.side_hits.push((row, hit));
-                    chevron(self, *open);
-                    let s = px(14.0);
-                    self.canvas.icon_in(icons::TERMINAL, mark_at(row.x + px(16.0), s), s, quiet);
-                    let words = if *which == 0 { "Not in a window" } else { "In other windows" };
-                    self.canvas.text(&mut self.fonts.side, words, (row.x + px(38.0)) as f32, ty, mix(c.dim, c.text, 80), clip);
-                    let n = n.to_string();
-                    let nw = self.fonts.side_small.width(&n);
-                    self.canvas.text(&mut self.fonts.side_small, &n, (row.x + row.w - px(8.0) - nw) as f32, sy, c.dim, clip);
                 }
                 Line::Quake { k, i, n } => {
                     let hit = SideHit::Workspace(super::foot::FootDot::There(*k, *i));
@@ -646,9 +750,10 @@ impl App {
                 let now = self.side_list.open.get(&id).copied().unwrap_or(self.ws().id == id);
                 self.side_list.open.insert(id, !now);
             }
-            SideHit::FoldLoose(i) => {
-                let l = &mut self.side_list.loose[(i as usize).min(1)];
-                *l = !*l;
+            SideHit::FoldHeld(k, first) => {
+                if !self.side_list.held.remove(&(k, first)) {
+                    self.side_list.held.insert((k, first));
+                }
             }
             SideHit::CloseIdle => {
                 use crate::palette::{Action, Item};
@@ -661,9 +766,11 @@ impl App {
         self.redraw();
     }
 
-    /// The shells in no window with nothing running and no name given.
+    /// The shells Unsorted lists, on the machine shown, with nothing
+    /// running and no name given (never one in a workspace).
     fn idle_loose(&self) -> Vec<(usize, u64)> {
-        self.free_terminals().into_iter().filter(|f| !f.elsewhere && !f.running && self.given_name(f.k, f.sid).is_none()).map(|f| (f.k, f.sid)).collect()
+        let loose = self.unsorted(self.foot_machine());
+        self.free_terminals().into_iter().filter(|f| loose.contains(&(f.k, f.sid)) && !f.elsewhere && !f.running && self.given_name(f.k, f.sid).is_none()).map(|f| (f.k, f.sid)).collect()
     }
 
     /// Those ended.
@@ -685,6 +792,13 @@ impl App {
                     return;
                 }
                 self.go_pane(id);
+            }
+            // One of a workspace its machine holds: that workspace opened
+            // here, as its tab does.
+            SideHit::Free(k, sid) if !ctrl && self.held_with(k, sid).is_some() => {
+                if let Some(i) = self.held_with(k, sid) {
+                    self.open_listed(k, i);
+                }
             }
             SideHit::Free(k, sid) => match self.focused() {
                 Some(at) => self.take_terminal(k, sid, terminals::Place::Split(at, Dir::Across, false)),

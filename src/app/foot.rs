@@ -572,10 +572,6 @@ pub(super) enum FootHot {
 /// Quake's color where a workspace has its own: none, a gray.
 pub(super) const QUAKE_GRAY: u32 = 0x8B8D94;
 
-/// Whether a workspace as a session lists it is its quake window's.
-pub(super) fn quake_spec(spec: &str) -> bool {
-    toml::from_str::<WorkspaceSpec>(spec).is_ok_and(|s| s.name == super::quake::QUAKE_WORKSPACE)
-}
 
 impl App {
     /// Whether a workspace of the bar is Quake: the quake window's, built
