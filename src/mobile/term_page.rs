@@ -80,7 +80,7 @@ impl Mobile {
     }
 
     /// The text a command printed: its rows up to the next one's.
-    fn cmd_output(&self, id: u64, i: usize) -> String {
+    pub(super) fn cmd_output_of(&self, id: u64, i: usize) -> String {
         let Some(t) = self.terms.get(&id) else { return String::new() };
         let Some(c) = t.commands.get(i) else { return String::new() };
         let end = t.commands.get(i + 1).map_or_else(|| t.vt.scrollbar().0, |n| n.row);
@@ -108,7 +108,7 @@ impl Mobile {
                 self.say(if ok { "Copied" } else { "Could not copy" });
             }
             CmdAct::Output => {
-                let text = self.cmd_output(id, i);
+                let text = self.cmd_output_of(id, i);
                 let ok = !text.is_empty() && platform::copy(&text);
                 self.say(if ok { "Copied its output" } else { "Nothing to copy" });
             }

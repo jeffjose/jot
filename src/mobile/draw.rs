@@ -40,7 +40,7 @@ impl Mobile {
 
 
     /// The ground of a panel over the terminal: a step lighter.
-    fn ground(&self) -> u32 {
+    pub(super) fn ground(&self) -> u32 {
         mix(self.theme.bg, self.theme.chrome().text, 14)
     }
 
@@ -191,6 +191,8 @@ impl Mobile {
         let dim = mix(self.theme.bg, c.text, 105);
         self.canvas.icon_in(icons::FOLDER, Rect { x: pad, y: sy + (strip_h - fi) / 2, w: fi, h: fi }, fi, dim);
         let room = mx - dp(s, 16.0) - pad - fi - dp(s, 6.0);
+        // A tap on it, or a hold: its menu.
+        self.hits.push((Rect { x: 0, y: sy, w: mx - dp(s, 8.0), h: strip_h }, Hit::Folder));
         let mh = self.ty.mono_s.height;
         let fy = sy + (strip_h - mh) / 2;
         let (parent, last) = match folder.rfind('/') {
@@ -580,6 +582,9 @@ impl Mobile {
         }
         if self.sheet_of == SheetOf::Workspaces {
             return self.draw_ws_sheet(p);
+        }
+        if matches!(self.sheet_of, SheetOf::Menu(_)) {
+            return self.draw_menu(p);
         }
         self.draw_actions(p, c);
     }

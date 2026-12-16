@@ -19,6 +19,7 @@ mod home;
 mod term_page;
 mod answers;
 mod fullscreen;
+mod menu;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -86,6 +87,8 @@ pub(super) enum SheetOf {
     Machines,
     /// Every workspace, two to a row: the landing page's "+N ⌄".
     Workspaces,
+    /// What a long press opens (menu.rs).
+    Menu(menu::Menu),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -250,6 +253,9 @@ pub(super) enum Hit {
     /// The landing page's filter field, and its ×.
     HomeFilter,
     HomeClear,
+    /// A row of the long press menu, and the header's folder.
+    Menu(usize),
+    Folder,
     /// A machine of the machines sheet: gone to.
     Machine(usize),
 }
@@ -301,6 +307,8 @@ pub struct Mobile {
     scope: finder::Scope,
     picks: Vec<finder::Pick>,
     asked_close: bool,
+    /// The long press menu's Close, tapped once.
+    menu_armed: Option<usize>,
     /// The landing page narrowed to one workspace (its chip).
     ws_filter: Option<usize>,
     /// The landing page's filter: typed, and the keyboard its.
@@ -437,6 +445,7 @@ impl Mobile {
             scope: finder::Scope::All,
             picks: Vec::new(),
             asked_close: false,
+            menu_armed: None,
             ws_filter: None,
             home_q: String::new(),
             home_q_on: false,
@@ -1006,10 +1015,16 @@ impl ApplicationHandler for Mobile {
         if cfg!(target_os = "android") && self.insets_at.elapsed() >= every {
             self.read_insets();
         }
+        // A finger held: the long press, or a key's repeat, when it is due.
+        let held = self.held_tick();
         if self.dirty || self.animating() {
             self.redraw();
         }
-        let flow = if cfg!(target_os = "android") { winit::event_loop::ControlFlow::WaitUntil(Instant::now() + every) } else { winit::event_loop::ControlFlow::Wait };
+        let flow = match held {
+            Some(at) => winit::event_loop::ControlFlow::WaitUntil(at.max(Instant::now() + Duration::from_millis(4))),
+            None if cfg!(target_os = "android") => winit::event_loop::ControlFlow::WaitUntil(Instant::now() + every),
+            None => winit::event_loop::ControlFlow::Wait,
+        };
         event_loop.set_control_flow(flow);
     }
 }

@@ -176,6 +176,11 @@ pub(super) enum Gesture {
     Sheet,
     /// A full-screen program zoomed in: the view follows the finger.
     Pan,
+    /// Held long enough: the long press took while the finger was down;
+    /// letting go does nothing more.
+    Held,
+    /// A key of the key row held: it repeats.
+    Repeat(Key),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -386,7 +391,7 @@ impl Mobile {
         self.finger_event(phase, u64::MAX, x, y);
     }
 
-    fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
+    pub(super) fn hit_at(&self, x: i32, y: i32) -> Option<Hit> {
         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
 
@@ -408,7 +413,7 @@ impl Mobile {
         self.dirty = true;
     }
 
-    fn tap(&mut self, x: f32, y: f32) {
+    pub(super) fn tap(&mut self, x: f32, y: f32) {
         let (x, y) = (x as i32, y as i32);
         match self.hit_at(x, y) {
             Some(Hit::Back) => {
@@ -506,6 +511,9 @@ impl Mobile {
             }
             Some(Hit::TCmdAct(a)) => self.cmd_act(a),
             Some(Hit::Answer(n)) => self.send(n.to_string().as_bytes()),
+            Some(Hit::Menu(i)) => self.menu_do(i),
+            // The header's folder: its menu (copy, a terminal there).
+            Some(Hit::Folder) => self.long_press(x as f32, y as f32),
             Some(Hit::TFind) => {
                 self.tfind_on = true;
                 self.set_keyboard(true);
@@ -540,22 +548,9 @@ impl Mobile {
         self.dirty = true;
     }
 
-    /// Held on the terminal: its whole line, in the sheet.
-    fn long_press(&mut self, x: f32, y: f32) {
-        let (x, y) = (x as i32, y as i32);
-        if self.hit_at(x, y).is_none() && self.term_area().contains(x, y) {
-            if let Some(pick) = self.pick_at(x, y, true) {
-                self.sheet_of = SheetOf::Pick(pick);
-                self.sheet.go(true);
-            }
-        } else {
-            self.tap(x as f32, y as f32);
-        }
-    }
-
     /// What is at a point of the terminal: the run of text without spaces
     /// there (a link, a path or a word, as it looks), or its whole line.
-    fn pick_at(&self, x: i32, y: i32, line: bool) -> Option<Pick> {
+    pub(super) fn pick_at(&self, x: i32, y: i32, line: bool) -> Option<Pick> {
         self.current?;
         // Traced back through the lines as drawn to the phone's width: the
         // whole line, though the phone shows it on several rows.
@@ -630,7 +625,7 @@ impl Mobile {
     /// The next terminal (`by` 1) or the one before (-1) of the shown one's
     /// workspace, from the last round to the first; one in no workspace
     /// goes along those in none. Its name said, as it changes.
-    fn next_round(&mut self, by: i32) {
+    pub(super) fn next_round(&mut self, by: i32) {
         let Some(id) = self.current else { return };
         let panes: Vec<u64> = match self.workspaces.iter().find(|w| w.panes.contains(&id)) {
             Some(ws) => ws.panes.iter().copied().filter(|p| self.terms.contains_key(p)).collect(),
@@ -661,6 +656,7 @@ impl Mobile {
     }
 
     fn key_row(&mut self, k: Key) {
+        platform::buzz(platform::Buzz::Key);
         let bytes: &[u8] = match k {
             Key::Esc => b"\x1b",
             Key::Tab => b"\t",
@@ -964,6 +960,51 @@ impl Mobile {
             self.send(&bytes);
         } else if !text.is_empty() {
             self.type_text(text);
+        }
+    }
+}
+
+impl Mobile {
+    /// A finger held still: a long press takes at LONG, while it is down
+    /// (a heavy click, then its menu); on an arrow of the key row, the
+    /// key repeats after 400 ms, every 50. When to look again, if a finger
+    /// is down.
+    pub(super) fn held_tick(&mut self) -> Option<Instant> {
+        let mut f = self.finger?;
+        let now = Instant::now();
+        match f.gesture {
+            Gesture::Undecided => {
+                let held = f.began.elapsed();
+                let key = match self.hit_at(f.from.0 as i32, f.from.1 as i32) {
+                    Some(Hit::Key(k)) if matches!(k, Key::Up | Key::Down | Key::Left | Key::Right) => Some(k),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    if held >= Duration::from_millis(400) {
+                        self.key_row(k);
+                        f.gesture = Gesture::Repeat(k);
+                        f.at = now;
+                    }
+                } else if held >= LONG {
+                    f.gesture = Gesture::Held;
+                    self.finger = Some(f);
+                    platform::buzz(platform::Buzz::Hold);
+                    self.long_press(f.from.0, f.from.1);
+                    self.dirty = true;
+                    return None;
+                }
+                self.finger = Some(f);
+                Some(f.began + if key.is_some() { Duration::from_millis(400) } else { LONG })
+            }
+            Gesture::Repeat(k) => {
+                if f.at.elapsed() >= Duration::from_millis(50) {
+                    self.key_row(k);
+                    f.at = now;
+                    self.finger = Some(f);
+                }
+                Some(f.at + Duration::from_millis(50))
+            }
+            _ => None,
         }
     }
 }

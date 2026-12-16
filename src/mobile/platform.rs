@@ -144,3 +144,34 @@ pub fn open(url: &str) -> bool {
         std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
     }
 }
+
+/// A buzz, as Android's own controls give: `Buzz::Hold` when a long press
+/// takes (a heavy click), `Buzz::Key` for a key of the key row (a tick).
+#[derive(Clone, Copy)]
+pub enum Buzz {
+    Hold,
+    Key,
+}
+
+pub fn buzz(kind: Buzz) {
+    #[cfg(target_os = "android")]
+    {
+        // VibrationEffect's predefined clicks: EFFECT_HEAVY_CLICK, EFFECT_TICK.
+        let effect = match kind {
+            Buzz::Hold => 5,
+            Buzz::Key => 2,
+        };
+        let _ = with_env(|env, activity| {
+            let name = env.new_string("vibrator")?;
+            let v = env.call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[(&name).into()])?.l()?;
+            if v.is_null() {
+                return Ok(());
+            }
+            let e = env.call_static_method("android/os/VibrationEffect", "createPredefined", "(I)Landroid/os/VibrationEffect;", &[effect.into()])?.l()?;
+            env.call_method(&v, "vibrate", "(Landroid/os/VibrationEffect;)V", &[(&e).into()])?;
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = kind;
+}
