@@ -125,33 +125,86 @@ impl Mobile {
         let cursor = t.vt.cursor();
         let mut cache = ScrollCache::default();
         let mut row = Vec::new();
+        let font_gen = font.cache_gen;
+        let dbg = theme.bg;
         t.vt.rows_smart(true, false, dirty, &[], &mut cache, &mut row, |ev, _| {
             let RowEvent::Row { y, cells, .. } = ev else { return };
             let top = a.y + y as i32 * ch - py;
             if top + ch < a.y || top > a.y + a.h {
                 return;
             }
+            let mut row_uniform_bg = true;
+            let mut run_bg = dbg;
+            let mut run_x0 = 0i32;
+            let mut run_w = 0i32;
+            for (x, cell) in cells.iter().enumerate() {
+                let left = a.x + x as i32 * cw - px;
+                if left + cw < a.x || left > a.x + a.w {
+                    if run_w > 0 {
+                        canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                        run_w = 0;
+                    }
+                    continue;
+                }
+                let bg = if cell.flags & vt::INVERSE != 0 {
+                    cell.fg.unwrap_or(theme.fg)
+                } else {
+                    cell.bg.unwrap_or(dbg)
+                };
+                if bg != dbg {
+                    row_uniform_bg = false;
+                    if bg == run_bg && run_w > 0 && left == run_x0 + run_w {
+                        run_w += cw;
+                    } else {
+                        if run_w > 0 {
+                            canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                        }
+                        run_bg = bg;
+                        run_x0 = left;
+                        run_w = cw;
+                    }
+                } else if run_w > 0 {
+                    canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                    run_w = 0;
+                }
+            }
+            if run_w > 0 {
+                canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+            }
+            let mut prev_right = i32::MIN;
             for (x, cell) in cells.iter().enumerate() {
                 let left = a.x + x as i32 * cw - px;
                 if left + cw < a.x || left > a.x + a.w {
                     continue;
                 }
-                let (mut fg, mut bg) = (cell.fg.unwrap_or(theme.fg), cell.bg.unwrap_or(theme.bg));
+                let on_cursor = cursor.visible && cursor.y == y && cursor.x as usize == x;
+                let has_glyph = cell.ch != '\0' && cell.ch != ' ' && cell.flags & vt::INVISIBLE == 0;
+                if !has_glyph && !on_cursor {
+                    continue;
+                }
+                let (mut fg, mut bg) = (cell.fg.unwrap_or(theme.fg), cell.bg.unwrap_or(dbg));
                 if cell.flags & vt::INVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                let r = Rect { x: left, y: top, w: cw, h: ch };
-                if bg != theme.bg {
-                    canvas.fill(r, bg);
-                }
-                if cursor.visible && cursor.y == y && cursor.x as usize == x {
-                    canvas.fill(r, cursor.color.unwrap_or(theme.cursor));
+                if on_cursor {
+                    canvas.fill(Rect { x: left, y: top, w: cw, h: ch }, cursor.color.unwrap_or(theme.cursor));
                     fg = bg;
+                    prev_right = prev_right.max(left + cw);
                 }
-                if cell.ch != '\0' && cell.ch != ' ' && cell.flags & vt::INVISIBLE == 0 {
+                if has_glyph {
                     let style = (cell.flags & vt::BOLD != 0) as u8 | (((cell.flags & vt::ITALIC != 0) as u8) << 1);
                     let g = font.glyph(cell.ch, style);
-                    canvas.glyph(g, left, top, fg, a);
+                    let gx = left + g.left;
+                    let fits_vert = g.top >= 0 && g.top + g.height as i32 <= ch;
+                    let bg_clean = row_uniform_bg || (g.left >= 0 && g.left + g.width as i32 <= cw);
+                    if !on_cursor && fits_vert && bg_clean && gx >= prev_right && g.color.is_none() {
+                        canvas.glyph_solid(g, left, top, fg, bg, font_gen, a);
+                    } else {
+                        canvas.glyph(g, left, top, fg, a);
+                    }
+                    if g.width > 0 {
+                        prev_right = prev_right.max(gx + g.width as i32);
+                    }
                 }
             }
         });

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::canvas::{icons, mix};
-use crate::vt::{self, Cell, RowEvent, ScrollCache};
+use crate::vt::{self, Cell, RowEvent};
 
 const GREEN: u32 = 0x3DDC84;
 const AMBER: u32 = 0xF0B43C;
@@ -16,17 +16,21 @@ impl Mobile {
         self.flow();
         let (w, h) = (self.canvas.width, self.canvas.height);
         let bg = self.theme.bg;
-        self.canvas.fill(Rect { x: 0, y: 0, w, h }, bg);
-        if self.home {
-            self.draw_home();
-        } else {
-            self.draw_terminal();
-            self.see_answers();
-            self.draw_app_bar();
-            if self.prefs.key_row {
-                self.draw_keys();
+        // Skip background rendering when an opaque full-screen overlay covers the screen.
+        let occluded = !self.page_moving() && (self.page.shown() >= 0.999 || self.right.shown() >= 0.999 || self.finder.shown() >= 0.999);
+        if !occluded {
+            self.canvas.fill(Rect { x: 0, y: 0, w, h }, bg);
+            if self.home {
+                self.draw_home();
+            } else {
+                self.draw_terminal();
+                self.see_answers();
+                self.draw_app_bar();
+                if self.prefs.key_row {
+                    self.draw_keys();
+                }
+                self.draw_answers();
             }
-            self.draw_answers();
         }
         self.draw_term_page();
         self.draw_sheet();
@@ -187,24 +191,44 @@ impl Mobile {
         let mh = self.ty.mono_s.height;
         let fy = sy + (strip_h - mh) / 2;
         let (parent, last) = match folder.rfind('/') {
-            Some(i) if i + 1 < folder.len() => (folder[..=i].to_string(), folder[i + 1..].to_string()),
-            _ => (String::new(), folder.clone()),
+            Some(i) if i + 1 < folder.len() => (&folder[..=i], &folder[i + 1..]),
+            _ => ("", folder.as_str()),
         };
-        let lw = self.ty.mono_s.width(&last);
-        let mut parent = parent;
-        while !parent.is_empty() && self.ty.mono_s.width(&parent) + lw > room {
-            // Drop from the left, a character at a time, behind "…".
-            let rest: String = parent.trim_start_matches('…').chars().skip(1).collect();
-            parent = if rest.is_empty() { String::new() } else { format!("…{rest}") };
-        }
+        let lw = self.ty.mono_s.width(last);
         let tx = pad + fi + dp(s, 6.0);
-        let px = self.canvas.text(&mut self.ty.mono_s, &parent, tx as f32, fy, mix(self.theme.bg, c.text, 105), strip);
-        let lx = if parent.is_empty() { tx } else { px };
-        self.canvas.text_fit(&mut self.ty.mono_s, &last, lx, fy, (tx + room - lx).max(0), c.text, strip);
+        let px = if parent.is_empty() {
+            tx
+        } else if self.ty.mono_s.width(parent) + lw <= room {
+            self.canvas.text(&mut self.ty.mono_s, parent, tx as f32, fy, mix(self.theme.bg, c.text, 105), strip)
+        } else {
+            // Right-to-left suffix fit behind "…" with zero intermediate String allocations.
+            let ew = self.ty.mono_s.width("…");
+            let avail = room - lw - ew;
+            let mut acc = 0i32;
+            let mut keep_byte = parent.len();
+            if avail > 0 {
+                for (bi, ch) in parent.char_indices().rev() {
+                    let cw = self.ty.mono_s.glyph(ch).metrics.advance_width.round() as i32;
+                    if acc + cw > avail {
+                        break;
+                    }
+                    acc += cw;
+                    keep_byte = bi;
+                }
+            }
+            if keep_byte < parent.len() {
+                let x1 = self.canvas.text(&mut self.ty.mono_s, "…", tx as f32, fy, mix(self.theme.bg, c.text, 105), strip);
+                self.canvas.text(&mut self.ty.mono_s, &parent[keep_byte..], x1 as f32, fy, mix(self.theme.bg, c.text, 105), strip)
+            } else {
+                tx
+            }
+        };
+        let lx = px;
+        self.canvas.text_fit(&mut self.ty.mono_s, last, lx, fy, (tx + room - lx).max(0), c.text, strip);
     }
 
 
-    fn draw_terminal(&mut self) {
+    pub(super) fn draw_terminal(&mut self) {
         // Sideways with a swipe to the next terminal (term_offset).
         let a0 = self.term_area();
         let a = Rect { x: a0.x + self.term_offset(), ..a0 };
@@ -225,7 +249,7 @@ impl Mobile {
             return self.draw_full(a, id);
         }
         let theme = self.theme;
-        let Mobile { terms, canvas, tfont, wrapped, .. } = self;
+        let Mobile { terms, canvas, tfont, wrapped, term_cache, .. } = self;
         let Some(t) = terms.get_mut(&id) else { return };
         let dirty = t.vt.update();
         let (cw, ch) = (tfont.cell_w.max(1), tfont.cell_h.max(1));
@@ -235,94 +259,168 @@ impl Mobile {
         let prows = (a.h / ch).max(1) as usize;
         let cursor = t.vt.cursor();
         let at_bottom = t.vt.at_bottom();
-        // Its screen's lines: rows it wrapped joined again.
-        let mut lines: Vec<Vec<Cell>> = Vec::new();
-        let mut at: Option<(usize, usize)> = None;
-        let mut cache = ScrollCache::default();
-        let mut row: Vec<Cell> = Vec::new();
-        t.vt.rows_smart(true, false, dirty, &[], &mut cache, &mut row, |ev, _| {
-            let RowEvent::Row { y, cells, wraps } = ev else { return };
-            if !wraps.1 || lines.is_empty() {
-                lines.push(Vec::new());
-            }
-            let li = lines.len() - 1;
-            let line = lines.last_mut().unwrap();
-            if at_bottom && cursor.visible && cursor.y == y {
-                at = Some((li, line.len() + cursor.x as usize));
-            }
-            line.extend_from_slice(cells);
-        });
-        // Blank ends off (up to the cursor), and the empty rows under the last.
-        let blank = |c: &Cell| (c.ch == ' ' || c.ch == '\0') && c.bg.is_none() && c.flags & vt::INVERSE == 0;
-        for (i, line) in lines.iter_mut().enumerate() {
-            let keep = at.filter(|(l, _)| *l == i).map_or(0, |(_, o)| o + 1);
-            while line.len() > keep && line.last().is_some_and(blank) {
-                line.pop();
-            }
-        }
-        let last = lines.iter().rposition(|l| !l.is_empty()).max(at.map(|(l, _)| l)).unwrap_or(0);
-        lines.truncate(last + 1);
-        // A line wider than the phone made to fit where it only stretches:
-        // a rule (Claude Code's ──── lines), a box's padding before its
-        // right border, the room before something put at the right edge.
-        // Words are left whole, to wrap.
-        for (i, line) in lines.iter_mut().enumerate() {
-            if line.len() > pcols {
-                let removed = fit_stretch(line, pcols);
-                if let Some((_, o)) = at.as_mut().filter(|(l, _)| *l == i) {
-                    *o -= removed.iter().filter(|(p, _)| *p < *o).map(|(_, n)| n).sum::<usize>().min(*o);
+        let sb = t.vt.scrollbar();
+        let cur_key = (cursor.visible, cursor.x, cursor.y);
+        let cache_hit = dirty == 0
+            && term_cache.valid
+            && term_cache.id == id
+            && term_cache.pcols == pcols
+            && term_cache.prows == prows
+            && term_cache.at_bottom == at_bottom
+            && term_cache.cursor == cur_key
+            && term_cache.scrollbar == sb;
+        if !cache_hit {
+            // Its screen's lines: rows it wrapped joined again.
+            term_cache.lines.clear();
+            let mut at: Option<(usize, usize)> = None;
+            let lines_ref = &mut term_cache.lines;
+            t.vt.rows_smart(true, false, dirty, &[], &mut term_cache.scroll_cache, &mut term_cache.row_scratch, |ev, _| {
+                let RowEvent::Row { y, cells, wraps } = ev else { return };
+                if !wraps.1 || lines_ref.is_empty() {
+                    lines_ref.push(Vec::with_capacity(cells.len()));
+                }
+                let li = lines_ref.len() - 1;
+                let line = lines_ref.last_mut().unwrap();
+                if at_bottom && cursor.visible && cursor.y == y {
+                    at = Some((li, line.len() + cursor.x as usize));
+                }
+                line.extend_from_slice(cells);
+            });
+            // Blank ends off (up to the cursor), and the empty rows under the last.
+            let blank = |c: &Cell| (c.ch == ' ' || c.ch == '\0') && c.bg.is_none() && c.flags & vt::INVERSE == 0;
+            for (i, line) in term_cache.lines.iter_mut().enumerate() {
+                let keep = at.filter(|(l, _)| *l == i).map_or(0, |(_, o)| o + 1);
+                while line.len() > keep && line.last().is_some_and(blank) {
+                    line.pop();
                 }
             }
-        }
-        // The phone's rows: each line in pieces of its width (a wide
-        // character not split across two).
-        let mut rows: Vec<(usize, usize)> = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            let mut start = 0;
-            loop {
-                rows.push((i, start));
-                let mut end = start + pcols;
-                if end >= line.len() {
-                    break;
-                }
-                // At a space, where there is one in the row's last third:
-                // words whole, as text is wrapped to read.
-                let mid_word = |i: usize| line[i].ch != ' ' && line[i].ch != '\0' && line[i - 1].ch != ' ';
-                if mid_word(end) {
-                    if let Some(sp) = (start + pcols * 2 / 3..end).rev().find(|&i| line[i].ch == ' ') {
-                        end = sp + 1;
+            let last = term_cache.lines.iter().rposition(|l| !l.is_empty()).max(at.map(|(l, _)| l)).unwrap_or(0);
+            term_cache.lines.truncate(last + 1);
+            // A line wider than the phone made to fit where it only stretches.
+            for (i, line) in term_cache.lines.iter_mut().enumerate() {
+                if line.len() > pcols {
+                    let removed = fit_stretch(line, pcols);
+                    if let Some((_, o)) = at.as_mut().filter(|(l, _)| *l == i) {
+                        *o -= removed.iter().filter(|(p, _)| *p < *o).map(|(_, n)| n).sum::<usize>().min(*o);
                     }
                 }
-                if line.get(end).is_some_and(|c| c.ch == '\0') && end > start + 1 {
-                    end -= 1;
-                }
-                start = end;
             }
+            // The phone's rows: each line in pieces of its width.
+            term_cache.rows.clear();
+            for (i, line) in term_cache.lines.iter().enumerate() {
+                let mut start = 0;
+                loop {
+                    term_cache.rows.push((i, start));
+                    let mut end = start + pcols;
+                    if end >= line.len() {
+                        break;
+                    }
+                    let mid_word = |i: usize| line[i].ch != ' ' && line[i].ch != '\0' && line[i - 1].ch != ' ';
+                    if mid_word(end) {
+                        if let Some(sp) = (start + pcols * 2 / 3..end).rev().find(|&i| line[i].ch == ' ') {
+                            end = sp + 1;
+                        }
+                    }
+                    if line.get(end).is_some_and(|c| c.ch == '\0') && end > start + 1 {
+                        end -= 1;
+                    }
+                    start = end;
+                }
+            }
+            let first = term_cache.rows.len().saturating_sub(prows);
+            wrapped.lines.resize(term_cache.lines.len(), Vec::new());
+            for (dst, src) in wrapped.lines.iter_mut().zip(term_cache.lines.iter()) {
+                dst.clear();
+                dst.extend(src.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
+            }
+            wrapped.rows.clear();
+            wrapped.rows.extend_from_slice(&term_cache.rows);
+            wrapped.first = first;
+            term_cache.valid = true;
+            term_cache.id = id;
+            term_cache.pcols = pcols;
+            term_cache.prows = prows;
+            term_cache.at_bottom = at_bottom;
+            term_cache.cursor = cur_key;
+            term_cache.scrollbar = sb;
+            term_cache.at = at;
         }
+        let lines = &term_cache.lines;
+        let rows = &term_cache.rows;
+        let at = term_cache.at;
         let first = rows.len().saturating_sub(prows);
         let end_of = |k: usize| rows.get(k + 1).filter(|n| n.0 == rows[k].0).map_or(usize::MAX, |n| n.1);
+        let font_gen = tfont.cache_gen;
+        let dbg = theme.bg;
         for (k, &(li, start)) in rows.iter().enumerate().skip(first) {
             let top = a.y + (k - first) as i32 * ch;
             let line = &lines[li];
             let end = end_of(k).min(line.len());
-            for (x, cell) in line[start.min(end)..end].iter().enumerate() {
+            let slice = &line[start.min(end)..end];
+            // Coalesce contiguous non-default background runs into a single fill per run.
+            let mut row_uniform_bg = true;
+            let mut run_bg = dbg;
+            let mut run_x0 = 0i32;
+            let mut run_w = 0i32;
+            for (x, cell) in slice.iter().enumerate() {
+                let bg = if cell.flags & vt::INVERSE != 0 {
+                    cell.fg.unwrap_or(theme.fg)
+                } else {
+                    cell.bg.unwrap_or(dbg)
+                };
+                if bg != dbg {
+                    row_uniform_bg = false;
+                    let left = a.x + x as i32 * cw;
+                    if bg == run_bg && run_w > 0 && left == run_x0 + run_w {
+                        run_w += cw;
+                    } else {
+                        if run_w > 0 {
+                            canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                        }
+                        run_bg = bg;
+                        run_x0 = left;
+                        run_w = cw;
+                    }
+                } else if run_w > 0 {
+                    canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+                    run_w = 0;
+                }
+            }
+            if run_w > 0 {
+                canvas.fill(Rect { x: run_x0, y: top, w: run_w, h: ch }, run_bg);
+            }
+            // Draw glyphs using fast solid-bg glyph cache whenever safe.
+            let mut prev_right = i32::MIN;
+            for (x, cell) in slice.iter().enumerate() {
                 let left = a.x + x as i32 * cw;
-                let (mut fg, mut bg) = (cell.fg.unwrap_or(theme.fg), cell.bg.unwrap_or(theme.bg));
+                let on_cursor = at == Some((li, start + x));
+                let has_glyph = cell.ch != '\0' && cell.ch != ' ' && cell.flags & vt::INVISIBLE == 0;
+                if !has_glyph && !on_cursor {
+                    continue;
+                }
+                let (mut fg, mut bg) = (cell.fg.unwrap_or(theme.fg), cell.bg.unwrap_or(dbg));
                 if cell.flags & vt::INVERSE != 0 {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                let r = Rect { x: left, y: top, w: cw, h: ch };
-                if bg != theme.bg {
-                    canvas.fill(r, bg);
-                }
-                if at == Some((li, start + x)) {
-                    canvas.fill(r, cursor.color.unwrap_or(theme.cursor));
+                if on_cursor {
+                    canvas.fill(Rect { x: left, y: top, w: cw, h: ch }, cursor.color.unwrap_or(theme.cursor));
                     fg = bg;
+                    prev_right = prev_right.max(left + cw);
                 }
-                if cell.ch != '\0' && cell.ch != ' ' && cell.flags & vt::INVISIBLE == 0 {
+                if has_glyph {
                     let style = (cell.flags & vt::BOLD != 0) as u8 | (((cell.flags & vt::ITALIC != 0) as u8) << 1);
                     let g = tfont.glyph(cell.ch, style);
-                    canvas.glyph(g, left, top, fg, a);
+                    let gx = left + g.left;
+                    let fits_vert = g.top >= 0 && g.top + g.height as i32 <= ch;
+                    let bg_clean = row_uniform_bg || (g.left >= 0 && g.left + g.width as i32 <= cw);
+                    if !on_cursor && fits_vert && bg_clean && gx >= prev_right && g.color.is_none() {
+                        canvas.glyph_solid(g, left, top, fg, bg, font_gen, a);
+                    } else {
+                        canvas.glyph(g, left, top, fg, a);
+                    }
+                    if g.width > 0 {
+                        prev_right = prev_right.max(gx + g.width as i32);
+                    }
                 }
             }
             // The cursor past the line's end (at the prompt, after a space).
@@ -333,7 +431,6 @@ impl Mobile {
                 }
             }
         }
-        *wrapped = Wrapped { lines: lines.iter().map(|l| l.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect()).collect(), rows, first };
         // Scrolled back: a way to the end.
         if !at_bottom {
             let label = "Jump to the end";
@@ -425,14 +522,14 @@ impl Mobile {
     /// then the terminals shown last, the session's by workspace in their
     /// colors (agents waiting for you first), those in none; at the foot a
     /// new terminal.
-    fn draw_home(&mut self) {
+    pub(super) fn draw_home(&mut self) {
         let c = self.theme.chrome();
         let s = self.scale;
         let (w, h) = (self.canvas.width, self.canvas.height);
         let top = self.top_inset();
         let bar_h = dp(s, BAR);
         let px = dp(s, 20.0);
-        let chips_h = self.draw_home_top();
+        let chips_h = self.home_chips_h();
         // The list.
         // No foot: a new terminal is the + in the bar (the user: not made often).
         // The foot: a field that narrows the list as it is typed in.
@@ -462,12 +559,16 @@ impl Mobile {
             }
         }
         // What the field has: the terminals whose name, folder or workspace has it.
-        let q = self.home_q.trim().to_lowercase();
+        let q = self.home_q.trim();
         if !q.is_empty() {
             for g in groups.iter_mut() {
-                let head = g.0.to_lowercase();
-                let keep: Vec<u64> = g.3.iter().copied().filter(|id| head.contains(&q) || self.name_of(*id).to_lowercase().contains(&q) || self.folder_of(*id).to_lowercase().contains(&q)).collect();
-                g.3 = keep;
+                if crate::app::finder::find_in(&g.0, q).is_some() {
+                    continue;
+                }
+                g.3.retain(|&id| {
+                    crate::app::finder::find_in(&self.name_of(id), q).is_some()
+                        || crate::app::finder::find_in(&self.folder_of(id), q).is_some()
+                });
             }
         }
         groups.retain(|g| !g.3.is_empty());
@@ -754,25 +855,35 @@ impl Mobile {
 /// or more spaces inside it (not its indent), and runs of four or more of
 /// one rule character, the longest first, each kept at least one long.
 /// Where cells went (their place, how many), to move the cursor with them.
-fn fit_stretch(line: &mut Vec<Cell>, width: usize) -> Vec<(usize, usize)> {
-    const RULES: &[char] = &['─', '━', '═', '╌', '┄', '┈', '╍', '┅', '—', '·'];
+pub(super) fn fit_stretch(line: &mut Vec<Cell>, width: usize) -> Vec<(usize, usize)> {
+    #[inline(always)]
+    fn is_rule(ch: char) -> bool {
+        (ch as u32) >= 0xB7 && matches!(ch, '─' | '━' | '═' | '╌' | '┄' | '┈' | '╍' | '┅' | '—' | '·')
+    }
     let blank = |c: &Cell| c.ch == ' ' && c.bg.is_none();
-    let rule = |c: &Cell| RULES.contains(&c.ch);
-    // The runs: start, length.
+    let len = line.len();
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    let first_text = line.iter().position(|c| !blank(c)).unwrap_or(line.len());
+    let first_text = line.iter().position(|c| !blank(c)).unwrap_or(len);
     let mut i = first_text;
-    while i < line.len() {
+    while i < len {
         let c = line[i];
-        let same = |d: &Cell| if blank(&c) { blank(d) } else { rule(&c) && d.ch == c.ch && d.fg == c.fg };
-        if blank(&c) || rule(&c) {
-            let mut j = i;
-            while j < line.len() && same(&line[j]) {
+        if blank(&c) {
+            let mut j = i + 1;
+            while j < len && blank(&line[j]) {
                 j += 1;
             }
             let n = j - i;
-            // Spaces at the line's end are trimmed already; inside, three or more.
-            if (blank(&c) && n >= 3 && j < line.len()) || (rule(&c) && n >= 4) {
+            if n >= 3 && j < len {
+                runs.push((i, n));
+            }
+            i = j;
+        } else if is_rule(c.ch) {
+            let mut j = i + 1;
+            while j < len && line[j].ch == c.ch && line[j].fg == c.fg {
+                j += 1;
+            }
+            let n = j - i;
+            if n >= 4 {
                 runs.push((i, n));
             }
             i = j;
@@ -780,8 +891,11 @@ fn fit_stretch(line: &mut Vec<Cell>, width: usize) -> Vec<(usize, usize)> {
             i += 1;
         }
     }
-    let mut excess = line.len().saturating_sub(width);
-    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let mut excess = len.saturating_sub(width);
+    let mut cuts: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
     runs.sort_by(|a, b| b.1.cmp(&a.1));
     for (start, n) in runs {
         if excess == 0 {
@@ -789,15 +903,30 @@ fn fit_stretch(line: &mut Vec<Cell>, width: usize) -> Vec<(usize, usize)> {
         }
         let k = excess.min(n - 1);
         if k > 0 {
-            // From the run's end: what comes after it moves left.
             cuts.push((start + n - k, k));
             excess -= k;
         }
     }
-    cuts.sort_by(|a, b| b.0.cmp(&a.0));
-    for &(at, k) in &cuts {
-        line.drain(at..at + k);
+    if cuts.is_empty() {
+        return cuts;
     }
+    // Single-pass O(N) compaction instead of repeated O(N²) `line.drain(...)`.
+    cuts.sort_by_key(|c| c.0);
+    let mut write = cuts[0].0;
+    let mut read = cuts[0].0 + cuts[0].1;
+    for &(at, k) in &cuts[1..] {
+        let keep = at - read;
+        if keep > 0 {
+            line.copy_within(read..at, write);
+            write += keep;
+        }
+        read = at + k;
+    }
+    if read < len {
+        line.copy_within(read..len, write);
+        write += len - read;
+    }
+    line.truncate(write);
     cuts
 }
 

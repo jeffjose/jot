@@ -34,37 +34,87 @@ pub(super) enum Media {
     Video,
 }
 
-/// Zero-alloc media classification directly from raw filename bytes.
+/// Pack 2..=4 lowercase ASCII extension bytes into a single `u32` for O(1) dispatch.
+#[inline(always)]
+const fn pack_ext(b: &[u8]) -> u32 {
+    match b.len() {
+        2 => (b[0] as u32) | ((b[1] as u32) << 8),
+        3 => (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16),
+        4 => (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24),
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn classify_media_ext(ext: &[u8]) -> Option<Media> {
+    let key = match ext.len() {
+        2 => (ext[0].to_ascii_lowercase() as u32) | ((ext[1].to_ascii_lowercase() as u32) << 8),
+        3 => (ext[0].to_ascii_lowercase() as u32)
+            | ((ext[1].to_ascii_lowercase() as u32) << 8)
+            | ((ext[2].to_ascii_lowercase() as u32) << 16),
+        4 => (ext[0].to_ascii_lowercase() as u32)
+            | ((ext[1].to_ascii_lowercase() as u32) << 8)
+            | ((ext[2].to_ascii_lowercase() as u32) << 16)
+            | ((ext[3].to_ascii_lowercase() as u32) << 24),
+        _ => return None,
+    };
+    const K_PNG: u32 = pack_ext(b"png");
+    const K_JPG: u32 = pack_ext(b"jpg");
+    const K_JPEG: u32 = pack_ext(b"jpeg");
+    const K_GIF: u32 = pack_ext(b"gif");
+    const K_WEBP: u32 = pack_ext(b"webp");
+    const K_BMP: u32 = pack_ext(b"bmp");
+    const K_TIF: u32 = pack_ext(b"tif");
+    const K_TIFF: u32 = pack_ext(b"tiff");
+    const K_HEIC: u32 = pack_ext(b"heic");
+    const K_HEIF: u32 = pack_ext(b"heif");
+    const K_AVIF: u32 = pack_ext(b"avif");
+    const K_JXL: u32 = pack_ext(b"jxl");
+    const K_ICO: u32 = pack_ext(b"ico");
+    const K_TGA: u32 = pack_ext(b"tga");
+    const K_QOI: u32 = pack_ext(b"qoi");
+    const K_EXR: u32 = pack_ext(b"exr");
+    const K_HDR: u32 = pack_ext(b"hdr");
+    const K_DNG: u32 = pack_ext(b"dng");
+    const K_CR2: u32 = pack_ext(b"cr2");
+    const K_NEF: u32 = pack_ext(b"nef");
+    const K_ARW: u32 = pack_ext(b"arw");
+
+    const K_MP4: u32 = pack_ext(b"mp4");
+    const K_MKV: u32 = pack_ext(b"mkv");
+    const K_WEBM: u32 = pack_ext(b"webm");
+    const K_MOV: u32 = pack_ext(b"mov");
+    const K_AVI: u32 = pack_ext(b"avi");
+    const K_M4V: u32 = pack_ext(b"m4v");
+    const K_WMV: u32 = pack_ext(b"wmv");
+    const K_FLV: u32 = pack_ext(b"flv");
+    const K_MPG: u32 = pack_ext(b"mpg");
+    const K_MPEG: u32 = pack_ext(b"mpeg");
+    const K_TS: u32 = pack_ext(b"ts");
+    const K_3GP: u32 = pack_ext(b"3gp");
+    const K_OGV: u32 = pack_ext(b"ogv");
+
+    match key {
+        K_PNG | K_JPG | K_JPEG | K_GIF | K_WEBP | K_BMP | K_TIF | K_TIFF | K_HEIC | K_HEIF
+        | K_AVIF | K_JXL | K_ICO | K_TGA | K_QOI | K_EXR | K_HDR | K_DNG | K_CR2 | K_NEF
+        | K_ARW => Some(Media::Picture),
+        K_MP4 | K_MKV | K_WEBM | K_MOV | K_AVI | K_M4V | K_WMV | K_FLV | K_MPG | K_MPEG
+        | K_TS | K_3GP | K_OGV => Some(Media::Video),
+        _ => None,
+    }
+}
+
+/// Zero-alloc O(1) media classification directly from raw filename bytes.
 #[inline]
 fn media_of_bytes(name: &[u8]) -> Option<Media> {
     let dot = name.iter().rposition(|&b| b == b'.')?;
-    let ext = &name[dot + 1..];
-    if ext.is_empty() || ext.len() > 4 {
-        return None;
-    }
-    const PICS: &[&[u8]] = &[b"png", b"jpg", b"jpeg", b"gif", b"webp", b"bmp", b"tif", b"tiff", b"heic", b"heif", b"avif", b"jxl", b"ico", b"tga", b"qoi", b"exr", b"hdr", b"dng", b"cr2", b"nef", b"arw"];
-    if PICS.iter().any(|p| ext.eq_ignore_ascii_case(p)) {
-        return Some(Media::Picture);
-    }
-    const VIDS: &[&[u8]] = &[b"mp4", b"mkv", b"webm", b"mov", b"avi", b"m4v", b"wmv", b"flv", b"mpg", b"mpeg", b"ts", b"3gp", b"ogv"];
-    if VIDS.iter().any(|v| ext.eq_ignore_ascii_case(v)) {
-        return Some(Media::Video);
-    }
-    None
+    classify_media_ext(&name[dot + 1..])
 }
 
 /// A picture or a video, by its name (zero allocation).
 pub(super) fn media_of(path: &Path) -> Option<Media> {
     let ext = path.extension()?.to_str()?;
-    const PICS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "jxl", "ico", "tga", "qoi", "exr", "hdr", "dng", "cr2", "nef", "arw"];
-    if PICS.iter().any(|p| ext.eq_ignore_ascii_case(p)) {
-        return Some(Media::Picture);
-    }
-    const VIDS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "3gp", "ogv"];
-    if VIDS.iter().any(|v| ext.eq_ignore_ascii_case(v)) {
-        return Some(Media::Video);
-    }
-    None
+    classify_media_ext(ext.as_bytes())
 }
 
 /// Whether jog, the picture and video viewer, is there: it makes the
@@ -447,7 +497,8 @@ fn find_nth_newline(buf: &[u8], need: usize) -> usize {
 
 /// The lines a file's card shows: round line `at` (two before, two after)
 /// or its first six; None for one that is not text.
-/// Single-open reused 64 KB buffer + explicit AVX2 newline counting/skipping.
+/// Single-open reused 256 KB buffer + explicit AVX2 newline counting/skipping
+/// + zero-copy single-chunk line borrow.
 pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, String)>> {
     use std::cell::RefCell;
     use std::io::Read;
@@ -457,7 +508,7 @@ pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, Strin
     }
     let mut file = crate::fsprobe::timed("open", path, || std::fs::File::open(path)).ok()?;
     thread_local! {
-        static READ_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
+        static READ_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 256 * 1024]);
     }
     READ_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -495,36 +546,46 @@ pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, Strin
                 cur_line = from;
             }
         }
-        let mut line = Vec::with_capacity(256);
+        let mut line = Vec::new();
         let end = to.min(MAX_LINE);
         while cur_line <= end {
-            line.clear();
-            let mut got_any = false;
-            loop {
-                if pos >= filled {
+            if pos >= filled {
+                filled = match file.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                pos = 0;
+            }
+            let raw_line: &[u8] = if let Some(rel) = super::finder::find_byte_fast(&buf[pos..filled], b'\n') {
+                let start = pos;
+                pos += rel + 1;
+                &buf[start..start + rel]
+            } else {
+                line.clear();
+                line.extend_from_slice(&buf[pos..filled]);
+                loop {
                     filled = match file.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => {
+                            pos = filled;
+                            break;
+                        }
                         Ok(n) => n,
                     };
-                    pos = 0;
+                    if let Some(rel) = super::finder::find_byte_fast(&buf[..filled], b'\n') {
+                        line.extend_from_slice(&buf[..rel]);
+                        pos = rel + 1;
+                        break;
+                    }
+                    line.extend_from_slice(&buf[..filled]);
                 }
-                let slice = &buf[pos..filled];
-                got_any = true;
-                if let Some(rel) = super::finder::find_byte_fast(slice, b'\n') {
-                    line.extend_from_slice(&slice[..rel]);
-                    pos += rel + 1;
-                    break;
-                }
-                line.extend_from_slice(slice);
-                pos = filled;
-            }
-            if !got_any {
-                break;
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let text = String::from_utf8_lossy(&line);
+                &line[..]
+            };
+            let raw_line = if raw_line.last() == Some(&b'\r') {
+                &raw_line[..raw_line.len() - 1]
+            } else {
+                raw_line
+            };
+            let text = String::from_utf8_lossy(raw_line);
             let mut s = String::with_capacity(text.len().min(160));
             let mut count = 0usize;
             for ch in text.chars() {
@@ -548,25 +609,40 @@ pub(crate) fn file_lines(path: &Path, at: Option<u32>) -> Option<Vec<(u32, Strin
     })
 }
 
-/// Case-insensitive name comparison matching `folder_items` sort order.
+#[cold]
+#[inline(never)]
+fn cmp_non_ascii_bytes(a: &[u8], b: &str) -> std::cmp::Ordering {
+    let a = String::from_utf8_lossy(a);
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// Case-insensitive name comparison matching `folder_items` sort order,
+/// short-circuiting on the first differing ASCII byte without pre-scanning `is_ascii()`.
 #[inline]
 fn cmp_name_str(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-    } else {
-        a.to_lowercase().cmp(&b.to_lowercase())
-    }
+    cmp_raw_vs_str(a.as_bytes(), b)
 }
 
 /// Zero-alloc comparison of raw filename bytes against an already-kept `&str` name.
 #[inline]
 fn cmp_raw_vs_str(raw: &[u8], b: &str) -> std::cmp::Ordering {
-    if raw.is_ascii() && b.is_ascii() {
-        raw.iter().map(|&c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-    } else {
-        let a = String::from_utf8_lossy(raw);
-        a.to_lowercase().cmp(&b.to_lowercase())
+    let bb = b.as_bytes();
+    let n = raw.len().min(bb.len());
+    let mut i = 0;
+    while i < n {
+        let ca = raw[i];
+        let cb = bb[i];
+        if (ca | cb) >= 0x80 {
+            return cmp_non_ascii_bytes(raw, b);
+        }
+        let la = ca.to_ascii_lowercase();
+        let lb = cb.to_ascii_lowercase();
+        if la != lb {
+            return la.cmp(&lb);
+        }
+        i += 1;
     }
+    raw.len().cmp(&bb.len())
 }
 
 /// What is in a folder, folders first, each by name (hidden ones left
@@ -630,53 +706,78 @@ pub(crate) fn folder_items(dir: &Path, keep: usize) -> (Vec<(String, bool)>, usi
                 None
             };
             if let Some(cptr) = cptr {
-                let dp = crate::fsprobe::timed("read_dir", dir, || unsafe { libc::opendir(cptr) });
-                if !dp.is_null() {
-                    let dfd = unsafe { libc::dirfd(dp) };
-                    let mut seen = 0usize;
-                    while seen < 5000 {
-                        let ent = unsafe { libc::readdir(dp) };
-                        if ent.is_null() {
-                            break;
-                        }
-                        let name_ptr = unsafe { (*ent).d_name.as_ptr() };
-                        let raw = unsafe { CStr::from_ptr(name_ptr).to_bytes() };
-                        if raw == b"." || raw == b".." {
-                            continue;
-                        }
-                        seen += 1;
-                        if raw.first() == Some(&b'.') {
-                            continue;
-                        }
-                        count += 1;
-                        let dtype = unsafe { (*ent).d_type };
-                        let is_dir = match dtype {
-                            libc::DT_DIR => true,
-                            libc::DT_REG => false,
-                            libc::DT_LNK | libc::DT_UNKNOWN => unsafe {
-                                let mut st: libc::stat = std::mem::zeroed();
-                                libc::fstatat(dfd, name_ptr, &mut st, 0) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-                            },
-                            _ => false,
-                        };
-                        let is_media = !is_dir && media_of_bytes(raw).is_some();
-                        let wants_top = if keep == 0 {
-                            false
-                        } else if top.len() < keep {
-                            true
-                        } else {
-                            let worst = &top[keep - 1];
-                            match worst.1.cmp(&is_dir) {
-                                Ordering::Less => true,
-                                Ordering::Greater => false,
-                                Ordering::Equal => cmp_raw_vs_str(raw, &worst.0) == Ordering::Less,
-                            }
-                        };
-                        if wants_top || is_media {
-                            push_entry(&mut top, &mut media_names, raw, is_dir, is_media, wants_top);
-                        }
+                let dfd = crate::fsprobe::timed("read_dir", dir, || unsafe {
+                    libc::open(cptr, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                });
+                if dfd >= 0 {
+                    thread_local! {
+                        static DIR_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 128 * 1024]);
                     }
-                    unsafe { libc::closedir(dp) };
+                    DIR_BUF.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        let mut seen = 0usize;
+                        'read: while seen < 5000 {
+                            let nread = unsafe {
+                                libc::syscall(libc::SYS_getdents64, dfd, buf.as_mut_ptr(), buf.len())
+                            };
+                            if nread <= 0 {
+                                break;
+                            }
+                            let nread = nread as usize;
+                            let mut off = 0usize;
+                            while off < nread {
+                                if seen >= 5000 {
+                                    break 'read;
+                                }
+                                // Linux kernel `struct linux_dirent64` ABI:
+                                //   0..8: d_ino (u64)
+                                //   8..16: d_off (i64)
+                                //  16..18: d_reclen (u16)
+                                //  18..19: d_type (u8)
+                                //  19..  : d_name (NUL-terminated)
+                                let base = unsafe { buf.as_ptr().add(off) };
+                                let reclen = unsafe { (base.add(16) as *const u16).read_unaligned() } as usize;
+                                let dtype = unsafe { *base.add(18) };
+                                let name_ptr = unsafe { base.add(19) as *const libc::c_char };
+                                let raw = unsafe { CStr::from_ptr(name_ptr).to_bytes() };
+                                off += reclen;
+                                if raw == b"." || raw == b".." {
+                                    continue;
+                                }
+                                seen += 1;
+                                if raw.first() == Some(&b'.') {
+                                    continue;
+                                }
+                                count += 1;
+                                let is_dir = match dtype {
+                                    libc::DT_DIR => true,
+                                    libc::DT_REG => false,
+                                    libc::DT_LNK | libc::DT_UNKNOWN => unsafe {
+                                        let mut st: libc::stat = std::mem::zeroed();
+                                        libc::fstatat(dfd, name_ptr, &mut st, 0) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                                    },
+                                    _ => false,
+                                };
+                                let is_media = !is_dir && media_of_bytes(raw).is_some();
+                                let wants_top = if keep == 0 {
+                                    false
+                                } else if top.len() < keep {
+                                    true
+                                } else {
+                                    let worst = &top[keep - 1];
+                                    match worst.1.cmp(&is_dir) {
+                                        Ordering::Less => true,
+                                        Ordering::Greater => false,
+                                        Ordering::Equal => cmp_raw_vs_str(raw, &worst.0) == Ordering::Less,
+                                    }
+                                };
+                                if wants_top || is_media {
+                                    push_entry(&mut top, &mut media_names, raw, is_dir, is_media, wants_top);
+                                }
+                            }
+                        }
+                    });
+                    unsafe { libc::close(dfd) };
                     if media_names.len() > 1 {
                         media_names.sort_by(|a, b| cmp_name_str(a, b));
                     }

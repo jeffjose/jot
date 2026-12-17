@@ -77,7 +77,7 @@ impl Glyph {
 }
 
 const SHAPE_SETS: usize = 2048;
-const SHAPE_SLOTS: usize = SHAPE_SETS * 2; // 2-way set-associative (4096 slots, eliminates direct-mapped ping-pong)
+const SHAPE_SLOTS: usize = SHAPE_SETS * 2; // 2-way set-associative (4096 slots, fits full 60x200 code screens without thrashing)
 
 /// Inline small-byte key for `ShapeSlot` (24 bytes total — exact same size as
 /// `String` — eliminates heap allocation on miss and pointer chasing on hit for
@@ -189,7 +189,9 @@ pub struct Fonts {
     pub cache_gen: u32,
     baseline: i32,
     regular: Rc<Face>,
-    bold: Rc<Face>,
+    bold: std::cell::OnceCell<Rc<Face>>,
+    family: String,
+    want_bold: bool,
     /// Fonts found for characters the terminal's font lacks, by file.
     fallback: Vec<Rc<Face>>,
     fallback_files: HashMap<String, usize>,
@@ -198,10 +200,9 @@ pub struct Fonts {
     which: HashMap<char, Option<usize>>,
     /// Glyphs by character and style (bold 1, italic 2), and by glyph
     /// number for the ones ligatures make.
-    /// Direct O(1) style-major cache for printable ASCII (0x20..0x7F) × (bold|italic 0..4).
-    /// Style-major layout packs all 96 regular glyphs contiguously in < 4 KB (L1d resident)
-    /// and fixed-size `[Option<Glyph>; 384]` eliminates runtime bounds checks.
-    ascii_cache: Box<[Option<Glyph>; 384]>,
+    /// Direct O(1) style-major cache for printable ASCII (0x20..0x7F) × (bold|italic 0..4),
+    /// allocated lazily on first glyph lookup so `Fonts::new` stays allocation-free.
+    ascii_cache: Option<Box<[Option<Glyph>; 384]>>,
     cache: HashMap<(char, u8), Glyph>,
     /// Fast direct-mapped cache for ligature glyphs by `(glyph_id, style)` (avoids
     /// HashMap SipHash on every ligature cell), with `by_id` fallback.
@@ -291,7 +292,9 @@ pub struct Face {
     /// header parsing on every lookup/rasterization.
     swash_offset: u32,
     swash_key: swash::CacheKey,
-    /// Precomputed glyph indices for ASCII (0..128) to avoid repeated cmap lookups.
+    /// Unscaled font metrics cached once on load so `line_metrics(px)` avoids re-parsing tables.
+    metrics_unscaled: swash::Metrics,
+    /// Precomputed glyph indices for printable ASCII (0x20..128) to avoid repeated cmap lookups.
     ascii_ids: [u16; 128],
     /// Its name for swash's caches, the same for every glyph: without one
     /// swash takes each glyph for a new font, and sets the font up again
@@ -304,10 +307,11 @@ impl Face {
         let font_ref = swash::FontRef::from_index(bytes.as_slice(), index as usize)?;
         let swash_offset = font_ref.offset;
         let swash_key = font_ref.key;
+        let metrics_unscaled = font_ref.metrics(&[]);
         let cmap = font_ref.charmap();
         let mut ascii_ids = [0u16; 128];
-        for (i, slot) in ascii_ids.iter_mut().enumerate() {
-            *slot = cmap.map(i as u8 as char);
+        for i in 0x20..128usize {
+            ascii_ids[i] = cmap.map(i as u8 as char);
         }
         static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let key = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -319,6 +323,7 @@ impl Face {
             index,
             swash_offset,
             swash_key,
+            metrics_unscaled,
             ascii_ids,
             key,
         })
@@ -337,9 +342,9 @@ impl Face {
         Some(swash::FontRef { data: self.bytes.as_slice(), offset: self.swash_offset, key: self.swash_key })
     }
 
-    #[inline]
+    #[inline(always)]
     fn line_metrics(&self, px: f32) -> Option<(f32, f32, f32)> {
-        let m = self.swash_ref()?.metrics(&[]).scale(px);
+        let m = self.metrics_unscaled.scale(px);
         // swash descent is positive below baseline; return (ascent, -descent, leading)
         // matching fontdue's horizontal_line_metrics convention.
         Some((m.ascent, -m.descent, m.leading))
@@ -631,7 +636,11 @@ impl Fonts {
     pub fn new(choice: &Choice, scale: f32) -> Fonts {
         let px = choice.size * scale;
         let ui_px = choice.ui_size * scale;
-        let (regular, bold) = terminal_font(&choice.family, choice.bold);
+        let regular = terminal_font(&choice.family, false).0;
+        let bold = std::cell::OnceCell::new();
+        if !choice.bold {
+            let _ = bold.set(regular.clone());
+        }
         let scaler = Rc::new(std::cell::RefCell::new(None));
         let mono = UiFont::new(&regular, choice.size * scale, choice.lcd, &scaler);
         let (ascent, descent, line_gap) = regular.line_metrics(px).expect("line metrics");
@@ -656,10 +665,12 @@ impl Fonts {
             baseline,
             regular,
             bold,
+            family: choice.family.clone(),
+            want_bold: choice.bold,
             fallback: Vec::new(),
             fallback_files: HashMap::new(),
             which: HashMap::new(),
-            ascii_cache: (0..384).map(|_| None).collect::<Vec<_>>().into_boxed_slice().try_into().ok().unwrap(),
+            ascii_cache: None,
             cache: HashMap::new(),
             by_id_vec: Vec::new(),
             by_id_lut: None,
@@ -677,6 +688,17 @@ impl Fonts {
             ui: ui_font,
             mono,
         }
+    }
+
+    #[inline(always)]
+    fn bold_face(&self) -> &Rc<Face> {
+        self.bold.get_or_init(|| {
+            if self.want_bold {
+                terminal_font(&self.family, true).1
+            } else {
+                self.regular.clone()
+            }
+        })
     }
 
     fn font_for(&mut self, c: char) -> Option<usize> {
@@ -705,7 +727,11 @@ impl Fonts {
         let font = match TERM_BY_FILE.with(|m| m.borrow().get(&file).cloned()) {
             Some(f) => f,
             None => {
-                let f = Rc::new(Face::new(read_font(&file)?, 0)?);
+                let f = if file == BUNDLED {
+                    Rc::new(Face::new_static(SYMBOLS, 0)?)
+                } else {
+                    Rc::new(Face::new(read_font(&file)?, 0)?)
+                };
                 TERM_BY_FILE.with(|m| m.borrow_mut().insert(file.clone(), f.clone()));
                 f
             }
@@ -751,19 +777,20 @@ impl Fonts {
             let s = (style & 3) as usize;
             // Style-major: regular ASCII (`s == 0`) sits contiguously in slots 0..96 (< 4 KB).
             let idx = s * 96 + (u as usize);
-            if self.ascii_cache[idx].is_none() {
-                self.fill_ascii_glyph(c, u + 0x20, s, idx);
+            let hit = self.ascii_cache.as_ref().is_some_and(|cache| cache[idx].is_some());
+            if !hit {
+                return self.fill_ascii_glyph(c, u + 0x20, s, idx);
             }
-            // SAFETY: just populated above if `None`.
-            return unsafe { self.ascii_cache[idx].as_ref().unwrap_unchecked() };
+            // SAFETY: checked `Some` immediately above.
+            return unsafe { self.ascii_cache.as_ref().unwrap_unchecked()[idx].as_ref().unwrap_unchecked() };
         }
         self.glyph_non_ascii(c, style)
     }
 
     #[cold]
     #[inline(never)]
-    fn fill_ascii_glyph(&mut self, c: char, u: u32, s: usize, idx: usize) {
-        let face = if s & 1 != 0 { &self.bold } else { &self.regular };
+    fn fill_ascii_glyph(&mut self, c: char, u: u32, s: usize, idx: usize) -> &Glyph {
+        let face = if s & 1 != 0 { self.bold_face() } else { &self.regular };
         let gid = face.ascii_ids[u as usize];
         let r = if gid != 0 {
             let mut guard = self.scaler.borrow_mut();
@@ -773,14 +800,20 @@ impl Fonts {
             let which = self.font_for(c);
             let f = match which {
                 Some(i) => &self.fallback[i],
-                None if s & 1 != 0 => &self.bold,
+                None if s & 1 != 0 => self.bold_face(),
                 None => &self.regular,
             };
             let mut guard = self.scaler.borrow_mut();
             let ctx = guard.get_or_insert_with(ScaleContext::new);
             f.raster(ctx, f.glyph_index(c), self.px, self.lcd)
         };
-        self.ascii_cache[idx] = Some(self.place(r, s as u8));
+        let placed = self.place(r, s as u8);
+        let cache = self.ascii_cache.get_or_insert_with(|| {
+            (0..384).map(|_| None).collect::<Vec<_>>().into_boxed_slice().try_into().ok().unwrap()
+        });
+        cache[idx] = Some(placed);
+        // SAFETY: just populated above.
+        unsafe { cache[idx].as_ref().unwrap_unchecked() }
     }
 
     #[cold]
@@ -793,7 +826,7 @@ impl Fonts {
                     let which = self.font_for(c);
                     let face = match which {
                         Some(i) => &self.fallback[i],
-                        None if style & 1 != 0 => &self.bold,
+                        None if style & 1 != 0 => self.bold_face(),
                         None => &self.regular,
                     };
                     let r = {
@@ -830,7 +863,7 @@ impl Fonts {
         let idx = if let Some(&i) = self.by_id.get(&(id, style)) {
             i
         } else {
-            let face = if style & 1 != 0 { &self.bold } else { &self.regular };
+            let face = if style & 1 != 0 { self.bold_face() } else { &self.regular };
             let r = {
                 let mut guard = self.scaler.borrow_mut();
                 let ctx = guard.get_or_insert_with(ScaleContext::new);
@@ -918,12 +951,16 @@ impl Fonts {
     /// Shapes a single run via rustybuzz (GPOS disabled since terminal cells are
     /// fixed-width and only GSUB glyph IDs are used) and returns `(char_idx, glyph_id)` diffs.
     fn shape_uncached(&mut self, text: &str, bold: bool) -> Option<Rc<[(u16, u16)]>> {
-        let face = if bold { &self.bold } else { &self.regular };
+        let mut buf = self.rb_buf.take().unwrap_or_default();
+        let face = if bold { self.bold_face() } else { &self.regular };
         if !face.has_gsub() {
+            self.rb_buf = Some(buf);
             return None;
         }
-        let rb = face.rb_face()?;
-        let mut buf = self.rb_buf.take().unwrap_or_default();
+        let Some(rb) = face.rb_face() else {
+            self.rb_buf = Some(buf);
+            return None;
+        };
         buf.push_str(text);
         let ascii = text.is_ascii();
         if ascii {
@@ -996,8 +1033,7 @@ impl Fonts {
         let slot = bold as usize;
         let bytes = text.as_bytes();
         let h = fx_hash_bytes(bytes);
-        // Use the TOP 11 bits of the multiplicative hash (all input bytes avalanche
-        // upward into high bits; low bits only depend on the first 2 bytes!).
+        // Use the TOP 11 bits of the multiplicative hash (2048 sets × 2-way = 4096 slots).
         let base = ((h >> 53) as usize) * 2;
         if self.shaped[slot].len() == SHAPE_SLOTS {
             let hit = {
@@ -1024,7 +1060,7 @@ impl Fonts {
         }
         let bytes = text.as_bytes();
         let shared = {
-            let face = if bold { &self.bold } else { &self.regular };
+            let face = if bold { self.bold_face() } else { &self.regular };
             let mut fcache = face.shaped.borrow_mut();
             if fcache.is_empty() {
                 fcache.resize(SHAPE_SLOTS, ShapeSlot::default());
@@ -1041,7 +1077,7 @@ impl Fonts {
             Some(d) => d,
             None => {
                 let d = self.shape_uncached(text, bold);
-                let face = if bold { &self.bold } else { &self.regular };
+                let face = if bold { self.bold_face() } else { &self.regular };
                 let mut fcache = face.shaped.borrow_mut();
                 let victim = if fcache[base].hash == 0 {
                     base
@@ -1072,30 +1108,59 @@ impl Fonts {
         entry.diffs.as_deref()
     }
 
-    /// Scans a slice of row characters for ASCII symbol runs (zero heap alloc via
-    /// stack byte buffer) and calls `on_diff(col, glyph_id)` for each ligature substitution.
+    /// Scans a slice of row characters for ASCII symbol runs (single-pass uninit
+    /// stack byte buffer + LUT) and calls `on_diff(col, glyph_id)` for each ligature substitution.
     #[cfg(test)]
     #[inline]
     pub fn shape_chars_row(&mut self, row: &[char], bold: bool, run_buf: &mut String, mut on_diff: impl FnMut(usize, u16)) {
         if !self.ligatures {
             return;
         }
+        // 0 = normal graphic, 1 = ligature symbol, 2 = 'w' (triggers on "ww").
+        const LIG_CLASS: [u8; 128] = {
+            let mut t = [0u8; 128];
+            let mut i = 0usize;
+            while i < 128 {
+                if LIG_SYM[i] {
+                    t[i] = 1;
+                }
+                i += 1;
+            }
+            t[b'w' as usize] = 2;
+            t
+        };
         let n = row.len();
-        let mut stack = [0u8; 256];
+        let mut stack = std::mem::MaybeUninit::<[u8; 256]>::uninit();
+        let stack_ptr = stack.as_mut_ptr() as *mut u8;
         let mut i = 0usize;
         while i < n {
-            if !row[i].is_ascii_graphic() {
+            // Fast skip of spaces and non-graphic characters.
+            let c0 = unsafe { *row.get_unchecked(i) } as u32;
+            if c0.wrapping_sub(0x21) >= 94 {
                 i += 1;
+                while i < n && (unsafe { *row.get_unchecked(i) } as u32).wrapping_sub(0x21) >= 94 {
+                    i += 1;
+                }
                 continue;
             }
             let mut j = i;
             let mut has_sym = false;
             let mut prev_w = false;
-            while j < n && row[j].is_ascii_graphic() {
-                let b = row[j] as u8;
-                if LIG_SYM[b as usize] {
+            while j < n {
+                let u = unsafe { *row.get_unchecked(j) } as u32;
+                if u.wrapping_sub(0x21) >= 94 {
+                    break;
+                }
+                let b = u as u8;
+                let k = j - i;
+                if k < 256 {
+                    unsafe { *stack_ptr.add(k) = b };
+                }
+                let cls = unsafe { *LIG_CLASS.get_unchecked(b as usize) };
+                if cls == 1 {
                     has_sym = true;
-                } else if b == b'w' {
+                    prev_w = false;
+                } else if cls == 2 {
                     if prev_w {
                         has_sym = true;
                     }
@@ -1107,12 +1172,9 @@ impl Fonts {
             }
             let rlen = j - i;
             if rlen >= 2 && has_sym {
-                let run_str: &str = if rlen <= stack.len() {
-                    for k in 0..rlen {
-                        stack[k] = row[i + k] as u8;
-                    }
-                    // SAFETY: every char in `row[i..j]` passed `is_ascii_graphic()`.
-                    unsafe { std::str::from_utf8_unchecked(&stack[..rlen]) }
+                let run_str: &str = if rlen <= 256 {
+                    // SAFETY: every byte in `stack[..rlen]` was written above and is ASCII 0x21..=0x7E.
+                    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(stack_ptr, rlen)) }
                 } else {
                     run_buf.clear();
                     for &c in &row[i..j] {
@@ -1133,7 +1195,7 @@ impl Fonts {
     /// The glyph number a character has without ligatures.
     #[allow(dead_code)]
     pub fn plain_id(&self, c: char, bold: bool) -> u16 {
-        if bold { self.bold.glyph_index(c) } else { self.regular.glyph_index(c) }
+        if bold { self.bold_face().glyph_index(c) } else { self.regular.glyph_index(c) }
     }
 }
 
@@ -1166,7 +1228,9 @@ pub struct UiFont {
     pub px: f32,
     pub ascent: i32,
     pub height: i32,
-    ascii_cache: Box<[Option<UiGlyph>; 96]>,
+    ascii_cache: Option<Box<[Option<UiGlyph>; 96]>>,
+    /// Dedicated O(1) slot for `'…'` (U+2026) used heavily by `text_fit`.
+    ellipsis: Option<Box<UiGlyph>>,
     cache: HashMap<char, UiGlyph>,
 }
 
@@ -1183,7 +1247,8 @@ impl UiFont {
             px,
             ascent: ascent.round() as i32,
             height: (ascent - descent).ceil() as i32,
-            ascii_cache: (0..96).map(|_| None).collect::<Vec<_>>().into_boxed_slice().try_into().ok().unwrap(),
+            ascii_cache: None,
+            ellipsis: None,
             cache: HashMap::new(),
         }
     }
@@ -1222,8 +1287,16 @@ impl UiFont {
         if u < 96 {
             let idx = u as usize;
             let made = self.make_glyph(c);
-            self.ascii_cache[idx] = Some(made);
-            return unsafe { self.ascii_cache[idx].as_ref().unwrap_unchecked() };
+            let cache = self.ascii_cache.get_or_insert_with(|| {
+                (0..96).map(|_| None).collect::<Vec<_>>().into_boxed_slice().try_into().ok().unwrap()
+            });
+            cache[idx] = Some(made);
+            return unsafe { cache[idx].as_ref().unwrap_unchecked() };
+        }
+        if c == '…' {
+            let made = self.make_glyph(c);
+            self.ellipsis = Some(Box::new(made));
+            return unsafe { self.ellipsis.as_deref().unwrap_unchecked() };
         }
         if !self.cache.contains_key(&c) {
             let made = self.make_glyph(c);
@@ -1243,9 +1316,11 @@ impl UiFont {
         let u = (c as u32).wrapping_sub(0x20);
         if u < 96 {
             let idx = u as usize;
-            if let Some(ref g) = self.ascii_cache[idx] {
-                return g;
+            if self.ascii_cache.as_ref().is_some_and(|cache| cache[idx].is_some()) {
+                return unsafe { self.ascii_cache.as_ref().unwrap_unchecked()[idx].as_ref().unwrap_unchecked() };
             }
+        } else if c == '…' && self.ellipsis.is_some() {
+            return unsafe { self.ellipsis.as_deref().unwrap_unchecked() };
         }
         self.glyph_miss(c)
     }
@@ -1584,8 +1659,15 @@ fn font_file_with(c: char, kind: &str) -> Option<String> {
     #[cfg(target_os = "android")]
     {
         let _ = kind;
+        struct AndroidFontIndex {
+            faces: Vec<(String, Option<Face>)>,
+            extra_paths: Option<Vec<String>>,
+        }
         thread_local! {
-            static FACES: std::cell::RefCell<Vec<(String, Option<Face>)>> = Default::default();
+            static INDEX: std::cell::RefCell<AndroidFontIndex> = std::cell::RefCell::new(AndroidFontIndex {
+                faces: Vec::new(),
+                extra_paths: None,
+            });
         }
         const SYSTEM: [&str; 7] = [
             "/system/fonts/DroidSansMono.ttf",
@@ -1596,42 +1678,74 @@ fn font_file_with(c: char, kind: &str) -> Option<String> {
             "/system/fonts/DroidSans.ttf",
             "/system/fonts/NotoSansCJK-Regular.ttc",
         ];
-        FACES.with(|faces| {
-            let mut faces = faces.borrow_mut();
+        INDEX.with(|idx| {
+            let mut idx = idx.borrow_mut();
+            // 1. Check the 7 priority system fonts (loaded lazily once each).
             for path in SYSTEM {
-                // Each read once, when a character first needs it.
-                if !faces.iter().any(|(p, _)| p == path) {
-                    let face = std::fs::read(path).ok().and_then(|b| Face::new(b, 0));
-                    faces.push((path.to_string(), face));
-                }
-                let has = faces.iter().find(|(p, _)| p == path).and_then(|(_, f)| f.as_ref()).is_some_and(|f| f.glyph_index(c) != 0);
-                if has {
+                let pos = match idx.faces.iter().position(|(p, _)| p == path) {
+                    Some(i) => i,
+                    None => {
+                        let face = std::fs::read(path).ok().and_then(|b| Face::new(b, 0));
+                        idx.faces.push((path.to_string(), face));
+                        idx.faces.len() - 1
+                    }
+                };
+                if idx.faces[pos].1.as_ref().is_some_and(|f| f.glyph_index(c) != 0) {
                     return Some(path.to_string());
                 }
             }
-            // None of those: every other font the system has, read and let
-            // go but the one that has it (a character not found is asked
-            // once: the answer is kept by the caller).
-            let mut all: Vec<std::path::PathBuf> = std::fs::read_dir("/system/fonts").into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ttf" || x == "otf")).collect();
-            all.sort();
-            for p in all {
-                let path = p.display().to_string();
-                if faces.iter().any(|(q, _)| *q == path) || path.contains("Emoji") {
+            // 2. Check bundled NotoSansSymbols2 BEFORE scanning /system/fonts (zero disk I/O!).
+            let bpos = match idx.faces.iter().position(|(p, _)| p == BUNDLED) {
+                Some(i) => i,
+                None => {
+                    idx.faces.push((BUNDLED.to_string(), Face::new_static(SYMBOLS, 0)));
+                    idx.faces.len() - 1
+                }
+            };
+            if idx.faces[bpos].1.as_ref().is_some_and(|f| f.glyph_index(c) != 0) {
+                return Some(BUNDLED.to_string());
+            }
+            // 3. Check already-loaded extra system fonts.
+            for (path, face) in idx.faces.iter().skip(SYSTEM.len() + 1) {
+                if face.as_ref().is_some_and(|f| f.glyph_index(c) != 0) {
+                    return Some(path.clone());
+                }
+            }
+            // 4. Scan remaining /system/fonts once (skipping Emoji & weight/italic duplicates).
+            let paths = idx.extra_paths.get_or_insert_with(|| {
+                let mut all: Vec<String> = std::fs::read_dir("/system/fonts")
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "ttf" || x == "otf"))
+                    .map(|p| p.display().to_string())
+                    .filter(|p| {
+                        !p.contains("Emoji")
+                            && !p.contains("Italic")
+                            && !p.contains("Bold")
+                            && !p.contains("Thin")
+                            && !p.contains("Light")
+                            && !p.contains("Medium")
+                            && !p.contains("Black")
+                            && !SYSTEM.contains(&p.as_str())
+                    })
+                    .collect();
+                all.sort();
+                all
+            });
+            for path in paths.clone() {
+                if idx.faces.iter().any(|(q, _)| *q == path) {
                     continue;
                 }
-                if let Some(face) = std::fs::read(&p).ok().and_then(|b| Face::new(b, 0)) {
+                if let Some(face) = std::fs::read(&path).ok().and_then(|b| Face::new(b, 0)) {
                     if face.glyph_index(c) != 0 {
-                        faces.push((path.clone(), Some(face)));
+                        idx.faces.push((path.clone(), Some(face)));
                         return Some(path);
                     }
                 }
             }
-            // Last, the symbols jot carries itself.
-            if !faces.iter().any(|(p, _)| p == BUNDLED) {
-                faces.push((BUNDLED.to_string(), Face::new(SYMBOLS.to_vec(), 0)));
-            }
-            let has = faces.iter().find(|(p, _)| p == BUNDLED).and_then(|(_, f)| f.as_ref()).is_some_and(|f| f.glyph_index(c) != 0);
-            has.then(|| BUNDLED.to_string())
+            None
         })
     }
     #[cfg(not(target_os = "android"))]
@@ -1719,7 +1833,7 @@ mod metrics_tests {
             "é -> café != naïve", "🦀 => ok",
         ];
         for bold in [false, true] {
-            let face = if bold { &fonts.bold } else { &fonts.regular };
+            let face = if bold { fonts.bold_face() } else { &fonts.regular };
             let rb = face.rb_face().unwrap();
             let mut expected_list = Vec::new();
             for &s in &samples {

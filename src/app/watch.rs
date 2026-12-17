@@ -32,6 +32,12 @@ pub struct Filter {
     prefix_mask: [u64; 128],
     #[cfg(target_arch = "x86_64")]
     simd_ok: bool,
+    #[cfg(target_arch = "x86_64")]
+    simd_delta: usize,
+    #[cfg(target_arch = "x86_64")]
+    simd_first: u8,
+    #[cfg(target_arch = "x86_64")]
+    simd_second: u8,
     plain_buf: String,
     plain_raw: Vec<u8>,
 }
@@ -175,6 +181,9 @@ unsafe fn filter_lines_ascii_avx2(
     data: &[u8],
     needle: &[u8],
     case_sensitive: bool,
+    delta: usize,
+    first: u8,
+    second: u8,
     prefix_mask: &[u64; 128],
     check_end_mark: bool,
     out: &mut Vec<u8>,
@@ -185,41 +194,6 @@ unsafe fn filter_lines_ascii_avx2(
     let len = data.len();
     let base = data.as_ptr();
     let nlen = needle.len();
-
-    // Pick the rarest byte in `needle[1..nlen]` as the second SIMD anchor to minimize false hits.
-    let delta = if nlen <= 1 {
-        0usize
-    } else {
-        const RANK: [u8; 26] = [
-            // a..z approximate English/log frequency rank (higher = rarer)
-            2, 16, 12, 10, 0, 15, 14, 7, 4, 24, 19, 11, 13, 5, 3, 17, 25, 8, 6, 1, 9, 21, 18, 22, 20, 23,
-        ];
-        let byte_rarity = |b: u8| -> u8 {
-            let lb = b.to_ascii_lowercase();
-            if lb.is_ascii_lowercase() {
-                RANK[(lb - b'a') as usize]
-            } else if lb == b' ' {
-                0
-            } else if lb.is_ascii_digit() {
-                12
-            } else {
-                26
-            }
-        };
-        let mut best_idx = nlen - 1;
-        let mut best_score = byte_rarity(needle[best_idx]);
-        for idx in 1..nlen - 1 {
-            let s = byte_rarity(needle[idx]);
-            if s > best_score {
-                best_score = s;
-                best_idx = idx;
-            }
-        }
-        best_idx
-    };
-
-    let first = if case_sensitive { needle[0] } else { needle[0].to_ascii_lowercase() };
-    let second = if case_sensitive { needle[delta] } else { needle[delta].to_ascii_lowercase() };
     let v_nl = _mm256_set1_epi8(b'\n' as i8);
     let v_esc = _mm256_set1_epi8(0x1b);
     let v_bs = _mm256_set1_epi8(0x08);
@@ -284,6 +258,8 @@ unsafe fn filter_lines_ascii_avx2(
     let mut line_has_spec = false;
     let mut line_may_split = false;
     let mut prev_esc: u32 = 0;
+    // Bit 0 = whether the byte immediately before `i` was `\n` (or start-of-buffer).
+    let mut prev_nl: u32 = 1;
 
     let mut i = 0usize;
     let limit = len.saturating_sub(nlen - 1);
@@ -338,6 +314,9 @@ unsafe fn filter_lines_ascii_avx2(
             (mh, mb, m_esc | mc)
         };
 
+        // Escapes/CRs at column 0 (immediately after `\n` or buffer start) can never split a needle.
+        let m_er_split = m_er & !((m_nl << 1) | prev_nl);
+
         if m_nl == 0 {
             if (m_er | m_bs) != 0 {
                 line_has_spec = true;
@@ -346,21 +325,41 @@ unsafe fn filter_lines_ascii_avx2(
                 line_raw_hit = true;
             }
             if !line_raw_hit && !line_may_split {
-                if m_bs != 0 || (m_er != 0 && check_split_er(base, line_start, i, m_er, nlen, prefix_mask)) {
+                if m_bs != 0 || (m_er_split != 0 && check_split_er(base, line_start, i, m_er_split, nlen, prefix_mask)) {
                     line_may_split = true;
                 }
             }
+            prev_nl = 0;
             i += 32;
             continue;
         }
 
-        // One or more '\n' line endings inside this 32-byte chunk.
+        // Bulk non-matching chunk fast path: when neither the ongoing line nor this chunk
+        // can possibly match, count all completed lines via `popcnt` and skip per-line splitting!
+        if !line_raw_hit
+            && !line_may_split
+            && m_hit == 0
+            && m_bs == 0
+            && (m_er_split == 0 || !check_split_er(base, line_start, i, m_er_split, nlen, prefix_mask))
+        {
+            *hidden += m_nl.count_ones() as usize;
+            let last_nl = 31 - m_nl.leading_zeros() as usize;
+            line_start = i + last_nl + 1;
+            let tail_mask = u32::MAX.checked_shl((last_nl + 1) as u32).unwrap_or(0);
+            line_has_spec = (m_er & tail_mask) != 0;
+            prev_nl = m_nl >> 31;
+            i += 32;
+            continue;
+        }
+
+        // One or more '\n' line endings inside a potentially matching 32-byte chunk.
         let mut sub = 0usize;
         let mut nl_rem = m_nl;
         while nl_rem != 0 {
             let nl_bit = nl_rem.trailing_zeros() as usize;
             let seg_mask = (u32::MAX >> (31 - nl_bit)) & (u32::MAX << sub);
             let seg_er = m_er & seg_mask;
+            let seg_er_split = m_er_split & seg_mask;
             let seg_bs = m_bs & seg_mask;
             if (seg_er | seg_bs) != 0 {
                 line_has_spec = true;
@@ -372,7 +371,7 @@ unsafe fn filter_lines_ascii_avx2(
                 }
             }
             if !line_raw_hit && !line_may_split {
-                if seg_bs != 0 || (seg_er != 0 && check_split_er(base, line_start, i, seg_er, nlen, prefix_mask)) {
+                if seg_bs != 0 || (seg_er_split != 0 && check_split_er(base, line_start, i, seg_er_split, nlen, prefix_mask)) {
                     line_may_split = true;
                 }
             }
@@ -418,6 +417,7 @@ unsafe fn filter_lines_ascii_avx2(
         if sub < 32 {
             let seg_mask = u32::MAX << sub;
             let seg_er = m_er & seg_mask;
+            let seg_er_split = m_er_split & seg_mask;
             let seg_bs = m_bs & seg_mask;
             if (seg_er | seg_bs) != 0 {
                 line_has_spec = true;
@@ -427,12 +427,13 @@ unsafe fn filter_lines_ascii_avx2(
                 line_raw_hit = true;
             }
             if !line_raw_hit {
-                if seg_bs != 0 || (seg_er != 0 && check_split_er(base, line_start, i, seg_er, nlen, prefix_mask)) {
+                if seg_bs != 0 || (seg_er_split != 0 && check_split_er(base, line_start, i, seg_er_split, nlen, prefix_mask)) {
                     line_may_split = true;
                 }
             }
         }
 
+        prev_nl = m_nl >> 31;
         i += 32;
     }
 
@@ -621,6 +622,44 @@ impl Filter {
             && needle_bytes.len() <= 64
             && !needle_bytes.iter().any(|&b| b == b'\n' || b == 0x1b || b == 0x08 || b == b'\r')
             && has_avx2();
+        #[cfg(target_arch = "x86_64")]
+        let (simd_delta, simd_first, simd_second) = if simd_ok {
+            let nlen = needle_bytes.len();
+            let delta = if nlen <= 1 {
+                0usize
+            } else {
+                const RANK: [u8; 26] = [
+                    2, 16, 12, 10, 0, 15, 14, 7, 4, 24, 19, 11, 13, 5, 3, 17, 25, 8, 6, 1, 9, 21, 18, 22, 20, 23,
+                ];
+                let byte_rarity = |b: u8| -> u8 {
+                    let lb = b.to_ascii_lowercase();
+                    if lb.is_ascii_lowercase() {
+                        RANK[(lb - b'a') as usize]
+                    } else if lb == b' ' {
+                        0
+                    } else if lb.is_ascii_digit() {
+                        12
+                    } else {
+                        26
+                    }
+                };
+                let mut best_idx = nlen - 1;
+                let mut best_score = byte_rarity(needle_bytes[best_idx]);
+                for idx in 1..nlen - 1 {
+                    let s = byte_rarity(needle_bytes[idx]);
+                    if s > best_score {
+                        best_score = s;
+                        best_idx = idx;
+                    }
+                }
+                best_idx
+            };
+            let f = if case_sensitive { needle_bytes[0] } else { needle_bytes[0].to_ascii_lowercase() };
+            let s = if case_sensitive { needle_bytes[delta] } else { needle_bytes[delta].to_ascii_lowercase() };
+            (delta, f, s)
+        } else {
+            (0, 0, 0)
+        };
         Self {
             text: text.to_string(),
             armed,
@@ -634,6 +673,12 @@ impl Filter {
             prefix_mask,
             #[cfg(target_arch = "x86_64")]
             simd_ok,
+            #[cfg(target_arch = "x86_64")]
+            simd_delta,
+            #[cfg(target_arch = "x86_64")]
+            simd_first,
+            #[cfg(target_arch = "x86_64")]
+            simd_second,
             plain_buf: String::new(),
             plain_raw: Vec::new(),
         }
@@ -681,6 +726,8 @@ impl Filter {
         let prefix_mask = &self.prefix_mask;
         #[cfg(target_arch = "x86_64")]
         let simd_ok = self.simd_ok;
+        #[cfg(target_arch = "x86_64")]
+        let (simd_delta, simd_first, simd_second) = (self.simd_delta, self.simd_first, self.simd_second);
         let text_ref = &self.text;
         let needle_lower_ref = &self.needle_lower;
         let plain_buf = &mut self.plain_buf;
@@ -758,7 +805,7 @@ impl Filter {
             #[cfg(target_arch = "x86_64")]
             let (body, tail, mut pos) = if simd_ok && rest.len() >= 64 {
                 let (consumed, end_at) = unsafe {
-                    filter_lines_ascii_avx2(rest, needle_bytes, case_sensitive, prefix_mask, true, &mut out, &mut self.hidden, plain_raw)
+                    filter_lines_ascii_avx2(rest, needle_bytes, case_sensitive, simd_delta, simd_first, simd_second, prefix_mask, true, &mut out, &mut self.hidden, plain_raw)
                 };
                 match end_at {
                     Some(at) => (&rest[..at], Some(&rest[at..]), consumed),
@@ -793,7 +840,7 @@ impl Filter {
             #[cfg(target_arch = "x86_64")]
             let mut pos = if simd_ok && self.partial.len() >= 64 {
                 unsafe {
-                    filter_lines_ascii_avx2(&self.partial, needle_bytes, case_sensitive, prefix_mask, false, &mut out, &mut self.hidden, plain_raw).0
+                    filter_lines_ascii_avx2(&self.partial, needle_bytes, case_sensitive, simd_delta, simd_first, simd_second, prefix_mask, false, &mut out, &mut self.hidden, plain_raw).0
                 }
             } else {
                 0

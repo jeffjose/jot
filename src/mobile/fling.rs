@@ -52,12 +52,13 @@ fn spline() -> &'static [f32; SAMPLES + 1] {
 }
 
 /// Along the spline at `u` (0 to 1).
+#[inline]
 fn along(u: f32) -> f32 {
     let t = spline();
-    let u = u.clamp(0.0, 1.0);
-    let i = ((SAMPLES as f32 * u) as usize).min(SAMPLES - 1);
-    let (a, b) = (i as f32 / SAMPLES as f32, (i + 1) as f32 / SAMPLES as f32);
-    t[i] + (u - a) / (b - a) * (t[i + 1] - t[i])
+    let f = u.clamp(0.0, 1.0) * SAMPLES as f32;
+    let i = (f as usize).min(SAMPLES - 1);
+    let frac = f - i as f32;
+    t[i] + frac * (t[i + 1] - t[i])
 }
 
 /// A flick going on: begun when, for how long, how far (pixels, signed:
@@ -78,13 +79,16 @@ impl Flick {
         if v.abs() < MIN_FLING_DP * scale {
             return None;
         }
-        let decel = 0.78f32.ln() / 0.9f32.ln();
+        // ln(0.78) / ln(0.9)
+        const DECEL: f32 = 2.358_201_7;
+        const DECEL_MINUS_1_INV: f32 = 1.0 / (DECEL - 1.0);
+        const DECEL_RATIO: f32 = DECEL / (DECEL - 1.0);
         let ppi = 160.0 * scale;
         let physical = 9.806_65 * 39.37 * ppi * 0.84;
         let c = SCROLL_FRICTION * physical;
         let l = (INFLEXION * v.abs() / c).ln();
-        let secs = (l / (decel - 1.0)).exp();
-        let dist = c * (decel / (decel - 1.0) * l).exp();
+        let secs = (l * DECEL_MINUS_1_INV).exp();
+        let dist = c * (DECEL_RATIO * l).exp();
         Some(Flick { at: Instant::now(), secs, dist: dist * v.signum(), done: 0.0 })
     }
 
@@ -116,12 +120,17 @@ impl Mobile {
         }
         let t0 = self.samples[0].0;
         let n = self.samples.len() as f32;
-        let ts: Vec<f32> = self.samples.iter().map(|s| s.0.duration_since(t0).as_secs_f32()).collect();
-        let (mt, my) = (ts.iter().sum::<f32>() / n, self.samples.iter().map(|s| s.1).sum::<f32>() / n);
-        let (mut num, mut den) = (0.0, 0.0);
-        for (t, s) in ts.iter().zip(&self.samples) {
-            num += (t - mt) * (s.1 - my);
-            den += (t - mt) * (t - mt);
+        let (mut st, mut sy) = (0.0f32, 0.0f32);
+        for s in &self.samples {
+            st += s.0.duration_since(t0).as_secs_f32();
+            sy += s.1;
+        }
+        let (mt, my) = (st / n, sy / n);
+        let (mut num, mut den) = (0.0f32, 0.0f32);
+        for s in &self.samples {
+            let dt = s.0.duration_since(t0).as_secs_f32() - mt;
+            num += dt * (s.1 - my);
+            den += dt * dt;
         }
         if den <= f32::EPSILON {
             return 0.0;

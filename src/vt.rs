@@ -432,50 +432,10 @@ impl Terminal {
     }
 
     /// Text pasted, wrapped in bracketed paste when the program asked for
-    /// it. Single-pass zero-intermediate-allocation byte copy.
+    /// it. Single-pass AVX2/raw-pointer byte copy with zero intermediate allocation.
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
         let bracketed = self.mode_on(2004);
-        let bytes = text.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len() + 12);
-        if bracketed {
-            out.extend_from_slice(b"\x1b[200~");
-        }
-        // Newlines go as carriage returns, as Enter does, and nothing in
-        // the paste may end the bracket early (`\x1b[201~`).
-        let mut start = 0usize;
-        let mut i = 0usize;
-        let n = bytes.len();
-        while i < n {
-            let b = bytes[i];
-            if b == b'\n' {
-                if i > start {
-                    out.extend_from_slice(&bytes[start..i]);
-                }
-                out.push(b'\r');
-                i += 1;
-                start = i;
-            } else if b == b'\r' && i + 1 < n && bytes[i + 1] == b'\n' {
-                // `\r\n` -> `\r` (keep the `\r` in the slice up to `i + 1`, skip `\n`).
-                out.extend_from_slice(&bytes[start..i + 1]);
-                i += 2;
-                start = i;
-            } else if b == 0x1b && i + 6 <= n && &bytes[i..i + 6] == b"\x1b[201~" {
-                if i > start {
-                    out.extend_from_slice(&bytes[start..i]);
-                }
-                i += 6;
-                start = i;
-            } else {
-                i += 1;
-            }
-        }
-        if start < n {
-            out.extend_from_slice(&bytes[start..n]);
-        }
-        if bracketed {
-            out.extend_from_slice(b"\x1b[201~");
-        }
-        out
+        encode_paste_bytes(text.as_bytes(), bracketed)
     }
 
     /// Whether a DEC private mode is set (2004, bracketed paste).
@@ -612,11 +572,11 @@ impl Terminal {
                         &mut raw_row as *mut _ as *mut c_void,
                     ];
                     ghostty_render_state_row_get_multi(self.rows, 3, KEYS.as_ptr(), vals.as_mut_ptr(), null_mut());
-                    let (mut wraps, mut goes_on) = (false, false);
-                    if raw_row != 0 {
-                        ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, &mut wraps as *mut bool as *mut c_void);
-                        ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &mut goes_on as *mut bool as *mut c_void);
-                    }
+                    // Direct packed-u64 bitfield decode of Ghostty `Row` (page.zig:2208):
+                    // bits 0..32 = cells offset, bit 32 = wrap, bit 33 = wrap_continuation.
+                    // Eliminates 2x FFI calls per row (120 calls/frame).
+                    let wraps = (raw_row & (1u64 << 32)) != 0;
+                    let goes_on = (raw_row & (1u64 << 33)) != 0;
                     let sel = if has_any_sel {
                         let mut rsel = GhosttyRenderStateRowSelection { size: std::mem::size_of::<GhosttyRenderStateRowSelection>(), start_x: 0, end_x: 0 };
                         (ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut rsel as *mut _ as *mut c_void) == GHOSTTY_SUCCESS)
@@ -827,11 +787,11 @@ impl Terminal {
                         &mut raw_row as *mut _ as *mut c_void,
                     ];
                     ghostty_render_state_row_get_multi(self.rows, 3, KEYS.as_ptr(), vals.as_mut_ptr(), null_mut());
-                    let (mut wraps, mut goes_on) = (false, false);
-                    if raw_row != 0 {
-                        ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, &mut wraps as *mut bool as *mut c_void);
-                        ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &mut goes_on as *mut bool as *mut c_void);
-                    }
+                    // Direct packed-u64 bitfield decode of Ghostty `Row` (page.zig:2208):
+                    // bits 0..32 = cells offset, bit 32 = wrap, bit 33 = wrap_continuation.
+                    // Eliminates 2x FFI calls per row (120 calls/frame).
+                    let wraps = (raw_row & (1u64 << 32)) != 0;
+                    let goes_on = (raw_row & (1u64 << 33)) != 0;
                     let sel_range = if has_any_sel {
                         let mut rsel = GhosttyRenderStateRowSelection { size: std::mem::size_of::<GhosttyRenderStateRowSelection>(), start_x: 0, end_x: 0 };
                         (ghostty_render_state_row_get(self.rows, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut rsel as *mut _ as *mut c_void) == GHOSTTY_SUCCESS)
@@ -962,11 +922,46 @@ impl Terminal {
         let mut cached_bg: Option<Rgb> = None;
         let mut style_hash: u64 = 0xcbf29ce484222325;
 
-        for (col, &raw) in raw_slice.iter().enumerate() {
+        const EMPTY_CELL: Cell = Cell { ch: '\0', vs: 0, fg: None, bg: None, flags: 0, selected: false };
+        let mut col = 0usize;
+        while col < len {
+            if col + 4 <= len {
+                let r0 = *raw_slice.get_unchecked(col);
+                let r1 = *raw_slice.get_unchecked(col + 1);
+                let r2 = *raw_slice.get_unchecked(col + 2);
+                let r3 = *raw_slice.get_unchecked(col + 3);
+                let any = r0 | r1 | r2 | r3;
+                if any == 0 {
+                    *out_ptr.add(col) = EMPTY_CELL;
+                    *out_ptr.add(col + 1) = EMPTY_CELL;
+                    *out_ptr.add(col + 2) = EMPTY_CELL;
+                    *out_ptr.add(col + 3) = EMPTY_CELL;
+                    col += 4;
+                    continue;
+                }
+                if (any & PLAIN_MASK) == 0 {
+                    let cp0 = ((r0 >> 2) & 0x1F_FFFF) as u32;
+                    let cp1 = ((r1 >> 2) & 0x1F_FFFF) as u32;
+                    let cp2 = ((r2 >> 2) & 0x1F_FFFF) as u32;
+                    let cp3 = ((r3 >> 2) & 0x1F_FFFF) as u32;
+                    let c0 = if cp0 < 0xD800 { char::from_u32_unchecked(cp0) } else { char::from_u32(cp0).unwrap_or('\0') };
+                    let c1 = if cp1 < 0xD800 { char::from_u32_unchecked(cp1) } else { char::from_u32(cp1).unwrap_or('\0') };
+                    let c2 = if cp2 < 0xD800 { char::from_u32_unchecked(cp2) } else { char::from_u32(cp2).unwrap_or('\0') };
+                    let c3 = if cp3 < 0xD800 { char::from_u32_unchecked(cp3) } else { char::from_u32(cp3).unwrap_or('\0') };
+                    *out_ptr.add(col) = Cell { ch: c0, ..EMPTY_CELL };
+                    *out_ptr.add(col + 1) = Cell { ch: c1, ..EMPTY_CELL };
+                    *out_ptr.add(col + 2) = Cell { ch: c2, ..EMPTY_CELL };
+                    *out_ptr.add(col + 3) = Cell { ch: c3, ..EMPTY_CELL };
+                    col += 4;
+                    continue;
+                }
+            }
+            let raw = *raw_slice.get_unchecked(col);
             if (raw & PLAIN_MASK) == 0 {
                 let cp = ((raw >> 2) & 0x1F_FFFF) as u32;
                 let ch = if cp < 0xD800 { char::from_u32_unchecked(cp) } else { char::from_u32(cp).unwrap_or('\0') };
-                *out_ptr.add(col) = Cell { ch, vs: 0, fg: None, bg: None, flags: 0, selected: false };
+                *out_ptr.add(col) = Cell { ch, ..EMPTY_CELL };
+                col += 1;
                 continue;
             }
             let tag = (raw & 0x3) as u32;
@@ -975,6 +970,7 @@ impl Terminal {
                 let cp = ((raw >> 2) & 0x1F_FFFF) as u32;
                 let ch = if cp < 0xD800 { char::from_u32_unchecked(cp) } else { char::from_u32(cp).unwrap_or('\0') };
                 *out_ptr.add(col) = Cell { ch, vs: 0, fg: cached_fg, bg: cached_bg, flags: cached_flags, selected: false };
+                col += 1;
                 continue;
             }
             let mut ch = '\0';
@@ -1050,6 +1046,7 @@ impl Terminal {
                 (0, None)
             };
             *out_ptr.add(col) = Cell { ch, vs, fg, bg, flags, selected: false };
+            col += 1;
         }
         row.set_len(len);
         if let Some((sx, ex)) = sel_range {
@@ -1678,6 +1675,14 @@ pub(crate) fn unpack_kitty_pixels(bytes: &[u8], format: GhosttyKittyImageFormat)
                 }
                 return Some(out);
             }
+            #[cfg(target_arch = "aarch64")]
+            if n >= 16 {
+                unsafe {
+                    out.set_len(n);
+                    unpack_rgba_to_argb_neon(bytes.as_ptr(), out.as_mut_ptr(), n);
+                }
+                return Some(out);
+            }
             // SAFETY: `out` has capacity `n`, writes every element `0..n`.
             unsafe {
                 out.set_len(n);
@@ -1702,6 +1707,14 @@ pub(crate) fn unpack_kitty_pixels(bytes: &[u8], format: GhosttyKittyImageFormat)
                 unsafe {
                     out.set_len(n);
                     unpack_rgb_to_argb_avx2(bytes.as_ptr(), out.as_mut_ptr(), n);
+                }
+                return Some(out);
+            }
+            #[cfg(target_arch = "aarch64")]
+            if n >= 16 {
+                unsafe {
+                    out.set_len(n);
+                    unpack_rgb_to_argb_neon(bytes.as_ptr(), out.as_mut_ptr(), n);
                 }
                 return Some(out);
             }
@@ -1737,6 +1750,14 @@ pub(crate) fn unpack_kitty_pixels(bytes: &[u8], format: GhosttyKittyImageFormat)
                 }
                 return Some(out);
             }
+            #[cfg(target_arch = "aarch64")]
+            if n >= 16 {
+                unsafe {
+                    out.set_len(n);
+                    unpack_ga_to_argb_neon(bytes.as_ptr(), out.as_mut_ptr(), n);
+                }
+                return Some(out);
+            }
             unsafe {
                 out.set_len(n);
                 let src = bytes.as_ptr();
@@ -1760,6 +1781,14 @@ pub(crate) fn unpack_kitty_pixels(bytes: &[u8], format: GhosttyKittyImageFormat)
                 }
                 return Some(out);
             }
+            #[cfg(target_arch = "aarch64")]
+            if n >= 16 {
+                unsafe {
+                    out.set_len(n);
+                    unpack_gray_to_argb_neon(bytes.as_ptr(), out.as_mut_ptr(), n);
+                }
+                return Some(out);
+            }
             unsafe {
                 out.set_len(n);
                 let src = bytes.as_ptr();
@@ -1775,7 +1804,7 @@ pub(crate) fn unpack_kitty_pixels(bytes: &[u8], format: GhosttyKittyImageFormat)
     }
 }
 
-/// Unpacks 8 RGB pixels (24 bytes) -> 8 `0xFFRRGGBB` u32s per AVX2 `vpshufb`.
+/// Unpacks 8 RGB pixels (24 bytes) -> 8 `0xFFRRGGBB` u32s per AVX2 `vpshufb` (4x-unrolled).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn unpack_rgb_to_argb_avx2(src: *const u8, dst: *mut u32, n: usize) {
@@ -1786,21 +1815,18 @@ unsafe fn unpack_rgb_to_argb_avx2(src: *const u8, dst: *mut u32, n: usize) {
     );
     let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
     let mut i = 0usize;
-    // Each 8-pixel step reads 16B at s and 16B at s+12 (up to s+28); safe whenever remaining bytes >= 28 (i+10 <= n).
-    while i + 18 <= n {
+    // 4x-unrolled (32 pixels = 96 src bytes -> 128 dst bytes); last load reads +28B so safe when i+34 <= n.
+    while i + 34 <= n {
         let s0 = src.add(i * 3);
-        let lo0 = _mm_loadu_si128(s0 as *const __m128i);
-        let hi0 = _mm_loadu_si128(s0.add(12) as *const __m128i);
-        let v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo0), hi0, 1);
-
-        let s1 = s0.add(24);
-        let lo1 = _mm_loadu_si128(s1 as *const __m128i);
-        let hi1 = _mm_loadu_si128(s1.add(12) as *const __m128i);
-        let v1 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo1), hi1, 1);
-
+        let v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(s0 as *const __m128i)), _mm_loadu_si128(s0.add(12) as *const __m128i), 1);
+        let v1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(s0.add(24) as *const __m128i)), _mm_loadu_si128(s0.add(36) as *const __m128i), 1);
+        let v2 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(s0.add(48) as *const __m128i)), _mm_loadu_si128(s0.add(60) as *const __m128i), 1);
+        let v3 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(s0.add(72) as *const __m128i)), _mm_loadu_si128(s0.add(84) as *const __m128i), 1);
         _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_or_si256(_mm256_shuffle_epi8(v0, shuf), alpha));
         _mm256_storeu_si256(dst.add(i + 8) as *mut __m256i, _mm256_or_si256(_mm256_shuffle_epi8(v1, shuf), alpha));
-        i += 16;
+        _mm256_storeu_si256(dst.add(i + 16) as *mut __m256i, _mm256_or_si256(_mm256_shuffle_epi8(v2, shuf), alpha));
+        _mm256_storeu_si256(dst.add(i + 24) as *mut __m256i, _mm256_or_si256(_mm256_shuffle_epi8(v3, shuf), alpha));
+        i += 32;
     }
     while i + 10 <= n {
         let s0 = src.add(i * 3);
@@ -1816,6 +1842,326 @@ unsafe fn unpack_rgb_to_argb_avx2(src: *const u8, dst: *mut u32, n: usize) {
         s = s.add(3);
         i += 1;
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn unpack_rgba_to_argb_neon(src: *const u8, dst: *mut u32, n: usize) {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let p = vld4q_u8(src.add(i * 4));
+        // Input [R,G,B,A] -> output little-endian 0xAARRGGBB = [B,G,R,A].
+        vst4q_u8(dst.add(i) as *mut u8, uint8x16x4_t(p.2, p.1, p.0, p.3));
+        i += 16;
+    }
+    while i < n {
+        let o = i * 4;
+        *dst.add(i) = ((*src.add(o + 3) as u32) << 24)
+            | ((*src.add(o) as u32) << 16)
+            | ((*src.add(o + 1) as u32) << 8)
+            | (*src.add(o + 2) as u32);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn unpack_rgb_to_argb_neon(src: *const u8, dst: *mut u32, n: usize) {
+    use std::arch::aarch64::*;
+    let v_ff = vdupq_n_u8(0xFF);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let p = vld3q_u8(src.add(i * 3));
+        vst4q_u8(dst.add(i) as *mut u8, uint8x16x4_t(p.2, p.1, p.0, v_ff));
+        i += 16;
+    }
+    let mut s = src.add(i * 3);
+    while i < n {
+        *dst.add(i) = 0xFF00_0000 | ((*s as u32) << 16) | ((*s.add(1) as u32) << 8) | (*s.add(2) as u32);
+        s = s.add(3);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn unpack_ga_to_argb_neon(src: *const u8, dst: *mut u32, n: usize) {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let p = vld2q_u8(src.add(i * 2));
+        vst4q_u8(dst.add(i) as *mut u8, uint8x16x4_t(p.0, p.0, p.0, p.1));
+        i += 16;
+    }
+    while i < n {
+        let g = *src.add(i * 2) as u32;
+        let a = *src.add(i * 2 + 1) as u32;
+        *dst.add(i) = (a << 24) | (g * 0x0001_0101);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn unpack_gray_to_argb_neon(src: *const u8, dst: *mut u32, n: usize) {
+    use std::arch::aarch64::*;
+    let v_ff = vdupq_n_u8(0xFF);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let g = vld1q_u8(src.add(i));
+        vst4q_u8(dst.add(i) as *mut u8, uint8x16x4_t(g, g, g, v_ff));
+        i += 16;
+    }
+    while i < n {
+        let g = *src.add(i) as u32;
+        *dst.add(i) = 0xFF00_0000 | (g * 0x0001_0101);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn encode_paste_neon(bytes: &[u8], mut dst: *mut u8) -> *mut u8 {
+    use std::arch::aarch64::*;
+    let n = bytes.len();
+    let src = bytes.as_ptr();
+    let v_nl = vdupq_n_u8(b'\n');
+    let v_esc = vdupq_n_u8(0x1b);
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i + 16 <= n {
+        let v = vld1q_u8(src.add(i));
+        let hit = vorrq_u8(vceqq_u8(v, v_nl), vceqq_u8(v, v_esc));
+        if vmaxvq_u8(hit) == 0 {
+            i += 16;
+            continue;
+        }
+        let end = i + 16;
+        while i < end {
+            let b = *src.add(i);
+            if b == b'\n' {
+                let is_crlf = i > start && *src.add(i - 1) == b'\r';
+                let copy_len = i - start - if is_crlf { 1 } else { 0 };
+                if copy_len > 0 {
+                    std::ptr::copy_nonoverlapping(src.add(start), dst, copy_len);
+                    dst = dst.add(copy_len);
+                }
+                *dst = b'\r';
+                dst = dst.add(1);
+                i += 1;
+                start = i;
+            } else if b == 0x1b && i + 6 <= n && &bytes[i..i + 6] == b"\x1b[201~" {
+                let copy_len = i - start;
+                if copy_len > 0 {
+                    std::ptr::copy_nonoverlapping(src.add(start), dst, copy_len);
+                    dst = dst.add(copy_len);
+                }
+                i += 6;
+                start = i;
+                break;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    while i < n {
+        let b = *src.add(i);
+        if b == b'\n' {
+            let is_crlf = i > start && *src.add(i - 1) == b'\r';
+            let copy_len = i - start - if is_crlf { 1 } else { 0 };
+            if copy_len > 0 {
+                std::ptr::copy_nonoverlapping(src.add(start), dst, copy_len);
+                dst = dst.add(copy_len);
+            }
+            *dst = b'\r';
+            dst = dst.add(1);
+            i += 1;
+            start = i;
+        } else if b == 0x1b && i + 6 <= n && &bytes[i..i + 6] == b"\x1b[201~" {
+            let copy_len = i - start;
+            if copy_len > 0 {
+                std::ptr::copy_nonoverlapping(src.add(start), dst, copy_len);
+                dst = dst.add(copy_len);
+            }
+            i += 6;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = n - start;
+    if tail > 0 {
+        std::ptr::copy_nonoverlapping(src.add(start), dst, tail);
+        dst = dst.add(tail);
+    }
+    dst
+}
+
+/// Fast single-pass paste encoder: converts `\r\n` and `\n` to `\r` and strips
+/// `\x1b[201~` (so pasted content can never end bracketed paste early).
+/// Uses AVX2/NEON byte scan for `b'\n' | 0x1b` and raw pointer output writes.
+fn encode_paste_bytes(bytes: &[u8], bracketed: bool) -> Vec<u8> {
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n + 12);
+    unsafe {
+        let mut dst = out.as_mut_ptr();
+        let base = dst;
+        if bracketed {
+            std::ptr::copy_nonoverlapping(b"\x1b[200~".as_ptr(), dst, 6);
+            dst = dst.add(6);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if n >= 32 && has_avx2() {
+            dst = encode_paste_avx2(bytes, dst);
+        } else {
+            dst = encode_paste_scalar(bytes, dst);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if n >= 16 {
+            dst = encode_paste_neon(bytes, dst);
+        } else {
+            dst = encode_paste_scalar(bytes, dst);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            dst = encode_paste_scalar(bytes, dst);
+        }
+        if bracketed {
+            std::ptr::copy_nonoverlapping(b"\x1b[201~".as_ptr(), dst, 6);
+            dst = dst.add(6);
+        }
+        out.set_len(dst.offset_from(base) as usize);
+    }
+    out
+}
+
+#[inline]
+unsafe fn encode_paste_scalar(bytes: &[u8], mut dst: *mut u8) -> *mut u8 {
+    let src = bytes.as_ptr();
+    let n = bytes.len();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let b = *src.add(i);
+        if b == b'\n' {
+            let chunk = i - start;
+            if chunk > 0 {
+                std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+                dst = dst.add(chunk);
+            }
+            if !(i > start && *src.add(i - 1) == b'\r') {
+                *dst = b'\r';
+                dst = dst.add(1);
+            }
+            i += 1;
+            start = i;
+        } else if b == 0x1b && i + 6 <= n && &bytes[i..i + 6] == b"\x1b[201~" {
+            let chunk = i - start;
+            if chunk > 0 {
+                std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+                dst = dst.add(chunk);
+            }
+            i += 6;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < n {
+        let chunk = n - start;
+        std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+        dst = dst.add(chunk);
+    }
+    dst
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_paste_avx2(bytes: &[u8], mut dst: *mut u8) -> *mut u8 {
+    use std::arch::x86_64::*;
+    let src = bytes.as_ptr();
+    let n = bytes.len();
+    let v_nl = _mm256_set1_epi8(b'\n' as i8);
+    let v_esc = _mm256_set1_epi8(0x1b_u8 as i8);
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+        let hit = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_nl), _mm256_cmpeq_epi8(v, v_esc));
+        let mut mask = _mm256_movemask_epi8(hit) as u32;
+        if mask == 0 {
+            i += 32;
+            continue;
+        }
+        let base = i;
+        let mut next_i = base + 32;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let pos = base + bit;
+            mask &= mask - 1;
+            if pos < start {
+                continue;
+            }
+            let b = *src.add(pos);
+            if b == b'\n' {
+                let chunk = pos - start;
+                if chunk > 0 {
+                    std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+                    dst = dst.add(chunk);
+                }
+                if !(pos > start && *src.add(pos - 1) == b'\r') {
+                    *dst = b'\r';
+                    dst = dst.add(1);
+                }
+                start = pos + 1;
+            } else if pos + 6 <= n && &bytes[pos..pos + 6] == b"\x1b[201~" {
+                let chunk = pos - start;
+                if chunk > 0 {
+                    std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+                    dst = dst.add(chunk);
+                }
+                start = pos + 6;
+                if start > next_i {
+                    next_i = start;
+                    break;
+                }
+            }
+        }
+        i = next_i;
+    }
+    while i < n {
+        let b = *src.add(i);
+        if b == b'\n' {
+            let chunk = i - start;
+            if chunk > 0 {
+                std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+                dst = dst.add(chunk);
+            }
+            if !(i > start && *src.add(i - 1) == b'\r') {
+                *dst = b'\r';
+                dst = dst.add(1);
+            }
+            i += 1;
+            start = i;
+        } else if b == 0x1b && i + 6 <= n && &bytes[i..i + 6] == b"\x1b[201~" {
+            let chunk = i - start;
+            if chunk > 0 {
+                std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+                dst = dst.add(chunk);
+            }
+            i += 6;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < n {
+        let chunk = n - start;
+        std::ptr::copy_nonoverlapping(src.add(start), dst, chunk);
+        dst = dst.add(chunk);
+    }
+    dst
 }
 
 /// Unpacks 8 GrayAlpha pixels (16 bytes) -> 8 `0xAAGGGGGG` u32s per AVX2 `vpshufb`.
@@ -2073,6 +2419,99 @@ impl Terminal {
             }
             ghostty_formatter_free(f);
             lines
+        }
+    }
+
+    /// Up to `max_hits` trimmed lines matching `query` (case-insensitive),
+    /// newest first, scanning Ghostty's raw plain-text buffer in reverse
+    /// without allocating `String`s for non-matching lines.
+    pub fn plain_lines_matching(&self, query: &str, max_hits: usize) -> Vec<String> {
+        let q = query.trim();
+        if q.is_empty() || max_hits == 0 {
+            return Vec::new();
+        }
+        unsafe {
+            let mut sel: GhosttySelection = std::mem::zeroed();
+            if ghostty_terminal_select_all(self.raw, &mut sel) != GHOSTTY_SUCCESS {
+                return Vec::new();
+            }
+            let mut f = null_mut();
+            ghostty_formatter_terminal_new(null(), &mut f, self.raw);
+            let emit: GhosttyFormatterFormat = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+            ghostty_formatter_set(f, GHOSTTY_FORMATTER_OPT_EMIT, &emit as *const _ as *const c_void);
+            let unwrap = true;
+            ghostty_formatter_set(f, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap as *const bool as *const c_void);
+            ghostty_formatter_set(f, GHOSTTY_FORMATTER_OPT_SELECTION, &sel as *const _ as *const c_void);
+            let (mut ptr, mut len) = (null_mut(), 0usize);
+            let ok = ghostty_formatter_format_alloc(f, null(), &mut ptr, &mut len) == GHOSTTY_SUCCESS && !ptr.is_null();
+            let mut hits = Vec::with_capacity(max_hits.min(64));
+            if ok && len > 0 {
+                let mut raw = std::slice::from_raw_parts(ptr, len);
+                if raw.last() == Some(&b'\n') {
+                    raw = &raw[..raw.len() - 1];
+                }
+                if q.is_ascii() {
+                    let qb = q.as_bytes();
+                    let mut end = raw.len();
+                    while end > 0 && hits.len() < max_hits {
+                        // Align chunk start to a line boundary (~16 KB chunks) so we can
+                        // SIMD fast-reject whole blocks that don't contain `qb`.
+                        let target = end.saturating_sub(16 * 1024);
+                        let chunk_start = if target == 0 {
+                            0
+                        } else {
+                            match raw[..target].iter().rposition(|&b| b == b'\n') {
+                                Some(nl) => nl + 1,
+                                None => 0,
+                            }
+                        };
+                        let chunk = &raw[chunk_start..end];
+                        if crate::app::finder::find_ascii_ci(chunk, qb).is_some() {
+                            let mut lend = chunk.len();
+                            loop {
+                                let lstart = match chunk[..lend].iter().rposition(|&b| b == b'\n') {
+                                    Some(nl) => nl + 1,
+                                    None => 0,
+                                };
+                                let mut line = &chunk[lstart..lend];
+                                if line.last() == Some(&b'\r') {
+                                    line = &line[..line.len() - 1];
+                                }
+                                if crate::app::finder::find_ascii_ci(line, qb).is_some() {
+                                    hits.push(String::from_utf8_lossy(line).trim().to_string());
+                                    if hits.len() >= max_hits {
+                                        break;
+                                    }
+                                }
+                                if lstart == 0 {
+                                    break;
+                                }
+                                lend = lstart - 1;
+                            }
+                        }
+                        if chunk_start == 0 {
+                            break;
+                        }
+                        end = chunk_start - 1;
+                    }
+                } else {
+                    let ql = q.to_lowercase();
+                    let text = String::from_utf8_lossy(raw);
+                    for l in text.lines().rev() {
+                        if l.to_lowercase().contains(&ql) {
+                            hits.push(l.trim().to_string());
+                            if hits.len() >= max_hits {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !ptr.is_null() {
+                ghostty_free(null(), ptr, len);
+            }
+            ghostty_formatter_free(f);
+            hits
         }
     }
 }

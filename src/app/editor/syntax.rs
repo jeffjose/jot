@@ -50,42 +50,45 @@ pub struct Token {
 /// command (the editor joins them with spaces), so a string or a command
 /// carries on from one line to the next.
 pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
-    // The text as one run of characters, each with its place; a line's
-    // end is a space between words.
+    // Flat Vec<char> (4 bytes/char instead of 24 bytes/char) + monotonic row_starts table.
     let total_chars: usize = lines.iter().map(|l| l.len() + 1).sum();
-    let mut chars: Vec<(char, usize, usize)> = Vec::with_capacity(total_chars);
-    for (r, line) in lines.iter().enumerate() {
-        for (c, ch) in line.iter().enumerate() {
-            chars.push((*ch, r, c));
-        }
-        chars.push(('\n', r, line.len()));
+    let mut chars: Vec<char> = Vec::with_capacity(total_chars);
+    let mut row_starts: Vec<usize> = Vec::with_capacity(lines.len() + 1);
+    for line in lines {
+        row_starts.push(chars.len());
+        chars.extend_from_slice(line);
+        chars.push('\n');
     }
+    row_starts.push(chars.len());
     let mut out: Vec<Vec<Token>> = lines.iter().map(|l| Vec::with_capacity((l.len() / 8).max(4))).collect();
-    // A run of characters [a, b) of one kind, split at line ends.
-    let push = |a: usize, b: usize, kind: Kind, out: &mut Vec<Vec<Token>>| {
+    // A run of characters [a, b) of one kind, split at line ends in O(1) per row.
+    let mut cur_row = 0usize;
+    let num_rows = lines.len();
+    let mut push = |a: usize, b: usize, kind: Kind, out: &mut Vec<Vec<Token>>| {
         let mut i = a;
         while i < b {
-            let row = chars[i].1;
-            let start = chars[i].2;
-            let mut j = i;
-            while j < b && chars[j].1 == row && chars[j].0 != '\n' {
-                j += 1;
+            while cur_row + 1 < num_rows && row_starts[cur_row + 1] <= i {
+                cur_row += 1;
             }
-            if j > i {
-                out[row].push(Token { row, start, end: chars[j - 1].2 + 1, kind });
+            let r_start = row_starts[cur_row];
+            let r_end = row_starts[cur_row + 1] - 1; // index of trailing '\n'
+            if i < r_end {
+                let j = b.min(r_end);
+                out[cur_row].push(Token { row: cur_row, start: i - r_start, end: j - r_start, kind });
+                i = j;
+            } else {
+                // Skip the line's '\n'.
+                i += 1;
             }
-            // Past the line's end.
-            i = j.max(i + 1);
         }
     };
     let n = chars.len();
-    let at = |i: usize| chars.get(i).map(|c| c.0);
     let mut i = 0;
     // The next word is a command: at the start, and after an operator.
     let mut command = true;
     let mut parts: Vec<(usize, usize, Kind)> = Vec::with_capacity(8);
     while i < n {
-        let c = chars[i].0;
+        let c = chars[i];
         if c.is_whitespace() {
             i += 1;
             continue;
@@ -93,7 +96,7 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
         // A comment: only where a word starts.
         if c == '#' {
             let mut j = i;
-            while j < n && chars[j].0 != '\n' {
+            while j < n && chars[j] != '\n' {
                 j += 1;
             }
             push(i, j, Kind::Comment, &mut out);
@@ -101,7 +104,7 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
             continue;
         }
         // Operators: the longest first (no heap allocation).
-        if matches!((c, at(i + 1)), ('&', Some('&')) | ('|', Some('|'))) {
+        if matches!((c, chars.get(i + 1).copied()), ('&', Some('&')) | ('|', Some('|'))) {
             push(i, i + 2, Kind::Op, &mut out);
             i += 2;
             command = true;
@@ -109,12 +112,7 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
         }
         // Redirections: a digit or & before > or <, then >, >>, <, <<, >&N.
         if matches!(c, '<' | '>' | '&' | '0'..='9') {
-            let mut rbuf = ['\0'; 5];
-            let rlen = (n - i).min(5);
-            for k in 0..rlen {
-                rbuf[k] = chars[i + k].0;
-            }
-            let redirect_len = redirect(&rbuf[..rlen]);
+            let redirect_len = redirect(&chars[i..n.min(i + 5)]);
             if redirect_len > 0 {
                 push(i, i + redirect_len, Kind::Redirect, &mut out);
                 i += redirect_len;
@@ -133,28 +131,28 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
         parts.clear();
         let mut plain_from = i;
         while i < n {
-            let c = chars[i].0;
+            let c = chars[i];
             if c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>') {
                 break;
             }
             let inner = match c {
                 '\'' => {
                     let mut j = i + 1;
-                    while j < n && chars[j].0 != '\'' {
+                    while j < n && chars[j] != '\'' {
                         j += 1;
                     }
                     Some((j.min(n - 1) + 1, Kind::Str))
                 }
                 '"' => {
                     let mut j = i + 1;
-                    while j < n && chars[j].0 != '"' {
-                        j += if chars[j].0 == '\\' { 2 } else { 1 };
+                    while j < n && chars[j] != '"' {
+                        j += if chars[j] == '\\' { 2 } else { 1 };
                     }
                     Some((j.min(n - 1) + 1, Kind::Str))
                 }
                 '`' => {
                     let mut j = i + 1;
-                    while j < n && chars[j].0 != '`' {
+                    while j < n && chars[j] != '`' {
                         j += 1;
                     }
                     Some((j.min(n - 1) + 1, Kind::Var))
@@ -185,12 +183,12 @@ pub fn tokens(lines: &[Vec<char>]) -> Vec<Vec<Token>> {
         } else if command {
             command = false;
             Kind::Command
-        } else if word.len() > 1 && word[0].0 == '-' {
+        } else if word.len() > 1 && word[0] == '-' {
             Kind::Flag
-        } else if word.iter().any(|w| w.0 == '/')
-            || word.first().is_some_and(|w| w.0 == '~')
-            || (word.len() == 1 && word[0].0 == '.')
-            || (word.len() == 2 && word[0].0 == '.' && word[1].0 == '.')
+        } else if word.contains(&'/')
+            || word.first() == Some(&'~')
+            || (word.len() == 1 && word[0] == '.')
+            || (word.len() == 2 && word[0] == '.' && word[1] == '.')
         {
             Kind::Path
         } else {
@@ -228,13 +226,13 @@ fn redirect(s: &[char]) -> usize {
 }
 
 /// Where a `$` variable starting at `i` ends.
-fn variable_end(chars: &[(char, usize, usize)], i: usize) -> usize {
+fn variable_end(chars: &[char], i: usize) -> usize {
     let n = chars.len();
     let close = |open: char, close: char| {
         let mut depth = 0;
         let mut j = i + 1;
         while j < n {
-            let c = chars[j].0;
+            let c = chars[j];
             if c == open {
                 depth += 1;
             } else if c == close {
@@ -247,13 +245,13 @@ fn variable_end(chars: &[(char, usize, usize)], i: usize) -> usize {
         }
         n
     };
-    match chars.get(i + 1).map(|c| c.0) {
+    match chars.get(i + 1).copied() {
         Some('{') => close('{', '}'),
         Some('(') => close('(', ')'),
         Some(c) if "?$!#*@-0123456789".contains(c) => i + 2,
         Some(c) if c.is_alphanumeric() || c == '_' => {
             let mut j = i + 1;
-            while j < n && (chars[j].0.is_alphanumeric() || chars[j].0 == '_') {
+            while j < n && (chars[j].is_alphanumeric() || chars[j] == '_') {
                 j += 1;
             }
             j
@@ -264,9 +262,9 @@ fn variable_end(chars: &[(char, usize, usize)], i: usize) -> usize {
 
 /// NAME=value, NAME made of letters, digits and _, not starting with a
 /// digit.
-fn is_assignment_chars(word: &[(char, usize, usize)]) -> bool {
-    let Some(eq) = word.iter().position(|w| w.0 == '=') else { return false };
-    eq > 0 && !word[0].0.is_ascii_digit() && word[..eq].iter().all(|w| w.0.is_alphanumeric() || w.0 == '_')
+fn is_assignment_chars(word: &[char]) -> bool {
+    let Some(eq) = word.iter().position(|&c| c == '=') else { return false };
+    eq > 0 && !word[0].is_ascii_digit() && word[..eq].iter().all(|&c| c.is_alphanumeric() || c == '_')
 }
 
 /// The editor's colors: its ground and plain text, and a color for each

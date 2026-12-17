@@ -79,6 +79,24 @@ pub(super) struct Wrapped {
     pub first: usize,
 }
 
+/// Cached wrapped terminal cell layout for static frames (zero `rows_smart`,
+/// `fit_stretch`, or `Vec<Vec<char>>` rebuild when terminal content didn't change).
+#[derive(Default)]
+pub(super) struct TermLayoutCache {
+    pub valid: bool,
+    pub id: u64,
+    pub pcols: usize,
+    pub prows: usize,
+    pub at_bottom: bool,
+    pub cursor: (bool, u16, u16),
+    pub scrollbar: (u64, u64, u64),
+    pub lines: Vec<Vec<crate::vt::Cell>>,
+    pub rows: Vec<(usize, usize)>,
+    pub at: Option<(usize, usize)>,
+    pub scroll_cache: crate::vt::ScrollCache,
+    pub row_scratch: Vec<crate::vt::Cell>,
+}
+
 /// What a bottom sheet shows: the ⋮ menu's actions, or a word, a path, a
 /// link or a line from the terminal, tapped.
 #[derive(Clone, PartialEq, Debug)]
@@ -90,7 +108,7 @@ pub(super) enum SheetOf {
     /// Every workspace, two to a row: the landing page's "+N ⌄".
     Workspaces,
     /// What a long press opens (menu.rs).
-    Menu(menu::Menu),
+    Menu(Rc<menu::Menu>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -266,6 +284,8 @@ pub(super) enum Hit {
 /// screen's scale).
 pub(super) struct Type {
     pub title: UiFont,
+    pub title_lg: UiFont,
+    pub title_md: UiFont,
     pub body: UiFont,
     pub sub: UiFont,
     pub label: UiFont,
@@ -281,7 +301,7 @@ pub struct Mobile {
     theme: &'static Theme,
     tx: Sender<Heard>,
     rx: Receiver<Heard>,
-    proxy: EventLoopProxy<()>,
+    proxy: Option<EventLoopProxy<()>>,
     client: Option<Arc<Client>>,
     link: Link,
     window: Option<Rc<Window>>,
@@ -344,6 +364,11 @@ pub struct Mobile {
     /// and where each row on screen comes from in them (a tap is traced
     /// back by it).
     pub(super) wrapped: Wrapped,
+    pub(super) term_cache: TermLayoutCache,
+    /// Recycled page-transition snapshot buffer (avoids 10 MB alloc/free).
+    pub(super) trans_buf: Vec<u32>,
+    /// Last size passed to `surface.resize` (avoids redundant calls).
+    surf_size: (u32, u32),
     terms: HashMap<u64, Term>,
     workspaces: Vec<Ws>,
     current: Option<u64>,
@@ -405,7 +430,7 @@ pub(super) fn dp(scale: f32, v: f32) -> i32 {
 }
 
 impl Mobile {
-    fn new(proxy: EventLoopProxy<()>, host: Option<String>) -> Mobile {
+    fn new(proxy: Option<EventLoopProxy<()>>, host: Option<String>) -> Mobile {
         let config = crate::persist::load_config();
         let theme = Theme::by_name(&config.theme);
         let (tx, rx) = channel();
@@ -480,6 +505,9 @@ impl Mobile {
             set_searching: false,
             out_cache: (String::from("\u{0}"), Vec::new()),
             wrapped: Wrapped::default(),
+            term_cache: TermLayoutCache::default(),
+            trans_buf: Vec::new(),
+            surf_size: (0, 0),
             terms: HashMap::new(),
             workspaces: Vec::new(),
             current: None,
@@ -525,7 +553,16 @@ impl Mobile {
 
     fn interface(config: &Config, scale: f32) -> Type {
         let f = |px: f32| crate::font::ui_font(&config.ui_font_family, px * scale);
-        Type { title: f(18.0), body: f(16.0), sub: f(13.5), label: f(12.5), mono: crate::font::mono_font(&config.font_family, 15.0 * scale), mono_s: crate::font::mono_font(&config.font_family, 12.5 * scale) }
+        Type {
+            title: f(18.0),
+            title_lg: f(28.0),
+            title_md: f(24.0),
+            body: f(16.0),
+            sub: f(13.5),
+            label: f(12.5),
+            mono: crate::font::mono_font(&config.font_family, 15.0 * scale),
+            mono_s: crate::font::mono_font(&config.font_family, 12.5 * scale),
+        }
     }
 
     /// The session reached, on a thread of its own: this machine's, or
@@ -541,7 +578,9 @@ impl Mobile {
             if let Ok(tx) = tx.lock() {
                 let _ = tx.send(h);
             }
-            let _ = proxy.send_event(());
+            if let Some(p) = &proxy {
+                let _ = p.send_event(());
+            }
         };
         // On a phone: the port its machine is given at (pnpm apk:bridge),
         // for Android's nc to reach its `jot bridge` (mux::reach).
@@ -561,7 +600,9 @@ impl Mobile {
                 None => Client::open(hear),
             };
             let _ = done.send(attached.map_err(|e| e.to_string()));
-            let _ = wake.send_event(());
+            if let Some(w) = &wake {
+                let _ = w.send_event(());
+            }
         });
         self.attaching = Some(rx);
         self.link = Link::Reaching;
@@ -880,11 +921,19 @@ impl Mobile {
     pub(super) fn folder_of(&self, id: u64) -> String {
         let Some(t) = self.terms.get(&id) else { return String::new() };
         let cwd = if t.cwd.is_empty() { t.vt.pwd() } else { t.cwd.clone() };
-        let cwd = cwd.strip_prefix("file://").map(|s| s.find('/').map_or(s, |i| &s[i..])).unwrap_or(&cwd).to_string();
-        match std::env::var("JOT_REMOTE_HOME").ok().or_else(|| home_of(&cwd)) {
-            Some(home) if cwd.starts_with(&home) => format!("~{}", &cwd[home.len()..]),
-            _ => cwd,
+        let cwd = cwd.strip_prefix("file://").map(|s| s.find('/').map_or(s, |i| &s[i..])).unwrap_or(&cwd);
+        static REMOTE_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let remote_home = REMOTE_HOME.get_or_init(|| std::env::var("JOT_REMOTE_HOME").ok());
+        if let Some(home) = remote_home.as_deref() {
+            if let Some(rest) = cwd.strip_prefix(home) {
+                return format!("~{rest}");
+            }
+        } else if let Some(home) = home_of(cwd) {
+            if let Some(rest) = cwd.strip_prefix(&home) {
+                return format!("~{rest}");
+            }
         }
+        cwd.to_string()
     }
 
     pub(super) fn machine(&self) -> String {
@@ -922,7 +971,18 @@ impl Mobile {
         if damage.is_empty() {
             return;
         }
-        self.shown.clone_from(&self.canvas.pixels);
+        // Copy only the damaged rows into `self.shown` (4 KB for a 1-row change vs 10.4 MB full clone).
+        if self.shown.len() != self.canvas.pixels.len() {
+            self.shown.clone_from(&self.canvas.pixels);
+        } else {
+            for r in &damage {
+                let y0 = (r.y.max(0) as usize).min(h);
+                let y1 = ((r.y + r.h).max(0) as usize).min(h);
+                let start = y0 * w;
+                let end = y1 * w;
+                self.shown[start..end].copy_from_slice(&self.canvas.pixels[start..end]);
+            }
+        }
         if let Some(g) = self.gpu.as_mut() {
             if g.present(&self.canvas, &damage, &[]) {
                 return;
@@ -931,8 +991,11 @@ impl Mobile {
             self.shown.clear();
         }
         let Some(surface) = self.surface.as_mut() else { return };
-        let (w, h) = (self.canvas.width.max(1) as u32, self.canvas.height.max(1) as u32);
-        let _ = surface.resize(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap());
+        let (sw, sh) = (self.canvas.width.max(1) as u32, self.canvas.height.max(1) as u32);
+        if self.surf_size != (sw, sh) {
+            let _ = surface.resize(NonZeroU32::new(sw).unwrap(), NonZeroU32::new(sh).unwrap());
+            self.surf_size = (sw, sh);
+        }
         if let Ok(mut buf) = surface.buffer_mut() {
             if buf.len() == self.canvas.pixels.len() {
                 buf.copy_from_slice(&self.canvas.pixels);
@@ -1067,10 +1130,19 @@ impl ApplicationHandler for Mobile {
         }
         // A finger held: the long press, or a key's repeat, when it is due.
         let held = self.held_tick();
+        // Wake once when a static toast enters its 1300..1600 ms fade window.
+        let toast_wake = self.told.as_ref().and_then(|(_, at)| {
+            let fade_at = *at + Duration::from_millis(1300);
+            (Instant::now() < fade_at).then_some(fade_at)
+        });
+        let wake = match (held, toast_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if self.dirty || self.animating() {
             self.redraw();
         }
-        let flow = match held {
+        let flow = match wake {
             Some(at) => winit::event_loop::ControlFlow::WaitUntil(at.max(Instant::now() + Duration::from_millis(4))),
             None if cfg!(target_os = "android") => winit::event_loop::ControlFlow::WaitUntil(Instant::now() + every),
             None => winit::event_loop::ControlFlow::Wait,
@@ -1081,20 +1153,32 @@ impl ApplicationHandler for Mobile {
 
 impl Mobile {
     fn animating(&self) -> bool {
-        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || self.told.as_ref().is_some_and(|t| t.1.elapsed() < Duration::from_millis(1600)) || self.flick.is_some() || self.page_moving() || self.pressed.is_some() || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
+        let toast_fading = self.told.as_ref().is_some_and(|t| {
+            let e = t.1.elapsed();
+            e >= Duration::from_millis(1300) && e < Duration::from_millis(1650)
+        });
+        let press_fading = self.pressed.is_some_and(|(_, up)| up.is_some());
+        self.sheet.moving() || self.right.moving() || self.page.moving() || self.finder.moving() || toast_fading || self.flick.is_some() || self.page_moving() || press_fading || self.slide.is_some_and(|s| s.0.elapsed() < SLIDE)
     }
 }
 
 /// The mobile client, until its window closes. `host`: the machine whose
 /// session it shows; none for this one's.
 pub fn run(event_loop: EventLoop<()>, host: Option<String>) {
-    let mut m = Mobile::new(event_loop.create_proxy(), host);
+    let mut m = Mobile::new(Some(event_loop.create_proxy()), host);
     let _ = event_loop.run_app(&mut m);
 }
 
 /// Whether this is the Android emulator (its hardware is "ranchu").
 fn emulator() -> bool {
-    std::process::Command::new("getprop").arg("ro.hardware").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ranchu")
+    #[cfg(target_os = "android")]
+    {
+        platform::android_prop(c"ro.hardware").is_some_and(|s| s.trim() == "ranchu")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::process::Command::new("getprop").arg("ro.hardware").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "ranchu")
+    }
 }
 
 impl Mobile {
@@ -1145,5 +1229,199 @@ impl Mobile {
             }
             _ => 0,
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod bench_hooks {
+    use super::*;
+    use crate::canvas::icons;
+    use crate::vt::Cell;
+
+    pub fn new_phone(w: i32, h: i32, scale: f32) -> Mobile {
+        let mut m = Mobile::new(None, Some("woodwind".into()));
+        m.scale = scale;
+        m.tfont = Mobile::terminal_font(&m.config, scale, 0);
+        m.ty = Mobile::interface(&m.config, scale);
+        m.canvas.resize(w, h);
+        m.canvas.fill(Rect { x: 0, y: 0, w, h }, m.theme.bg);
+        m.link = Link::Up;
+        m.insets = (dp(scale, 36.0), dp(scale, 24.0));
+        m
+    }
+
+    pub fn seed_fleet(m: &mut Mobile, sample_ansi: &[u8], sb_lines: usize) {
+        let ws_defs = [
+            ("jot", 0x3E63DD, icons::WORKSPACE[0]),
+            ("kernel", 0x30A46C, icons::WORKSPACE[1]),
+            ("infra", 0xE5484D, icons::WORKSPACE[2]),
+            ("ml-train", 0xF5A623, icons::WORKSPACE[3]),
+            ("docs", 0x8E4EC6, icons::WORKSPACE[4]),
+            ("ops", 0x00A2C7, icons::WORKSPACE[5]),
+        ];
+        m.workspaces.clear();
+        m.terms.clear();
+        m.prefs.recent.clear();
+        let mut id = 1u64;
+        for (wi, &(wname, tint, mark)) in ws_defs.iter().enumerate() {
+            let mut panes = Vec::new();
+            for j in 0..4 {
+                let mut vt = Terminal::new(120, 40, 10000, m.theme, Box::new(|_| {}));
+                if id == 1 {
+                    for line_i in 0..sb_lines {
+                        let s = if line_i % 97 == 0 {
+                            format!("\x1b[33mWARN\x1b[0m frame={line_i} gpu_upload latency=1.42ms pane=alpha src/gpu.rs:{line_i}\r\n")
+                        } else {
+                            format!("line {line_i:05}: worker processed chunk ok bytes=4096 status=200\r\n")
+                        };
+                        vt.write(s.as_bytes());
+                    }
+                    vt.write(sample_ansi);
+                } else {
+                    vt.write(b"user@woodwind:~/scripts/jot$ cargo test --release\r\n");
+                }
+                let commands = if id == 1 {
+                    vec![
+                        Cmd { line: "cargo build --release".into(), row: 10, ended: Some(Some(0)) },
+                        Cmd { line: "cargo test --release --bin jot".into(), row: 100, ended: Some(Some(0)) },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                m.terms.insert(
+                    id,
+                    Term {
+                        vt,
+                        cols: 120,
+                        rows: 40,
+                        cwd: format!("/home/jeffjose/scripts/{wname}/pkg-{j}"),
+                        fg: if j == 0 { "claude".into() } else if j == 1 { "cargo".into() } else { "zsh".into() },
+                        busy: j <= 1,
+                        fling: 0.0,
+                        commands,
+                        waits: (wi == 0 && j == 0).then(|| "Approve tool call?".into()),
+                    },
+                );
+                panes.push(id);
+                if m.prefs.recent.len() < 3 {
+                    m.prefs.recent.push(id);
+                }
+                id += 1;
+            }
+            m.workspaces.push(Ws { name: wname.into(), tint, mark, panes });
+        }
+        m.current = Some(1);
+    }
+
+    pub fn bench_page_blend(m: &mut Mobile, into: bool) -> u32 {
+        let n = m.canvas.pixels.len();
+        let before = vec![0xFF18_1C24u32; n];
+        m.canvas.pixels.fill(0xFF22_2834u32);
+        m.trans = Some(trans::Trans {
+            at: Some(Instant::now() - Duration::from_millis(120)),
+            into,
+            before,
+        });
+        m.page_blend();
+        m.canvas.pixels[n / 2]
+    }
+
+    pub fn bench_draw_terminal(m: &mut Mobile, feed: Option<&[u8]>) -> u32 {
+        m.home = false;
+        m.hits.clear();
+        if let Some(bytes) = feed {
+            if let Some(t) = m.terms.get_mut(&1) {
+                t.vt.write(bytes);
+            }
+        }
+        m.draw_terminal();
+        m.canvas.pixels[m.canvas.pixels.len() / 2]
+    }
+
+    pub fn bench_fit_stretch(lines: &[Vec<Cell>], width: usize) -> usize {
+        let mut total = 0usize;
+        for src in lines {
+            let mut l = src.clone();
+            let cuts = draw::fit_stretch(&mut l, width);
+            total += l.len() + cuts.len();
+        }
+        total
+    }
+
+    pub fn bench_draw_home(m: &mut Mobile, query: &str) -> u32 {
+        m.home = true;
+        m.home_q.clear();
+        m.home_q.push_str(query);
+        m.hits.clear();
+        let whole = Rect { x: 0, y: 0, w: m.canvas.width, h: m.canvas.height };
+        m.canvas.fill(whole, m.theme.bg);
+        m.draw_home();
+        m.canvas.pixels[m.canvas.pixels.len() / 3]
+    }
+
+    pub fn bench_draw_settings(m: &mut Mobile) -> u32 {
+        m.hits.clear();
+        m.page.want = true;
+        m.page.from = 1.0;
+        m.page.held = Some(1.0);
+        m.set_page = settings::SetPage::Top;
+        m.draw_settings();
+        m.canvas.pixels[m.canvas.pixels.len() / 3]
+    }
+
+    pub fn bench_pane_menu_and_draw(m: &mut Mobile) -> u32 {
+        m.hits.clear();
+        let menu = m.pane_menu(1, "error[E0382]: borrow of moved value".into());
+        m.sheet_of = SheetOf::Menu(Rc::new(menu));
+        m.sheet.held = Some(1.0);
+        m.draw_menu(1.0);
+        m.canvas.pixels[m.canvas.pixels.len() - 1080 * 200]
+    }
+
+    pub fn bench_answers(menu_lines: &[Vec<char>], plain_lines: &[Vec<char>]) -> usize {
+        let a = answers::choices(menu_lines).len();
+        let b = answers::choices(plain_lines).len();
+        a + b
+    }
+
+    pub fn bench_fling(m: &mut Mobile) -> f32 {
+        let now = Instant::now();
+        m.samples.clear();
+        for i in 0..8 {
+            m.samples.push((now - Duration::from_millis(80 - i * 10), 1200.0 - i as f32 * 45.0));
+        }
+        let v = m.release_speed();
+        let mut total = v;
+        if let Some(mut f) = fling::Flick::new(v.abs().max(2400.0), 3.0) {
+            f.at = Instant::now() - Duration::from_millis(100);
+            for _ in 0..20 {
+                if let Some(d) = f.step() {
+                    total += d;
+                }
+            }
+        }
+        total
+    }
+
+    pub fn bench_tfind(m: &mut Mobile, query: &str) -> usize {
+        m.tfind.clear();
+        m.tfind.push_str(query);
+        m.tfind_cache.0.clear();
+        m.tfind_hits().len()
+    }
+
+    pub fn bench_present_damage_diff(m: &mut Mobile) -> usize {
+        let w = m.canvas.width as usize;
+        let h = m.canvas.height as usize;
+        if m.shown.len() != m.canvas.pixels.len() {
+            m.shown = m.canvas.pixels.clone();
+        }
+        // Mutate 1 row near the bottom (like a cursor blink or single prompt line).
+        let row = (h - 200) * w;
+        for px in &mut m.canvas.pixels[row..row + w] {
+            *px ^= 0x0001_0101;
+        }
+        m.present();
+        m.shown[row] as usize
     }
 }

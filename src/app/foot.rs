@@ -12,7 +12,7 @@ use super::*;
 use crate::canvas::icons;
 
 /// What a dot on the project bar stands for.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum FootDot {
     /// A workspace of this window.
     Here(usize),
@@ -312,11 +312,26 @@ impl App {
         let marks: Vec<Option<char>> = self.set_marks(&set).into_iter().map(Some).collect();
         let hot = self.foot_lit;
         let lit = hot == FootHot::Machine;
-        let said = format!("{name}\0{folder}\0{machine}\0{accent}\0{dots:?}{marks:?}\0{}\0{clock}\0{}\0{}\0{hot:?}", self.current, self.canvas.width, self.cur_theme.bg);
-        if !full && said == self.foot_said {
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            folder.hash(&mut h);
+            machine.hash(&mut h);
+            accent.hash(&mut h);
+            dots.hash(&mut h);
+            marks.hash(&mut h);
+            self.current.hash(&mut h);
+            clock.hash(&mut h);
+            self.canvas.width.hash(&mut h);
+            self.cur_theme.bg.hash(&mut h);
+            hot.hash(&mut h);
+            h.finish().max(1)
+        };
+        if !full && sig == self.foot_said {
             return;
         }
-        self.foot_said = said;
+        self.foot_said = sig;
         let bar = Rect { x: 0, y: self.canvas.height - self.status_h() - h, w: self.canvas.width, h };
         // The bar in the workspace's color, tinted: its ground washed toward
         // it, its edge a step more, its quieter words a light shade of it
@@ -556,7 +571,7 @@ impl App {
 }
 
 /// What on the project bar the pointer is over.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum FootHot {
     None,
     /// The machine's button.

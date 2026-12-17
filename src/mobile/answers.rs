@@ -10,40 +10,76 @@ use crate::canvas::mix;
 
 /// The choices in the last lines of `lines`: (its number, its words), when
 /// they are a menu with one of them picked (❯ or › or > before it).
+/// Zero-allocation `&[char]` scan: only allocates `String`s if a valid menu is found.
 pub(super) fn choices(lines: &[Vec<char>]) -> Vec<(u8, String)> {
-    let tail: Vec<String> = lines.iter().rev().map(|l| l.iter().collect::<String>()).filter(|l| !l.trim().is_empty()).take(14).collect();
-    let mut found: Vec<(u8, String, bool)> = Vec::new();
+    // Stack buffer for up to 14 candidate slices (number, trimmed char slice, picked).
+    let mut found: [(u8, &[char], bool); 14] = [(0, &[], false); 14];
+    let mut found_len = 0usize;
+    let mut seen_non_empty = 0usize;
     // From the foot up: the menu's lines in one run (a line between them
     // that is no choice, as a wrapped choice's rest, is let be).
-    for line in &tail {
-        let t = line.trim_start();
-        let (picked, rest) = match t.chars().next() {
-            Some('❯' | '›' | '>') => (true, t.chars().skip(1).collect::<String>()),
-            _ => (false, t.to_string()),
-        };
-        let rest = rest.trim_start();
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let after = &rest[digits.len()..];
-        if !digits.is_empty() && digits.len() <= 2 && after.starts_with(". ") {
-            if let Ok(n) = digits.parse::<u8>() {
-                if found.iter().any(|f| f.0 == n) {
-                    break;
-                }
-                found.push((n, after[2..].trim().to_string(), picked));
-                continue;
+    for line in lines.iter().rev() {
+        // Trim leading/trailing whitespace on `&[char]` directly.
+        let mut s = 0usize;
+        let mut e = line.len();
+        while s < e && line[s].is_whitespace() {
+            s += 1;
+        }
+        while e > s && line[e - 1].is_whitespace() {
+            e -= 1;
+        }
+        if s == e {
+            continue;
+        }
+        seen_non_empty += 1;
+        let mut t = &line[s..e];
+        let picked = matches!(t[0], '❯' | '›' | '>');
+        if picked {
+            t = &t[1..];
+            while !t.is_empty() && t[0].is_whitespace() {
+                t = &t[1..];
             }
         }
-        if !found.is_empty() && found.iter().any(|f| f.0 == 1) {
+        let mut d = 0usize;
+        while d < t.len() && d < 3 && t[d].is_ascii_digit() {
+            d += 1;
+        }
+        if d > 0 && d <= 2 && t.len() >= d + 2 && t[d] == '.' && t[d + 1] == ' ' {
+            let n = if d == 1 {
+                (t[0] as u8) - b'0'
+            } else {
+                ((t[0] as u8) - b'0') * 10 + ((t[1] as u8) - b'0')
+            };
+            if found[..found_len].iter().any(|f| f.0 == n) {
+                break;
+            }
+            let mut body = &t[d + 2..];
+            while !body.is_empty() && body[0].is_whitespace() {
+                body = &body[1..];
+            }
+            while !body.is_empty() && body[body.len() - 1].is_whitespace() {
+                body = &body[..body.len() - 1];
+            }
+            found[found_len] = (n, body, picked);
+            found_len += 1;
+        } else if found_len > 0 && found[..found_len].iter().any(|f| f.0 == 1) {
+            break;
+        }
+        if seen_non_empty >= 14 {
             break;
         }
     }
-    found.reverse();
-    // A menu: two or more, from 1 in order, one picked.
-    let in_order = found.iter().enumerate().all(|(i, f)| f.0 as usize == i + 1);
-    if found.len() < 2 || !in_order || !found.iter().any(|f| f.2) {
+    if found_len < 2 {
         return Vec::new();
     }
-    found.into_iter().map(|(n, words, _)| (n, words)).collect()
+    let slice = &mut found[..found_len];
+    slice.reverse();
+    // A menu: two or more, from 1 in order, one picked.
+    let in_order = slice.iter().enumerate().all(|(i, f)| f.0 as usize == i + 1);
+    if !in_order || !slice.iter().any(|f| f.2) {
+        return Vec::new();
+    }
+    slice.iter().map(|&(n, body, _)| (n, body.iter().collect())).collect()
 }
 
 /// A choice's chip: its number and its first words.

@@ -56,6 +56,9 @@ pub fn launch(path: &Path) -> io::Result<()> {
 #[derive(Default)]
 struct Log {
     entries: VecDeque<Kept>,
+    /// Recycled >= 64 KB chunk buffers to avoid 4 MB allocation churn on `trim()`
+    /// and repeated realloc doubling while appending chunks.
+    pool: Vec<Vec<u8>>,
     bytes: usize,
     /// Number of `Kept::Bytes` entries that contain an OSC (`\x1b]`) sequence.
     osc_chunks: usize,
@@ -92,7 +95,10 @@ impl Log {
                 if chunk_has_osc {
                     self.osc_chunks += 1;
                 }
-                self.entries.push_back(Kept::Bytes { buf: b.to_vec(), start: 0, has_osc: chunk_has_osc });
+                let mut buf = self.pool.pop().unwrap_or_else(|| Vec::with_capacity(b.len().max(64 << 10)));
+                buf.clear();
+                buf.extend_from_slice(b);
+                self.entries.push_back(Kept::Bytes { buf, start: 0, has_osc: chunk_has_osc });
             }
         }
         if self.bytes > CAP {
@@ -110,10 +116,14 @@ impl Log {
 
     fn drop_front(&mut self) -> bool {
         match self.entries.pop_front() {
-            Some(Kept::Bytes { buf, start, has_osc }) => {
+            Some(Kept::Bytes { mut buf, start, has_osc }) => {
                 self.bytes -= buf.len() - start;
                 if has_osc {
                     self.osc_chunks = self.osc_chunks.saturating_sub(1);
+                }
+                if self.pool.len() < 64 && buf.capacity() >= (64 << 10) && buf.capacity() <= (256 << 10) {
+                    buf.clear();
+                    self.pool.push(buf);
                 }
             }
             Some(Kept::Size(c, r)) => self.base = (c, r),
@@ -590,6 +600,17 @@ impl Server {
     }
 
     fn output(&mut self, id: u64, b: &[u8]) {
+        let sent_early = match self.panes.get(&id) {
+            Some(p) => {
+                if p.tee.is_none() {
+                    self.tell_output(id, b);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => return,
+        };
         let Some(p) = self.panes.get_mut(&id) else { return };
         let b_has_osc = find(b, b"\x1b]").is_some();
         let boundary_osc = p.tail.ends_with(&[0x1b]) && b.first() == Some(&b']');
@@ -692,7 +713,9 @@ impl Server {
                 }
             }
         }
-        self.tell_output(id, &b);
+        if !sent_early {
+            self.tell_output(id, b);
+        }
         if ended.is_some() || self.panes.get(&id).is_some_and(|p| p.at_prompt && !p.queue.items.is_empty()) {
             self.fire(id);
         }
@@ -748,14 +771,16 @@ impl Server {
             s.more = more;
             self.seen.insert(c, ids);
             toml::to_string(&s).unwrap_or_default()
+        } else if let Some(mut s) = mine {
+            s.more = more;
+            toml::to_string(&s).unwrap_or_default()
+        } else if first {
+            static FIRST_SESSION_TOML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            FIRST_SESSION_TOML
+                .get_or_init(|| toml::to_string(&crate::persist::Session { first: true, ..Default::default() }).unwrap_or_default())
+                .clone()
         } else {
-            mine.map(|mut s| {
-                s.more = more;
-                s
-            })
-            .or_else(|| first.then(|| crate::persist::Session { first: true, ..Default::default() }))
-            .and_then(|s| toml::to_string(&s).ok())
-            .unwrap_or_default()
+            String::new()
         };
         self.layouts.insert(c, layout.clone());
         let ids: Vec<u64> = held.iter().map(|h| h.pane).collect();

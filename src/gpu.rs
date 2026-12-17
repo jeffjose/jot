@@ -408,25 +408,6 @@ impl Gpu {
                 total_stage += padded_row * (y1 - y0) as usize;
             }
             if total_stage > 0 {
-                self.stage_cpu.clear();
-                self.stage_cpu.resize(total_stage, 0);
-                let mut off = 0usize;
-                let mut uploads: Vec<(u64, u32, u32, u32, u32, u32)> = Vec::with_capacity(coalesced_n + coalesced_extra.len());
-                for &(x0, y0, x1, y1) in all_rects {
-                    let w = x1 - x0;
-                    let h = y1 - y0;
-                    let row_bytes = (w * 4) as usize;
-                    let padded_row = (row_bytes as u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
-                    let base_off = off as u64;
-                    let row_stride = row as usize;
-                    let x_byte = (x0 * 4) as usize;
-                    for dy in 0..h as usize {
-                        let src_off = (y0 as usize + dy) * row_stride + x_byte;
-                        self.stage_cpu[off..off + row_bytes].copy_from_slice(&bytes[src_off..src_off + row_bytes]);
-                        off += padded_row;
-                    }
-                    uploads.push((base_off, padded_row as u32, x0, y0, w, h));
-                }
                 let need_len = total_stage as u64;
                 if self.stage_buf.as_ref().is_none_or(|(_, cap)| *cap < need_len) {
                     let cap = need_len.next_power_of_two().max(64 * 1024);
@@ -439,18 +420,75 @@ impl Gpu {
                     self.stage_buf = Some((buf, cap));
                 }
                 if let Some((buf, _)) = &self.stage_buf {
-                    self.queue.write_buffer(buf, 0, &self.stage_cpu);
-                    for (base_off, padded_row, x0, y0, w, h) in uploads {
+                    // Zero-copy fast path: single full-width 256B-aligned damage band uploads
+                    // directly from `bytes` without copying through `stage_cpu`.
+                    let cw = canvas.width as u32;
+                    if coalesced_n == 1 && coalesced_extra.is_empty() && coalesced[0].0 == 0 && coalesced[0].2 == cw && row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT == 0 {
+                        let (_, y0, _, y1) = coalesced[0];
+                        let h = y1 - y0;
+                        let start = (y0 * row) as usize;
+                        let end = (y1 * row) as usize;
+                        self.queue.write_buffer(buf, 0, &bytes[start..end]);
                         encoder.copy_buffer_to_texture(
                             wgpu::TexelCopyBufferInfo {
                                 buffer: buf,
-                                layout: wgpu::TexelCopyBufferLayout { offset: base_off, bytes_per_row: Some(padded_row), rows_per_image: None },
+                                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
                             },
-                            wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
-                            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                            wgpu::Extent3d { width: cw, height: h, depth_or_array_layers: 1 },
                         );
+                        has_gpu_ops = true;
+                    } else {
+                        self.stage_cpu.clear();
+                        self.stage_cpu.reserve(total_stage);
+                        // SAFETY: every row slice `[off..off + row_bytes]` and trailing padding `[off + row_bytes..off + padded_row]` is written below before reading.
+                        unsafe { self.stage_cpu.set_len(total_stage) };
+                        let mut off = 0usize;
+                        let mut stack_up = [(0u64, 0u32, 0u32, 0u32, 0u32, 0u32); 16];
+                        let mut heap_up: Vec<(u64, u32, u32, u32, u32, u32)> = Vec::new();
+                        let mut n_up = 0usize;
+                        for &(x0, y0, x1, y1) in all_rects {
+                            let w = x1 - x0;
+                            let h = y1 - y0;
+                            let row_bytes = (w * 4) as usize;
+                            let padded_row = (row_bytes as u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+                            let pad = padded_row - row_bytes;
+                            let base_off = off as u64;
+                            let row_stride = row as usize;
+                            let x_byte = (x0 * 4) as usize;
+                            for dy in 0..h as usize {
+                                let src_off = (y0 as usize + dy) * row_stride + x_byte;
+                                self.stage_cpu[off..off + row_bytes].copy_from_slice(&bytes[src_off..src_off + row_bytes]);
+                                if pad > 0 {
+                                    self.stage_cpu[off + row_bytes..off + padded_row].fill(0);
+                                }
+                                off += padded_row;
+                            }
+                            let item = (base_off, padded_row as u32, x0, y0, w, h);
+                            if heap_up.is_empty() && n_up < stack_up.len() {
+                                stack_up[n_up] = item;
+                                n_up += 1;
+                            } else {
+                                if heap_up.is_empty() {
+                                    heap_up.extend_from_slice(&stack_up[..n_up]);
+                                }
+                                heap_up.push(item);
+                            }
+                        }
+                        self.queue.write_buffer(buf, 0, &self.stage_cpu);
+                        let uploads = if !heap_up.is_empty() { &heap_up[..] } else { &stack_up[..n_up] };
+                        for &(base_off, padded_row, x0, y0, w, h) in uploads {
+                            encoder.copy_buffer_to_texture(
+                                wgpu::TexelCopyBufferInfo {
+                                    buffer: buf,
+                                    layout: wgpu::TexelCopyBufferLayout { offset: base_off, bytes_per_row: Some(padded_row), rows_per_image: None },
+                                },
+                                wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            );
+                        }
+                        has_gpu_ops = true;
                     }
-                    has_gpu_ops = true;
                 }
             }
         } else {

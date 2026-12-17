@@ -845,7 +845,7 @@ pub struct App {
     /// What the sidebar showed last, as `sidebar_moved` counts it.
     side_sig: u64,
     /// What the project bar said when last drawn: drawn again when it changes.
-    foot_said: String,
+    foot_said: u64,
     /// The workspaces' dots on the project bar, and which each is.
     foot_dots: Vec<(Rect, foot::FootDot)>,
     /// The project bar's machine, a button opening the machines.
@@ -1257,7 +1257,7 @@ impl App {
             quake_readout: None,
             quake_side_click: None,
             side_sig: 0,
-            foot_said: String::new(),
+            foot_said: 0,
             foot_dots: Vec::new(),
             foot_button: None,
             foot_name: None,
@@ -4106,7 +4106,7 @@ impl App {
     fn draw(&mut self) {
         let t0 = Instant::now();
         self.take_resize();
-        let meta_due = self.full || self.side_dirty || self.menu.is_some() || self.captions_at.elapsed() >= Duration::from_millis(500);
+        let meta_due = self.full || self.side_dirty || self.theme_preview.is_some() || self.captions_at.elapsed() >= Duration::from_millis(500);
         if meta_due {
             self.retint();
         }
@@ -4471,14 +4471,27 @@ impl App {
             self.damage.push(whole);
         }
         let prev_cursor_was = p.cursor_was;
-        let mut extra = Vec::new();
-        extra.extend(prev_cursor_was.map(|(_, y)| y));
+        let mut extra_buf = [0u16; 4];
+        let mut extra_len = 0usize;
+        if let Some((_, y)) = prev_cursor_was {
+            extra_buf[extra_len] = y;
+            extra_len += 1;
+        }
         if cursor.visible {
-            extra.push(cursor.y);
+            extra_buf[extra_len] = cursor.y;
+            extra_len += 1;
         }
         if guess_stale || guessed.is_some() {
-            extra.extend(guess_was.into_iter().chain(p.guess.drawn));
+            if let Some(y) = guess_was {
+                extra_buf[extra_len] = y;
+                extra_len += 1;
+            }
+            if let Some(y) = p.guess.drawn {
+                extra_buf[extra_len] = y;
+                extra_len += 1;
+            }
         }
+        let extra = &extra_buf[..extra_len];
         p.cursor_was = cursor_now;
         let mut row = Vec::new();
         // With pictures in it, the pane is drawn whole, pictures over text.
@@ -4497,13 +4510,12 @@ impl App {
         // A row drawn with its top at `top`: row `y` of the grid, or one
         // from the scrollback over it (below 0, as vt::Span has it).
         let has_hl = !hl_all.is_empty() || !hl_pick.is_empty();
-        let mut chars_buf: Vec<char> = Vec::with_capacity(cols_n);
         let mut joined_buf: Vec<char> = Vec::new();
         let mut over_buf: Vec<Option<u32>> = Vec::new();
         let mut hide_buf: Vec<bool> = Vec::new();
         let mut ligs_buf: Vec<u16> = Vec::with_capacity(cols_n);
         let mut run_buf: String = String::with_capacity(cols_n);
-        let mut paint = |canvas: &mut Canvas, top: i32, y: i32, cells: &[Cell], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
+        let mut paint = |canvas: &mut Canvas, top: i32, y: i32, cells: &[Cell], row_chars: &[char], prev: Option<&[char]>, next: Option<&[char]>, wrapped_any: &mut bool| {
             if top < view.y || top + ch > view.y + view.h.max(ch) || top + ch > rect.y + rect.h {
                 return;
             }
@@ -4578,37 +4590,39 @@ impl App {
             // is drawn here, in the colour of over and not at all where hide.
             over_buf.clear();
             hide_buf.clear();
-            let norm = |c: &char| if *c == '\0' { ' ' } else { *c };
             let joins_prev = prev.is_some();
             let joins_next = next.is_some();
-            if color_marks != links::ColorMarks::Off && (joins_prev || joins_next || has_color_trigger) {
-                chars_buf.clear();
-                chars_buf.extend(cells.iter().map(|c| norm(&c.ch)));
+            let may_have_color = color_marks != links::ColorMarks::Off
+                && (has_color_trigger
+                    || (joins_prev && prev.is_some_and(|p| p.contains(&'#') || p.contains(&'(')))
+                    || (joins_next && next.is_some_and(|n| n.contains(&'#') || n.contains(&'('))));
+            if may_have_color {
+                let row_len = row_chars.len();
                 let (scan_slice, off): (&[char], usize) = if joins_prev || joins_next {
                     joined_buf.clear();
                     if let (true, Some(p)) = (joins_prev, prev) {
-                        joined_buf.extend(p.iter().take(cols_n).map(norm));
+                        joined_buf.extend_from_slice(&p[..p.len().min(cols_n)]);
                     }
                     let off = joined_buf.len();
-                    joined_buf.extend(chars_buf.iter().copied());
+                    joined_buf.extend_from_slice(row_chars);
                     if let (true, Some(n)) = (joins_next, next) {
-                        joined_buf.extend(n.iter().take(cols_n).map(norm));
+                        joined_buf.extend_from_slice(&n[..n.len().min(cols_n)]);
                     }
                     (&joined_buf, off)
                 } else {
-                    (&chars_buf, 0)
+                    (&row_chars[..active_len.min(row_len)], 0)
                 };
                 let cspans = links::color_spans(scan_slice);
                 if !cspans.is_empty() {
                     over_buf.resize(cells.len(), None);
                     hide_buf.resize(cells.len(), false);
                     for (s, e, rgb, alpha) in cspans {
-                        if e <= off || s >= off + chars_buf.len() {
+                        if e <= off || s >= off + row_len {
                             continue;
                         }
                         // Its part on this row, and whether it begins here.
-                        let (x0, x1, starts_here) = (s.saturating_sub(off), (e - off).min(chars_buf.len()), s >= off);
-                        if !starts_here || e > off + chars_buf.len() {
+                        let (x0, x1, starts_here) = (s.saturating_sub(off), (e - off).min(row_len), s >= off);
+                        if !starts_here || e > off + row_len {
                             *wrapped_any = true;
                         }
                         let cell = |x: usize| Rect { x: content.x + x as i32 * cw, y: top, w: cw, h: ch };
@@ -4641,7 +4655,7 @@ impl App {
                             let inner = Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 };
                             canvas.round_fill(inner, (s / 4).max(1), seen, 255);
                         };
-                        let space_before = starts_here && x0 > 0 && chars_buf[x0 - 1] == ' ' && content.x + (x0 as i32 - 1) * cw >= left_edge;
+                        let space_before = starts_here && x0 > 0 && row_chars[x0 - 1] == ' ' && content.x + (x0 as i32 - 1) * cw >= left_edge;
                         match color_marks {
                             links::ColorMarks::Background => {
                                 if alpha < 255 {
@@ -4676,7 +4690,7 @@ impl App {
                                 if !starts_here && squared {
                                 } else if space_before {
                                     square(canvas, cell(x0 - 1));
-                                } else if starts_here && chars_buf[x0] == '#' {
+                                } else if starts_here && row_chars[x0] == '#' {
                                     // The hex's own # drawn as its colour.
                                     square(canvas, cell(x0));
                                     hide_buf[x0] = true;
@@ -4969,10 +4983,11 @@ impl App {
                     l.extend(cells.iter().take(cols_n).map(|c| if c.ch == '\0' { ' ' } else { c.ch }));
                 }
                 let rows_now: &Vec<Vec<char>> = lines;
+                let cur_chars = rows_now.get(y as usize).map(|r| r.as_slice()).unwrap_or(&[]);
                 // The rows it is one line with, as the terminal wrapped it.
                 let prev = (goes_on && y > 0).then(|| rows_now.get(y as usize - 1)).flatten().map(|r| r.as_slice());
                 let next = wraps.then(|| rows_now.get(y as usize + 1)).flatten().map(|r| r.as_slice());
-                paint(canvas, content.y + y as i32 * ch, y as i32, cells, prev, next, &mut wrapped);
+                paint(canvas, content.y + y as i32 * ch, y as i32, cells, cur_chars, prev, next, &mut wrapped);
             }
         });
         if scrolled_gpu_only {
@@ -4991,8 +5006,9 @@ impl App {
                 let y = offset - (above - i) as u64;
                 p.term.screen_row(y, p.cols, &mut hist);
                 p.term.mark_selected(y, &mut hist);
-                p.above.push(hist.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect());
-                paint(canvas, view.y + i * ch, i - above, &hist, None, None, &mut wrapped);
+                let chars: Vec<char> = hist.iter().map(|c| if c.ch == '\0' { ' ' } else { c.ch }).collect();
+                paint(canvas, view.y + i * ch, i - above, &hist, &chars, None, None, &mut wrapped);
+                p.above.push(chars);
             }
         }
         // A wrapped colour drawn in part of the rows: all of them again next
@@ -5097,25 +5113,28 @@ impl App {
         // On the pane you are in only, from the right: close, this pane
         // alone, split down, split right (P5a's cards). Restart and
         // minimize are in its menu.
-        let mut buttons: Vec<(watch::Tag, char)> = Vec::new();
+        let mut buttons_buf = [(watch::Tag::Close, '\0'); 3];
+        let mut buttons_len = 0usize;
         // From the right (PC11, G1): close, ⋮ (the pane's menu), one split (the longer way; rested on,
         // the rest: splitpop.rs). Tools has no button (Ctrl Shift I, Ctrl F,
         // the pane's menu). A narrow pane shows its × alone until the pointer
         // is on its header; a pane with this one alone shows the way back in
         // the split's place.
         if in_layout && focused {
-            buttons.push((watch::Tag::Close, crate::canvas::icons::CLOSE));
-            buttons.push((watch::Tag::PaneCog, crate::canvas::icons::MORE));
+            buttons_buf[0] = (watch::Tag::Close, crate::canvas::icons::CLOSE);
+            buttons_buf[1] = (watch::Tag::PaneCog, crate::canvas::icons::MORE);
+            buttons_len = 2;
             let narrow = bar.w < self.px(500.0) && !bar.contains(self.pointer.0, self.pointer.1);
             if !narrow {
-                if zoomed {
-                    buttons.push((watch::Tag::Focus, crate::canvas::icons::UNFOCUS));
+                buttons_buf[2] = if zoomed {
+                    (watch::Tag::Focus, crate::canvas::icons::UNFOCUS)
                 } else {
-                    buttons.push((watch::Tag::Split, '\0'));
-                }
+                    (watch::Tag::Split, '\0')
+                };
+                buttons_len = 3;
             }
         }
-        for (kind, glyph) in buttons {
+        for &(kind, glyph) in &buttons_buf[..buttons_len] {
             let r = Rect { x: right - b, y: bar.y + (h - b) / 2, w: b, h: b };
             let lit = self.multi_lit == Some((id, kind));
             if lit {
@@ -5230,11 +5249,12 @@ impl App {
         // cards), and its name there too when the title says nothing more
         // than the project; at the right, its time, and its name only when
         // the title is something else.
-        let title_rest = match self.badge_of(id) {
+        let project = self.badge_of(id);
+        let title_rest = match &project {
             Some((pr, _)) => projects::without_project(caption, &pr.name).to_string(),
             None => caption.to_string(),
         };
-        let bare_title = title_rest.is_empty() || self.badge_of(id).is_some_and(|(pr, _)| title_rest == pr.name);
+        let bare_title = title_rest.is_empty() || project.as_ref().is_some_and(|(pr, _)| title_rest == pr.name);
         let mut lead: (Option<char>, Option<String>) = (None, None);
         let doing = self.pane_doing(id).map(|mut d| {
             if d.ok.is_none() && d.program {
@@ -5255,43 +5275,50 @@ impl App {
         if let Some(d) = doing.as_ref().filter(|d| !d.program) {
             lead.0 = Some(crate::canvas::icons::TERMINAL);
             let first = d.words.split_whitespace().next().unwrap_or_default();
-            let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_string();
+            fn base(w: &str) -> &str {
+                w.rsplit('/').next().unwrap_or(w)
+            }
             title_is_command = !first.is_empty() && title_rest.split_whitespace().next().map(base) == Some(base(first));
         } else if doing.is_none() && self.at_shell(id) {
             lead.0 = Some(crate::canvas::icons::TERMINAL);
         }
-        // The ⌄ at the chip's end, while the pane has commands to list or
-        // one runs; at the prompt the ⌄ alone, a ✗ before it when the last
-        // one failed.
-        // (A shell without marks has nothing to list: its command's chip
-        // has no ⌄, a click on it its menu.)
-        // What the left side needs before the command gets any room: what
-        // goes first when a pane is narrow is the command and its clock,
-        // then the folder, then the name, then the project's half of the
-        // badge, the machine's last (the user, 2026-12-16). The ⌄, Stop and
-        // bell stay, small and what is clicked.
+        // Hoist `panes_area`, `host`, and badge text widths once instead of repeating below.
+        let panes_area = self.panes_area();
+        let m = crate::mux::split_id(id).0;
+        let host = match self.login_badge(id) {
+            Some((name, key)) => Some((name.clone(), name, true, (self.host_color(&key), self.host_mark(&key)))),
+            None => self.machines.get(m).filter(|_| m > 0).map(|mach| {
+                let host = mach.host.clone().unwrap_or_default();
+                let look = (self.host_color(&host), self.host_mark(&host));
+                let shown = self.config.machine.iter().find(|s| s.host == host).map(|s| s.shown().to_string()).unwrap_or_else(|| host.clone());
+                if mach.client.connected() {
+                    (shown.clone(), shown, true, look)
+                } else {
+                    (shown.clone(), format!("{shown} · reconnecting"), false, look)
+                }
+            }),
+        };
+        let host_badge_w = host.as_ref().map_or(0, |(_, label, _, _)| self.fonts.ui.width(label));
+        let host_need_w = host.as_ref().map_or(0, |(shown, label, _, _)| {
+            if shown == label { host_badge_w } else { self.fonts.ui.width(shown) }
+        });
+        let proj_badge_w = project.as_ref().map_or(0, |(pr, _)| self.fonts.ui.width(&pr.name));
         let folder = self.panes.get(&id).and_then(|p| p.pty.cwd()).map(|c| persist::shorten(&c));
         let left_need = {
             let (blk, p6, p7) = (self.px(18.0), self.px(6.0), self.px(7.0));
             let mut w = pad;
-            let a = self.panes_area();
-            if !crate::quake_mode() && self.phone.is_none() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
+            if !crate::quake_mode() && self.phone.is_none() && !self.sidebar_open && self.title_h() == 0 && bar.x == panes_area.x && bar.y == panes_area.y && n > 0 {
                 w += b + self.px(8.0);
             }
             if roams {
                 w += b - self.px(2.0);
             }
-            let m = crate::mux::split_id(id).0;
-            let host = self.login_badge(id).map(|(name, _)| name).or_else(|| {
-                self.machines.get(m).filter(|_| m > 0).map(|mach| {
-                    let host = mach.host.clone().unwrap_or_default();
-                    self.config.machine.iter().find(|s| s.host == host).map(|s| s.shown().to_string()).unwrap_or(host)
-                })
-            });
-            let project = self.badge_of(id).map(|(pr, _)| pr.name);
             let mut parts = 0;
-            for n in [host, project].into_iter().flatten() {
-                parts += blk + p6 + self.fonts.ui.width(&n) + p7;
+            if host.is_some() {
+                parts += blk + p6 + host_need_w + p7;
+            }
+            if project.is_some() {
+                parts += blk + p6 + proj_badge_w + p7;
             }
             if parts > 0 {
                 w += parts + self.px(8.0);
@@ -5423,8 +5450,7 @@ impl App {
         // standalone one, as it is).
         let _ = num;
         let mut x = bar.x + pad;
-        let a = self.panes_area();
-        if !crate::quake_mode() && self.phone.is_none() && !self.sidebar_open && self.title_h() == 0 && bar.x == a.x && bar.y == a.y && n > 0 {
+        if !crate::quake_mode() && self.phone.is_none() && !self.sidebar_open && self.title_h() == 0 && bar.x == panes_area.x && bar.y == panes_area.y && n > 0 {
             x = self.draw_side_button(bar);
         }
         // Each of the roamer's panes starts with a pin, before its machine's
@@ -5450,20 +5476,6 @@ impl App {
         // its mark, faded while it is being reached again, said; then the
         // project in its color, a little lighter under the pointer, where a
         // click opens the projects. A pane here has the project alone.
-        let m = crate::mux::split_id(id).0;
-        // Where it is now: an ssh typed in it, to the last machine it went on
-        // to (ssh within ssh, away.rs), else a jot machine's own. Each in
-        // its own color (Settings › Machines, else one by its name).
-        let host = match self.login_badge(id) {
-            Some((name, key)) => Some((name, true, (self.host_color(&key), self.host_mark(&key)))),
-            None => self.machines.get(m).filter(|_| m > 0).map(|mach| {
-                let host = mach.host.clone().unwrap_or_default();
-                let look = (self.host_color(&host), self.host_mark(&host));
-                let shown = self.config.machine.iter().find(|s| s.host == host).map(|s| s.shown().to_string()).unwrap_or_else(|| host.clone());
-                if mach.client.connected() { (shown, true, look) } else { (format!("{shown} · reconnecting"), false, look) }
-            }),
-        };
-        let project = self.badge_of(id);
         let mut caption = if title_is_command { String::new() } else { caption.to_string() };
         if host.is_some() || project.is_some() {
             enum Part {
@@ -5475,27 +5487,27 @@ impl App {
             let (p6, p7) = (self.px(6.0), self.px(7.0));
             // Each part: its width, fill, mark or name, ink; and whether it is
             // the project's.
-            let mut parts: Vec<(i32, u32, Part, u32, bool)> = Vec::new();
-            if let Some((name, connected, (tint, mark))) = &host {
+            let mut parts: Vec<(i32, u32, Part, u32, bool)> = Vec::with_capacity(4);
+            if let Some((_, name, connected, (tint, mark))) = &host {
                 let tint = *tint;
                 parts.push((blk, mix(tint, black, 97), Part::Mark(*mark), mix(tint, white, 140), false));
                 let fill = if *connected { tint } else { mix(tint, bg, 110) };
                 // Dark words on a light color, light on a dark one.
                 let ink = if crate::theme::luma(tint) > 0.45 { mix(tint, black, 215) } else { mix(tint, white, 230) };
-                parts.push((p6 + self.fonts.ui.width(name) + p7, fill, Part::Name(name.clone()), ink, false));
+                parts.push((p6 + host_badge_w + p7, fill, Part::Name(name.clone()), ink, false));
             }
             let lit = self.multi_lit == Some((id, watch::Tag::Project));
             if let Some((pr, _)) = &project {
                 if pr.colored {
                     parts.push((blk, mix(pr.color, black, 97), Part::Mark(pr.icon), mix(pr.color, white, 140), true));
                     let solid = if lit { mix(pr.color, white, 36) } else { pr.color };
-                    parts.push((p6 + self.fonts.ui.width(&pr.name) + p7, solid, Part::Name(pr.name.clone()), mix(pr.color, black, 215), true));
+                    parts.push((p6 + proj_badge_w + p7, solid, Part::Name(pr.name.clone()), mix(pr.color, black, 215), true));
                 } else {
                     // No color of its own (the workspace has the color): the
                     // same two steps in gray, off the caption.
                     let name_fill = mix(bg, lift, if lit { 52 } else { 34 });
                     parts.push((blk, mix(bg, lift, 18), Part::Mark(pr.icon), dim, true));
-                    parts.push((p6 + self.fonts.ui.width(&pr.name) + p7, name_fill, Part::Name(pr.name.clone()), fg, true));
+                    parts.push((p6 + proj_badge_w + p7, name_fill, Part::Name(pr.name.clone()), fg, true));
                 }
             }
             let total: i32 = parts.iter().map(|p| p.0).sum();

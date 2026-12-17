@@ -34,6 +34,32 @@ impl Mobile {
         order
     }
 
+    /// Layout-only height of the workspace chips under the bar (0: no workspaces),
+    /// so `draw_home` avoids rendering the entire header and chips twice per frame.
+    pub(super) fn home_chips_h(&mut self) -> i32 {
+        if self.workspaces.is_empty() {
+            return 0;
+        }
+        let s = self.scale;
+        let w = self.canvas.width;
+        let (px, gap, ch) = (dp(s, 16.0), dp(s, 6.0), dp(s, 34.0));
+        let (mark, inner) = (dp(s, 15.0), dp(s, 12.0));
+        let room = w - 2 * px;
+        let all_w = self.ty.sub.width("All") + 2 * inner;
+        let order = self.ws_by_use();
+        let mut x = all_w + gap;
+        let mut rows = 1i32;
+        for wi in order {
+            let cw = self.ty.sub.width(&self.workspaces[wi].name) + 2 * inner + mark + dp(s, 6.0);
+            if x + cw > room {
+                rows = 2;
+                break;
+            }
+            x += cw + gap;
+        }
+        rows * (ch + gap) + dp(s, 4.0)
+    }
+
     /// The chips under the bar at `y`; their height (0: no workspaces).
     pub(super) fn draw_chips(&mut self, y: i32) -> i32 {
         if self.workspaces.is_empty() {

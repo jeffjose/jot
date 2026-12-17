@@ -375,36 +375,186 @@ impl From<&str> for ColorMarks {
     }
 }
 
+/// Parse a `#hex` color starting at `i` (where `line[i] == '#'`).
+#[inline(always)]
+fn try_parse_hash_color(line: &[char], i: usize) -> Option<(usize, u32, u8)> {
+    if !color_fresh(line, i) {
+        return None;
+    }
+    let n = line.len();
+    let mut e = i + 1;
+    while e < n && unsafe { *line.get_unchecked(e) }.is_ascii_hexdigit() {
+        e += 1;
+    }
+    let dlen = e - i - 1;
+    if !matches!(dlen, 3 | 4 | 6 | 8) || !token_ends(line, e) {
+        return None;
+    }
+    let hex = |c: char| -> u32 {
+        let b = c as u8;
+        if b <= b'9' {
+            (b - b'0') as u32
+        } else {
+            ((b | 0x20) - b'a' + 10) as u32
+        }
+    };
+    let (rgb, a) = match dlen {
+        3 => {
+            let (r, g, b) = (hex(line[i + 1]), hex(line[i + 2]), hex(line[i + 3]));
+            (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), 255u8)
+        }
+        4 => {
+            let (r, g, b, a) = (hex(line[i + 1]), hex(line[i + 2]), hex(line[i + 3]), hex(line[i + 4]));
+            (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), (a * 17) as u8)
+        }
+        6 => {
+            let rgb = (hex(line[i + 1]) << 20)
+                | (hex(line[i + 2]) << 16)
+                | (hex(line[i + 3]) << 12)
+                | (hex(line[i + 4]) << 8)
+                | (hex(line[i + 5]) << 4)
+                | hex(line[i + 6]);
+            (rgb, 255u8)
+        }
+        _ => {
+            let rgb = (hex(line[i + 1]) << 20)
+                | (hex(line[i + 2]) << 16)
+                | (hex(line[i + 3]) << 12)
+                | (hex(line[i + 4]) << 8)
+                | (hex(line[i + 5]) << 4)
+                | hex(line[i + 6]);
+            let a = ((hex(line[i + 7]) << 4) | hex(line[i + 8])) as u8;
+            (rgb, a)
+        }
+    };
+    Some((e, rgb, a))
+}
+
+/// Parse an `rgb(...)` / `rgba(...)` / `hsl(...)` / `hsla(...)` color whose `'('` is at `paren`.
+/// Returns `Some((start, end, rgb, alpha))` if valid and `start >= min_start`.
+#[inline(always)]
+fn try_parse_fn_color(line: &[char], paren: usize, min_start: usize) -> Option<(usize, usize, u32, u8)> {
+    if paren < min_start + 3 {
+        return None;
+    }
+    let prev = |k: usize| -> u8 {
+        let c = unsafe { *line.get_unchecked(k) } as u32;
+        if c < 128 { (c as u8) | 0x20 } else { 0 }
+    };
+    let p1 = prev(paren - 1);
+    let start = match p1 {
+        b'b' if prev(paren - 3) == b'r' && prev(paren - 2) == b'g' => paren - 3,
+        b'l' if prev(paren - 3) == b'h' && prev(paren - 2) == b's' => paren - 3,
+        b'a' if paren >= min_start + 4
+            && ((prev(paren - 4) == b'r' && prev(paren - 3) == b'g' && prev(paren - 2) == b'b')
+                || (prev(paren - 4) == b'h' && prev(paren - 3) == b's' && prev(paren - 2) == b'l')) =>
+        {
+            paren - 4
+        }
+        _ => return None,
+    };
+    let n = line.len();
+    if !color_fresh(line, start) {
+        return None;
+    }
+    let limit = n.min(start + 48);
+    let close = (paren + 1..limit).find(|&j| unsafe { *line.get_unchecked(j) } == ')')?;
+    let mut buf = [0u8; 64];
+    let len = close + 1 - start;
+    if len > buf.len() {
+        return None;
+    }
+    for (k, &ch) in line[start..=close].iter().enumerate() {
+        if !ch.is_ascii() {
+            return None;
+        }
+        buf[k] = ch as u8;
+    }
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+    let (rgb, a) = color_of(s)?;
+    Some((start, close + 1, rgb, a))
+}
+
+/// Single-entry 2×-unrolled AVX2 scanner searching ONLY `'#' | '('` (~10× fewer
+/// triggers than `'#' | 'r' | 'h'`, zero per-hit `vzeroupper` calls).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn next_color_trigger_avx2(line: &[char], mut i: usize) -> usize {
+unsafe fn color_spans_avx2(line: &[char], out: &mut Vec<(usize, usize, u32, u8)>) {
     use std::arch::x86_64::*;
-    let n = line.len();
+    let mut n = line.len();
+    while n > 0 && *line.get_unchecked(n - 1) == ' ' {
+        n -= 1;
+    }
+    if n < 4 {
+        return;
+    }
+    let line = &line[..n];
     let ptr = line.as_ptr() as *const i32;
     let v_hash = _mm256_set1_epi32(b'#' as i32);
-    let v_r = _mm256_set1_epi32(b'r' as i32);
-    let v_h = _mm256_set1_epi32(b'h' as i32);
-    let v_20 = _mm256_set1_epi32(0x20);
-    while i + 8 <= n {
-        let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-        let lo = _mm256_or_si256(v, v_20);
-        let hit = _mm256_or_si256(
-            _mm256_cmpeq_epi32(v, v_hash),
-            _mm256_or_si256(_mm256_cmpeq_epi32(lo, v_r), _mm256_cmpeq_epi32(lo, v_h)),
-        );
-        if _mm256_testz_si256(hit, hit) == 0 {
-            let m = _mm256_movemask_ps(_mm256_castsi256_ps(hit)) as u32;
-            return i + m.trailing_zeros() as usize;
+    let v_lp = _mm256_set1_epi32(b'(' as i32);
+    let mut i = 0usize;
+    let mut min_start = 0usize;
+    while i + 16 <= n {
+        let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(i + 8) as *const __m256i);
+        let h0 = _mm256_or_si256(_mm256_cmpeq_epi32(v0, v_hash), _mm256_cmpeq_epi32(v0, v_lp));
+        let h1 = _mm256_or_si256(_mm256_cmpeq_epi32(v1, v_hash), _mm256_cmpeq_epi32(v1, v_lp));
+        let any = _mm256_or_si256(h0, h1);
+        if _mm256_testz_si256(any, any) != 0 {
+            i += 16;
+            continue;
         }
-        i += 8;
+        let m0 = _mm256_movemask_ps(_mm256_castsi256_ps(h0)) as u32;
+        let m1 = _mm256_movemask_ps(_mm256_castsi256_ps(h1)) as u32;
+        let mut mask = m0 | (m1 << 8);
+        let base = i;
+        let mut next_i = base + 16;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let pos = base + bit;
+            mask &= mask - 1;
+            if pos < min_start {
+                continue;
+            }
+            if *line.get_unchecked(pos) == '#' {
+                if let Some((end, rgb, a)) = try_parse_hash_color(line, pos) {
+                    out.push((pos, end, rgb, a));
+                    min_start = end;
+                    if end > next_i {
+                        next_i = end;
+                        break;
+                    }
+                }
+            } else if let Some((start, end, rgb, a)) = try_parse_fn_color(line, pos, min_start) {
+                out.push((start, end, rgb, a));
+                min_start = end;
+                if end > next_i {
+                    next_i = end;
+                    break;
+                }
+            }
+        }
+        i = next_i;
     }
     while i < n {
-        if matches!(*line.get_unchecked(i), '#' | 'r' | 'R' | 'h' | 'H') {
-            return i;
+        let ch = *line.get_unchecked(i);
+        if ch == '#' {
+            if let Some((end, rgb, a)) = try_parse_hash_color(line, i) {
+                out.push((i, end, rgb, a));
+                min_start = end;
+                i = end;
+                continue;
+            }
+        } else if ch == '(' {
+            if let Some((start, end, rgb, a)) = try_parse_fn_color(line, i, min_start) {
+                out.push((start, end, rgb, a));
+                min_start = end;
+                i = end;
+                continue;
+            }
         }
         i += 1;
     }
-    n
 }
 
 /// The colours written in a row: where each starts and ends (end not
@@ -415,107 +565,30 @@ pub fn color_spans(line: &[char]) -> Vec<(usize, usize, u32, u8)> {
     let mut out = Vec::new();
     let n = line.len();
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = n >= 16 && has_avx2();
-    let mut i = 0;
+    if n >= 16 && has_avx2() {
+        unsafe { color_spans_avx2(line, &mut out) };
+        return out;
+    }
+    let mut i = 0usize;
+    let mut min_start = 0usize;
     while i < n {
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            i = unsafe { next_color_trigger_avx2(line, i) };
-            if i >= n {
-                break;
+        let ch = line[i];
+        if ch == '#' {
+            if let Some((end, rgb, a)) = try_parse_hash_color(line, i) {
+                out.push((i, end, rgb, a));
+                min_start = end;
+                i = end;
+                continue;
+            }
+        } else if ch == '(' {
+            if let Some((start, end, rgb, a)) = try_parse_fn_color(line, i, min_start) {
+                out.push((start, end, rgb, a));
+                min_start = end;
+                i = end;
+                continue;
             }
         }
-        match line[i] {
-            '#' => {
-                if color_fresh(line, i) {
-                    let mut e = i + 1;
-                    while e < n && line[e].is_ascii_hexdigit() {
-                        e += 1;
-                    }
-                    let dlen = e - i - 1;
-                    if matches!(dlen, 3 | 4 | 6 | 8) && token_ends(line, e) {
-                        let hex = |c: char| -> u32 {
-                            match c as u8 {
-                                b'0'..=b'9' => (c as u8 - b'0') as u32,
-                                b'a'..=b'f' => (c as u8 - b'a' + 10) as u32,
-                                _ => (c as u8 - b'A' + 10) as u32,
-                            }
-                        };
-                        let (rgb, a) = match dlen {
-                            3 => {
-                                let (r, g, b) = (hex(line[i + 1]), hex(line[i + 2]), hex(line[i + 3]));
-                                (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), 255u8)
-                            }
-                            4 => {
-                                let (r, g, b, a) = (hex(line[i + 1]), hex(line[i + 2]), hex(line[i + 3]), hex(line[i + 4]));
-                                (((r * 17) << 16) | ((g * 17) << 8) | (b * 17), (a * 17) as u8)
-                            }
-                            6 => {
-                                let rgb = (hex(line[i + 1]) << 20)
-                                    | (hex(line[i + 2]) << 16)
-                                    | (hex(line[i + 3]) << 12)
-                                    | (hex(line[i + 4]) << 8)
-                                    | (hex(line[i + 5]) << 4)
-                                    | hex(line[i + 6]);
-                                (rgb, 255u8)
-                            }
-                            _ => {
-                                let rgb = (hex(line[i + 1]) << 20)
-                                    | (hex(line[i + 2]) << 16)
-                                    | (hex(line[i + 3]) << 12)
-                                    | (hex(line[i + 4]) << 8)
-                                    | (hex(line[i + 5]) << 4)
-                                    | hex(line[i + 6]);
-                                let a = ((hex(line[i + 7]) << 4) | hex(line[i + 8])) as u8;
-                                (rgb, a)
-                            }
-                        };
-                        out.push((i, e, rgb, a));
-                        i = e;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            'r' | 'R' | 'h' | 'H' => {
-                if color_fresh(line, i) {
-                    let prefix_len = if starts_ascii_ci(&line[i..], b"rgb(") || starts_ascii_ci(&line[i..], b"hsl(") {
-                        3
-                    } else if starts_ascii_ci(&line[i..], b"rgba(") || starts_ascii_ci(&line[i..], b"hsla(") {
-                        4
-                    } else {
-                        0
-                    };
-                    if prefix_len > 0 {
-                        let limit = n.min(i + 48);
-                        if let Some(close) = (i + prefix_len..limit).find(|&j| line[j] == ')') {
-                            let mut buf = [0u8; 64];
-                            let mut len = 0usize;
-                            let mut ascii = true;
-                            for &ch in &line[i..=close] {
-                                if !ch.is_ascii() || len >= buf.len() {
-                                    ascii = false;
-                                    break;
-                                }
-                                buf[len] = ch as u8;
-                                len += 1;
-                            }
-                            if ascii {
-                                if let Ok(s) = std::str::from_utf8(&buf[..len]) {
-                                    if let Some((rgb, a)) = color_of(s) {
-                                        out.push((i, close + 1, rgb, a));
-                                        i = close + 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
+        i += 1;
     }
     out
 }
@@ -773,44 +846,54 @@ impl Link {
 }
 
 /// The URLs in a line of text: where each starts and ends (end not
-/// included), by character. Zero-allocation `&[char]` scan.
+/// included), by character. Zero-allocation `&[char]` scan anchored on `':'`
+/// (far rarer than `'h'`/`'f'`), with trailing-space trim.
 pub fn urls(line: &[char]) -> Vec<(usize, usize)> {
-    const SCHEMES: [&[char]; 4] = [
-        &['h', 't', 't', 'p', 's', ':', '/', '/'],
-        &['h', 't', 't', 'p', ':', '/', '/'],
-        &['f', 'i', 'l', 'e', ':', '/', '/'],
-        &['f', 't', 'p', ':', '/', '/'],
-    ];
     let mut out = Vec::new();
-    let n = line.len();
-    let mut i = 0;
-    while i + 7 < n {
-        // Quick anchor check on first char ('h' or 'f') before matching full scheme.
-        let c = line[i];
-        if (c == 'h' || c == 'f') && SCHEMES.iter().any(|s| line[i..].starts_with(s)) {
-            let start = i;
-            let mut end = start;
-            while end < n && !line[end].is_whitespace() && !matches!(line[end], '<' | '>' | '"' | '\'' | '`' | '|') {
-                end += 1;
-            }
-            // A sentence's full stop or a closing bracket is not the link's,
-            // unless the link opened that bracket.
-            while end > start {
-                let c = line[end - 1];
-                let opened = |o: char, cl: char| c == cl && line[start..end].iter().filter(|&&x| x == o).count() >= line[start..end].iter().filter(|&&x| x == cl).count();
-                if matches!(c, '.' | ',' | ';' | ':' | '!' | '?') || (matches!(c, ')' | ']' | '}') && !(opened('(', ')') || opened('[', ']') || opened('{', '}'))) {
-                    end -= 1;
-                } else {
-                    break;
+    let mut n = line.len();
+    while n > 0 && line[n - 1] == ' ' {
+        n -= 1;
+    }
+    if n < 9 {
+        return out;
+    }
+    let line = &line[..n];
+    let mut min_start = 0usize;
+    let mut c = 3usize;
+    while c + 3 < n {
+        if line[c] == ':' && line[c + 1] == '/' && line[c + 2] == '/' {
+            let start = match line[c - 1] {
+                's' if c >= min_start + 5 && line[c - 5..c] == ['h', 't', 't', 'p', 's'] => Some(c - 5),
+                'p' if c >= min_start + 4 && line[c - 4..c] == ['h', 't', 't', 'p'] => Some(c - 4),
+                'p' if c >= min_start + 3 && line[c - 3..c] == ['f', 't', 'p'] => Some(c - 3),
+                'e' if c >= min_start + 4 && line[c - 4..c] == ['f', 'i', 'l', 'e'] => Some(c - 4),
+                _ => None,
+            };
+            if let Some(start) = start {
+                let mut end = c + 3;
+                while end < n && !line[end].is_whitespace() && !matches!(line[end], '<' | '>' | '"' | '\'' | '`' | '|') {
+                    end += 1;
                 }
+                // A sentence's full stop or a closing bracket is not the link's,
+                // unless the link opened that bracket.
+                while end > start {
+                    let ch = line[end - 1];
+                    let opened = |o: char, cl: char| ch == cl && line[start..end].iter().filter(|&&x| x == o).count() >= line[start..end].iter().filter(|&&x| x == cl).count();
+                    if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?') || (matches!(ch, ')' | ']' | '}') && !(opened('(', ')') || opened('[', ']') || opened('{', '}'))) {
+                        end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end - start > 8 {
+                    out.push((start, end));
+                }
+                min_start = end.max(start + 1);
+                c = min_start + 3;
+                continue;
             }
-            if end - start > 8 {
-                out.push((start, end));
-            }
-            i = end.max(start + 1);
-            continue;
         }
-        i += 1;
+        c += 1;
     }
     out
 }
@@ -842,7 +925,14 @@ unsafe fn hosts_avx2(line: &[char]) -> Vec<(usize, usize, String)> {
     use std::arch::x86_64::*;
     let mut taken: Option<Vec<(usize, usize)>> = None;
     let mut out = Vec::new();
-    let n = line.len();
+    let mut n = line.len();
+    while n > 0 && *line.get_unchecked(n - 1) == ' ' {
+        n -= 1;
+    }
+    if n < 7 {
+        return out;
+    }
+    let line = &line[..n];
     let ptr = line.as_ptr() as *const i32;
     let v_l = _mm256_set1_epi32(b'l' as i32);
     let v_lb = _mm256_set1_epi32(b'[' as i32);
@@ -866,8 +956,10 @@ unsafe fn hosts_avx2(line: &[char]) -> Vec<(usize, usize, String)> {
                     if let Some(end) = host_at(line, at) {
                         let urls_taken = taken.get_or_insert_with(|| urls(line));
                         if !urls_taken.iter().any(|(s, e)| at >= *s && at < *e) {
-                            let text: String = line[at..end].iter().collect();
-                            out.push((at, end, format!("http://{text}")));
+                            let mut url = String::with_capacity(7 + (end - at));
+                            url.push_str("http://");
+                            url.extend(&line[at..end]);
+                            out.push((at, end, url));
                             min_i = end;
                         }
                     }
@@ -881,8 +973,10 @@ unsafe fn hosts_avx2(line: &[char]) -> Vec<(usize, usize, String)> {
             if let Some(end) = host_at(line, i) {
                 let urls_taken = taken.get_or_insert_with(|| urls(line));
                 if !urls_taken.iter().any(|(s, e)| i >= *s && i < *e) {
-                    let text: String = line[i..end].iter().collect();
-                    out.push((i, end, format!("http://{text}")));
+                    let mut url = String::with_capacity(7 + (end - i));
+                    url.push_str("http://");
+                    url.extend(&line[i..end]);
+                    out.push((i, end, url));
                     i = end;
                     continue;
                 }

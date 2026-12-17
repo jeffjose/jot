@@ -205,15 +205,14 @@ impl Mobile {
             let mut order: Vec<u64> = self.current.into_iter().collect();
             order.extend(self.all_terms().into_iter().filter(|p| Some(*p) != self.current));
             let mut hits = Vec::new();
-            'all: for id in order {
+            for id in order {
+                if hits.len() >= 40 {
+                    break;
+                }
                 let Some(t) = self.terms.get(&id) else { continue };
-                for line in t.vt.plain_lines().into_iter().rev() {
-                    if line.to_lowercase().contains(q) {
-                        hits.push((id, line.trim().to_string()));
-                        if hits.len() >= 40 {
-                            break 'all;
-                        }
-                    }
+                let remain = 40 - hits.len();
+                for line in t.vt.plain_lines_matching(q, remain) {
+                    hits.push((id, line));
                 }
             }
             self.out_cache = (q.to_string(), hits);

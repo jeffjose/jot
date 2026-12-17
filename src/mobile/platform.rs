@@ -11,12 +11,27 @@ fn with_env<T>(f: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JObject) -> jni::
     let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as *mut jni::sys::JavaVM) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr() as jni::sys::jobject) };
-    let out = f(&mut env, &activity);
+    let out = env.with_local_frame(16, |env| f(env, &activity));
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_describe();
         let _ = env.exception_clear();
     }
     out.ok()
+}
+
+/// Reads an Android system property directly from libc without spawning `getprop`.
+#[cfg(target_os = "android")]
+pub(crate) fn android_prop(name: &std::ffi::CStr) -> Option<String> {
+    extern "C" {
+        fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+    }
+    let mut buf = [0u8; 92];
+    let n = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char) };
+    if n > 0 {
+        std::str::from_utf8(&buf[..n as usize]).ok().map(|s| s.to_string())
+    } else {
+        None
+    }
 }
 
 /// Text put on the clipboard: true if it is there.
@@ -196,7 +211,7 @@ pub fn says_copied() -> bool {
         use std::sync::OnceLock;
         static SDK: OnceLock<i32> = OnceLock::new();
         let sdk = *SDK.get_or_init(|| {
-            std::process::Command::new("getprop").arg("ro.build.version.sdk").output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0)
+            android_prop(c"ro.build.version.sdk").and_then(|s| s.trim().parse().ok()).unwrap_or(0)
         });
         sdk >= 33
     }

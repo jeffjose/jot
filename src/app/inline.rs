@@ -7,7 +7,7 @@
 use super::*;
 
 /// What is being renamed.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Target {
     Terminal(usize, u64),
     /// A terminal renamed in its pane's header, where its name goes.
@@ -84,7 +84,7 @@ impl App {
         self.inline = Some(Inline { target, field, at: None, side: false });
         self.menu = None;
         self.full = true;
-        self.foot_said.clear();
+        self.foot_said = 0;
         self.redraw();
     }
 
@@ -126,7 +126,7 @@ impl App {
             self.clip_set(s, false);
         }
         self.full = true;
-        self.foot_said.clear();
+        self.foot_said = 0;
         self.redraw();
     }
 
@@ -134,7 +134,7 @@ impl App {
     pub(super) fn inline_done(&mut self, keep: bool) {
         let Some(i) = self.inline.take() else { return };
         self.full = true;
-        self.foot_said.clear();
+        self.foot_said = 0;
         if keep {
             let name = i.field.string().trim().to_string();
             match i.target {
@@ -164,7 +164,7 @@ impl App {
                     i.field.place(at, false);
                 }
                 self.full = true;
-                self.foot_said.clear();
+                self.foot_said = 0;
                 self.redraw();
                 true
             }

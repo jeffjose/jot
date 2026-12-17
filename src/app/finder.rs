@@ -146,12 +146,47 @@ unsafe fn find_byte_avx2(haystack: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn find_byte_neon(haystack: &[u8], needle: u8) -> Option<usize> {
+    use std::arch::aarch64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    let vn = vdupq_n_u8(needle);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let v = vld1q_u8(ptr.add(i));
+        let eq = vceqq_u8(v, vn);
+        if vmaxvq_u8(eq) != 0 {
+            for k in 0..16 {
+                if *ptr.add(i + k) == needle {
+                    return Some(i + k);
+                }
+            }
+        }
+        i += 16;
+    }
+    while i < len {
+        if *ptr.add(i) == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 #[inline]
 pub(crate) fn find_byte_fast(haystack: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         if haystack.len() >= 32 && has_avx2() {
             return unsafe { find_byte_avx2(haystack, needle) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if haystack.len() >= 16 {
+            return unsafe { find_byte_neon(haystack, needle) };
         }
     }
     haystack.iter().position(|&b| b == needle)
@@ -317,13 +352,15 @@ unsafe fn count_ascii_ci_avx2(haystack: &[u8], needle: &[u8], first: u8, first_a
 }
 
 /// Baseline SSE2 16-byte ASCII case-insensitive search (always available on x86_64,
-/// handles 16..31-byte spans and non-AVX2 CPUs with zero runtime feature checks).
+/// handles 16..159-byte spans and non-AVX2 CPUs with zero runtime feature checks
+/// and zero `vzeroupper` transition overhead).
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(always)]
 unsafe fn find_ascii_ci_sse2(haystack: &[u8], needle: &[u8], first: u8, first_alpha: bool) -> Option<usize> {
     use std::arch::x86_64::*;
     let nlen = needle.len();
     let end = haystack.len() - nlen;
+    let span = end + 1;
     let ptr = haystack.as_ptr();
     let vfirst = _mm_set1_epi8(first as i8);
     let vmask_f = _mm_set1_epi8(if first_alpha { 0x20 } else { 0x00 });
@@ -350,12 +387,85 @@ unsafe fn find_ascii_ci_sse2(haystack: &[u8], needle: &[u8], first: u8, first_al
     }
 
     let mut i = 0usize;
-    while i + 16 <= end + 1 {
+    while i + 32 <= span {
+        let cf0 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(i) as *const __m128i), vmask_f), vfirst);
+        let cl0 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(i + last_off) as *const __m128i), vmask_l), vlast);
+        let m0 = _mm_and_si128(cf0, cl0);
+        let cf1 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(i + 16) as *const __m128i), vmask_f), vfirst);
+        let cl1 = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128(ptr.add(i + 16 + last_off) as *const __m128i), vmask_l), vlast);
+        let m1 = _mm_and_si128(cf1, cl1);
+        if _mm_movemask_epi8(_mm_or_si128(m0, m1)) != 0 {
+            let mut mask0 = _mm_movemask_epi8(m0) as u32;
+            while mask0 != 0 {
+                let at = i + mask0.trailing_zeros() as usize;
+                if nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off]) {
+                    return Some(at);
+                }
+                mask0 &= mask0 - 1;
+            }
+            let mut mask1 = _mm_movemask_epi8(m1) as u32;
+            while mask1 != 0 {
+                let at = i + 16 + mask1.trailing_zeros() as usize;
+                if nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off]) {
+                    return Some(at);
+                }
+                mask1 &= mask1 - 1;
+            }
+        }
+        i += 32;
+    }
+    while i + 16 <= span {
         check16!(i);
         i += 16;
     }
-    if i <= end {
-        check16!(end + 1 - 16);
+    if i < span {
+        check16!(span - 16);
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn find_ascii_ci_neon(haystack: &[u8], needle: &[u8], first: u8, first_alpha: bool) -> Option<usize> {
+    use std::arch::aarch64::*;
+    let nlen = needle.len();
+    let span = haystack.len() - nlen + 1;
+    let ptr = haystack.as_ptr();
+    let vfirst = vdupq_n_u8(first);
+    let vmask_f = vdupq_n_u8(if first_alpha { 0x20 } else { 0x00 });
+    let last_off = nlen - 1;
+    let last = needle[last_off].to_ascii_lowercase();
+    let vlast = vdupq_n_u8(last);
+    let vmask_l = vdupq_n_u8(if last.is_ascii_lowercase() { 0x20 } else { 0x00 });
+    let first_mask = if first_alpha { 0x20u8 } else { 0x00u8 };
+    let last_mask = if last.is_ascii_lowercase() { 0x20u8 } else { 0x00u8 };
+
+    let mut i = 0usize;
+    while i + 16 <= span {
+        let cf = vceqq_u8(vorrq_u8(vld1q_u8(ptr.add(i)), vmask_f), vfirst);
+        let cl = vceqq_u8(vorrq_u8(vld1q_u8(ptr.add(i + last_off)), vmask_l), vlast);
+        let both = vandq_u8(cf, cl);
+        if vmaxvq_u8(both) != 0 {
+            for k in 0..16 {
+                let at = i + k;
+                if (*ptr.add(at) | first_mask) == first
+                    && (*ptr.add(at + last_off) | last_mask) == last
+                    && (nlen <= 2 || haystack[at + 1..at + last_off].eq_ignore_ascii_case(&needle[1..last_off]))
+                {
+                    return Some(at);
+                }
+            }
+        }
+        i += 16;
+    }
+    while i < span {
+        if (*ptr.add(i) | first_mask) == first
+            && (*ptr.add(i + last_off) | last_mask) == last
+            && (nlen <= 2 || haystack[i + 1..i + last_off].eq_ignore_ascii_case(&needle[1..last_off]))
+        {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -376,20 +486,32 @@ pub(crate) fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let span = haystack.len() - nlen + 1;
     #[cfg(target_arch = "x86_64")]
     {
-        if span >= 32 && has_avx2() {
+        if span >= 16 {
+            if span < 48 || !has_avx2() {
+                return unsafe { find_ascii_ci_sse2(haystack, needle, first, first_alpha) };
+            }
             return unsafe { find_ascii_ci_avx2(haystack, needle, first, first_alpha) };
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
         if span >= 16 {
-            return unsafe { find_ascii_ci_sse2(haystack, needle, first, first_alpha) };
+            return unsafe { find_ascii_ci_neon(haystack, needle, first, first_alpha) };
         }
     }
     let _ = span;
     let end = haystack.len() - nlen;
+    let first_mask = if first_alpha { 0x20u8 } else { 0x00u8 };
+    let last_off = nlen - 1;
+    let last = needle[last_off].to_ascii_lowercase();
+    let last_mask = if last.is_ascii_lowercase() { 0x20u8 } else { 0x00u8 };
     let mut i = 0;
     while i <= end {
-        let b = haystack[i];
-        let matched = if first_alpha { (b | 0x20) == first } else { b == first };
-        if matched && (nlen == 1 || haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])) {
+        if (haystack[i] | first_mask) == first
+            && (nlen == 1
+                || ((haystack[i + last_off] | last_mask) == last
+                    && (nlen == 2 || haystack[i + 1..i + last_off].eq_ignore_ascii_case(&needle[1..last_off]))))
+        {
             return Some(i);
         }
         i += 1;
@@ -411,40 +533,36 @@ pub(crate) fn find_in(text: &str, q: &str) -> Option<(usize, usize)> {
     t.find(&q).map(|at| (at, at + q.len()))
 }
 
-/// Approximate English/code byte frequency rank (lower = rarer, better SIMD anchor).
+/// Approximate English/code byte frequency rank table (lower = rarer, better SIMD anchor).
+const FREQ_RANK: [u8; 256] = {
+    let mut t = [70u8; 256];
+    t[b' ' as usize] = 255;
+    let mut d = b'0';
+    while d <= b'9' {
+        t[d as usize] = 135;
+        d += 1;
+    }
+    let letters: &[(u8, u8)] = &[
+        (b'e', 240), (b't', 220), (b'a', 210), (b'o', 205), (b'i', 200),
+        (b'n', 195), (b's', 190), (b'r', 185), (b'h', 170), (b'l', 160),
+        (b'd', 155), (b'c', 145), (b'u', 140), (b'm', 130), (b'p', 125),
+        (b'f', 120), (b'g', 115), (b'w', 110), (b'y', 105), (b'b', 100),
+        (b'v', 80),  (b'k', 60),  (b'x', 50),  (b'j', 40),  (b'q', 30),
+        (b'z', 25),
+    ];
+    let mut k = 0;
+    while k < letters.len() {
+        let (ch, rank) = letters[k];
+        t[ch as usize] = rank;
+        t[(ch - 32) as usize] = rank;
+        k += 1;
+    }
+    t
+};
+
 #[inline(always)]
 const fn byte_freq_rank(b: u8) -> u8 {
-    match b.to_ascii_lowercase() {
-        b' ' => 255,
-        b'e' => 240,
-        b't' => 220,
-        b'a' => 210,
-        b'o' => 205,
-        b'i' => 200,
-        b'n' => 195,
-        b's' => 190,
-        b'r' => 185,
-        b'h' => 170,
-        b'l' => 160,
-        b'd' => 155,
-        b'c' => 145,
-        b'u' => 140,
-        b'm' => 130,
-        b'p' => 125,
-        b'f' => 120,
-        b'g' => 115,
-        b'w' => 110,
-        b'y' => 105,
-        b'b' => 100,
-        b'0'..=b'9' => 135,
-        b'v' => 80,
-        b'k' => 60,
-        b'x' => 50,
-        b'j' => 40,
-        b'q' => 30,
-        b'z' => 25,
-        _ => 70,
-    }
+    FREQ_RANK[b as usize]
 }
 
 /// Picks the rarest 2-byte adjacent pair `(off, off + 1)` in `needle` (for `nlen >= 2`)

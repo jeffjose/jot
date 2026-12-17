@@ -550,6 +550,31 @@ pub fn score(name: &str, query: &str, loose: bool) -> Option<i32> {
         if !loose {
             return None;
         }
+        if nb.is_ascii() {
+            let mut ni = 0usize;
+            let mut gaps = 0i32;
+            for &qc in qb {
+                if qc.is_ascii_whitespace() {
+                    continue;
+                }
+                let ql = qc.to_ascii_lowercase();
+                let mask = if ql.is_ascii_lowercase() { 0x20u8 } else { 0x00u8 };
+                let mut found = false;
+                while ni < nb.len() {
+                    let b = nb[ni];
+                    ni += 1;
+                    if (b | mask) == ql {
+                        found = true;
+                        break;
+                    }
+                    gaps += 1;
+                }
+                if !found {
+                    return None;
+                }
+            }
+            return Some(100 - gaps - nb.len() as i32);
+        }
         let mut chars = name.chars();
         let mut gaps = 0i32;
         for &qc in qb {

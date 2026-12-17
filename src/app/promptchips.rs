@@ -567,9 +567,15 @@ pub fn fuzzy(q: &str, s: &str) -> Option<u8> {
     q.chars().all(|c| it.any(|x| x == c)).then_some(2)
 }
 
-#[inline]
+#[inline(always)]
 fn is_sep_byte(b: u8) -> bool {
-    matches!(b, b'/' | b'.' | b'-' | b'_' | b' ')
+    const SEP_MASK: u64 = (1u64 << (b' ' - b' '))
+        | (1u64 << (b'-' - b' '))
+        | (1u64 << (b'.' - b' '))
+        | (1u64 << (b'/' - b' '))
+        | (1u64 << (b'_' - b' '));
+    let d = b.wrapping_sub(b' ');
+    d < 64 && ((SEP_MASK >> d) & 1) != 0
 }
 
 /// Fast zero-alloc ASCII fzf alignment & score. `q_lower` must be pre-lowercased

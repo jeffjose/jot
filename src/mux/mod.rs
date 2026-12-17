@@ -748,8 +748,8 @@ fn old_sessions() -> Vec<(u32, PathBuf)> {
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let n = name.strip_suffix(".sock")?.parse().ok()?;
+            let os = e.file_name();
+            let n = os.to_str()?.strip_suffix(".sock")?.parse().ok()?;
             Some((n, e.path()))
         })
         .collect();
@@ -1381,7 +1381,7 @@ pub fn command(args: &[String]) -> i32 {
 
 /// A session on another machine reached: ssh's ends, ssh itself, and what
 /// the session holds for this window.
-type Reached = (std::process::ChildStdin, std::process::ChildStdout, std::process::Child, String, Vec<Held>);
+type Reached = (Box<dyn Write + Send>, Box<dyn Read + Send>, Option<std::process::Child>, String, Vec<Held>);
 
 /// This machine's session reached again, by its socket, after its server
 /// was swapped for a newer one: the window's ends of the connection, and
@@ -1401,69 +1401,78 @@ fn reach_local(again: bool, want: Vec<u64>) -> io::Result<(UnixStream, UnixStrea
 
 /// ssh to `host`, `jot bridge` there, and hello.
 fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
-    use std::process::{Command, Stdio};
-    // jot where the user put it: on the PATH, ~/.local/bin, or mise's.
-    let remote = "exec env PATH=\"$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$PATH\" jot bridge";
-    // Alive checks every 5 s, two missed: a dead connection is known in
-    // about ten seconds, and reached again.
-    // On a phone (jot on Android, first cut): no ssh. Android's own nc
-    // reaches `jot bridge` on the session's machine through a port the
-    // machine gives it (android/README.md); pairing and sign-in come later.
     #[cfg(target_os = "android")]
-    let mut cmd = {
-        let _ = remote;
-        let port = std::env::var("JOT_BRIDGE_PORT").unwrap_or_else(|_| "5690".into());
-        let mut c = Command::new("/system/bin/nc");
-        c.args(["127.0.0.1", port.as_str()]);
-        c
-    };
-    #[cfg(not(target_os = "android"))]
-    let mut cmd = {
-        let mut c = Command::new("ssh");
-        c.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", host, remote]);
-        c
-    };
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut w = child.stdin.take().unwrap();
-    let mut r = child.stdout.take().unwrap();
-    // What ssh or the far side says when it fails, kept for the error.
-    let said = Arc::new(Mutex::new(String::new()));
-    if let Some(mut e) = child.stderr.take() {
-        let said = said.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = e.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if let Ok(mut s) = said.lock() {
-                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
-                }
-            }
-        });
-    }
-    let failed = |e: io::Error| {
-        std::thread::sleep(Duration::from_millis(200));
-        let s = said.lock().map(|s| s.trim().to_string()).unwrap_or_default();
-        io::Error::new(e.kind(), if s.is_empty() { format!("{host}: {e}") } else { format!("{host}: {s}") })
-    };
-    let hello = w.write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode()).and_then(|_| read_frame(&mut r));
-    let f = match hello {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(failed(e));
+    {
+        // Direct loopback TCP to the forwarded `jot bridge` port: eliminates
+        // spawning `/system/bin/nc`, its extra pipes/copies, and enables TCP_NODELAY.
+        let port: u16 = std::env::var("JOT_BRIDGE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5690);
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port))
+            .map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))?;
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let hello = s
+            .write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode())
+            .and_then(|_| read_frame(&mut s));
+        let f = hello.map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))?;
+        let _ = s.set_read_timeout(None);
+        let r = s.try_clone()?;
+        match ToClient::decode(&f) {
+            Ok(ToClient::Welcome { layout, panes }) => Ok((Box::new(s), Box::new(r), None, layout, panes)),
+            Ok(ToClient::Refused { why }) => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot ({why})"))),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot"))),
         }
-    };
-    match ToClient::decode(&f) {
-        Ok(ToClient::Welcome { layout, panes }) => Ok((w, r, child, layout, panes)),
-        Ok(ToClient::Refused { why }) => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot ({why})"))),
-        _ => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot"))),
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use std::process::{Command, Stdio};
+        // jot where the user put it: on the PATH, ~/.local/bin, or mise's.
+        let remote = "exec env PATH=\"$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$PATH\" jot bridge";
+        // Alive checks every 5 s, two missed: a dead connection is known in
+        // about ten seconds, and reached again.
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", host, remote]);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut w = child.stdin.take().unwrap();
+        let mut r = child.stdout.take().unwrap();
+        // What ssh or the far side says when it fails, kept for the error.
+        let said = Arc::new(Mutex::new(String::new()));
+        if let Some(mut e) = child.stderr.take() {
+            let said = said.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = e.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut s) = said.lock() {
+                        s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
+            });
+        }
+        let failed = |e: io::Error| {
+            std::thread::sleep(Duration::from_millis(200));
+            let s = said.lock().map(|s| s.trim().to_string()).unwrap_or_default();
+            io::Error::new(e.kind(), if s.is_empty() { format!("{host}: {e}") } else { format!("{host}: {s}") })
+        };
+        let hello = w.write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode()).and_then(|_| read_frame(&mut r));
+        let f = match hello {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failed(e));
+            }
+        };
+        match ToClient::decode(&f) {
+            Ok(ToClient::Welcome { layout, panes }) => Ok((Box::new(w), Box::new(r), Some(child), layout, panes)),
+            Ok(ToClient::Refused { why }) => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot ({why})"))),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot"))),
+        }
     }
 }
 
@@ -1480,8 +1489,8 @@ impl Client {
         let (w, r, child, layout, panes) = reach(host, again, want)?;
         let (tx, rx) = channel();
         let h = hear.clone();
-        std::thread::Builder::new().name("mux".into()).spawn(move || listen(Box::new(r), tx, h))?;
-        let client = Client { writer: Mutex::new(Box::new(w)), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(Some(child)), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
+        std::thread::Builder::new().name("mux".into()).spawn(move || listen(r, tx, h))?;
+        let client = Client { writer: Mutex::new(w), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(child), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
         Ok(Attached { client: Arc::new(client), layout, panes, notes: Vec::new(), fresh: false })
     }
 
@@ -1570,7 +1579,7 @@ impl Client {
                 // Another machine by ssh; this one's by its socket (its server
                 // swapped for a newer one, `jot restart`).
                 let reached = match &host {
-                    Some(host) => reach(host, again, want).map(|(w, r, child, _, panes)| (Box::new(w) as Box<dyn Write + Send>, Box::new(r) as Box<dyn Read + Send>, Some(child), panes)),
+                    Some(host) => reach(host, again, want).map(|(w, r, child, _, panes)| (w, r, child, panes)),
                     None => reach_local(again, want).map(|(w, r, panes)| (Box::new(w) as Box<dyn Write + Send>, Box::new(r) as Box<dyn Read + Send>, None, panes)),
                 };
                 match reached {

@@ -155,15 +155,15 @@ impl Mobile {
 
     /// The lines of the terminal shown that have what Find has, the latest
     /// first: read once per query.
-    fn tfind_hits(&mut self) -> Vec<String> {
-        let q = self.tfind.trim().to_lowercase();
+    pub(super) fn tfind_hits(&mut self) -> Vec<String> {
+        let q = self.tfind.trim();
         let Some(id) = self.current else { return Vec::new() };
         if q.is_empty() {
             return Vec::new();
         }
-        let key = format!("{id}\u{0}{q}");
+        let key = format!("{id}\u{0}{}", q.to_lowercase());
         if self.tfind_cache.0 != key {
-            let hits = self.terms.get(&id).map(|t| t.vt.plain_lines().into_iter().rev().filter(|l| l.to_lowercase().contains(&q)).take(60).map(|l| l.trim().to_string()).collect()).unwrap_or_default();
+            let hits = self.terms.get(&id).map(|t| t.vt.plain_lines_matching(q, 60)).unwrap_or_default();
             self.tfind_cache = (key, hits);
         }
         self.tfind_cache.1.clone()

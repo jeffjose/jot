@@ -198,8 +198,12 @@ impl Mobile {
 
     /// The settings that have what is typed.
     fn settings_found(&self) -> Vec<(SetPage, &'static str)> {
-        let q = self.set_query.trim().to_lowercase();
-        LINES.iter().copied().filter(|(p, name)| name.to_lowercase().contains(&q) || p.title().to_lowercase().contains(&q)).collect()
+        let q = self.set_query.trim();
+        LINES
+            .iter()
+            .copied()
+            .filter(|(p, name)| crate::app::finder::find_in(name, q).is_some() || crate::app::finder::find_in(p.title(), q).is_some())
+            .collect()
     }
 
     /// The terminal's text a step larger (1) or smaller (-1), kept.
@@ -320,11 +324,11 @@ impl Mobile {
         let mut y;
         let (body_h, sub_h, label_h) = (self.ty.body.height, self.ty.sub.height, self.ty.label.height);
         if self.set_page == SetPage::Top {
-            // The top page: a big title, then the search.
-            let mut title = crate::font::ui_font(&self.config.ui_font_family, 28.0 * scale);
+            // The top page: a big title, then the search (uses pre-built `ty.title_lg`).
             let ty = top + d(14.0);
-            self.canvas.text(&mut title, "Settings", (x + d(20.0)) as f32, ty, c.text, page);
-            y = ty + title.height + d(12.0);
+            let title_h = self.ty.title_lg.height;
+            self.canvas.text(&mut self.ty.title_lg, "Settings", (x + d(20.0)) as f32, ty, c.text, page);
+            y = ty + title_h + d(12.0);
             let field = Rect { x: x + d(16.0), y, w: w - d(32.0), h: d(44.0) };
             self.canvas.round_fill(field, d(22.0), mix(ground, c.text, 22), 255);
             let ib = Rect { x: field.x + d(12.0), y: field.y, w: d(22.0), h: field.h };
@@ -345,21 +349,21 @@ impl Mobile {
             y += field.h + d(4.0);
             // Back, in the corner, to leave.
             let b = d(44.0);
-            let close = Rect { x: x + w - d(8.0) - b, y: ty + (title.height - b) / 2, w: b, h: b };
+            let close = Rect { x: x + w - d(8.0) - b, y: ty + (title_h - b) / 2, w: b, h: b };
             self.canvas.icon_in(icons::CLOSE, close, d(20.0), c.dim);
             self.hits.push((close, Hit::Set(SetHit::Back)));
         } else {
-            // A topic: ‹ Settings, then its title.
+            // A topic: ‹ Settings, then its title (uses pre-built `ty.title_md`).
             let b = d(40.0);
             let back = Rect { x: x + d(8.0), y: top + (bar_h - b) / 2, w: b, h: b };
             self.canvas.icon_in(icons::CHEVRON_LEFT, back, d(20.0), c.text);
             let bty = top + (bar_h - body_h) / 2;
             self.canvas.text(&mut self.ty.body, "Settings", (back.x + back.w) as f32, bty, c.dim, page);
             self.hits.push((Rect { x, y: top, w: d(170.0), h: bar_h }, Hit::Set(SetHit::Back)));
-            let mut big = crate::font::ui_font(&self.config.ui_font_family, 24.0 * scale);
             y = top + bar_h + d(2.0);
-            self.canvas.text(&mut big, self.set_page.title(), (x + d(20.0)) as f32, y, c.text, page);
-            y += big.height + d(8.0);
+            let big_h = self.ty.title_md.height;
+            self.canvas.text(&mut self.ty.title_md, self.set_page.title(), (x + d(20.0)) as f32, y, c.text, page);
+            y += big_h + d(8.0);
         }
         let card = mix(ground, c.text, 16);
         let pad = d(16.0);

@@ -1504,3 +1504,212 @@ fn bench_round5() {
 
     println!("======================================================================================\n");
 }
+
+/// Android / Mobile benchmark suite (1080x2400 @ 3.0x HiDPI, grayscale fonts, mobile UI & runtime).
+/// Run with:
+///   taskset -c 0-15 cargo test --release --bin jot bench_android -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore]
+fn bench_android() {
+    use crate::mobile::bench_hooks as mb;
+
+    println!("\n==================== JOT ANDROID / MOBILE BENCHMARK (1080x2400 @ 3x) ====================");
+
+    let ansi = sample_ansi_screen(120, 40);
+    let mut m = mb::new_phone(1080, 2400, 3.0);
+    mb::seed_fleet(&mut m, &ansi, 2500);
+
+    // 1. Page transition blend (into + out) at 1080x2400
+    let trans_ms = measure_median(3, 15, || {
+        let a = mb::bench_page_blend(&mut m, true);
+        let b = mb::bench_page_blend(&mut m, false);
+        black_box(a ^ b);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID TRANS    page_blend_1080x2400 (into+out): {:8.3} ms", trans_ms);
+
+    // 2. Terminal draw @ 3x dirty (new ANSI output)
+    let term_dirty_ms = measure_median(3, 15, || {
+        let v = mb::bench_draw_terminal(&mut m, Some(b"\x1b[32mINFO\x1b[0m frame ok #3E63DD\r\n"));
+        black_box(v);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID TERMINAL draw_term_3x_dirty (1080x2400):  {:8.3} ms", term_dirty_ms);
+
+    // 3. Terminal draw @ 3x static (no VT change, e.g. overlay/swipe animation)
+    let _ = mb::bench_draw_terminal(&mut m, None);
+    let term_static_ms = measure_median(3, 15, || {
+        let v = mb::bench_draw_terminal(&mut m, None);
+        black_box(v);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID TERMINAL draw_term_3x_static (1080x2400): {:8.3} ms", term_static_ms);
+
+    // 4. fit_stretch on 40 realistic wide 120-col lines squeezed to 46 cols
+    {
+        let mk = |s: &str| -> Vec<Cell> { s.chars().map(|ch| Cell { ch, ..Default::default() }).collect() };
+        let samples = [
+            mk(&format!("{} woodwind > jot {}", "─".repeat(80), "─".repeat(20))),
+            mk(&format!("│ > Claude Code editing src/canvas.rs{}│", " ".repeat(75))),
+            mk(&format!("  ~/scripts/jot{}main  3.2s  ✓", " ".repeat(82))),
+            mk("The landing page shows all active workspaces and recent terminals cleanly without truncation."),
+        ];
+        let lines: Vec<Vec<Cell>> = (0..40).map(|i| samples[i % samples.len()].clone()).collect();
+        let fit_ms = measure_median(5, 30, || {
+            black_box(mb::bench_fit_stretch(&lines, 46));
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("ANDROID TERMINAL fit_stretch (40 wide lines):     {:8.3} ms", fit_ms);
+    }
+
+    // 5. Home list draw @ 3x (24 terms across 6 workspaces)
+    let home_ms = measure_median(3, 15, || {
+        black_box(mb::bench_draw_home(&mut m, ""));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID HOME     draw_home_3x (24 terms, 6 ws):   {:8.3} ms", home_ms);
+
+    // 6. Home list draw with active filter query
+    let home_filter_ms = measure_median(3, 15, || {
+        black_box(mb::bench_draw_home(&mut m, "kernel"));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID HOME     draw_home_filter (24 terms):     {:8.3} ms", home_filter_ms);
+
+    // 7. Settings page draw @ 3x
+    let settings_ms = measure_median(3, 15, || {
+        black_box(mb::bench_draw_settings(&mut m));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID SETTINGS draw_settings_3x (1080x2400):    {:8.3} ms", settings_ms);
+
+    // 8. Long-press pane menu (2000-line command output) + 1 draw frame
+    let menu_ms = measure_median(3, 15, || {
+        black_box(mb::bench_pane_menu_and_draw(&mut m));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID MENU     pane_menu_2000_sb (press+draw):  {:8.3} ms", menu_ms);
+
+    // 9. Answers parser (500x Claude menu + 500x plain terminal lines)
+    {
+        let to_lines = |s: &str| -> Vec<Vec<char>> { s.lines().map(|l| l.chars().collect()).collect() };
+        let menu_lines = to_lines(
+            "Building jot...\n\nDo you want to proceed?\n❯ 1. Yes, run tests now\n  2. Yes, and remember for this session\n  3. No, let me edit first\n\n",
+        );
+        let plain_lines = to_lines(
+            "compiling jot v0.4.0\nfinished release target in 1.2s\nrunning 84 tests\ntest result: ok. 84 passed; 0 failed\nuser@woodwind:~/scripts/jot$ \n",
+        );
+        let ans_ms = measure_median(5, 30, || {
+            let mut sum = 0usize;
+            for _ in 0..500 {
+                sum += mb::bench_answers(&menu_lines, &plain_lines);
+            }
+            black_box(sum);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("ANDROID ANSWERS  choices_parse (1000x):           {:8.3} ms", ans_ms);
+    }
+
+    // 10. Fling velocity + OverScroller spline (1000x)
+    let fling_ms = measure_median(5, 30, || {
+        let mut sum = 0.0f32;
+        for _ in 0..1000 {
+            sum += mb::bench_fling(&mut m);
+        }
+        black_box(sum);
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID FLING    spline_velocity (1000x):         {:8.3} ms", fling_ms);
+
+    // 11. Terminal page Find across 2500-line scrollback
+    let tfind_ms = measure_median(3, 15, || {
+        black_box(mb::bench_tfind(&mut m, "gpu_upload"));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID TERMPAGE tfind_search (2.5k sb):          {:8.3} ms", tfind_ms);
+
+    // 12. Present damage diff + shown update (1080x2400, 1 dirty row)
+    let present_ms = measure_median(3, 15, || {
+        black_box(mb::bench_present_damage_diff(&mut m));
+    })
+    .as_secs_f64()
+        * 1000.0;
+    println!("ANDROID PRESENT  damage_diff_1080x2400 (1 row):   {:8.3} ms", present_ms);
+
+    // 13-16. Android 3x Canvas microbenchmarks (1080x2400, grayscale fonts)
+    {
+        let mut cv = Canvas::new();
+        cv.resize(1080, 2400);
+        let clip = Rect { x: 0, y: 0, w: 1080, h: 2400 };
+        cv.fill(clip, 0x0E1015);
+
+        // 13. Grayscale glyph blit @ 3x (46x40 terminal grid)
+        let mut f_gray = Fonts::new(&default_choice(None), 3.0);
+        let (cw, ch) = (f_gray.cell_w, f_gray.cell_h);
+        let chars: Vec<char> = "pub fn render_frame(x: i32) -> Result<u32> { return Ok(42); }".chars().collect();
+        let gray_blit_ms = measure_median(3, 20, || {
+            for r in 0..40usize {
+                let y = 140 + r as i32 * ch;
+                for c in 0..46usize {
+                    let ch_c = chars[(r * 7 + c) % chars.len()];
+                    let g = f_gray.glyph(ch_c, 0);
+                    cv.glyph(g, c as i32 * cw, y, 0xE6E6E8, clip);
+                }
+            }
+            black_box(cv.pixels[500 * 1080 + 500]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("ANDROID CANVAS   gray_glyph_blit_3x (46x40):      {:8.3} ms", gray_blit_ms);
+
+        // 14. Full-screen 1080x2400 scrim blend (alpha=140)
+        let scrim_ms = measure_median(3, 20, || {
+            cv.round_fill(clip, 0, 0x000000, 140);
+            black_box(cv.pixels[1200 * 1080 + 540]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("ANDROID CANVAS   scrim_1080x2400 (alpha=140):     {:8.3} ms", scrim_ms);
+
+        // 15. Workspace glass icons (40x 48px/60px icon_gradient)
+        let icons_list = crate::canvas::icons::WORKSPACE;
+        let glass_ms = measure_median(3, 20, || {
+            for i in 0..40usize {
+                let sz = if i % 2 == 0 { 48 } else { 60 };
+                let x = 40 + (i as i32 % 8) * 120;
+                let y = 200 + (i as i32 / 8) * 120;
+                cv.icon_gradient(icons_list[i % icons_list.len()], sz, x, y, 0x7AA2F7, 0x3E63DD, true, clip);
+            }
+            black_box(cv.pixels[220 * 1080 + 60]);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("ANDROID CANVAS   icon_gradient_3x (40x 48/60px):  {:8.3} ms", glass_ms);
+
+        // 16. UI text grayscale @ 3x (100 labels, 48px)
+        let mut ui_3x = crate::font::ui_font(crate::font::INTERFACE_DEFAULT, 48.0);
+        let ui_gray_ms = measure_median(3, 20, || {
+            let mut sum = 0i32;
+            for i in 0..100 {
+                sum += cv.text_fit(&mut ui_3x, "woodwind · ~/scripts/jot/src/mobile/draw.rs — claude", 60, (i * 22) % 2300, 720, 0xE6E6E8, clip);
+            }
+            black_box(sum);
+        })
+        .as_secs_f64()
+            * 1000.0;
+        println!("ANDROID CANVAS   ui_text_gray_3x (100 labels):    {:8.3} ms", ui_gray_ms);
+    }
+
+    println!("=========================================================================================\n");
+}

@@ -11,7 +11,7 @@ use super::*;
 use crate::canvas::icons;
 
 /// What can be pressed in the bar.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TitleHit {
     /// The sidebar, shown or tucked away: here, where it never moves.
     Sidebar,
@@ -49,8 +49,8 @@ pub struct TitleBar {
     pub(super) hits: Vec<(Rect, TitleHit)>,
     /// The button under the pointer.
     lit: Option<TitleHit>,
-    /// What it said when last drawn: drawn again when that changes.
-    said: String,
+    /// Signature hash of what it said when last drawn: drawn again when that changes.
+    said: u64,
     /// When it was last pressed, for a double click.
     pressed: Option<Instant>,
     /// A tab held: its workspace (by id), where it was pressed, whether
@@ -128,7 +128,7 @@ struct Slide {
 /// How wide the tabs are: each, and how many of the first are a pixel wider,
 /// so that all of them end just where they should (rounded off alone, a few
 /// pixels went at each click, and the + or the × from under the pointer).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Widths {
     each: i32,
     more: i32,
@@ -237,25 +237,64 @@ impl App {
         // foot bar, the workspace is said here after all.
         let once = self.foot_h() > 0;
         let looking = if once && !tabs { self.title_looking() } else { None };
-        // The tabs' say: each workspace's name, color, draft; a name being
-        // typed; the machine.
-        let tab_said = if tabs {
-            let set = self.tab_set(self.foot_machine());
-            let drafts: Vec<bool> = set.iter().map(|(d, ..)| matches!(d, super::foot::FootDot::Here(wi) if self.is_draft(*wi))).collect();
-            let typing = self.inline.as_ref().map(|i| (i.target, i.field.string(), i.field.selection()));
-            let waiting: Vec<bool> = (0..self.workspaces.len()).map(|wi| self.ws_waiting(wi)).collect();
-            // A slide under way: drawn every frame until it is done.
-            let sliding = self.title.anim.as_ref().filter(|s| s.at.elapsed() < TAB_SLIDE).map(|s| s.at.elapsed().as_millis());
-            format!("{set:?}{drafts:?}{typing:?}{}{}{waiting:?}{}{:?}{sliding:?}", self.current, self.machine_name(self.foot_machine()), self.title.scroll, self.title.frozen)
-        } else {
-            String::new()
+        // Zero-alloc signature hash of everything that affects the title bar.
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            folder.hash(&mut h);
+            accent.hash(&mut h);
+            mark.hash(&mut h);
+            maximized.hash(&mut h);
+            self.title.lit.hash(&mut h);
+            self.canvas.width.hash(&mut h);
+            open_down.hash(&mut h);
+            looking.hash(&mut h);
+            tabs.hash(&mut h);
+            if tabs {
+                let set = self.tab_set(self.foot_machine());
+                set.len().hash(&mut h);
+                for (d, n, c) in &set {
+                    d.hash(&mut h);
+                    n.hash(&mut h);
+                    c.hash(&mut h);
+                    let draft = matches!(d, super::foot::FootDot::Here(wi) if self.is_draft(*wi));
+                    draft.hash(&mut h);
+                }
+                if let Some(i) = &self.inline {
+                    true.hash(&mut h);
+                    i.target.hash(&mut h);
+                    i.field.text.hash(&mut h);
+                    i.field.selection().hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
+                self.workspaces.len().hash(&mut h);
+                for wi in 0..self.workspaces.len() {
+                    self.ws_waiting(wi).hash(&mut h);
+                }
+                let sliding = self.title.anim.as_ref().filter(|s| s.at.elapsed() < TAB_SLIDE).map(|s| s.at.elapsed().as_millis());
+                sliding.hash(&mut h);
+                self.current.hash(&mut h);
+                self.machine_name(self.foot_machine()).hash(&mut h);
+                self.title.scroll.hash(&mut h);
+                self.title.frozen.hash(&mut h);
+            }
+            self.cur_theme.bg.hash(&mut h);
+            self.title.drag.filter(|d| d.2).map(|_| self.pointer.0).hash(&mut h);
+            self.transfers_said().hash(&mut h);
+            self.transfers.open.hash(&mut h);
+            self.update.ready.hash(&mut h);
+            self.update.restarting.hash(&mut h);
+            self.panel.v.up.hash(&mut h);
+            self.roamer_dot().hash(&mut h);
+            (self.roam_beside() || self.roam_over()).hash(&mut h);
+            h.finish().max(1)
         };
-        let said = format!("{name}\0{folder}\0{accent}\0{mark:?}\0{maximized}\0{:?}\0{}\0{open_down}\0{looking:?}\0{tab_said}\0{}\0{:?}\0{:?}{}\0{:?}{}", self.title.lit, self.canvas.width, self.cur_theme.bg, self.title.drag.filter(|d| d.2).map(|_| self.pointer.0), self.transfers_said(), self.transfers.open, self.update.ready, self.update.restarting);
-        let said = format!("{said}\0{}{:?}{}", self.panel.v.up, self.roamer_dot(), self.roam_beside() || self.roam_over());
-        if !full && said == self.title.said {
+        if !full && sig == self.title.said {
             return;
         }
-        self.title.said = said;
+        self.title.said = sig;
         let c = self.cur_theme.chrome();
         let scale = self.scale;
         let px = move |v: f32| (v * scale).round() as i32;

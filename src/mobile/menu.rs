@@ -17,6 +17,8 @@ pub(crate) enum MenuAct {
     Rename(u64),
     /// Copy this, and say so in a word.
     Copy(String, &'static str),
+    /// Lazily copy a command's output only when tapped (avoids 2,000-row scan on long press).
+    CopyOutput(u64, usize),
     /// A new terminal in this folder.
     NewIn(String),
     /// Type this into the terminal shown.
@@ -110,7 +112,7 @@ impl Mobile {
         match menu {
             Some(m) => {
                 self.menu_armed = None;
-                self.sheet_of = SheetOf::Menu(m);
+                self.sheet_of = SheetOf::Menu(Rc::new(m));
                 self.sheet.go(true);
             }
             None => self.tap(x as f32, y as f32),
@@ -135,7 +137,7 @@ impl Mobile {
     /// A long press on the terminal: the desktop pane's right-click menu
     /// (Rename, Find, Copy output, Clear, Close…) less what a phone has no
     /// room for (splits, pop out), with the line held to copy.
-    fn pane_menu(&self, id: u64, line: String) -> Menu {
+    pub(super) fn pane_menu(&self, id: u64, line: String) -> Menu {
         let mut rows = Vec::new();
         if !line.trim().is_empty() {
             rows.push((icons::COPY, "Copy this line".to_string(), MenuAct::Copy(line.trim().to_string(), "Copied the line")));
@@ -144,7 +146,7 @@ impl Mobile {
         rows.push((icons::CLIPBOARD, "Paste".into(), MenuAct::Paste));
         let last = self.terms.get(&id).map_or(0, |t| t.commands.len());
         if last > 0 {
-            rows.push((icons::CLIPBOARD, "Copy output".into(), MenuAct::Copy(self.cmd_output_of(id, last - 1), "Copied its output")));
+            rows.push((icons::CLIPBOARD, "Copy output".into(), MenuAct::CopyOutput(id, last - 1)));
         }
         rows.push((icons::CLOSE, "Clear".into(), MenuAct::Clear));
         rows.push((icons::SEARCH, "Find".into(), MenuAct::Find));
@@ -208,7 +210,7 @@ impl Mobile {
             under: "A command it ran".into(),
             rows: vec![
                 (icons::COPY, "Copy".into(), MenuAct::Copy(line.clone(), "Copied")),
-                (icons::CLIPBOARD, "Copy its output".into(), MenuAct::Copy(self.cmd_output_of(id, i), "Copied its output")),
+                (icons::CLIPBOARD, "Copy its output".into(), MenuAct::CopyOutput(id, i)),
                 (icons::RESTART, "Run again".into(), MenuAct::Run(line.clone())),
                 (icons::ARROW_DOWN, "Go to it".into(), MenuAct::GoRow(row)),
             ],
@@ -249,6 +251,11 @@ impl Mobile {
             MenuAct::Copy(text, said) => {
                 let ok = !text.is_empty() && platform::copy(&text);
                 self.say(if ok { said } else { "Nothing to copy" });
+            }
+            MenuAct::CopyOutput(id, idx) => {
+                let text = self.cmd_output_of(id, idx);
+                let ok = !text.is_empty() && platform::copy(&text);
+                self.say(if ok { "Copied its output" } else { "Nothing to copy" });
             }
             MenuAct::NewIn(folder) => self.start("", &folder),
             MenuAct::Type(text) => self.send(text.as_bytes()),
@@ -308,7 +315,8 @@ impl Mobile {
 
     /// The menu, as a sheet: what was held, then its rows.
     pub(super) fn draw_menu(&mut self, p: f32) {
-        let SheetOf::Menu(m) = self.sheet_of.clone() else { return };
+        let SheetOf::Menu(m) = &self.sheet_of else { return };
+        let m = Rc::clone(m);
         let c = self.theme.chrome();
         let s = self.scale;
         let (w, h) = (self.canvas.width, self.canvas.height);
