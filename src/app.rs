@@ -4465,6 +4465,7 @@ impl App {
         let ring_w = self.px(1.5).max(1);
         // Path mode's cursor: a block, or thin while typing (pathmode.rs).
         let path_cur = self.path_cursor(id);
+        let path_ring = self.path_ring(id);
         let beam_w = self.px(2.0).max(2);
         let card_radius = self.card_radius();
         let has_float_btn = self.float_pane == Some(id);
@@ -4742,6 +4743,18 @@ impl App {
                     if *ring {
                         canvas.ring(r, chip_radius, ring_w, mix(dbg, tfg, 210));
                     }
+                }
+            }
+            // Path mode's path (pathmode.rs): a chip, ringed, wherever hover
+            // found it.
+            for s in path_ring.iter().filter(|s| s.y == y as i32) {
+                row_has_chips = true;
+                let x0 = (content.x + s.x0 as i32 * cw - chip_pad).max(left_edge);
+                let x1 = (content.x + (s.x1 as i32 + 1) * cw + chip_pad).min(right_edge);
+                if x1 > x0 {
+                    let r = Rect { x: x0, y: top + 1, w: x1 - x0, h: ch - 2 };
+                    canvas.round_fill(r, chip_radius, tfg, 34);
+                    canvas.ring(r, chip_radius, ring_w, mix(dbg, tfg, 210));
                 }
             }
             if let Some((py, px_, beam)) = path_cur.filter(|c| c.0 == y as i32) {

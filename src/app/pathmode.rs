@@ -9,11 +9,14 @@
 //! cursor; Esc, or path-escape typed quickly (jk), leaves it. Esc in path
 //! mode goes back to the line.
 //!
-//! jot keeps the path and its cursor; each change is put on the line as
-//! the popover does it: the path rubbed out from its end (where the shell's
-//! cursor stays) and typed again, quoted for the shell.
+//! The path is found as hover finds one (links.rs link_at), on the cell
+//! before the shell's cursor: no prompt marks needed, on another machine
+//! too. jot keeps the path and its cursor; each change is put on the line
+//! as the popover does it: the path rubbed out from its end (where the
+//! shell's cursor stays) and typed again, quoted for the shell.
 
-use super::promptchips::{quote_for, PromptLine};
+use super::links::Target;
+use super::promptchips::quote_for;
 use super::*;
 use std::path::PathBuf;
 
@@ -28,8 +31,9 @@ pub enum Stage {
 #[derive(Clone, Debug)]
 pub struct PathMode {
     pub pane: PaneId,
-    /// Where the path starts on the line, and how long it is there now.
-    pub start: usize,
+    /// Where the path starts on the screen (row from the top of the
+    /// scrollback, column), and how many cells it takes there now.
+    pub start: (u64, u16),
     pub raw_len: usize,
     /// The path as jot edits it, unquoted, and the cursor in it.
     pub text: Vec<char>,
@@ -42,6 +46,9 @@ pub struct PathMode {
     pub typed: Vec<(char, Instant)>,
     /// Its folder on this machine, for j k and Tab; none on another.
     pub cwd: Option<PathBuf>,
+    /// When the path was last typed again: until the shell has redrawn it,
+    /// its cursor is not yet where the path now ends.
+    pub put_at: Option<Instant>,
 }
 
 /// What a letter is to w b e: a word's, punctuation, or a space.
@@ -176,21 +183,86 @@ impl App {
         self.pchips.path.is_some()
     }
 
-    /// Backspace right after a chip: stopped there, unless that path was
-    /// passed (Esc at its bump) and is as it was.
-    pub(super) fn path_bump(&mut self, id: PaneId, line: &PromptLine) -> bool {
-        let Some(chip) = line.chips.iter().find(|c| c.end == line.cursor).cloned() else { return false };
-        let raw: String = line.text[chip.start..chip.end].iter().collect();
-        if self.pchips.passed.as_ref().is_some_and(|(p, s, r)| *p == id && *s == chip.start && *r == raw) {
+    /// Backspace in pane `id`: a path right before its cursor, as hover
+    /// finds one, stopped at (the speed bump). Ok: stopped; Err: why not
+    /// (for the debug log).
+    pub(super) fn path_bump(&mut self, id: PaneId) -> Result<(), String> {
+        let p = self.panes.get(&id).ok_or("no such pane")?;
+        if p.term.alt_screen() {
+            return Err("a full-screen program is up".into());
+        }
+        if p.shell.marked && !p.shell.at_prompt {
+            return Err("a command is running (the shell marks its prompts)".into());
+        }
+        let (cx, crow) = p.term.cursor_now();
+        if cx == 0 {
+            return Err("the cursor is at the row's start".into());
+        }
+        let (_, offset, _) = p.term.scrollbar();
+        let y = crow as i64 - offset as i64;
+        let link = self.link_at(id, cx - 1, y as i32).ok_or_else(|| format!("nothing hover knows at ({}, {crow})", cx - 1))?;
+        match &link.target {
+            Target::File(..) | Target::Folder(_) => {}
+            Target::Url(_) => return Err("hover finds a link there, not a path".into()),
+            Target::Text(_, kind) => return Err(format!("hover finds a {} there, not a path", kind.name())),
+        }
+        let (first, last) = (link.spans.first().ok_or("no cells")?, link.spans.last().ok_or("no cells")?);
+        if last.y as i64 != y || last.x1 + 1 != cx {
+            return Err(format!("the path hover finds ends at ({}, {}), not right before the cursor ({cx}, {crow})", last.x1, offset as i64 + last.y as i64));
+        }
+        let start = ((offset as i64 + first.y as i64) as u64, first.x0);
+        let raw = self.cells_text(id, start, link.spans.iter().map(|s| (s.x1 - s.x0 + 1) as usize).sum());
+        if self.pchips.passed.as_ref().is_some_and(|(pp, s, r)| *pp == id && *s == start && *r == raw) {
+            return Err("passed: Esc was pressed at this path's bump; ⌫ deletes until it changes".into());
+        }
+        // Its folder there, for j k and Tab: on this machine only.
+        let cwd = if link.machine == 0 { link.cwd.clone().or_else(|| self.panes.get(&id).and_then(|p| p.pty.cwd())) } else { None };
+        let text: Vec<char> = raw.trim_matches(['\'', '"']).chars().collect();
+        let vc = text.len().saturating_sub(1);
+        let raw_len = raw.chars().count();
+        self.pchips.path = Some(PathMode { pane: id, start, raw_len, text, vc, stage: Stage::Bump, pend: String::new(), undo: Vec::new(), typed: Vec::new(), cwd, put_at: None });
+        self.path_redraw(id);
+        Ok(())
+    }
+
+    /// The text of `n` cells of pane `id` from `start`, a row going on
+    /// into the next.
+    fn cells_text(&self, id: PaneId, start: (u64, u16), n: usize) -> String {
+        let Some(p) = self.panes.get(&id) else { return String::new() };
+        let cols = p.cols.max(1) as usize;
+        let mut out = String::new();
+        let mut chars = Vec::new();
+        let (mut row, mut col) = (start.0, start.1 as usize);
+        let mut left = n;
+        while left > 0 {
+            p.term.screen_row_chars(row, p.cols, &mut chars);
+            let take = (cols - col).min(left);
+            out.extend(chars.iter().skip(col).take(take));
+            left -= take;
+            row += 1;
+            col = 0;
+        }
+        out
+    }
+
+    /// The cell `k` cells on from the path's start, wrapping at the
+    /// pane's width.
+    fn path_cell_at(&self, m: &PathMode, k: usize) -> Option<(u64, u16)> {
+        let cols = self.panes.get(&m.pane)?.cols.max(1) as usize;
+        let at = m.start.1 as usize + k;
+        Some((m.start.0 + (at / cols) as u64, (at % cols) as u16))
+    }
+
+    /// Whether path mode's path is still where it was: its pane up, at its
+    /// prompt, the shell's cursor at the path's end.
+    fn path_holds(&self, m: &PathMode) -> bool {
+        let Some(p) = self.panes.get(&m.pane) else { return false };
+        if p.term.alt_screen() || (p.shell.marked && !p.shell.at_prompt) {
             return false;
         }
-        let remote = self.away(id);
-        let cwd = self.panes.get(&id).and_then(|p| p.pty.cwd()).filter(|_| !remote);
-        let text: Vec<char> = chip.value.chars().collect();
-        let vc = text.len().saturating_sub(1);
-        self.pchips.path = Some(PathMode { pane: id, start: chip.start, raw_len: chip.end - chip.start, text, vc, stage: Stage::Bump, pend: String::new(), undo: Vec::new(), typed: Vec::new(), cwd });
-        self.path_redraw(id);
-        true
+        let (cx, crow) = p.term.cursor_now();
+        // (Just typed again: the shell may not have redrawn it yet.)
+        m.put_at.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) || self.path_cell_at(m, m.raw_len) == Some((crow, cx))
     }
 
     fn path_redraw(&mut self, id: PaneId) {
@@ -225,6 +297,7 @@ impl App {
             self.pchips.path = None;
         } else if let Some(m) = self.pchips.path.as_mut() {
             m.raw_len = typed.chars().count();
+            m.put_at = Some(Instant::now());
             m.vc = m.vc.min(m.text.len().saturating_sub(1));
         }
         self.path_redraw(id);
@@ -241,8 +314,9 @@ impl App {
     pub(super) fn path_key(&mut self, event: &winit::event::KeyEvent) -> bool {
         let PhysicalKey::Code(code) = event.physical_key else { return false };
         let Some(m) = self.pchips.path.clone() else { return false };
-        // Its prompt gone (the command ran, a program took the screen).
-        if self.prompt_read(m.pane).is_none() || self.focused() != Some(m.pane) {
+        // Its path gone (the command ran, a program took the screen, the
+        // cursor moved off it).
+        if !self.path_holds(&m) || self.focused() != Some(m.pane) {
             self.path_leave();
             return false;
         }
@@ -270,8 +344,7 @@ impl App {
             return true;
         }
         // Not into it: passed (⌫ deletes as usual now), the key the shell's.
-        let raw_end = m.start + m.raw_len;
-        let raw: String = self.prompt_read(m.pane).map(|l| l.text[m.start..raw_end.min(l.text.len())].iter().collect()).unwrap_or_default();
+        let raw = self.cells_text(m.pane, m.start, m.raw_len);
         self.pchips.passed = Some((m.pane, m.start, raw));
         self.path_leave();
         // (Esc is taken here: it was for the bump, not the shell.)
@@ -567,7 +640,6 @@ impl App {
 
     fn path_cell(&mut self, id: PaneId) -> Option<((u64, u16), bool)> {
         let m = self.pchips.path.clone().filter(|m| m.pane == id && m.stage != Stage::Bump)?;
-        let line = self.prompt_read(id)?;
         let value: String = m.text.iter().collect();
         let shell = self.panes.get(&id).and_then(|p| p.pty.foreground()).unwrap_or_default();
         let raw = quote_for(&shell, &value);
@@ -579,14 +651,7 @@ impl App {
         } else {
             usize::from(raw.starts_with('\''))
         };
-        let at = m.start + m.vc + shift;
-        let cell = match line.cells.get(at) {
-            Some(&c) => c,
-            None => {
-                let &(r, x) = line.cells.last()?;
-                (r, x + 1)
-            }
-        };
+        let cell = self.path_cell_at(&m, (m.vc + shift).min(m.raw_len))?;
         Some((cell, m.stage == Stage::Insert))
     }
 
@@ -595,9 +660,25 @@ impl App {
         self.pchips.path.as_ref().is_some_and(|m| m.pane == id && m.stage != Stage::Bump)
     }
 
-    /// Whether pane `id`'s chip starting at `start` is path mode's: ringed.
-    pub(super) fn path_rings(&self, id: PaneId, start: usize) -> bool {
-        self.pchips.path.as_ref().is_some_and(|m| m.pane == id && m.start == start)
+    /// Path mode's path in pane `id`, ringed: its cells a span a row in
+    /// view (as Span has them).
+    pub(super) fn path_ring(&self, id: PaneId) -> Vec<crate::vt::Span> {
+        let Some(m) = self.pchips.path.as_ref().filter(|m| m.pane == id) else { return Vec::new() };
+        let Some(p) = self.panes.get(&id) else { return Vec::new() };
+        let (_, offset, len) = p.term.scrollbar();
+        let mut out: Vec<crate::vt::Span> = Vec::new();
+        for k in 0..m.raw_len {
+            let Some((row, x)) = self.path_cell_at(m, k) else { break };
+            if row < offset || row >= offset + len {
+                continue;
+            }
+            let y = (row - offset) as i32;
+            match out.last_mut() {
+                Some(s) if s.y == y && s.x1 + 1 == x => s.x1 = x,
+                _ => out.push(crate::vt::Span { y, x0: x, x1: x }),
+            }
+        }
+        out
     }
 
     /// Path mode's word under its path: "⌫ edit · Esc type" at the speed
@@ -605,16 +686,17 @@ impl App {
     pub(super) fn draw_path_tag(&mut self) {
         let Some(m) = self.pchips.path.clone() else { return };
         let id = m.pane;
-        let Some(line) = self.prompt_read(id) else {
+        if !self.path_holds(&m) {
             self.pchips.path = None;
+            self.path_redraw(id);
             return;
-        };
+        }
         let Some(p) = self.panes.get(&id) else { return };
         let (cw, ch) = self.cell_for(p);
         let (_, offset, _) = p.term.scrollbar();
         let content = p.content;
-        let Some(&(row, col)) = line.cells.get(m.start) else { return };
-        let last_row = line.cells.last().map_or(row, |c| c.0);
+        let (row, col) = m.start;
+        let last_row = self.path_cell_at(&m, m.raw_len.saturating_sub(1)).map_or(row, |c| c.0);
         let words = match m.stage {
             Stage::Bump => "⌫ edit · Esc type".to_string(),
             Stage::Insert => "INSERT".to_string(),

@@ -1224,7 +1224,7 @@ pub struct State {
     /// speed bump (pane, where it starts, its text): ⌫ deletes there as
     /// usual until it changes.
     pub path: Option<super::pathmode::PathMode>,
-    pub passed: Option<(PaneId, usize, String)>,
+    pub passed: Option<(PaneId, (u64, u16), String)>,
     /// An @ typed where a word starts: its list open.
     pub at: Option<At>,
     /// The chips found on the editor's rows, by their text.
@@ -1319,7 +1319,7 @@ impl App {
         if let (Some(line), Some(p)) = (&line, self.panes.get(&id)) {
             let (_, offset, len) = p.term.scrollbar();
             for (i, chip) in line.chips.iter().enumerate() {
-                let ring = picked == Some(i) || self.path_rings(id, chip.start);
+                let ring = picked == Some(i);
                 let mut spans: Vec<Span> = Vec::new();
                 for &(row, x) in &line.cells[chip.start..chip.end.min(line.cells.len())] {
                     if row < offset || row >= offset + len {
@@ -1398,12 +1398,14 @@ impl App {
         }
         // Backspace right after a path: path mode's speed bump (pathmode.rs).
         if code == KeyCode::Backspace && plain {
-            if let Some(line) = self.prompt_read(id) {
-                if self.path_bump(id, &line) {
-                    return true;
+            return match self.path_bump(id) {
+                Ok(()) => true,
+                // Why not, in the debug log (jot debug on).
+                Err(why) => {
+                    crate::debuglog::log(format!("path mode: ⌫ not taken: {why}"));
+                    false
                 }
-            }
-            return false;
+            };
         }
         let press = match code {
             KeyCode::ArrowLeft => Press::Left,
