@@ -301,6 +301,10 @@ pub struct Config {
     /// chips, with their keys, their flyout and @ (promptchips.rs).
     #[serde(default = "yes")]
     pub prompt_chips: bool,
+    /// Letters that, typed quickly while typing in a path's path mode,
+    /// leave typing as Esc does (vim's jk); empty: Esc alone.
+    #[serde(default = "default_path_escape")]
+    pub path_escape: String,
     /// This machine's session started as the machine starts, its terminals
     /// brought back with no window (boot.rs): on unless turned off.
     #[serde(default = "yes")]
@@ -392,6 +396,11 @@ pub fn yes() -> bool {
     true
 }
 
+/// Path mode's quick way out of typing, as vim's jk.
+pub fn default_path_escape() -> String {
+    "jk".into()
+}
+
 pub fn default_accent() -> String {
     "indigo".into()
 }
@@ -463,7 +472,7 @@ fn default_projects() -> Vec<String> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, prompt_chips: true, start_at_boot: true, web: true, web_port: default_web_port(), web_font_size: None, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new(), machine: Vec::new(), downloads: default_downloads(), drop_folder: default_drop_folder() }
+        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, prompt_chips: true, path_escape: default_path_escape(), start_at_boot: true, web: true, web_port: default_web_port(), web_font_size: None, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new(), machine: Vec::new(), downloads: default_downloads(), drop_folder: default_drop_folder() }
     }
 }
 

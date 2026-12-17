@@ -98,6 +98,7 @@ mod chipmenu;
 pub(crate) mod promptchips;
 #[cfg(not(test))]
 mod promptchips;
+mod pathmode;
 #[cfg(test)]
 pub(crate) mod places;
 #[cfg(not(test))]
@@ -2693,6 +2694,11 @@ impl App {
             }
             return;
         }
+        // Path mode on a prompt's path (pathmode.rs): its keys first; one
+        // it does not take goes on to the shell.
+        if self.path_open() && event.state == ElementState::Pressed && !modifier && self.path_key(&event) {
+            return;
+        }
         // A name being edited where it is: the keys are its.
         if self.inline.is_some() {
             if event.state == ElementState::Pressed {
@@ -4308,6 +4314,7 @@ impl App {
         self.draw_offer();
         self.draw_slash();
         self.draw_flyout();
+        self.draw_path_tag();
         self.draw_at();
         self.draw_bar_list();
         self.menu_relit = false;
@@ -4405,6 +4412,8 @@ impl App {
         // Fast idle early-exit BEFORE querying overlays, find spans, link spans,
         // prompt chips, or scrollbars (avoids per-frame work for untouched split panes).
         let stale_bar = self.panes.get(&id).is_some_and(|p| p.canvas_stale) && (self.scroll_up(id) || self.scrolled_back(id));
+        // Path mode draws its own cursor on the path (pathmode.rs).
+        let path_hides = self.path_hides_cursor(id);
         let (mut full, dirty, cursor, guessed, guess_was, guess_stale, content, above, caption_due, rows, cols) = {
             let Some(p) = self.panes.get_mut(&id) else { return };
             let mut full = full || p.full || stale_bar;
@@ -4416,6 +4425,9 @@ impl App {
             // The cursor moved with nothing written, as a shell moves it back
             // a word with backspaces: its old row and its new are drawn again.
             let mut cursor = p.term.cursor();
+            if path_hides {
+                cursor.visible = false;
+            }
             let guessed = p.guess_drawn(&mut cursor);
             let guess_was = p.guess.drawn.take();
             p.guess.drawn = guessed.as_ref().map(|g| g.y);
@@ -4451,6 +4463,9 @@ impl App {
         // The paths and links on the line typed at its prompt (promptchips.rs).
         let prompt_sp = self.prompt_chip_spans(id);
         let ring_w = self.px(1.5).max(1);
+        // Path mode's cursor: a block, or thin while typing (pathmode.rs).
+        let path_cur = self.path_cursor(id);
+        let beam_w = self.px(2.0).max(2);
         let card_radius = self.card_radius();
         let has_float_btn = self.float_pane == Some(id);
         let has_cmd_bars = self.config.command_bars;
@@ -4728,6 +4743,15 @@ impl App {
                         canvas.ring(r, chip_radius, ring_w, mix(dbg, tfg, 210));
                     }
                 }
+            }
+            if let Some((py, px_, beam)) = path_cur.filter(|c| c.0 == y as i32) {
+                let cx = content.x + px_ as i32 * cw;
+                if beam {
+                    canvas.fill(Rect { x: cx, y: top + 1, w: beam_w, h: ch - 2 }, tfg);
+                } else {
+                    canvas.round_fill(Rect { x: cx, y: top + 1, w: cw, h: ch - 2 }, 2, tfg, 120);
+                }
+                let _ = py;
             }
             // Ligatures: each run of symbols, as => or !=, shaped, and the
             // cells whose glyph that changes drawn with the shaped one.
