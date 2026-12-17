@@ -67,7 +67,10 @@ pub fn built_in() -> Vec<Rule> {
         },
         Rule {
             program: "agy".into(),
-            open: Some("~/.gemini/antigravity-cli/conversations/*".into()),
+            // agy keeps no conversation file open: it holds a presence lock
+            // named by the conversation (checked against a running agy,
+            // 2026-12-16: presence/<id>.lock, conversations/<id>.db).
+            open: Some("~/.gemini/antigravity-cli/presence/*.lock".into()),
             command: "agy {args} --conversation {id}".into(),
             fallback: Some("agy {args} --continue".into()),
             drop: s(&["-c", "--continue", "--new-project"]),
@@ -322,5 +325,18 @@ mod tests {
     fn odd_words_are_quoted_for_the_shell() {
         assert_eq!(quote("--model"), "--model");
         assert_eq!(quote("it's here"), "'it'\\''s here'");
+    }
+
+    #[test]
+    fn a_held_lock_named_by_its_conversation_gives_its_id() {
+        // As agy holds presence/<conversation>.lock (it keeps no
+        // conversation file open).
+        let dir = std::env::temp_dir().join(format!("jot-presence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("62900d06-6b17-43fa-b331-01d2015fa613.lock");
+        let _held = std::fs::File::create(&lock).unwrap();
+        let got = held_open(std::process::id() as i32, &format!("{}/*.lock", dir.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some("62900d06-6b17-43fa-b331-01d2015fa613"));
     }
 }
