@@ -352,7 +352,10 @@ fn main() {
 #[no_mangle]
 fn android_main(android: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
-    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("jot"));
+    // iroh and the crates under it tell every packet at info: warnings
+    // only from them.
+    let filter = android_logger::FilterBuilder::new().parse("info,iroh=warn,iroh_relay=warn,iroh_dns=warn,noq=warn,noq_proto=warn,swarm_discovery=error,portmapper=warn,netwatch=warn,pkarr=warn,mainline=warn,hickory_proto=warn,hickory_resolver=warn").build();
+    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("jot").with_filter(filter));
     std::panic::set_hook(Box::new(|p| log::error!("panic: {p}")));
     // jot keeps its files where the app may write: its own folder.
     let data = android.internal_data_path().unwrap_or_else(|| std::path::PathBuf::from("/data/local/tmp"));

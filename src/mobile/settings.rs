@@ -28,6 +28,8 @@ pub(crate) enum SetHit {
     Search,
     /// A workspace of Settings › Workspaces: the list narrowed to it.
     Workspace(usize),
+    /// Sign in with Google (or out): machines reached from anywhere.
+    Google,
 }
 
 /// A page of Settings.
@@ -149,6 +151,7 @@ impl Mobile {
                 self.set_searching = true;
                 self.set_keyboard(true);
             }
+            SetHit::Google => self.google(),
             SetHit::Workspace(i) => {
                 self.ws_filter = Some(i);
                 self.list_y = 0.0;
@@ -219,6 +222,19 @@ impl Mobile {
         self.fit();
     }
 
+    /// Google, as a row: who is signed in (or how to), and what reaching
+    /// by key is doing now (waiting for Google, an error).
+    fn google_line(&self) -> Line {
+        let g = crate::reach::State::load().google;
+        let shield = crate::app::solar_icon("shield-check").unwrap_or(icons::INFO);
+        let (title, end, under) = match &g {
+            Some(g) => (g.email.clone(), "Sign out", "Machines linked to it reached from anywhere"),
+            None => ("Google".to_string(), "Sign in", "Sign in to reach your machines from anywhere"),
+        };
+        let under = if self.reach_says.is_empty() || self.reach_says.starts_with("Signed in as") { under.to_string() } else { self.reach_says.clone() };
+        Line { glyph: Some((shield, 0)), mark: None, title, under, end: End::Next(end.into()), hit: Some(SetHit::Google) }
+    }
+
     fn status_words(&self) -> String {
         match &self.link {
             Link::Up => "Connected".to_string(),
@@ -268,14 +284,17 @@ impl Mobile {
                 let size = format!("{:+}", self.prefs.text_step).replace("+0", "0");
                 vec![("Terminal".into(), vec![Line { under: "this phone's, not the desktop's".into(), end: End::Stepper(size), ..Line::new("Text size") }])]
             }
-            SetPage::Connection => vec![(
-                String::new(),
-                vec![
-                    Line { end: End::Text(machine.clone()), ..Line::new("Machine") },
-                    Line { end: End::Text(self.status_words()), ..Line::new("Status") },
-                    Line { hit: Some(SetHit::Reconnect), end: End::Next(String::new()), ..Line::new("Connect again") },
-                ],
-            )],
+            SetPage::Connection => vec![
+                (
+                    String::new(),
+                    vec![
+                        Line { end: End::Text(machine.clone()), ..Line::new("Machine") },
+                        Line { end: End::Text(self.status_words()), ..Line::new("Status") },
+                        Line { hit: Some(SetHit::Reconnect), end: End::Next(String::new()), ..Line::new("Connect again") },
+                    ],
+                ),
+                ("From anywhere".into(), vec![self.google_line()]),
+            ],
             SetPage::Workspaces => {
                 let lines = self
                     .workspaces

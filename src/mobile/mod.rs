@@ -419,6 +419,10 @@ pub struct Mobile {
     /// and when they were last asked.
     insets: (i32, i32),
     insets_at: Instant,
+    /// What reaching machines by key says now (dial::says), and the
+    /// machines known to be reachable so, to try one when it is found.
+    reach_says: String,
+    reach_known: Vec<String>,
 }
 
 /// The app bar's height, every screen's (dp): close under the status bar.
@@ -539,6 +543,8 @@ impl Mobile {
             shown: Vec::new(),
             insets: (0, 0),
             insets_at: Instant::now(),
+            reach_says: String::new(),
+            reach_known: Vec::new(),
         }
     }
 
@@ -565,11 +571,101 @@ impl Mobile {
         }
     }
 
+    /// What wakes the app from another thread (a machine found, signed in).
+    fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let p = Mutex::new(self.proxy.clone());
+        move || {
+            if let Some(p) = p.lock().ok().and_then(|p| p.clone()) {
+                let _ = p.send_event(());
+            }
+        }
+    }
+
+    /// Reaching machines by their keys (reach/): looked for on this
+    /// network, and in the Google account's record if signed in.
+    fn start_reach(&mut self) {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        platform::hear_multicast();
+        crate::reach::dial::watch_home(self.waker());
+        crate::reach::dial::look_up(self.waker());
+        self.reach_heard();
+    }
+
+    /// Machines found (by mDNS, the account's record, reached before) put
+    /// in the list; the first one reached when none is yet.
+    pub(super) fn reach_heard(&mut self) {
+        let found = crate::reach::dial::machines();
+        let mut added = false;
+        for (name, _, _) in &found {
+            if !self.prefs.machines.iter().any(|m| &m.0 == name) {
+                self.prefs.machines.push((name.clone(), 0));
+                added = true;
+            }
+        }
+        if added {
+            self.prefs.save();
+        }
+        // Machines reachable by key that were not before (one listed already,
+        // from adb, may only now have a way to it).
+        let fresh: Vec<String> = found.iter().map(|f| f.0.clone()).filter(|n| !self.reach_known.contains(n)).collect();
+        self.reach_known.extend(fresh.iter().cloned());
+        let added = !fresh.is_empty();
+        let says = crate::reach::dial::says();
+        // Just signed in: a machine that turned the phone away (not on its
+        // network, not signed in) is tried again with the token.
+        let signed_in = self.reach_says != says && says.starts_with("Signed in as");
+        if self.reach_says != says {
+            self.reach_says = says;
+            self.dirty = true;
+        }
+        // Nothing reached yet, or the one tried was not reachable: one
+        // just found is tried.
+        let stuck = self.client.is_none() && self.attaching.is_none() && !matches!(self.link, Link::Up);
+        if signed_in && !matches!(self.link, Link::Up) {
+            match &self.client {
+                Some(c) => c.try_now(),
+                None if stuck && self.host.is_some() => self.connect(),
+                None => {}
+            }
+        }
+        if added && stuck {
+            if self.host.is_none() || !found.iter().any(|f| Some(&f.0) == self.host.as_ref()) {
+                self.host = found.first().map(|f| f.0.clone());
+            }
+            self.connect();
+        }
+        if added {
+            self.dirty = true;
+        }
+    }
+
+    /// Signing in with Google (or out), from Settings or the machines sheet.
+    pub(super) fn google(&mut self) {
+        if crate::reach::State::load().google.is_some() {
+            crate::reach::dial::sign_out();
+        } else {
+            // The page at the end has a way back to the app.
+            let back = "intent:#Intent;component=dev.jot.android/android.app.NativeActivity;end".to_string();
+            crate::reach::dial::sign_in(platform::open, Some(back), self.waker());
+        }
+        self.dirty = true;
+    }
+
     /// The session reached, on a thread of its own: this machine's, or
     /// another's by `jot bridge` (on Android, through the port the machine
     /// gives it).
     fn connect(&mut self) {
         if self.attaching.is_some() {
+            return;
+        }
+        // A phone has no session of its own: until a machine is found (on
+        // this network, or by signing in with Google), there is none to reach.
+        if cfg!(target_os = "android") && self.host.is_none() {
+            self.link = Link::Down(if crate::reach::State::load().google.is_some() { "Looking for your machines…".into() } else { "Looking for machines on this network… or sign in with Google".into() });
+            self.dirty = true;
             return;
         }
         let tx = Mutex::new(self.tx.clone());
@@ -1036,6 +1132,7 @@ impl ApplicationHandler for Mobile {
             }
             crate::debuglog::log(format!("mobile: drawn with {}", self.gpu.as_ref().map_or("the CPU", |g| g.name.as_str())));
             self.window = Some(window);
+            self.start_reach();
         }
         if self.client.is_none() {
             self.connect();
@@ -1056,6 +1153,7 @@ impl ApplicationHandler for Mobile {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        self.reach_heard();
         self.attach_heard();
         self.heard();
         if self.dirty {

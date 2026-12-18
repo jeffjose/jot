@@ -139,6 +139,54 @@ pub fn intent_extra(name: &str) -> Option<String> {
     }
 }
 
+/// The phone's model, as a machine's list of devices names it ("Pixel 10
+/// Pro XL").
+pub fn device_name() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        with_env(|env, _| {
+            let v = env.get_static_field("android/os/Build", "MODEL", "Ljava/lang/String;")?.l()?;
+            if v.is_null() {
+                return Ok(None);
+            }
+            let s: String = env.get_string(&v.into())?.into();
+            Ok(Some(s))
+        })
+        .flatten()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// mDNS heard on Wi-Fi: Android drops multicast to an app that holds no
+/// multicast lock. Held while the app runs (reach/dial.rs looks for
+/// machines on this network).
+pub fn hear_multicast() {
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::OnceLock;
+        static HELD: OnceLock<Option<jni::objects::GlobalRef>> = OnceLock::new();
+        HELD.get_or_init(|| {
+            with_env(|env, activity| {
+                let app = env.call_method(activity, "getApplicationContext", "()Landroid/content/Context;", &[])?.l()?;
+                let wifi = env.new_string("wifi")?;
+                let wm = env.call_method(&app, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[(&wifi).into()])?.l()?;
+                if wm.is_null() {
+                    return Ok(None);
+                }
+                let tag = env.new_string("jot")?;
+                let lock = env.call_method(&wm, "createMulticastLock", "(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;", &[(&tag).into()])?.l()?;
+                env.call_method(&lock, "setReferenceCounted", "(Z)V", &[false.into()])?;
+                env.call_method(&lock, "acquire", "()V", &[])?;
+                Ok(Some(env.new_global_ref(&lock)?))
+            })
+            .flatten()
+        });
+    }
+}
+
 /// A link opened where the system opens them (the browser).
 pub fn open(url: &str) -> bool {
     #[cfg(target_os = "android")]

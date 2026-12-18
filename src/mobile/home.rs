@@ -218,7 +218,8 @@ impl Mobile {
         let row_h = dp(s, 64.0);
         let machines = self.prefs.machines.clone();
         let shown = self.machine();
-        let n = machines.len().max(1) as i32;
+        // The machines, then Google (reaching them from anywhere).
+        let n = machines.len().max(1) as i32 + 1;
         let sh = dp(s, 28.0) + self.ty.title.height + dp(s, 12.0) + n * row_h + dp(s, 16.0) + self.bottom_inset();
         let y = h - (p * sh as f32).round() as i32;
         let ground = mix(self.theme.bg, c.text, 14);
@@ -230,7 +231,7 @@ impl Mobile {
         self.canvas.text(&mut self.ty.title, "Machines", dp(s, 24.0) as f32, y + dp(s, 28.0), c.text, panel);
         let mut ry = y + dp(s, 28.0) + self.ty.title.height + dp(s, 12.0);
         if machines.is_empty() {
-            let says = "Only this one: start it with pnpm apk to list the others";
+            let says = "Looking for machines on this network…";
             self.canvas.text_fit(&mut self.ty.sub, says, dp(s, 24.0), ry + dp(s, 8.0), w - dp(s, 48.0), c.dim, panel);
         }
         let (body_h, sub_h) = (self.ty.body.height, self.ty.sub.height);
@@ -287,6 +288,36 @@ impl Mobile {
             self.hits.push((r, Hit::Machine(i)));
             ry += row_h;
         }
+        if machines.is_empty() {
+            ry += row_h;
+        }
+        // Google: who is signed in, or a way to; what it is doing now.
+        let g = crate::reach::State::load().google;
+        let r = Rect { x: dp(s, 10.0), y: ry, w: w - dp(s, 20.0), h: row_h - dp(s, 4.0) };
+        let shield = crate::app::solar_icon("shield-check").unwrap_or(icons::INFO);
+        let ib = Rect { x: r.x + dp(s, 10.0), y: r.y, w: dp(s, 28.0), h: r.h };
+        self.canvas.icon_in(shield, ib, dp(s, 20.0), if g.is_some() { GREEN } else { c.dim });
+        let tx = ib.x + ib.w + dp(s, 12.0);
+        let (title, act) = match &g {
+            Some(g) => (g.email.clone(), "Sign out"),
+            None => ("Sign in with Google".to_string(), "Sign in"),
+        };
+        let under = if !self.reach_says.is_empty() && !self.reach_says.starts_with("Signed in as") {
+            self.reach_says.clone()
+        } else if g.is_some() {
+            "Your machines, from anywhere".into()
+        } else {
+            "To reach your machines from anywhere".into()
+        };
+        let aw = self.ty.sub.width(act) + dp(s, 24.0);
+        let room = r.x + r.w - tx - aw - dp(s, 16.0);
+        let ty = r.y + (r.h - body_h - sub_h) / 2;
+        self.canvas.text_fit(&mut self.ty.body, &title, tx, ty, room, c.text, r);
+        self.canvas.text_fit(&mut self.ty.sub, &under, tx, ty + body_h, room, c.dim, r);
+        let b = Rect { x: r.x + r.w - dp(s, 10.0) - aw, y: r.y + (r.h - dp(s, 32.0)) / 2, w: aw, h: dp(s, 32.0) };
+        self.canvas.round_fill(b, dp(s, 16.0), mix(ground, c.text, 34), 255);
+        self.canvas.text(&mut self.ty.sub, act, (b.x + dp(s, 12.0)) as f32, b.y + (b.h - sub_h) / 2, c.text, b);
+        self.hits.push((r, Hit::Set(settings::SetHit::Google)));
     }
 }
 
