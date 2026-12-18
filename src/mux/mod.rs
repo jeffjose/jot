@@ -1410,7 +1410,7 @@ fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
         let mut s = crate::reach::dial::dial(host).map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
         let hello = s
-            .write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode())
+            .write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR | LEAN }.encode())
             .and_then(|_| read_frame(&mut s));
         let f = hello.map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))?;
         let _ = s.set_read_timeout(None);
@@ -1431,7 +1431,7 @@ fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
         let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
         let hello = s
-            .write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode())
+            .write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR | LEAN }.encode())
             .and_then(|_| read_frame(&mut s));
         let f = hello.map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))?;
         let _ = s.set_read_timeout(None);
@@ -1678,6 +1678,21 @@ impl Drop for Client {
     }
 }
 
+/// A session's hello over `s` (as a window from afar says it), and how
+/// long its answer took and how big it was: `jot reach try`, to see where
+/// a connection stops.
+pub fn probe_hello(s: &mut (impl Read + Write)) -> io::Result<String> {
+    let t = std::time::Instant::now();
+    s.write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again: false, want: Vec::new(), about: about(), caps: caps() | FROM_AFAR | LEAN }.encode())?;
+    let f = read_frame(s)?;
+    let what = match ToClient::decode(&f) {
+        Ok(ToClient::Welcome { panes, .. }) => format!("welcome, {} terminals", panes.len()),
+        Ok(ToClient::Refused { why }) => format!("refused: {why}"),
+        _ => "something else".into(),
+    };
+    Ok(format!("{what}: {} bytes in {:?}", f.len(), t.elapsed()))
+}
+
 /// This machine's session, reached by its socket, started if it is not
 /// running (it outlives whoever reached it): for `jot bridge` and `jot
 /// gate`.
@@ -1893,6 +1908,95 @@ pub const CAN_PROJECT: u32 = 8;
 /// (its font and its splits are its own). A session from before this has
 /// no use for it, and a window says it whatever the session.
 pub const FROM_AFAR: u32 = 16;
+
+/// A window that wants only the end of each terminal's log (a phone,
+/// through a relay): all of it was 57 MB for 27 terminals, minutes on 5G
+/// through n0's relay. A session from before this sends all of it.
+pub const LEAN: u32 = 32;
+
+/// How much of each terminal's log a LEAN window gets: a screen redrawn
+/// and some of what came before it.
+pub const LEAN_TAIL: usize = 64 << 10;
+
+/// The end of a terminal's log (as log_entries reads it): its last
+/// `limit` bytes of output, whole entries, after the size in force there.
+pub fn log_tail(log: &[u8], limit: usize) -> Vec<u8> {
+    let entries: Vec<Entry> = log_entries(log).collect();
+    let mut room = limit;
+    let mut cut = entries.len();
+    let mut kept = false;
+    while cut > 0 {
+        if let Entry::Bytes(b) = &entries[cut - 1] {
+            // The last output kept whatever its size: a screen to show.
+            if b.len() > room && kept {
+                break;
+            }
+            room = room.saturating_sub(b.len());
+            kept = true;
+        }
+        cut -= 1;
+    }
+    if cut == 0 {
+        return log.to_vec();
+    }
+    let size = entries[..cut].iter().rev().find_map(|e| match e {
+        Entry::Size(c, r) => Some((*c, *r)),
+        _ => None,
+    });
+    let mut o = Vec::with_capacity(limit + 64);
+    let put_size = |o: &mut Vec<u8>, c: u16, r: u16| {
+        o.push(1);
+        o.extend_from_slice(&c.to_le_bytes());
+        o.extend_from_slice(&r.to_le_bytes());
+    };
+    // (Not when the first entry kept sets one of its own.)
+    if let Some((c, r)) = size.filter(|_| !matches!(entries.get(cut), Some(Entry::Size(..)))) {
+        put_size(&mut o, c, r);
+    }
+    for e in &entries[cut..] {
+        match e {
+            Entry::Bytes(b) => {
+                o.push(0);
+                o.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                o.extend_from_slice(b);
+            }
+            Entry::Size(c, r) => put_size(&mut o, *c, *r),
+            Entry::Time(ms) => {
+                o.push(2);
+                o.extend_from_slice(&ms.to_le_bytes());
+            }
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod lean_tests {
+    use super::*;
+
+    fn bytes(o: &mut Vec<u8>, b: &[u8]) {
+        o.push(0);
+        o.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        o.extend_from_slice(b);
+    }
+
+    #[test]
+    fn a_log_s_tail_keeps_its_last_output_after_the_size_then() {
+        let mut log = vec![1, 80, 0, 24, 0];
+        bytes(&mut log, &[b'a'; 100]);
+        log.extend_from_slice(&[1, 120, 0, 40, 0]);
+        bytes(&mut log, &[b'b'; 100]);
+        bytes(&mut log, &[b'c'; 100]);
+        let t = log_tail(&log, 250);
+        let e: Vec<Entry> = log_entries(&t).collect();
+        assert!(matches!(e[0], Entry::Size(120, 40)));
+        assert!(matches!(e[1], Entry::Bytes(b) if b[0] == b'b'));
+        assert!(matches!(e[2], Entry::Bytes(b) if b[0] == b'c'));
+        assert_eq!(e.len(), 3);
+        // Small enough: as it was.
+        assert_eq!(log_tail(&log, 1 << 20), log);
+    }
+}
 
 /// What this window can do, said in its hello: a regular window shares
 /// workspaces (the quake window has its own, and does not); every window
