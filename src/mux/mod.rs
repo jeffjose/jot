@@ -13,6 +13,8 @@
 
 #[cfg_attr(target_arch = "wasm32", path = "server_web.rs")]
 pub mod server;
+#[cfg(not(target_arch = "wasm32"))]
+mod conn;
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;

@@ -451,7 +451,7 @@ enum Ev {
 
 struct Server {
     panes: HashMap<u64, Pane>,
-    conns: HashMap<u64, UnixStream>,
+    conns: HashMap<u64, super::conn::Conn>,
     /// The windows: connections that said hello.
     windows: Vec<u64>,
     /// Each window's workspaces, as it last said.
@@ -1200,7 +1200,7 @@ impl Server {
     /// when it is on one; else this machine's, when it has one (a window
     /// on another machine, through `jot bridge`, has none of its own).
     fn desktop(&mut self, c: u64) -> Env {
-        match self.conns.get(&c).and_then(desktop_of) {
+        match self.conns.get(&c).and_then(|k| desktop_of(k.stream())) {
             Some((false, env)) => {
                 self.desktop = Some(env.clone());
                 return env;
@@ -1334,7 +1334,7 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                 next_conn += 1;
                 let c = next_conn;
                 let Ok(r) = stream.try_clone() else { continue };
-                s.conns.insert(c, stream);
+                s.conns.insert(c, super::conn::Conn::new(stream));
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     use std::io::BufRead;
@@ -1907,6 +1907,11 @@ impl Server {
             if let Some(l) = self.layouts.remove(&c) {
                 self.left.push((self.names.get(&c).copied().unwrap_or(0), l));
             }
+        }
+        // Restarting written to each before the swap ends their writers.
+        let until = Instant::now() + Duration::from_millis(500);
+        for st in self.conns.values() {
+            st.drain(until);
         }
         for (_, st) in self.conns.drain() {
             let _ = st.shutdown(std::net::Shutdown::Both);
@@ -2664,5 +2669,91 @@ mod distinct_tests {
         let kept = super::distinct(windows.into_iter().map(|s| ((), s)).collect(), |i, _| i == 0);
         let names: Vec<Vec<&str>> = kept.iter().map(|(_, s)| s.workspaces.iter().map(|w| w.name.as_str()).collect()).collect();
         assert_eq!(names, vec![vec!["jot", "jog", "rapid"], vec!["sunny", "salty"]]);
+    }
+}
+
+#[cfg(test)]
+mod stuck_client_tests {
+    //! A client that stops reading (the phone through `jot gate`, asleep)
+    //! once held up the whole session: every window froze (2026-12-18).
+    use super::super::{read_frame, ToClient, ToServer, PROTO};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    /// Run in a jot of its own, its runtime and state folders a temporary
+    /// one's: the session saves itself, and must not over the user's.
+    #[test]
+    fn a_client_that_reads_nothing_holds_up_no_other() {
+        let dir = std::env::temp_dir().join(format!("jot-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["mux::server::stuck_client_tests::inner", "--exact", "--ignored", "--nocapture"])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("JOT_STUCK_DIR", &dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    fn hello(s: &mut UnixStream, window: u64) {
+        s.write_all(&ToServer::Hello { proto: PROTO, window, again: false, want: Vec::new(), about: String::new(), caps: 0 }.encode()).unwrap();
+    }
+
+    fn spawn(s: &mut UnixStream, cmd: &str, cwd: &str) {
+        s.write_all(&ToServer::Spawn { cmd: cmd.into(), cwd: cwd.into(), cols: 80, rows: 24, px: (800, 480), key: String::new() }.encode()).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn inner() {
+        let Some(dir) = std::env::var_os("JOT_STUCK_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let cwd = dir.to_string_lossy().to_string();
+        let sock = dir.join("session.sock");
+        let path = sock.clone();
+        std::thread::spawn(move || super::run(&path, None, false, false));
+        let t = Instant::now();
+        while !sock.exists() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The stuck one: a terminal printing without end, never read.
+        let mut stuck = UnixStream::connect(&sock).unwrap();
+        hello(&mut stuck, 1);
+        spawn(&mut stuck, "exec yes jot-stuck-client-flood-line", &cwd);
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Another window, typing, answered all the same.
+        let mut s = UnixStream::connect(&sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        hello(&mut s, 2);
+        spawn(&mut s, "stty -echo; exec cat", &cwd);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pane = None;
+        let mut typed = false;
+        loop {
+            assert!(Instant::now() < deadline, "the session did not answer");
+            let f = read_frame(&mut s).expect("the session did not answer");
+            match ToClient::decode(&f).unwrap() {
+                ToClient::Spawned { pane: p, .. } if pane.is_none() => {
+                    pane = Some(p);
+                    std::thread::sleep(Duration::from_millis(200));
+                    s.write_all(&ToServer::Input { pane: p, bytes: b"ping-through\n".to_vec() }.encode()).unwrap();
+                    typed = true;
+                }
+                ToClient::Output { pane: p, bytes } if Some(p) == pane && typed => {
+                    if String::from_utf8_lossy(&bytes).contains("ping-through") {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(stuck);
     }
 }
