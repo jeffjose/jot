@@ -325,58 +325,46 @@ impl Mobile {
     /// The landing page's card for reaching machines, when none is reached
     /// (its height; none while connected or connecting).
     pub(super) fn reach_card_h(&self) -> Option<i32> {
-        matches!(self.link, Link::Down(_)).then(|| dp(self.scale, 176.0))
+        matches!(self.link, Link::Down(_)).then(|| dp(self.scale, 128.0))
     }
 
-    /// Why no machine is reached, and the way to: Sign in with Google (or,
-    /// signed in, Try again), what signing in is doing under it.
+    /// Minimal (the user: "too verbose / wordy"): Sign in to continue and
+    /// its button; a line under only while signing in, or for a real error
+    /// (not reaching from away is not one); signed in, Try again.
     pub(super) fn draw_reach_card(&mut self, r: Rect) {
         let c = self.theme.chrome();
         let s = self.scale;
-        let ground = mix(self.theme.bg, c.text, 16);
-        self.canvas.round_fill(r, dp(s, 18.0), ground, 255);
         self.hits.push((r, Hit::Panel));
         let g = crate::reach::State::load().google;
-        let pad = dp(s, 18.0);
-        let shield = crate::app::solar_icon("shield-check").unwrap_or(icons::INFO);
-        let ib = Rect { x: r.x + pad, y: r.y + pad, w: dp(s, 26.0), h: dp(s, 26.0) };
-        self.canvas.icon_in(shield, ib, dp(s, 24.0), if g.is_some() { GREEN } else { c.text });
-        let tx = ib.x + ib.w + dp(s, 12.0);
-        let room = r.x + r.w - pad - tx;
-        let (body_h, sub_h) = (self.ty.body.height, self.ty.sub.height);
-        let title = match &g {
-            Some(g) => format!("Signed in as {}", g.email),
-            None => "Sign in to continue".to_string(),
-        };
-        self.canvas.text_fit(&mut self.ty.body, &title, tx, ib.y + (ib.h - body_h) / 2, room, c.text, r);
-        // Why not reached; what signing in is doing, when it is.
+        let body_h = self.ty.body.height;
         let why = match &self.link {
             Link::Down(why) => why.clone(),
             _ => String::new(),
         };
         let busy = !self.reach_says.is_empty() && !self.reach_says.starts_with("Signed in as");
-        // Only wanting a sign-in is not an error: said plainly, not in red.
-        let machine = self.machine();
-        let wants_sign_in = why.contains("Sign in with Google");
-        let line1 = if busy {
-            self.reach_says.clone()
-        } else if wants_sign_in {
-            format!("Away from {machine}'s network")
-        } else {
-            why.trim_start_matches(&format!("{machine}: ")).to_string()
+        let away = why.contains("Sign in with Google");
+        let (title, line, ink) = match (&g, busy) {
+            (_, true) => ("Sign in to continue".to_string(), self.reach_says.clone(), c.dim),
+            (None, false) => ("Sign in to continue".to_string(), if away { String::new() } else { why.clone() }, RED),
+            (Some(_), false) => ("Not connected".to_string(), why.trim_start_matches(&format!("{}: ", self.machine())).to_string(), RED),
         };
-        let line2 = if g.is_none() { "With the Google account it is linked to." } else { "This phone is let in by any machine linked to it." };
-        let y1 = ib.y + ib.h + dp(s, 10.0);
-        let ink = if busy { c.text } else if wants_sign_in { c.dim } else { RED };
-        self.canvas.text_fit(&mut self.ty.sub, &line1, r.x + pad, y1, r.w - 2 * pad, ink, r);
-        self.canvas.text_fit(&mut self.ty.sub, line2, r.x + pad, y1 + sub_h + dp(s, 2.0), r.w - 2 * pad, c.dim, r);
+        let center = |m: &mut Self, big: bool, t: &str, y: i32, ink: u32| {
+            let f = if big { &mut m.ty.body } else { &mut m.ty.sub };
+            let tw = f.width(t).min(r.w);
+            m.canvas.text_fit(if big { &mut m.ty.body } else { &mut m.ty.sub }, t, r.x + (r.w - tw) / 2, y, r.w, ink, r);
+        };
+        center(self, true, &title, r.y, c.text);
+        if !line.is_empty() {
+            center(self, false, &line, r.y + body_h + dp(s, 6.0), ink);
+        }
         let bh = dp(s, 44.0);
-        let b = Rect { x: r.x + pad, y: r.y + r.h - pad - bh, w: r.w - 2 * pad, h: bh };
+        let bw = dp(s, 240.0).min(r.w);
+        let b = Rect { x: r.x + (r.w - bw) / 2, y: r.y + r.h - bh, w: bw, h: bh };
         let (label, hit) = match &g {
             None => ("Sign in with Google", Hit::Set(settings::SetHit::Google)),
             Some(_) => ("Try again", Hit::Set(settings::SetHit::Reconnect)),
         };
-        self.canvas.round_fill(b, bh / 2, mix(ground, c.text, 40), 255);
+        self.canvas.round_fill(b, bh / 2, mix(self.theme.bg, c.text, 30), 255);
         let lw = self.ty.body.width(label);
         self.canvas.text(&mut self.ty.body, label, (b.x + (b.w - lw) / 2) as f32, b.y + (bh - body_h) / 2, c.text, b);
         self.hits.push((b, hit));

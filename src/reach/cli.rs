@@ -141,6 +141,14 @@ fn try_reach(host: &str) -> i32 {
         eprintln!("jot reach try: {host} not found");
         return 1;
     }
+    // The session's hello alone, timed, first.
+    match super::dial::dial(host) {
+        Ok(mut s) => {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+            println!("hello: {:?}", crate::mux::probe_hello(&mut s));
+        }
+        Err(e) => println!("dial: {e}"),
+    }
     let t = std::time::Instant::now();
     match crate::mux::Client::open_remote(host, |_| {}) {
         Ok(a) => {

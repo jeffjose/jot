@@ -37,7 +37,14 @@ pub struct Entry {
 }
 
 fn client() -> io::Result<Client> {
-    Client::builder().build().map_err(|e| io::Error::other(format!("the DHT could not be reached: {e}")))
+    let mut b = Client::builder();
+    // pkarr's relays are asked over reqwest's own TLS, which on Android
+    // asks the platform's verifier and panics without its Java side (the
+    // app crashed on every start once signed in): the DHT alone there.
+    if cfg!(target_os = "android") {
+        b.no_relays();
+    }
+    b.build().map_err(|e| io::Error::other(format!("the DHT could not be reached: {e}")))
 }
 
 fn parse(text: &str) -> Option<Entry> {
