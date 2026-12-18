@@ -534,7 +534,13 @@ impl Mobile {
         // No foot: a new terminal is the + in the bar (the user: not made often).
         // The foot: a field that narrows the list as it is typed in.
         let foot_h = dp(s, 68.0) + self.bottom_inset();
-        let list_top = top + bar_h + dp(s, 4.0) + chips_h;
+        let mut list_top = top + bar_h + dp(s, 4.0) + chips_h;
+        // Not reaching the machine: how to, first (the user: the sign-in on
+        // the landing page itself, not in Settings).
+        if let Some(card_h) = self.reach_card_h() {
+            self.draw_reach_card(Rect { x: dp(s, 12.0), y: list_top + dp(s, 4.0), w: w - dp(s, 24.0), h: card_h });
+            list_top += card_h + dp(s, 12.0);
+        }
         let list = Rect { x: 0, y: list_top, w, h: h - list_top - foot_h };
         // A group: its head, its tint (0: none), its mark, its terminals.
         let mut groups: Vec<(String, u32, Option<char>, Vec<u64>)> = Vec::new();
@@ -572,7 +578,7 @@ impl Mobile {
             }
         }
         groups.retain(|g| !g.3.is_empty());
-        if groups.is_empty() {
+        if groups.is_empty() && self.reach_card_h().is_none() {
             let says = match &self.link {
                 Link::Reaching => "Connecting…",
                 Link::Down(_) => "Not connected",

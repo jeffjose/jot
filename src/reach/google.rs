@@ -182,6 +182,32 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// HTTPS to Google, trusting the roots jot carries (webpki-roots): on
+/// Android reqwest's own way asks the platform's verifier, which needs a
+/// Java side this app has not ("error sending request" at the token).
+fn http() -> reqwest::Client {
+    use std::sync::OnceLock;
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map(|b| {
+                let mut c = b.with_root_certificates(roots).with_no_client_auth();
+                c.alpn_protocols = vec![b"http/1.1".to_vec()];
+                c
+            });
+        let b = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        match tls {
+            Ok(t) => b.use_preconfigured_tls(t),
+            Err(_) => b,
+        }
+        .build()
+        .unwrap_or_default()
+    })
+    .clone()
+}
+
 #[derive(Deserialize)]
 struct TokenAnswer {
     id_token: String,
@@ -190,7 +216,7 @@ struct TokenAnswer {
 }
 
 async fn token_call(form: Vec<(String, String)>) -> io::Result<TokenAnswer> {
-    let r = reqwest::Client::new().post("https://oauth2.googleapis.com/token").form(&form).send().await.map_err(|e| io::Error::other(format!("Google could not be reached: {e}")))?;
+    let r = http().post("https://oauth2.googleapis.com/token").form(&form).send().await.map_err(|e| io::Error::other(format!("Google could not be reached: {}", why(&e))))?;
     let status = r.status();
     let body = r.text().await.map_err(io::Error::other)?;
     if !status.is_success() {
@@ -299,7 +325,7 @@ async fn keys(fresh: bool) -> io::Result<Vec<Jwk>> {
     struct Set {
         keys: Vec<Jwk>,
     }
-    let set: Set = reqwest::get("https://www.googleapis.com/oauth2/v3/certs").await.map_err(|e| io::Error::other(format!("Google's keys could not be fetched: {e}")))?.json().await.map_err(io::Error::other)?;
+    let set: Set = http().get("https://www.googleapis.com/oauth2/v3/certs").send().await.map_err(|e| io::Error::other(format!("Google's keys could not be fetched: {}", why(&e))))?.json().await.map_err(io::Error::other)?;
     *KEYS.lock().unwrap() = Some((Instant::now(), set.keys.clone()));
     Ok(set.keys)
 }
@@ -430,5 +456,31 @@ mod tests {
     fn query_values_come_back_as_sent() {
         assert_eq!(dec(&enc("4/0Ab_x y+z")), "4/0Ab_x y+z");
         assert_eq!(dec("4%2F0AX"), "4/0AX");
+    }
+}
+
+/// An error and what under it caused it, in one line.
+fn why(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut at = e.source();
+    while let Some(c) = at {
+        let more = c.to_string();
+        if !s.contains(&more) {
+            s.push_str(": ");
+            s.push_str(&more);
+        }
+        at = c.source();
+    }
+    s
+}
+
+#[cfg(test)]
+mod net_tests {
+    /// Google's keys fetched with jot's own roots (network: --ignored).
+    #[test]
+    #[ignore]
+    fn googles_keys_are_fetched() {
+        let k = super::super::rt().block_on(super::keys(true)).unwrap();
+        assert!(!k.is_empty());
     }
 }
