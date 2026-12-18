@@ -648,7 +648,7 @@ impl Mobile {
             crate::reach::dial::sign_out();
         } else {
             // The page at the end has a way back to the app.
-            let back = "intent:#Intent;component=dev.jot.android/android.app.NativeActivity;end".to_string();
+            let back = "intent://signed-in#Intent;scheme=dev.jot.android;package=dev.jot.android;end".to_string();
             crate::reach::dial::sign_in(platform::open, Some(back), self.waker());
         }
         self.dirty = true;

@@ -26,6 +26,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- "Back to jot" on the page that ends a Google sign-in: a link
+                 of jot's own (Chrome ignores a component named in a link,
+                 and offered every app that takes links). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="dev.jot.android" android:host="signed-in" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>
