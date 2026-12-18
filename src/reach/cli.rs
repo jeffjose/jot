@@ -1,0 +1,157 @@
+//! `jot gate`, `jot google`, `jot reach`, `jot devices`.
+
+use super::{google, State};
+
+/// The command `args` names, run: its exit code (None: not one of these).
+pub fn run(args: &[String]) -> Option<i32> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    Some(match a.as_slice() {
+        ["gate"] => super::gate::run(),
+        ["google"] => link(),
+        ["google", "out" | "off" | "unlink"] => {
+            State::update(|s| s.google = None);
+            println!("This machine is no longer linked to Google. Devices let in before still come in (jot devices).");
+            0
+        }
+        ["reach"] => {
+            status();
+            0
+        }
+        ["reach", on @ ("on" | "off")] => {
+            State::update(|s| s.off = *on == "off");
+            println!("{}", if *on == "off" { "Devices elsewhere can no longer reach this machine." } else { "Devices elsewhere can reach this machine again." });
+            0
+        }
+        // As the phone does it: HOST looked for (this network, then the
+        // Google account's record), reached, its session's terminals told.
+        ["reach", "try", host] => try_reach(host),
+        ["reach", "sign-in"] => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            super::dial::sign_in(|u| { println!("{u}"); true }, None, move || { let _ = tx.send(()); });
+            while rx.recv_timeout(std::time::Duration::from_secs(400)).is_ok() {
+                let s = super::dial::says();
+                println!("{s}");
+                if !s.contains('…') {
+                    break;
+                }
+            }
+            0
+        }
+        ["devices"] => {
+            devices();
+            0
+        }
+        ["devices", "remove", who] => {
+            let gone = State::update(|s| {
+                let n = s.devices.len();
+                s.devices.retain(|d| d.name != *who && !d.id.starts_with(who));
+                n - s.devices.len()
+            });
+            if gone == 0 {
+                eprintln!("jot devices: no device {who}");
+                1
+            } else {
+                println!("Removed: it signs in with Google again to come back.");
+                0
+            }
+        }
+        [c @ ("gate" | "google" | "reach" | "devices"), ..] => {
+            eprintln!("jot {c}: see jot --help");
+            2
+        }
+        _ => return None,
+    })
+}
+
+/// `jot google`: this machine linked to the account signed in with.
+fn link() -> i32 {
+    let id = State::id();
+    println!("Sign in with Google in the browser (only your name and email are asked for)…");
+    let opened = |url: &str| {
+        // Printed too: over ssh, or for another browser.
+        println!("{url}");
+        std::env::var_os("JOT_NO_BROWSER").is_none()
+            && std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+    };
+    match google::sign_in(&id, true, None, |c| (format!("{} is linked to {}.", crate::mux::hostname(), c.email), "A phone signed in as you now finds it, and reaches it from anywhere.".into()), opened) {
+        Ok(s) => {
+            if s.refresh.is_none() {
+                eprintln!("jot google: Google gave no way to renew the sign-in; try again");
+                return 1;
+            }
+            let g = s.google();
+            let (sub, email) = (g.sub.clone(), g.email.clone());
+            State::update(|st| st.google = Some(g));
+            let name = crate::mux::hostname().to_string();
+            match super::rt().block_on(super::dir::publish(&sub, &name, &id)) {
+                Ok(n) => println!("Linked to {email}. A phone signed in as {email} now finds {name} ({n} machine{} listed).", if n == 1 { "" } else { "s" }),
+                Err(e) => println!("Linked to {email}; not listed yet ({e}): the session's gate tries again every minute."),
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("jot google: {e}");
+            1
+        }
+    }
+}
+
+fn try_reach(host: &str) -> i32 {
+    if std::env::var_os("JOT_REACH_AWAY").is_none() {
+        super::dial::watch_home(|| {});
+    }
+    super::dial::look_up(|| {});
+    let t = std::time::Instant::now();
+    while !super::dial::knows(host) && t.elapsed().as_secs() < 15 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let how = super::dial::machines().into_iter().find(|m| m.0 == host);
+    println!("found: {how:?} after {:?}", t.elapsed());
+    if how.is_none() {
+        eprintln!("jot reach try: {host} not found");
+        return 1;
+    }
+    let t = std::time::Instant::now();
+    match crate::mux::Client::open_remote(host, |_| {}) {
+        Ok(a) => {
+            println!("reached {host} in {:?}: {} terminals", t.elapsed(), a.panes.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("jot reach try: {e}");
+            1
+        }
+    }
+}
+
+fn status() {
+    let s = State::load();
+    println!("Reach from elsewhere: {}", if s.off { "off (jot reach on)" } else { "on" });
+    println!("This machine:  {} at {}", crate::mux::hostname(), State::id());
+    match &s.google {
+        Some(g) => println!("Google:        {} (a phone signed in as it finds and reaches this machine)", g.email),
+        None => println!("Google:        not linked (jot google): reached only on this network"),
+    }
+    println!("Devices let in: {} (jot devices)", s.devices.len());
+}
+
+fn devices() {
+    let s = State::load();
+    if s.devices.is_empty() {
+        println!("No devices let in from elsewhere yet.");
+        return;
+    }
+    for d in &s.devices {
+        println!("{:<24} {}…  last in {}", d.name, &d.id[..d.id.len().min(10)], when(d.seen));
+    }
+}
+
+fn when(ms: u64) -> String {
+    let s = crate::mux::now_ms().saturating_sub(ms) / 1000;
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}

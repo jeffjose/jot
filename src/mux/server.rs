@@ -1321,6 +1321,9 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
     // jot in a browser: the machine's own session's only, not one by
     // another socket (a test's).
     let mut web = (path == super::socket()).then(crate::webhost::Host::default);
+    // Its door for devices elsewhere (reach/gate.rs): the machine's own
+    // session's only, as the browser's.
+    let mut gate = (path == super::socket()).then(crate::reach::gate::Host::default);
     let mut pending_ev: Option<Ev> = None;
     let mut coalesce_buf: Vec<u8> = Vec::new();
     let mut tick_ids: Vec<u64> = Vec::new();
@@ -1660,6 +1663,9 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
             Ev::Tick => {
                 if let Some(w) = web.as_mut().filter(|_| ticks % 10 == 0) {
                     w.check();
+                }
+                if let Some(g) = gate.as_mut().filter(|_| ticks % 10 == 0) {
+                    g.check();
                 }
                 crate::pty::reap();
                 tick_ids.clear();

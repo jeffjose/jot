@@ -1401,6 +1401,24 @@ fn reach_local(again: bool, want: Vec<u64>) -> io::Result<(UnixStream, UnixStrea
 
 /// ssh to `host`, `jot bridge` there, and hello.
 fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::reach::dial::knows(host) {
+        // Reached by its key (reach/dial.rs): on this network, or from
+        // anywhere once signed in with Google.
+        let mut s = crate::reach::dial::dial(host).map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+        let hello = s
+            .write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode())
+            .and_then(|_| read_frame(&mut s));
+        let f = hello.map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))?;
+        let _ = s.set_read_timeout(None);
+        let r = s.try_clone()?;
+        return match ToClient::decode(&f) {
+            Ok(ToClient::Welcome { layout, panes }) => Ok((Box::new(s), Box::new(r), None, layout, panes)),
+            Ok(ToClient::Refused { why }) => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot ({why})"))),
+            _ => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{host} runs another version of jot"))),
+        };
+    }
     #[cfg(target_os = "android")]
     {
         // Direct loopback TCP to the forwarded `jot bridge` port: eliminates
@@ -1658,21 +1676,16 @@ impl Drop for Client {
     }
 }
 
-/// `jot bridge`, run by ssh from a window on another machine: what comes
-/// in on stdin goes to this machine's session, what it says goes out on
-/// stdout, until either side ends. The session is started if it is not
-/// running, and outlives the bridge.
-pub fn bridge() -> i32 {
+/// This machine's session, reached by its socket, started if it is not
+/// running (it outlives whoever reached it): for `jot bridge` and `jot
+/// gate`.
+pub fn session_stream() -> io::Result<UnixStream> {
     let path = socket();
     let stream = match UnixStream::connect(&path) {
         Ok(s) => s,
         Err(_) => {
             let _ = std::fs::remove_file(&path);
-            let started = std::fs::create_dir_all(dir()).and_then(|_| server::launch(&path));
-            if let Err(e) = started {
-                eprintln!("jot bridge: could not start the session: {e}");
-                return 1;
-            }
+            std::fs::create_dir_all(dir()).and_then(|_| server::launch(&path)).map_err(|e| io::Error::new(e.kind(), format!("could not start the session: {e}")))?;
             let mut s = None;
             for _ in 0..200 {
                 if let Ok(c) = UnixStream::connect(&path) {
@@ -1681,16 +1694,25 @@ pub fn bridge() -> i32 {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            match s {
-                Some(s) => s,
-                None => {
-                    eprintln!("jot bridge: the session did not start");
-                    return 1;
-                }
-            }
+            s.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the session did not start"))?
         }
     };
     tune_socket(&stream);
+    Ok(stream)
+}
+
+/// `jot bridge`, run by ssh from a window on another machine: what comes
+/// in on stdin goes to this machine's session, what it says goes out on
+/// stdout, until either side ends. The session is started if it is not
+/// running, and outlives the bridge.
+pub fn bridge() -> i32 {
+    let stream = match session_stream() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("jot bridge: {e}");
+            return 1;
+        }
+    };
     let Ok(mut to_session) = stream.try_clone() else { return 1 };
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();

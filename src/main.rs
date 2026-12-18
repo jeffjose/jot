@@ -33,6 +33,8 @@ mod mux;
 mod persist;
 mod palette;
 mod pty;
+#[cfg(not(target_arch = "wasm32"))]
+mod reach;
 mod remote;
 mod resume;
 mod solar_set;
@@ -133,6 +135,10 @@ jot: a terminal with splits and workspaces
   jot --quake    show or hide the quake (drop-down) terminal; bind a key to it
   jot setup      add jot and its icon to the desktop's programs
   jot ssh HOST    a window on HOST's session (jot installed there)
+  jot google [out]   link this machine to your Google account (or unlink it): a
+                   phone signed in as you then reaches it from anywhere
+  jot reach [on | off]   whether devices elsewhere may reach this machine, and how
+  jot devices [remove NAME]   the devices let in from elsewhere; one put out
   jot status      which jot runs, and how many terminals and windows (-v: all of it)
   jot resume-as CMD  run in a pane (by a program's hook): what it is resumed with after a restart
   jot restart     after an update: the session, every window and the quake window started again as this jot,
@@ -243,6 +249,12 @@ fn main() {
     // `jot bridge`: run by ssh, from a window on another machine.
     if args.first().is_some_and(|a| a == "bridge") {
         std::process::exit(mux::bridge());
+    }
+    // Reaching this machine from elsewhere (reach/): its door (started by
+    // the session), its Google account, whether it is open, who came in.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(code) = reach::cli::run(&args) {
+        std::process::exit(code);
     }
     // `jot ssh HOST`: a window on HOST's session.
     let host = match args.first().map(String::as_str) {
