@@ -355,10 +355,20 @@ impl Mobile {
             _ => String::new(),
         };
         let busy = !self.reach_says.is_empty() && !self.reach_says.starts_with("Signed in as");
-        let line1 = if busy { self.reach_says.clone() } else { why };
-        let line2 = if g.is_none() { "Sign in with the Google account your machines are linked to (jot google on each)." } else { "This phone is let in by any machine linked to it." };
+        // Only wanting a sign-in is not an error: said plainly, not in red.
+        let machine = self.machine();
+        let wants_sign_in = why.contains("Sign in with Google");
+        let line1 = if busy {
+            self.reach_says.clone()
+        } else if wants_sign_in {
+            format!("Away from {machine}'s network")
+        } else {
+            why.trim_start_matches(&format!("{machine}: ")).to_string()
+        };
+        let line2 = if g.is_none() { "Use the Google account your machines are linked to." } else { "This phone is let in by any machine linked to it." };
         let y1 = ib.y + ib.h + dp(s, 10.0);
-        self.canvas.text_fit(&mut self.ty.sub, &line1, r.x + pad, y1, r.w - 2 * pad, if busy { c.text } else { RED }, r);
+        let ink = if busy || wants_sign_in { c.text } else { RED };
+        self.canvas.text_fit(&mut self.ty.sub, &line1, r.x + pad, y1, r.w - 2 * pad, ink, r);
         self.canvas.text_fit(&mut self.ty.sub, line2, r.x + pad, y1 + sub_h + dp(s, 2.0), r.w - 2 * pad, c.dim, r);
         let bh = dp(s, 44.0);
         let b = Rect { x: r.x + pad, y: r.y + r.h - pad - bh, w: r.w - 2 * pad, h: bh };

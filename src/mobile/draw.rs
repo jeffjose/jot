@@ -535,11 +535,14 @@ impl Mobile {
         // The foot: a field that narrows the list as it is typed in.
         let foot_h = dp(s, 68.0) + self.bottom_inset();
         let mut list_top = top + bar_h + dp(s, 4.0) + chips_h;
-        // Not reaching the machine: how to, first (the user: the sign-in on
-        // the landing page itself, not in Settings).
-        if let Some(card_h) = self.reach_card_h() {
-            self.draw_reach_card(Rect { x: dp(s, 12.0), y: list_top + dp(s, 4.0), w: w - dp(s, 24.0), h: card_h });
-            list_top += card_h + dp(s, 12.0);
+        // Not reaching the machine: how to, on the landing page itself (the
+        // user: not in Settings, not a red line at the top), above the
+        // terminals it still shows, else in the middle (drawn after the
+        // top, which is painted again over rows slid under it).
+        let card = self.reach_card_h().map(|card_h| Rect { x: dp(s, 12.0), y: list_top + dp(s, 4.0), w: w - dp(s, 24.0), h: card_h });
+        let card_room = (list_top, h - foot_h);
+        if let Some(c) = card {
+            list_top += c.h + dp(s, 12.0);
         }
         let list = Rect { x: 0, y: list_top, w, h: h - list_top - foot_h };
         // A group: its head, its tint (0: none), its mark, its terminals.
@@ -631,6 +634,12 @@ impl Mobile {
         // The top again over rows that slid up under it.
         self.canvas.fill(Rect { x: 0, y: 0, w, h: list.y }, self.theme.bg);
         self.draw_home_top();
+        if let Some(mut r) = card {
+            if self.terms.is_empty() {
+                r.y = card_room.0 + (card_room.1 - card_room.0 - r.h) * 2 / 5;
+            }
+            self.draw_reach_card(r);
+        }
         // The field, by the thumb.
         let fy = h - foot_h;
         self.canvas.fill(Rect { x: 0, y: fy, w, h: foot_h }, self.theme.bg);
@@ -1021,10 +1030,8 @@ impl Mobile {
         let new = Rect { x: find.x - b, ..find };
         self.canvas.icon_in(icons::PLUS, new, dp(s, 22.0), c.text);
         self.hits.push((new, Hit::Act(input::Act::NewTerminal)));
-        if let Link::Down(why) = &self.link {
-            let why = why.clone();
-            self.canvas.text_fit(&mut self.ty.sub, &why, px, top + bar_h - dp(s, 4.0), w - 2 * px, RED, Rect { x: 0, y: top, w, h: bar_h + dp(s, 24.0) });
-        }
+        // Why it is not connected: in the card on the page (draw_reach_card),
+        // not a red line here.
         // The workspaces as chips, by last use, two rows at most.
         self.draw_chips(top + bar_h + dp(s, 2.0))
     }
