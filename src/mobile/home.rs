@@ -346,7 +346,7 @@ impl Mobile {
         let (body_h, sub_h) = (self.ty.body.height, self.ty.sub.height);
         let title = match &g {
             Some(g) => format!("Signed in as {}", g.email),
-            None => "Reach your machines from anywhere".to_string(),
+            None => "Sign in to continue".to_string(),
         };
         self.canvas.text_fit(&mut self.ty.body, &title, tx, ib.y + (ib.h - body_h) / 2, room, c.text, r);
         // Why not reached; what signing in is doing, when it is.
@@ -365,9 +365,9 @@ impl Mobile {
         } else {
             why.trim_start_matches(&format!("{machine}: ")).to_string()
         };
-        let line2 = if g.is_none() { "Use the Google account your machines are linked to." } else { "This phone is let in by any machine linked to it." };
+        let line2 = if g.is_none() { "With the Google account it is linked to." } else { "This phone is let in by any machine linked to it." };
         let y1 = ib.y + ib.h + dp(s, 10.0);
-        let ink = if busy || wants_sign_in { c.text } else { RED };
+        let ink = if busy { c.text } else if wants_sign_in { c.dim } else { RED };
         self.canvas.text_fit(&mut self.ty.sub, &line1, r.x + pad, y1, r.w - 2 * pad, ink, r);
         self.canvas.text_fit(&mut self.ty.sub, line2, r.x + pad, y1 + sub_h + dp(s, 2.0), r.w - 2 * pad, c.dim, r);
         let bh = dp(s, 44.0);

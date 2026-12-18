@@ -107,19 +107,41 @@ pub fn sign_in(nonce: &str, offline: bool, back: Option<&str>, says: impl Fn(&Cl
     ];
     let form: Vec<(String, String)> = form.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let nonce = nonce.to_string();
-    let signed = super::rt().block_on(async move {
-        let t = token_call(form).await?;
-        let claims = verify(&t.id_token, Some(&nonce)).await?;
-        Ok::<_, io::Error>(Signed { claims, token: t.id_token, refresh: t.refresh_token })
-    });
+    let exchange = || {
+        let (form, nonce) = (form.clone(), nonce.clone());
+        super::rt().block_on(async move {
+            let t = token_call(form).await?;
+            let claims = verify(&t.id_token, Some(&nonce)).await?;
+            Ok::<_, io::Error>(Signed { claims, token: t.id_token, refresh: t.refresh_token })
+        })
+    };
+    let signed = exchange();
     match &signed {
         Ok(s) => {
             let (line, under) = says(&s.claims);
             page.show(true, &line, &under, back);
+            return signed;
         }
-        Err(e) => page.show(false, &e.to_string(), "Try again from jot.", back),
+        // Google not reached: on a phone, the app may not have the network
+        // while the browser is in front. The page sends the user back to
+        // it, and the exchange is tried again meanwhile (its code is good
+        // for some minutes).
+        Err(e) if e.kind() == io::ErrorKind::NotConnected && back.is_some() => {
+            page.show(true, "Google said yes.", "Go back to jot to finish.", back);
+        }
+        Err(e) => {
+            page.show(false, &e.to_string(), "Try again from jot.", back);
+            return signed;
+        }
     }
-    signed
+    let until = Instant::now() + Duration::from_secs(120);
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        match exchange() {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected && Instant::now() < until => continue,
+            r => return r,
+        }
+    }
 }
 
 /// The browser, waiting for the page that ends the sign-in.
@@ -197,7 +219,7 @@ fn http() -> reqwest::Client {
                 c.alpn_protocols = vec![b"http/1.1".to_vec()];
                 c
             });
-        let b = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        let b = reqwest::Client::builder().timeout(Duration::from_secs(30)).dns_resolver(std::sync::Arc::new(Names));
         match tls {
             Ok(t) => b.use_preconfigured_tls(t),
             Err(_) => b,
@@ -208,6 +230,31 @@ fn http() -> reqwest::Client {
     .clone()
 }
 
+/// Names looked up as iroh looks them up (its own DNS queries), else as the
+/// system does: on Android the system's lookup fails an app in the
+/// background ("No address associated with hostname" at the token, the
+/// browser in front), where iroh's went on working.
+struct Names;
+
+impl reqwest::dns::Resolve for Names {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            use std::sync::OnceLock;
+            static R: OnceLock<iroh::dns::DnsResolver> = OnceLock::new();
+            let r = R.get_or_init(iroh::dns::DnsResolver::new);
+            if let Ok(ips) = r.lookup_ipv4_ipv6(&host, Duration::from_secs(5)).await {
+                let addrs: Vec<std::net::SocketAddr> = ips.map(|ip| std::net::SocketAddr::new(ip, 0)).collect();
+                if !addrs.is_empty() {
+                    return Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs);
+                }
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct TokenAnswer {
     id_token: String,
@@ -216,7 +263,7 @@ struct TokenAnswer {
 }
 
 async fn token_call(form: Vec<(String, String)>) -> io::Result<TokenAnswer> {
-    let r = http().post("https://oauth2.googleapis.com/token").form(&form).send().await.map_err(|e| io::Error::other(format!("Google could not be reached: {}", why(&e))))?;
+    let r = http().post("https://oauth2.googleapis.com/token").form(&form).send().await.map_err(|e| io::Error::new(io::ErrorKind::NotConnected, format!("Google could not be reached: {}", why(&e))))?;
     let status = r.status();
     let body = r.text().await.map_err(io::Error::other)?;
     if !status.is_success() {
@@ -325,7 +372,7 @@ async fn keys(fresh: bool) -> io::Result<Vec<Jwk>> {
     struct Set {
         keys: Vec<Jwk>,
     }
-    let set: Set = http().get("https://www.googleapis.com/oauth2/v3/certs").send().await.map_err(|e| io::Error::other(format!("Google's keys could not be fetched: {}", why(&e))))?.json().await.map_err(io::Error::other)?;
+    let set: Set = http().get("https://www.googleapis.com/oauth2/v3/certs").send().await.map_err(|e| io::Error::new(io::ErrorKind::NotConnected, format!("Google's keys could not be fetched: {}", why(&e))))?.json().await.map_err(io::Error::other)?;
     *KEYS.lock().unwrap() = Some((Instant::now(), set.keys.clone()));
     Ok(set.keys)
 }
