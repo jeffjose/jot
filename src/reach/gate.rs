@@ -51,7 +51,7 @@ impl Host {
         let exe = exe.to_string_lossy().trim_end_matches(" (deleted)").to_string();
         match Command::new(exe).arg("gate").stdin(Stdio::piped()).stdout(Stdio::null()).spawn() {
             Ok(mut c) => self.running = c.stdin.take().map(|i| (c.id() as i32, i)),
-            Err(e) => crate::debuglog::log(format!("gate: not started: {e}")),
+            Err(e) => super::note(format!("gate: not started: {e}")),
         }
     }
 }
@@ -67,7 +67,7 @@ pub fn run() -> i32 {
     match super::rt().block_on(serve()) {
         Ok(()) => 0,
         Err(e) => {
-            crate::debuglog::log(format!("gate: {e}"));
+            super::note(format!("gate: {e}"));
             eprintln!("jot gate: {e}");
             1
         }
@@ -91,7 +91,7 @@ pub async fn endpoint() -> io::Result<Endpoint> {
                 l.add(m);
             }
         }
-        Err(e) => crate::debuglog::log(format!("gate: no mDNS: {e}")),
+        Err(e) => super::note(format!("gate: no mDNS: {e}")),
     }
     Ok(ep)
 }
@@ -99,7 +99,7 @@ pub async fn endpoint() -> io::Result<Endpoint> {
 async fn serve() -> io::Result<()> {
     let ep = endpoint().await?;
     let name = crate::mux::hostname().to_string();
-    crate::debuglog::log(format!("gate: {name} at {}", ep.id()));
+    super::note(format!("gate: {name} at {}", ep.id()));
     // Written in the account's record now, and every half hour; at once
     // when the account signed in with changes.
     let id = ep.id().to_string();
@@ -113,11 +113,11 @@ async fn serve() -> io::Result<()> {
                     if due {
                         match super::dir::publish(&g.sub, &name, &id).await {
                             Ok(n) => {
-                                crate::debuglog::log(format!("gate: listed for {} ({n} machines)", g.email));
+                                super::note(format!("gate: listed for {} ({n} machines)", g.email));
                                 last = Some((g.sub.clone(), std::time::Instant::now()));
                             }
                             // Again in a minute.
-                            Err(e) => crate::debuglog::log(format!("gate: not listed: {e}")),
+                            Err(e) => super::note(format!("gate: not listed: {e}")),
                         }
                     }
                 }
@@ -131,7 +131,7 @@ async fn serve() -> io::Result<()> {
             let Ok(accepting) = incoming.accept() else { return };
             let Ok(conn) = accepting.await else { return };
             if let Err(e) = let_in(conn, &name).await {
-                crate::debuglog::log(format!("gate: {e}"));
+                super::note(format!("gate: {e}"));
             }
         });
     }
@@ -182,9 +182,9 @@ async fn let_in(conn: iroh::endpoint::Connection, name: &str) -> io::Result<()> 
     } else {
         Err(format!("Sign in with Google to reach {name} from outside its network"))
     };
-    crate::debuglog::log(format!("gate: {} ({}): {}", hello.name, conn.remote_id().fmt_short(), match &verdict { Ok(how) => format!("in ({how})"), Err(why) => format!("not in: {why}") }));
+    super::note(format!("gate: {} ({}): {}", hello.name, conn.remote_id().fmt_short(), match &verdict { Ok(how) => format!("in ({how})"), Err(why) => format!("not in: {why}") }));
     let proof = match (&verdict, &st.google) {
-        (Ok(_), Some(g)) => google::fresh(g).await.map_err(|e| crate::debuglog::log(format!("gate: no proof: {e}"))).ok(),
+        (Ok(_), Some(g)) => google::fresh(g).await.map_err(|e| super::note(format!("gate: no proof: {e}"))).ok(),
         _ => None,
     };
     let answer = Answer { ok: verdict.is_ok(), why: verdict.as_ref().err().cloned(), name: name.to_string(), proof };

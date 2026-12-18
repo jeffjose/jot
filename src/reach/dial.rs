@@ -38,7 +38,11 @@ pub fn says() -> String {
 }
 
 fn say(s: impl Into<String>) {
-    *SAYS.lock().unwrap() = s.into();
+    let s = s.into();
+    if !s.is_empty() {
+        super::note(&s);
+    }
+    *SAYS.lock().unwrap() = s;
 }
 
 /// The machines found so far (this network's, the account's), and those
@@ -63,6 +67,7 @@ fn found(name: &str, id: &str, via: Via) -> bool {
         *e = (name.to_string(), id.to_string(), via);
         return true;
     }
+    super::note(format!("found {name} ({via:?})"));
     f.push((name.to_string(), id.to_string(), via));
     true
 }
@@ -216,7 +221,9 @@ pub fn dial(host: &str) -> io::Result<UnixStream> {
             conn.close(0u32.into(), b"bye");
         });
         Ok::<_, io::Error>((mine, a.name))
-    })?;
+    })
+    .inspect_err(|e| super::note(format!("{host}: not reached: {e}")))?;
+    super::note(format!("{host}: reached ({})", match via { Some(Via::Home) => "on this network", Some(Via::Google) => "found by Google", None => "known" }));
     if !reached_before {
         State::update(|s| {
             s.machines.retain(|m| m.id != id && m.name != name);

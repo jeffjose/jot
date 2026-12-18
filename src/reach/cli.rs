@@ -65,28 +65,15 @@ pub fn run(args: &[String]) -> Option<i32> {
 
 /// `jot google`: this machine linked to the account signed in with.
 fn link() -> i32 {
-    let id = State::id();
     println!("Sign in with Google in the browser (only your name and email are asked for)…");
     let opened = |url: &str| {
         // Printed too: over ssh, or for another browser.
         println!("{url}");
-        std::env::var_os("JOT_NO_BROWSER").is_none()
-            && std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+        std::env::var_os("JOT_NO_BROWSER").is_none() && browser(url)
     };
-    match google::sign_in(&id, true, None, |c| (format!("{} is linked to {}.", crate::mux::hostname(), c.email), "A phone signed in as you now finds it, and reaches it from anywhere.".into()), opened) {
-        Ok(s) => {
-            if s.refresh.is_none() {
-                eprintln!("jot google: Google gave no way to renew the sign-in; try again");
-                return 1;
-            }
-            let g = s.google();
-            let (sub, email) = (g.sub.clone(), g.email.clone());
-            State::update(|st| st.google = Some(g));
-            let name = crate::mux::hostname().to_string();
-            match super::rt().block_on(super::dir::publish(&sub, &name, &id)) {
-                Ok(n) => println!("Linked to {email}. A phone signed in as {email} now finds {name} ({n} machine{} listed).", if n == 1 { "" } else { "s" }),
-                Err(e) => println!("Linked to {email}; not listed yet ({e}): the session's gate tries again every minute."),
-            }
+    match link_machine(opened) {
+        Ok(said) => {
+            println!("{said}");
             0
         }
         Err(e) => {
@@ -94,6 +81,49 @@ fn link() -> i32 {
             1
         }
     }
+}
+
+/// The desktop's browser opened at `url`.
+pub fn browser(url: &str) -> bool {
+    std::process::Command::new("xdg-open").arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// This machine linked to the account signed in with (`open` shows
+/// Google's page), and listed for its phones: what came of it, in words.
+pub fn link_machine(open: impl Fn(&str) -> bool) -> Result<String, String> {
+    let id = State::id();
+    let s = google::sign_in(&id, true, None, |c| (format!("{} is linked to {}.", crate::mux::hostname(), c.email), "A phone signed in as you now finds it, and reaches it from anywhere.".into()), open).map_err(|e| e.to_string())?;
+    if s.refresh.is_none() {
+        return Err("Google gave no way to renew the sign-in; try again".into());
+    }
+    let g = s.google();
+    let (sub, email) = (g.sub.clone(), g.email.clone());
+    State::update(|st| st.google = Some(g));
+    let name = crate::mux::hostname().to_string();
+    super::note(format!("linked to {email}"));
+    Ok(match super::rt().block_on(super::dir::publish(&sub, &name, &id)) {
+        Ok(n) => format!("Linked to {email}. A phone signed in as {email} now finds {name} ({n} machine{} listed).", if n == 1 { "" } else { "s" }),
+        Err(e) => format!("Linked to {email}; not listed yet ({e}): the session's gate tries again every minute."),
+    })
+}
+
+/// What linking from Settings is doing: waiting for Google, or why it
+/// did not (None: nothing going on).
+static LINKING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn linking() -> Option<String> {
+    LINKING.lock().unwrap().clone()
+}
+
+/// `jot google` from the window's Settings: on a thread, the browser
+/// opened; `done` when it ends.
+pub fn link_in_background(done: impl FnOnce() + Send + 'static) {
+    *LINKING.lock().unwrap() = Some("Waiting for Google in the browser…".into());
+    std::thread::spawn(move || {
+        let r = link_machine(browser);
+        *LINKING.lock().unwrap() = r.err();
+        done();
+    });
 }
 
 fn try_reach(host: &str) -> i32 {

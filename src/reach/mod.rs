@@ -219,6 +219,25 @@ pub async fn write_line<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(w: &mut 
     w.write_all(s.as_bytes()).await
 }
 
+/// What reaching did, told always (it is rare, and what is wanted when a
+/// phone in a hotel does not get in): reach.log in the state dir (the last
+/// 256 KB), and Android's log on a phone.
+pub fn note(line: impl AsRef<str>) {
+    use std::io::Write;
+    let line = line.as_ref();
+    #[cfg(target_os = "android")]
+    log::info!("reach: {line}");
+    crate::debuglog::log(format!("reach: {line}"));
+    let path = crate::persist::state_dir().join("reach.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 << 10) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let t = crate::mux::now_ms() / 1000;
+        let _ = writeln!(f, "{t} {line}");
+    }
+}
+
 /// Now, in seconds.
 pub fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())

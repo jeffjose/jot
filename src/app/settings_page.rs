@@ -652,6 +652,26 @@ impl App {
             out.push(Line { page: MACHINES, group: this, name: "Text size", find: "Browser text size", also: "web font", under: true, ctls: vec![Ctl::Step(Key::WebSize, format!("{size}"))], reset: reset(Key::WebSize), ..Default::default() });
         }
 
+        // Reaching this machine from another device (reach/): Google, the
+        // devices let in, whether its door is open.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let r = crate::reach::State::load();
+            let group = "From anywhere";
+            let (left, ctls) = match (crate::reach::cli::linking(), &r.google) {
+                (Some(s), _) if s.starts_with("Waiting") => (vec![Left::Text(s)], vec![]),
+                (Some(e), _) => (vec![Left::Red(e)], vec![Ctl::Button("Connect", Hit::GoogleIn)]),
+                (None, Some(g)) => (vec![Left::Text(format!("Connected · {}", g.email))], vec![Ctl::Button("Disconnect", Hit::GoogleOut)]),
+                (None, None) => (vec![Left::Text("Phones signed in as you reach this machine from anywhere".into())], vec![Ctl::Button("Connect", Hit::GoogleIn)]),
+            };
+            out.push(Line { page: MACHINES, group, name: "Google", also: "remote phone android reach sign in account anywhere 5g", left, ctls, ..Default::default() });
+            let devices = if r.devices.is_empty() { "None yet".to_string() } else { r.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ") };
+            let forget = if r.devices.is_empty() { vec![] } else { vec![Ctl::Button("Forget all", Hit::DevicesForget)] };
+            out.push(Line { page: MACHINES, group, name: "Devices let in", also: "remote phone android reach", left: vec![Left::Text(devices)], ctls: forget, ..Default::default() });
+            let on = !r.off;
+            out.push(Line { page: MACHINES, group, name: "Let devices in", also: "remote phone android reach gate network", left: vec![Left::Text(if on { "On this network without a sign-in, elsewhere with Google".into() } else { "Off".into() })], ctls: vec![Ctl::Button(if on { "Turn off" } else { "Turn on" }, Hit::ReachToggle)], ..Default::default() });
+        }
+
         out.push(Line { page: QUAKE, name: "Quake height", also: "size", hidden: true, ctls: vec![Ctl::Step(Key::QuakeHeight, format!("{}%", c.quake_height))], reset: reset(Key::QuakeHeight), ..Default::default() });
         out.push(Line { page: QUAKE, name: "Quake width", also: "size", hidden: true, ctls: vec![Ctl::Step(Key::QuakeWidth, format!("{}%", self.quake_width()))], reset: reset(Key::QuakeWidth), ..Default::default() });
         out.push(Line { page: QUAKE, name: "Position", also: "quake top bottom", ctls: vec![Ctl::Seg(Key::QuakePosition, &["Top", "Bottom"], at(QUAKE_POSITIONS, &c.quake_position))], reset: reset(Key::QuakePosition), ..Default::default() });

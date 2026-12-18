@@ -102,6 +102,12 @@ pub enum Hit {
     BootFix,
     LingerFix,
     CopyLinger,
+    /// Reaching this machine from elsewhere (reach/): linked to Google or
+    /// not, the devices let in forgotten, its door opened or shut.
+    GoogleIn,
+    GoogleOut,
+    DevicesForget,
+    ReachToggle,
     /// A workspace's row, opened where it is or closed up again; its name's
     /// field; its accent (an index into the accents, or past them for its
     /// own); that typed as hex; its theme's list; the workspace closed.
@@ -918,6 +924,16 @@ impl App {
                 }
                 self.boot_looked();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Hit::GoogleIn => crate::reach::cli::link_in_background(|| {}),
+            #[cfg(not(target_arch = "wasm32"))]
+            Hit::GoogleOut => crate::reach::State::update(|s| s.google = None),
+            #[cfg(not(target_arch = "wasm32"))]
+            Hit::DevicesForget => crate::reach::State::update(|s| s.devices.clear()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Hit::ReachToggle => crate::reach::State::update(|s| s.off = !s.off),
+            #[cfg(target_arch = "wasm32")]
+            Hit::GoogleIn | Hit::GoogleOut | Hit::DevicesForget | Hit::ReachToggle => {}
             Hit::CopyLinger => {
                 self.clip_set(crate::boot::linger_command(), false);
                 if let Some(s) = &mut self.settings {
