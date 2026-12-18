@@ -128,6 +128,26 @@ pub fn sign_in(open: impl Fn(&str) -> bool + Send + 'static, back: Option<String
                 say(format!("Signed in as {email} · looking for its machines…"));
                 wake();
                 list_account(&sub, &email);
+                // Each machine told of this phone now, while the token is
+                // good (an hour): from then on it lets the phone in by its
+                // key, from anywhere, with no sign-in (one let in only for
+                // being on its network did not keep it).
+                let (mut told, mut not) = (0, Vec::new());
+                for (name, _, _) in machines() {
+                    match dial(&name) {
+                        Ok(s) => {
+                            told += 1;
+                            drop(s);
+                        }
+                        Err(e) => not.push(format!("{name}: {e}")),
+                    }
+                }
+                let knows = if told == 1 { "1 machine knows this phone".to_string() } else { format!("{told} machines know this phone") };
+                if not.is_empty() {
+                    say(format!("Signed in as {email} · {knows}"));
+                } else {
+                    say(format!("Signed in as {email} · {knows} · not reached: {}", not.join("; ")));
+                }
             }
             Err(e) => say(format!("Not signed in: {e}")),
         }
