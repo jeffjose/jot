@@ -27,6 +27,7 @@ mod keep;
 mod keys;
 mod debuglog;
 mod layout;
+#[cfg(not(target_arch = "wasm32"))]
 mod mobile;
 mod login;
 mod boot;
@@ -206,6 +207,7 @@ fn main() {
     }
     // `jot mobile [HOST]`: the mobile client in a phone-sized window, to
     // try it (on Android it is the app itself).
+    #[cfg(not(target_arch = "wasm32"))]
     if args.first().is_some_and(|a| a == "mobile") {
         vt::set_up();
         let event_loop = EventLoop::<()>::with_user_event().build().expect("no display to open a window on");

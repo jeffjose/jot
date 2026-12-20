@@ -195,6 +195,22 @@ pub mod event {
         pub(crate) plain: Key,
     }
 
+    /// A finger: none is told by the page, which says one as the pointer.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Touch {
+        pub device_id: DeviceId,
+        pub phase: TouchPhase,
+        pub location: PhysicalPosition<f64>,
+        pub id: u64,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TouchPhase {
+        Started,
+        Moved,
+        Ended,
+        Cancelled,
+    }
+
     #[derive(Clone, Debug, PartialEq)]
     #[non_exhaustive]
     pub enum WindowEvent {
@@ -211,6 +227,7 @@ pub mod event {
         CursorLeft { device_id: DeviceId },
         MouseWheel { device_id: DeviceId, delta: MouseScrollDelta },
         MouseInput { device_id: DeviceId, state: ElementState, button: MouseButton },
+        Touch(Touch),
         ScaleFactorChanged { scale_factor: f64 },
         RedrawRequested,
     }
@@ -392,6 +409,8 @@ pub mod window {
             w.set_title(&a.title);
             w
         }
+        /// A phone's keyboard, up or away: the browser's own to say.
+        pub fn set_ime_allowed(&self, _: bool) {}
         pub fn id(&self) -> WindowId {
             WindowId(self.id)
         }

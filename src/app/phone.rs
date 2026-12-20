@@ -297,7 +297,12 @@ impl App {
         if self.phone.is_none() || event.state != ElementState::Pressed {
             return false;
         }
-        if matches!(event.physical_key, PhysicalKey::Code(KeyCode::BrowserBack)) || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::GoBack | winit::keyboard::NamedKey::BrowserBack)) {
+        // (Android's back; a browser keeps its own.)
+        #[cfg(not(target_arch = "wasm32"))]
+        let back = matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::GoBack | winit::keyboard::NamedKey::BrowserBack));
+        #[cfg(target_arch = "wasm32")]
+        let back = false;
+        if back || matches!(event.physical_key, PhysicalKey::Code(KeyCode::BrowserBack)) {
             return self.phone_back();
         }
         let ctrl = self.phone.as_ref().is_some_and(|p| p.ctrl);
