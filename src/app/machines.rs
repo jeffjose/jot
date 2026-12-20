@@ -354,7 +354,7 @@ impl App {
             }
             Hit::MachineReconnect(k) => {
                 if let Some(m) = self.machines.get(k) {
-                    m.client.try_again();
+                    m.client.try_now();
                 }
             }
             Hit::MachineTest(i) => {

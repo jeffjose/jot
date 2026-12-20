@@ -264,7 +264,8 @@ impl App {
         }
         if k > 0 && !self.machines[k].client.connected() {
             let name = self.machine_name(k);
-            return self.toast(&format!("{name} can't be reached"), "Its workspaces show again when it can be", None, None);
+            self.machines[k].client.try_now();
+            return self.toast(&format!("{name} can't be reached"), "Trying again", None, None);
         }
         // The one you are leaving, kept for coming back to this machine;
         // and, going to that one, the one you were in there last.

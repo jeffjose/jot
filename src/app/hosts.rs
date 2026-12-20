@@ -59,6 +59,8 @@ pub(super) struct HostPanel {
     pub anchor: Rect,
     /// The machine shown at the right: the one under the pointer last.
     pub lit: usize,
+    /// It was picked while it could not be reached: gone to once it is.
+    pub go: bool,
     pub hits: Vec<(Rect, HostHit)>,
     /// Machines tested since it opened (a down one is, once lit).
     pub tested: Vec<String>,
@@ -234,7 +236,7 @@ impl App {
         if self.hosts.take().is_none() {
             self.menu = None;
             let lit = self.foot_machine();
-            self.hosts = Some(HostPanel { anchor, lit, hits: Vec::new(), tested: Vec::new(), right: Vec::new(), col: None, adding: None, find: TextField::default(), unfolded: false, loose: false, grid: 0 });
+            self.hosts = Some(HostPanel { anchor, lit, go: false, hits: Vec::new(), tested: Vec::new(), right: Vec::new(), col: None, adding: None, find: TextField::default(), unfolded: false, loose: false, grid: 0 });
             self.host_lit(lit);
         }
         self.full = true;
@@ -248,12 +250,23 @@ impl App {
         }
     }
 
+    /// The machine picked while it could not be reached, reached now, and
+    /// its workspaces here: gone to.
+    pub(super) fn hosts_go(&mut self) {
+        let Some(k) = self.hosts.as_ref().filter(|p| p.go).map(|p| p.lit) else { return };
+        if self.machines.get(k).is_some_and(|m| m.client.connected()) && !self.machine_set(k).is_empty() {
+            self.close_hosts();
+            self.show_machine(k);
+        }
+    }
+
     /// Machine `k` shown at the right: one not reached tested, once.
     fn host_lit(&mut self, k: usize) {
         let failing = matches!(self.health(k), Health::Down | Health::Retrying);
         let host = self.machines.get(k).and_then(|m| m.host.clone());
         let Some(p) = &mut self.hosts else { return };
         p.lit = k;
+        p.go = false;
         p.adding = None;
         p.col = None;
         if let (true, Some(host)) = (failing, host) {
@@ -411,13 +424,19 @@ impl App {
     fn host_do(&mut self, hit: HostHit, event_loop: &ActiveEventLoop) {
         match hit {
             HostHit::Machine(k) => {
-                // Up: its workspaces in the bar. Else it stays lit, its
-                // test at the right.
+                // Up: its workspaces in the bar. Else tried at once, lit
+                // meanwhile with its test at the right, and gone to then.
                 if self.health(k) == Health::Up {
                     self.close_hosts();
                     self.show_machine(k);
                 } else {
+                    if let Some(m) = self.machines.get(k) {
+                        m.client.try_now();
+                    }
                     self.host_lit(k);
+                    if let Some(p) = &mut self.hosts {
+                        p.go = true;
+                    }
                 }
             }
             HostHit::Workspace(d) => {

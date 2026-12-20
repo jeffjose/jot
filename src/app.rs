@@ -6287,6 +6287,7 @@ impl App {
         }
         // Queues changed by what was done: told to the session.
         self.sync_queues();
+        self.hosts_go();
         // The sidebar drawn again when what it shows changed by itself.
         if self.sidebar_moved() {
             crate::debuglog::count("sidebar changed");
@@ -6980,6 +6981,7 @@ impl App {
     fn connected(&mut self, k: usize) {
         if let Some(m) = self.machines.get_mut(k) {
             m.why = None;
+            m.client.quiet(false);
         }
         // Terminals of it a list of shared workspaces waits for.
         self.ask_waiting(k);
@@ -7005,8 +7007,10 @@ impl App {
     }
 
     /// Machine `k` could not be reached: the panes waiting on it say why
-    /// and stay as they were; with nothing of it shown, it is not tried
-    /// again.
+    /// and stay as they were. With nothing of it shown, one of config.toml's
+    /// is tried now and then (a laptop's network, or its VPN, may come up
+    /// after jot does), and at once when switched to; another (/connect,
+    /// once) is not tried again.
     fn not_reached(&mut self, k: usize, why: &str) {
         let host = self.machines.get(k).and_then(|m| m.host.clone()).unwrap_or_default();
         // In words: what is wrong, and what to do.
@@ -7023,7 +7027,11 @@ impl App {
             self.print_note(*at, &format!("could not reach {host}: {why}"));
         }
         if !self.panes.keys().any(|id| crate::mux::split_id(*id).0 == k) {
-            self.machines[k].client.give_up();
+            if self.machines[k].added {
+                self.machines[k].client.quiet(true);
+            } else {
+                self.machines[k].client.give_up();
+            }
         } else if now.is_empty() {
             self.toast_with(&format!("Cannot reach {host}"), &format!("{why} · trying again"), Some(0xE5484D), None, Some(("Try now", crate::palette::Action::Reconnect(k))));
         }

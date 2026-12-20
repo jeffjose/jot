@@ -825,6 +825,10 @@ pub struct Client {
     /// When it is tried next, while it waits between tries; and "try now".
     next: Mutex<Option<Instant>>,
     hurry: AtomicBool,
+    /// Nothing of it is shown: tried now and then only (QUIET_WAIT), but
+    /// for a while after it was asked for (try_now).
+    quiet: AtomicBool,
+    eager: Mutex<Option<Instant>>,
     /// Its panes this window has, by the session's names: asked for by
     /// name on reaching it, as none were this window's yet.
     want: Mutex<Vec<u64>>,
@@ -870,7 +874,7 @@ impl Client {
         let reader = stream.try_clone()?;
         let h = hear.clone();
         std::thread::Builder::new().name("mux".into()).spawn(move || listen(Box::new(reader), tx, h))?;
-        let client = Client { writer: Mutex::new(Box::new(stream)), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: None, ssh: Mutex::new(None), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
+        let client = Client { writer: Mutex::new(Box::new(stream)), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: None, ssh: Mutex::new(None), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), quiet: AtomicBool::new(false), eager: Mutex::new(None), want: Mutex::new(Vec::new()) };
         Ok(Attached { client: Arc::new(client), layout, panes, notes, fresh })
     }
 
@@ -1401,6 +1405,61 @@ fn reach_local(again: bool, want: Vec<u64>) -> io::Result<(UnixStream, UnixStrea
     }
 }
 
+/// The longest wait between tries of a machine nothing is shown of.
+const QUIET_WAIT: Duration = Duration::from_secs(300);
+
+/// How long another machine's session may say nothing as it is reached.
+const HELLO_WAIT: Duration = Duration::from_secs(20);
+
+/// Looks after an ssh being waited on: ends it when nothing has come from
+/// it for too long, which ends the read that waits.
+struct Hush {
+    last: Arc<Mutex<Instant>>,
+    /// Done waiting, or ended by it.
+    over: Arc<AtomicBool>,
+    silent: Arc<AtomicBool>,
+}
+
+impl Hush {
+    fn over(pid: i32, most: Duration) -> Hush {
+        let h = Hush { last: Arc::new(Mutex::new(Instant::now())), over: Arc::new(AtomicBool::new(false)), silent: Arc::new(AtomicBool::new(false)) };
+        let (last, over, silent) = (h.last.clone(), h.over.clone(), h.silent.clone());
+        std::thread::spawn(move || {
+            while !over.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(100));
+                let Ok(last) = last.lock() else { return };
+                // (The lock held: done() waits, so its ssh is still its own.)
+                if last.elapsed() > most && !over.swap(true, Ordering::AcqRel) {
+                    silent.store(true, Ordering::Release);
+                    unsafe { libc::kill(pid, libc::SIGTERM) };
+                }
+            }
+        });
+        h
+    }
+
+    fn heard<'a, R: Read>(&self, r: &'a mut R) -> impl Read + use<'a, R> {
+        struct Heard<'a, R>(&'a mut R, Arc<Mutex<Instant>>);
+        impl<R: Read> Read for Heard<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if let Ok(mut l) = self.1.lock() {
+                    *l = Instant::now();
+                }
+                Ok(n)
+            }
+        }
+        Heard(r, self.last.clone())
+    }
+
+    /// No longer waited on. Whether it was ended for saying nothing.
+    fn done(self) -> bool {
+        let _last = self.last.lock();
+        self.over.store(true, Ordering::Release);
+        self.silent.load(Ordering::Acquire)
+    }
+}
+
 /// ssh to `host`, `jot bridge` there, and hello.
 fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1458,6 +1517,11 @@ fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
             .spawn()?;
         let mut w = child.stdin.take().unwrap();
         let mut r = child.stdout.take().unwrap();
+        // A link that dies with ssh through, before the session answers, says
+        // nothing, and an ssh sharing another's connection (ControlMaster)
+        // does not look: ended once nothing has come for a while. However
+        // long a slow link takes, as long as it comes.
+        let hush = Hush::over(child.id() as i32, HELLO_WAIT);
         // What ssh or the far side says when it fails, kept for the error.
         let said = Arc::new(Mutex::new(String::new()));
         if let Some(mut e) = child.stderr.take() {
@@ -1479,13 +1543,14 @@ fn reach(host: &str, again: bool, want: Vec<u64>) -> io::Result<Reached> {
             let s = said.lock().map(|s| s.trim().to_string()).unwrap_or_default();
             io::Error::new(e.kind(), if s.is_empty() { format!("{host}: {e}") } else { format!("{host}: {s}") })
         };
-        let hello = w.write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode()).and_then(|_| read_frame(&mut r));
+        let hello = w.write_all(&ToServer::Hello { proto: PROTO, window: afar_window_id(), again, want, about: about(), caps: caps() | FROM_AFAR }.encode()).and_then(|_| read_frame(&mut hush.heard(&mut r)));
+        let silent = hush.done();
         let f = match hello {
             Ok(f) => f,
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(failed(e));
+                return Err(if silent { io::Error::new(io::ErrorKind::TimedOut, format!("{host}: connection timed out")) } else { failed(e) });
             }
         };
         match ToClient::decode(&f) {
@@ -1510,7 +1575,7 @@ impl Client {
         let (tx, rx) = channel();
         let h = hear.clone();
         std::thread::Builder::new().name("mux".into()).spawn(move || listen(r, tx, h))?;
-        let client = Client { writer: Mutex::new(w), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(child), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) };
+        let client = Client { writer: Mutex::new(w), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(child), connected: AtomicBool::new(true), waiting: Mutex::new(Vec::new()), hear, trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), quiet: AtomicBool::new(false), eager: Mutex::new(None), want: Mutex::new(Vec::new()) };
         Ok(Attached { client: Arc::new(client), layout, panes, notes: Vec::new(), fresh: false })
     }
 
@@ -1535,7 +1600,7 @@ impl Client {
     /// or (Heard::Failed) why not, the first time it is not.
     pub fn lazy(host: &str, hear: impl Fn(Heard) + Send + Sync + 'static) -> Arc<Client> {
         let (_tx, rx) = channel();
-        let me = Arc::new(Client { writer: Mutex::new(Box::new(io::sink())), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(None), connected: AtomicBool::new(false), waiting: Mutex::new(Vec::new()), hear: Arc::new(hear), trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), want: Mutex::new(Vec::new()) });
+        let me = Arc::new(Client { writer: Mutex::new(Box::new(io::sink())), spawned: Mutex::new(rx), detached: AtomicBool::new(false), mute: AtomicBool::new(false), host: Some(host.to_string()), ssh: Mutex::new(None), connected: AtomicBool::new(false), waiting: Mutex::new(Vec::new()), hear: Arc::new(hear), trying: AtomicBool::new(false), next: Mutex::new(None), hurry: AtomicBool::new(false), quiet: AtomicBool::new(false), eager: Mutex::new(None), want: Mutex::new(Vec::new()) });
         me.retry(true, Duration::ZERO);
         me
     }
@@ -1564,7 +1629,7 @@ impl Client {
     }
 
     /// Reached in the background: after `first`, then waits doubling to
-    /// ten seconds. `again`: it had been reached, and wants back only the
+    /// ten seconds (a quiet one's to QUIET_WAIT). `again`: it had been reached, and wants back only the
     /// panes it had.
     fn retry(self: &Arc<Self>, again: bool, first: Duration) {
         let host = self.host.clone();
@@ -1585,7 +1650,12 @@ impl Client {
                 if let Ok(mut n) = me.next.lock() {
                     *n = Some(at);
                 }
-                while Instant::now() < at && !me.hurry.swap(false, Ordering::AcqRel) {
+                while Instant::now() < at {
+                    if me.hurry.swap(false, Ordering::AcqRel) {
+                        // Asked for: from the start, often again.
+                        wait = Duration::from_millis(500);
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(100).min(at.saturating_duration_since(Instant::now())));
                 }
                 if let Ok(mut n) = me.next.lock() {
@@ -1638,7 +1708,9 @@ impl Client {
                             (me.hear)(Heard::Failed(e.to_string()));
                         }
                         let least = if host.is_none() { Duration::from_millis(50) } else { Duration::from_secs(1) };
-                        wait = (wait * 2).clamp(least, Duration::from_secs(10));
+                        let eager = me.eager.lock().ok().and_then(|e| *e).is_some_and(|t| t > Instant::now());
+                        let most = if me.quiet.load(Ordering::Acquire) && !eager { QUIET_WAIT } else { Duration::from_secs(10) };
+                        wait = (wait * 2).clamp(least, most);
                     }
                 }
             }
@@ -1654,8 +1726,17 @@ impl Client {
         self.next.lock().ok().and_then(|n| *n)
     }
 
-    /// Tried now, not when its wait is out; started again if given up.
+    /// Nothing of it shown: tried less and less often, until asked for.
+    pub fn quiet(&self, on: bool) {
+        self.quiet.store(on, Ordering::Release);
+    }
+
+    /// Asked for: tried now, not when its wait is out, and every few seconds
+    /// for a minute; started again if given up.
     pub fn try_now(self: &Arc<Self>) {
+        if let Ok(mut e) = self.eager.lock() {
+            *e = Some(Instant::now() + Duration::from_secs(60));
+        }
         if self.trying() {
             self.hurry.store(true, Ordering::Release);
         } else {
