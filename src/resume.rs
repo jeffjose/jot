@@ -190,7 +190,7 @@ fn by_rule(rule: &Rule, pid: i32, argv: &[String]) -> Option<String> {
 
 /// The string `key` has in a JSON object (a top-level one, as session
 /// files keep it), without a JSON parser.
-fn json_string(text: &str, key: &str) -> Option<String> {
+pub fn json_string(text: &str, key: &str) -> Option<String> {
     let re = regex::Regex::new(&format!(r#""{}"\s*:\s*"([^"\\]*)""#, regex::escape(key))).ok()?;
     re.captures(text).map(|c| c[1].to_string()).filter(|s| !s.is_empty())
 }

@@ -66,6 +66,7 @@ mod popout;
 mod restore;
 mod roamer;
 mod panel;
+mod keep_page;
 mod settings;
 mod settings_page;
 mod slash;
@@ -1583,7 +1584,8 @@ impl App {
             match self.config.restore.as_str() {
                 _ if crate::at_login() => {}
                 "always" => {}
-                "never" => self.session = None,
+                // But for what is always open.
+                "never" => self.session = crate::keep::with_kept(None, &self.config).filter(|_| !self.config.keep_open.is_empty()),
                 _ => {
                     if let Some(s) = self.session.take() {
                         self.offer(s);

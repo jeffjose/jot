@@ -63,6 +63,9 @@ pub struct WorkspaceSpec {
     /// The shorthand: panes in a row, `split` deciding which way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub panes: Vec<String>,
+    /// In the config: always open, with these agents running (keep.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Dir>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +390,10 @@ pub struct Config {
     /// (resume.rs).
     #[serde(default)]
     pub resume: Vec<crate::resume::Rule>,
+    /// Its workspaces that say their agents, always open (keep.rs): read off
+    /// `workspaces`, which a window takes as it starts.
+    #[serde(skip)]
+    pub keep_open: Vec<crate::keep::Keep>,
 }
 
 pub fn default_web_port() -> u16 {
@@ -472,7 +479,7 @@ fn default_projects() -> Vec<String> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { resume: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, prompt_chips: true, path_escape: default_path_escape(), start_at_boot: true, web: true, web_port: default_web_port(), web_font_size: None, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new(), machine: Vec::new(), downloads: default_downloads(), drop_folder: default_drop_folder() }
+        Config { resume: Vec::new(), keep_open: Vec::new(), font_size: default_font_size(), scrollback: default_scrollback(), triggers: Vec::new(), renderer: default_renderer(), restore: default_restore(), status_line: false, project_bar: false, workspace_tabs: true, title_bar: default_title_bar(), editor_colors: default_editor_colors(), color_marks: default_color_marks(), captions: true, quake_height: default_quake_height(), quake_width: default_quake_width(), quake_position: default_quake_position(), quake_align: default_quake_align(), quake_left: unset_side(), quake_right: unset_side(), quake_monitor: default_quake_monitor(), quake_all_workspaces: true, quake_hide_on_blur: false, ligatures: true, command_bars: false, prompt_chips: true, path_escape: default_path_escape(), start_at_boot: true, web: true, web_port: default_web_port(), web_font_size: None, bold_text: false, subpixel: default_subpixel(), workspace_colors: true, theme: default_theme(), accent: default_accent(), font_family: default_font_family(), ui_font_family: default_ui_font_family(), ui_font_size: default_ui_font_size(), line_height: default_line_height(), min_contrast: default_min_contrast(), projects: default_projects(), slash: Default::default(), workspaces: Vec::new(), machine: Vec::new(), downloads: default_downloads(), drop_folder: default_drop_folder() }
     }
 }
 
@@ -596,10 +603,12 @@ pub fn load_config() -> Config {
             return Config::default();
         }
     };
-    toml::from_str(&text).unwrap_or_else(|e| {
+    let mut config: Config = toml::from_str(&text).unwrap_or_else(|e| {
         eprintln!("jot: {} not read: {e}", path.display());
         Config::default()
-    })
+    });
+    config.keep_open = crate::keep::of(&config.workspaces);
+    config
 }
 
 pub fn load_session() -> Option<Session> {
@@ -707,11 +716,7 @@ pub fn set_config_value(key: &str, value: &str) {
     } else {
         lines.insert(tables, setting);
     }
-    let _ = std::fs::create_dir_all(config_dir());
-    let tmp = path.with_extension("toml.tmp");
-    if std::fs::write(&tmp, lines.join("\n") + "\n").is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    write_config(&(lines.join("\n") + "\n"));
 }
 
 /// Takes a setting out of the config file, so it is as it started: its
@@ -730,10 +735,7 @@ pub fn unset_config_value(key: &str) {
         }
     }
     if changed {
-        let tmp = path.with_extension("toml.tmp");
-        if std::fs::write(&tmp, lines.join("\n") + "\n").is_ok() {
-            let _ = std::fs::rename(tmp, path);
-        }
+        write_config(&(lines.join("\n") + "\n"));
     }
 }
 
@@ -994,13 +996,81 @@ pub fn with_machines(text: &str, specs: &[MachineSpec]) -> String {
 
 /// Writes the machines into config.toml, in place.
 pub fn save_machines(specs: &[MachineSpec]) {
+    let text = std::fs::read_to_string(config_path()).unwrap_or_else(|_| CONFIG.to_string());
+    write_config(&with_machines(&text, specs));
+}
+
+/// Writes a workspace's agents into config.toml (see with_agents).
+pub fn save_agents(folder: &str, name: &str, agents: Option<&[String]>) {
+    let text = std::fs::read_to_string(config_path()).unwrap_or_else(|_| CONFIG.to_string());
+    write_config(&with_agents(&text, folder, name, agents));
+}
+
+/// config.toml written whole, at once. A link (to a dotfiles repository)
+/// stays one: what it leads to is written.
+fn write_config(text: &str) {
     let path = config_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| CONFIG.to_string());
     let _ = std::fs::create_dir_all(config_dir());
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
     let tmp = path.with_extension("toml.tmp");
-    if std::fs::write(&tmp, with_machines(&text, specs)).is_ok() {
+    if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(tmp, path);
     }
+}
+
+/// `text` (config.toml) with the [[workspace]] in `folder` having `agents`:
+/// its line changed, else a block for it at the end. None: no longer always
+/// open, its block taken out, or only that line when it says more than its
+/// name and folder. The rest of the file as it was.
+pub fn with_agents(text: &str, folder: &str, name: &str, agents: Option<&[String]>) -> String {
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let line = agents.map(|a| format!("agents = [{}]", a.iter().map(|a| q(a)).collect::<Vec<_>>().join(", ")));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let head = |l: &str| l.split('#').next().unwrap_or("").trim() == "[[workspace]]";
+    let same = |cwd: &str| crate::keep::clean(&expand(cwd)) == crate::keep::clean(&expand(folder));
+    let at = (0..lines.len()).filter(|&i| head(&lines[i])).find_map(|i| {
+        // Up to the next table, less the comments and blank lines over it.
+        let mut end = (i + 1..lines.len()).find(|&j| lines[j].starts_with('[')).unwrap_or(lines.len());
+        while end > i + 1 && (lines[end - 1].trim().is_empty() || lines[end - 1].trim_start().starts_with('#')) {
+            end -= 1;
+        }
+        let own: toml::Table = toml::from_str(&lines[i + 1..end].join("\n")).ok()?;
+        let here = own.get("cwd").and_then(|c| c.as_str()).is_some_and(same);
+        // A table of its own after it ([workspace.layout]): more to it.
+        let sub = lines[end..].iter().find(|l| l.starts_with('[')).is_some_and(|l| l.starts_with("[workspace."));
+        here.then(|| (i, end, sub || own.keys().any(|k| !["name", "cwd", "agents"].contains(&k.as_str()))))
+    });
+    match (at, line) {
+        (None, None) => return text.to_string(),
+        (None, Some(line)) => {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            lines.extend([String::new(), "[[workspace]]".into(), format!("name = {}", q(name)), format!("cwd = {}", q(folder)), line]);
+        }
+        (Some((i, end, false)), None) => {
+            lines.drain(i..end);
+            while i > 0 && i < lines.len() && lines[i].trim().is_empty() && lines[i - 1].trim().is_empty() {
+                lines.remove(i);
+            }
+        }
+        (Some((i, end, _)), line) => {
+            let was = (i + 1..end).find(|&j| lines[j].trim_start().strip_prefix("agents").is_some_and(|r| r.trim_start().starts_with('=')));
+            let put = match was {
+                Some(j) => {
+                    // Written over several lines, it ends where it can be read.
+                    let last = (j..end).find(|&e| toml::from_str::<toml::Table>(&lines[j..=e].join("\n")).is_ok()).unwrap_or(j);
+                    lines.drain(j..=last);
+                    j
+                }
+                None => end,
+            };
+            if let Some(line) = line {
+                lines.insert(put, line);
+            }
+        }
+    }
+    lines.join("\n").trim_end().to_string() + "\n"
 }
 
 /// The machines the sidebar kept before config.toml had them (a host a
@@ -1016,6 +1086,28 @@ pub fn take_old_machines() -> Vec<String> {
 #[cfg(test)]
 mod machine_tests {
     use super::{with_machines, MachineSpec};
+
+    #[test]
+    fn a_workspace_s_agents_are_written_in_place_the_rest_kept() {
+        let has = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let keeps = |t: &str| crate::keep::of(&toml::from_str::<super::Config>(t).unwrap().workspaces);
+        let text = "font-size = 14\n\n# mine\n[[workspace]]\nname = \"big\"\ncwd = \"~/big\"\npanes = [\"\", \"\"]\n\n# the machines\n[[machine]]\nhost = \"s\"\n";
+        // One not there: at the end.
+        let a = super::with_agents(text, "~/flick", "flick", Some(&has(&["claude", "agy"])));
+        assert_eq!(a, format!("{text}\n[[workspace]]\nname = \"flick\"\ncwd = \"~/flick\"\nagents = [\"claude\", \"agy\"]\n"));
+        assert_eq!(keeps(&a).len(), 1);
+        // Changed, also when written by hand over a few lines.
+        let hand = a.replace("[\"claude\", \"agy\"]", "[\n  \"claude\", # it\n  \"agy\",\n]");
+        let b = super::with_agents(&hand, "~/flick/", "flick", Some(&has(&["agy"])));
+        assert!(b.ends_with("cwd = \"~/flick\"\nagents = [\"agy\"]\n"), "{b}");
+        // Gone with its block, the file as it was.
+        assert_eq!(super::with_agents(&b, "~/flick", "flick", None), text);
+        // One that says more keeps the rest of what it says.
+        let c = super::with_agents(text, "~/big", "big", Some(&[]));
+        assert!(c.contains("panes = [\"\", \"\"]\nagents = []\n\n# the machines"), "{c}");
+        assert!(keeps(&c)[0].agents.is_empty());
+        assert_eq!(super::with_agents(&c, "~/big", "big", None), text);
+    }
 
     #[test]
     fn machines_are_written_in_place_comments_kept() {

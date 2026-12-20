@@ -1,5 +1,5 @@
 //! Settings, on Ctrl , or from the right-click menu and the palette (the
-//! "jot: Settings" canvas): a window over the panes, seven pages down the
+//! "jot: Settings" canvas): a window over the panes, its pages down the
 //! left under a field that finds a setting in any of them. A setting is one
 //! line: its name, its control at the right, and a small arrow back to how
 //! it started when it is not. What is changed is seen at once and written to
@@ -65,6 +65,8 @@ pub enum Key {
     /// The project open in its list: its theme, its tint.
     ProjTheme,
     ProjTint,
+    /// A project always open added (Settings › Workspaces).
+    KeepAdd,
     /// The debug log: a switch every jot on the machine shares, not a setting.
     Debug,
 }
@@ -129,6 +131,15 @@ pub enum Hit {
     FolderRemove(usize),
     FolderAdd,
     ProjNew,
+    /// Projects always open (keep_page.rs): one added; one of its
+    /// agents on or off, it taken off, its agents started; an agent running made one of them.
+    KeepAdd,
+    KeepAgent(usize, usize),
+    KeepRemove(usize),
+    KeepOpen(usize),
+    KeepLive(usize),
+    /// One of an open workspace's agents, always open in its folder or not.
+    WsAgent(usize, usize),
     /// A machine's row: edited, tried again, its ⋮; why it cannot be
     /// reached, to rest on; the Add field, a host from ~/.ssh/config.
     MachineEdit(usize),
@@ -238,6 +249,11 @@ pub struct Settings {
     pub web_state: Option<crate::webstate::State>,
     /// Start at boot as it stands (boot.rs), looked at as General opens.
     pub boot: Option<crate::boot::Status>,
+    /// The agents running (keep.rs), and when that was looked at.
+    pub live: Vec<crate::keep::Live>,
+    pub live_at: Option<Instant>,
+    /// Those just started, until they are seen to run.
+    pub started: Vec<(crate::keep::Live, Instant)>,
     /// What was just copied: ticked until the pointer leaves it.
     pub copied: Option<Hit>,
 }
@@ -353,7 +369,7 @@ fn config_key(key: Key) -> &'static str {
         Key::QuakeHideOnBlur => "quake-hide-on-blur",
         Key::EditorColors => "editor-colors",
         Key::ColorMarks => "color-marks",
-        Key::Debug | Key::ProjTheme | Key::ProjTint => "",
+        Key::Debug | Key::ProjTheme | Key::ProjTint | Key::KeepAdd => "",
     }
 }
 
@@ -364,6 +380,7 @@ impl App {
         // The machines as config.toml has them now, edited by hand or not.
         let read = persist::load_config();
         self.config.machine = read.machine;
+        self.config.keep_open = read.keep_open;
         self.config.downloads = read.downloads;
         self.config.drop_folder = read.drop_folder;
         self.settings = Some(Settings::default());
@@ -477,7 +494,7 @@ impl App {
             Key::QuakeHideOnBlur => c.quake_hide_on_blur,
             Key::EditorColors => !c.editor_colors.eq_ignore_ascii_case(&persist::default_editor_colors()),
             Key::ColorMarks => !c.color_marks.eq_ignore_ascii_case(&persist::default_color_marks()),
-            Key::Debug | Key::ProjTheme | Key::ProjTint => false,
+            Key::Debug | Key::ProjTheme | Key::ProjTint | Key::KeepAdd => false,
         }
     }
 
@@ -594,7 +611,7 @@ impl App {
             Key::QuakeMonitor => self.config.quake_monitor = persist::default_quake_monitor(),
             Key::QuakeAllWorkspaces => self.config.quake_all_workspaces = true,
             Key::QuakeHideOnBlur => self.config.quake_hide_on_blur = false,
-            Key::Debug => return,
+            Key::Debug | Key::KeepAdd => return,
         }
         persist::unset_config_value(config_key(key));
         if matches!(key, Key::QuakeHeight | Key::QuakeWidth | Key::QuakePosition | Key::QuakeAlign | Key::QuakeMonitor | Key::QuakeAllWorkspaces | Key::QuakeHideOnBlur) {
@@ -650,7 +667,7 @@ impl App {
     }
 
     /// A list opened under what was clicked.
-    fn open_list(&mut self, key: Key, ws: usize, items: Vec<String>, current: Option<usize>, plain: bool, anchor: Rect) {
+    pub(super) fn open_list(&mut self, key: Key, ws: usize, items: Vec<String>, current: Option<usize>, plain: bool, anchor: Rect) {
         let selected = current.unwrap_or(0);
         if let Some(s) = &mut self.settings {
             s.dropdown = Some(Dropdown { key, ws, items, current, plain, filter: TextField::default(), selected, first: selected.saturating_sub(4), anchor });
@@ -846,6 +863,7 @@ impl App {
                     super::projects::change(|b| b.looks.entry(project).or_default().theme = own);
                 }
             }
+            Key::KeepAdd => self.keep_add(&name, crate::keep::PROGRAMS[0]),
             Key::Family | Key::UiFamily => self.set_family(d.key, name),
             key => self.pick(key, i),
         }
@@ -905,6 +923,10 @@ impl App {
                 }
             }
             Hit::SetBack(sid) => self.set_back(sid),
+            Hit::KeepAdd | Hit::KeepAgent(..) | Hit::KeepRemove(_) | Hit::KeepOpen(_) | Hit::KeepLive(_) | Hit::WsAgent(..) => {
+                let anchor = self.hit_rect(hit);
+                self.keep_hit(hit, anchor);
+            }
             Hit::CopyVersion | Hit::CopyQuake => {
                 let text = if hit == Hit::CopyVersion { crate::version() } else { "jot --quake".to_string() };
                 self.clip_set(text, false);
@@ -1157,6 +1179,15 @@ impl App {
                 _ if enter => {
                     if let Some(i) = picked {
                         self.settings_do(Hit::Item(i));
+                    } else if d.key == Key::KeepAdd {
+                        // A folder in none of the lists, typed in full.
+                        let typed = d.filter.string();
+                        if let Some(s) = &mut self.settings {
+                            s.dropdown = None;
+                        }
+                        self.keep_add(&typed, crate::keep::PROGRAMS[0]);
+                        self.full = true;
+                        self.redraw();
                     }
                     return;
                 }

@@ -1301,18 +1301,43 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
             crate::debuglog::log("session: one runs already; not started at boot");
             return;
         }
-        None => match { crate::persist::keep_last_session(); if boot { let _ = std::fs::remove_file(path); } UnixListener::bind(path) } {
+        None => match {
+            crate::persist::keep_last_session();
+            if boot {
+                let _ = std::fs::remove_file(path);
+                // Its folder, emptied with the rest of /run by the restart,
+                // is there only once a window has made it: none has yet.
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+            }
+            UnixListener::bind(path)
+        } {
             Ok(l) => (Server { panes: HashMap::new(), conns: HashMap::new(), windows: Vec::new(), layouts: HashMap::new(), names: HashMap::new(), left: Vec::new(), next_pane: 1, desktop: None, abouts: HashMap::new(), shared: Vec::new(), sharing: Vec::new(), seen: HashMap::new(), changed_by: HashMap::new(), numbering: Vec::new(), reopening: Vec::new(), reopen: None, projecting: Vec::new(), told_projects: HashMap::new(), projects_due: true, afar: Vec::new(), lean: Vec::new(), main_seen: false }, l),
             Err(e) => {
                 eprintln!("jot serve: {}: {e}", path.display());
-                return;
+                // Said as a failure: jot.service tries again.
+                std::process::exit(1);
             }
         },
     };
     // At boot, the last session back, its terminals with no window.
-    if boot && handover.is_none() && crate::persist::load_config().restore != "never" {
-        s.bring_back(&tx);
+    // What is always open with it, or alone (keep.rs).
+    if boot && handover.is_none() {
+        let config = crate::persist::load_config();
+        let last = (config.restore != "never").then(|| std::fs::read_to_string(crate::persist::last_session_path()).ok()).flatten().and_then(|t| toml::from_str(&t).ok());
+        if let Some(last) = crate::keep::with_kept(last, &config) {
+            s.bring_back(&tx, last);
+        }
     }
+    // The config's workspaces always open, looked after from here on. A
+    // session started afresh by a window has them from the window.
+    let mut keeper = Keeper::default();
+    if handover.is_none() {
+        keeper.known = crate::keep::read().unwrap_or_default().iter().flat_map(pairs).filter(|(d, _)| d.is_dir()).collect();
+    }
+    // What each pane's program is resumed with, as last looked at.
+    let mut resumed = std::collections::BTreeMap::new();
     let listener_fd = listener.as_raw_fd();
     {
         let tx = tx.clone();
@@ -1729,6 +1754,19 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                     s.projects_due = false;
                     s.tell_projects();
                 }
+                if ticks % 20 == 19 && s.main_seen {
+                    s.keep(&tx, &mut keeper);
+                }
+                // An agent started, or on to another conversation, since the
+                // session was last saved (a layout changed): saved now. Not
+                // for one gone, which may be the machine going down.
+                if ticks % 100 == 99 {
+                    let now = s.resumes();
+                    if now.iter().any(|(k, c)| resumed.get(k) != Some(c)) {
+                        s.save();
+                    }
+                    resumed = now;
+                }
                 // Started but never taken up: nothing to keep it, but a
                 // browser that may come.
                 if !stays() && !web.as_ref().is_some_and(|w| w.on()) && s.windows.is_empty() && s.panes.is_empty() && started.elapsed() > Duration::from_secs(30) {
@@ -1786,7 +1824,7 @@ fn valid_key(key: &str) -> bool {
     key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn new_key() -> String {
+pub fn new_key() -> String {
     let mut b = [0u8; 8];
     let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
     if got != b.len() as isize {
@@ -2516,9 +2554,8 @@ impl Server {
     /// terminals started again where it was, its program resumed (an agent's
     /// session), what it held above its prompt; its workspaces kept as a
     /// window that left them, for the first window to take up.
-    fn bring_back(&mut self, tx: &Sender<Ev>) {
+    fn bring_back(&mut self, tx: &Sender<Ev>, mut last: crate::persist::Session) {
         use crate::persist::{Session, Spec};
-        let Some(mut last) = std::fs::read_to_string(crate::persist::last_session_path()).ok().and_then(|t| toml::from_str::<Session>(&t).ok()) else { return };
         let resume = std::mem::take(&mut last.resume);
         let desktop = self.desktop.clone().or_else(find_desktop).unwrap_or_default();
         // Its terminals by their names for good: one in a layout and its
@@ -2620,6 +2657,104 @@ impl Server {
         crate::debuglog::log(format!("session: {} terminals brought back with no window", started.len()));
     }
 
+    /// The config's workspaces always open (keep.rs): one added to it since,
+    /// by Settings or by hand, or come with a synced file, opened; one whose
+    /// folder is not there yet, when it is. Not one closed since.
+    fn keep(&mut self, tx: &Sender<Ev>, k: &mut Keeper) {
+        let when = std::fs::metadata(crate::persist::config_path()).and_then(|m| m.modified()).ok();
+        if when != k.seen {
+            // Half written, or wrong: looked at again when it changes.
+            k.seen = when;
+            if let Some(all) = crate::keep::read() {
+                k.all = all;
+                let want: Vec<_> = k.all.iter().flat_map(pairs).collect();
+                k.known.retain(|p| want.contains(p));
+            }
+        }
+        let new: Vec<_> = k.all.iter().flat_map(|w| pairs(w).into_iter().map(move |p| (w.clone(), p))).filter(|(_, p)| !k.known.contains(p)).collect();
+        if new.is_empty() {
+            return;
+        }
+        let resumes = self.resumes();
+        let live = crate::keep::live();
+        // Those started here: not in their folders yet, as they say it.
+        let mut started: Vec<(PathBuf, u64)> = Vec::new();
+        for (w, (dir, agent)) in new {
+            if !crate::fsprobe::is_dir(&dir) {
+                continue;
+            }
+            // Its terminals in a workspace, by what each has now.
+            let mut here: Vec<u64> = self.panes.iter().filter(|(_, p)| crate::keep::clean(Path::new(&p.pty.proc().cwd)) == dir).map(|(id, _)| *id).collect();
+            here.extend(started.iter().filter(|(d, _)| *d == dir).map(|(_, id)| *id));
+            let name = crate::keep::name_of(&agent);
+            let runs = here.iter().any(|id| self.panes[id].key.as_ref().and_then(|k| resumes.get(k)).is_some_and(|c| crate::keep::name_of(c) == name));
+            if !agent.is_empty() && !runs && crate::keep::running(&dir, &agent, &live) == Some(false) {
+                // Running outside jot: opened here once that one has ended.
+                continue;
+            }
+            k.known.push((dir.clone(), agent.clone()));
+            if !runs {
+                started.extend(self.keep_open(tx, &w, &dir, &agent, &here).map(|id| (dir, id)));
+            }
+        }
+        if !started.is_empty() {
+            for w in self.sharing.clone() {
+                self.share_to(w);
+            }
+            self.save();
+        }
+    }
+
+    /// One of them opened: beside the folder's terminals, else in a
+    /// workspace of its own. Its terminal, if one was started.
+    fn keep_open(&mut self, tx: &Sender<Ev>, w: &crate::keep::Keep, dir: &Path, agent: &str, here: &[u64]) -> Option<u64> {
+        use crate::persist::{ids_in_order, Session, Spec, WorkspaceSpec};
+        let holds = |w: &WorkspaceSpec| w.roamer.is_none() && w.name != "quake" && w.layout.as_ref().is_some_and(|l| ids_in_order(l).iter().any(|id| here.contains(id)));
+        let shared = self.shared.iter().position(holds);
+        // Those no window has taken up (brought back at boot).
+        let mut left: Vec<(usize, Session)> = self.left.iter().enumerate().filter(|(_, (w, _))| !super::is_quake(*w)).filter_map(|(i, (_, l))| Some((i, toml::from_str(l).ok()?))).collect();
+        let waits = left.iter().position(|(_, s)| s.workspaces.iter().any(holds));
+        if agent.is_empty() && (shared.is_some() || waits.is_some()) {
+            return None;
+        }
+        let key = new_key();
+        let desktop = self.desktop.clone().or_else(find_desktop).unwrap_or_default();
+        let run = if agent.is_empty() { String::new() } else { format!("{}; exec env JOT_RESUMED=1 \"$SHELL\"", crate::keep::start(agent)) };
+        let id = self.start(tx, &run, dir, String::new(), &key, &desktop)?;
+        crate::debuglog::log(format!("session: {} always open: {} started", w.folder, if agent.is_empty() { "a shell" } else { agent }));
+        let pane = Spec::Pane { cmd: String::new(), cwd: Some(w.folder.clone()), empty: false, id: Some(id), host: None, key: Some(key.clone()) };
+        let add = |w: &mut WorkspaceSpec| {
+            for l in [w.layout.as_mut(), w.saved.as_mut()].into_iter().flatten() {
+                crate::keep::beside(l, pane.clone());
+            }
+            w.rev = Some(w.rev.unwrap_or(0) + 1);
+        };
+        let fresh = || WorkspaceSpec { rev: Some(1), ..crate::keep::workspace(w, &key, pane.clone()) };
+        if let Some(i) = shared {
+            add(&mut self.shared[i]);
+            // No window's change: none is let have it its way.
+            if let Some(id) = self.shared[i].id {
+                self.changed_by.remove(&id);
+            }
+            return Some(id);
+        }
+        let into = waits.or((self.shared.is_empty() && !left.is_empty()).then_some(0));
+        match into {
+            Some(n) => {
+                let (i, s) = &mut left[n];
+                match s.workspaces.iter_mut().find(|w| holds(w)) {
+                    Some(w) => add(w),
+                    None => s.workspaces.push(fresh()),
+                }
+                if let Ok(text) = toml::to_string(s) {
+                    self.left[*i].1 = text;
+                }
+            }
+            None => self.shared.push(fresh()),
+        }
+        Some(id)
+    }
+
     /// A terminal started with no window to show it (bring_back).
     fn start(&mut self, tx: &Sender<Ev>, run: &str, cwd: &Path, cmd: String, key: &str, desktop: &Env) -> Option<u64> {
         let (cols, rows, px) = (120, 40, (0, 0));
@@ -2643,6 +2778,19 @@ impl Server {
         self.panes.insert(pane, Pane { key: Some(key.to_string()), pty, keys, cmd, log, raw: None, tail: Vec::new(), at_prompt: false, queue: Queue::default(), tee: None, proc: None, viewers: Vec::new(), windows: Vec::new(), sizes: HashMap::new(), size: (cols, rows, px), owner: None, owner_sized: false, number, title: String::new() });
         Some(pane)
     }
+}
+
+/// The config's workspaces always open, as last read; and each folder and
+/// agent of them opened, or there as the session started.
+#[derive(Default)]
+struct Keeper {
+    seen: Option<std::time::SystemTime>,
+    all: Vec<crate::keep::Keep>,
+    known: Vec<(PathBuf, String)>,
+}
+
+fn pairs(k: &crate::keep::Keep) -> Vec<(PathBuf, String)> {
+    k.runs().into_iter().map(|a| (k.dir(), a)).collect()
 }
 
 /// How long ago, as a pane's kept scrollback says it.

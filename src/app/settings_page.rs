@@ -23,6 +23,8 @@ enum Ctl {
     Step(Key, String),
     Button(&'static str, Hit),
     Icon(char, Hit),
+    /// One of a few that can each be on: its mark and name, lit when it is.
+    Agent(char, String, bool, Hit),
     /// Words, in gray; in the terminal's font.
     Text(String),
     Mono(&'static str),
@@ -273,6 +275,19 @@ impl Page<'_> {
                 self.icon_button(x, mid, *icon, *hit);
                 x - self.px(4.0)
             }
+            Ctl::Agent(mark, name, on, hit) => {
+                let (pad, s) = (self.px(9.0), self.px(14.0));
+                let w = self.agent_w(name);
+                let r = Rect { x: right - w, y: mid - b / 2, w, h: b };
+                if *on || self.hover == Some(*hit) {
+                    self.cv.round_fill(r, self.px(6.0), if *on { self.c.hover } else { self.c.field }, 255);
+                }
+                let ink = if *on { self.c.text } else { self.c.faint };
+                self.icon(*mark, Rect { x: r.x + pad, y: mid - s / 2, w: s, h: s }, s, ink);
+                self.mid_text(name, r.x + pad + s + self.px(6.0), mid, ink);
+                self.hits.push((r, *hit));
+                r.x - self.px(4.0)
+            }
             Ctl::Text(text) => {
                 let w = self.f.small.width(text);
                 self.small(text, right - w, mid, self.c.dim);
@@ -295,6 +310,11 @@ impl Page<'_> {
                 r.x - gap
             }
         }
+    }
+
+    /// How wide an agent's switch is (Ctl::Agent).
+    fn agent_w(&mut self, name: &str) -> i32 {
+        self.px(38.0) + self.f.ui.width(name)
     }
 
     /// Two or three choices, all in view: where they start.
@@ -383,6 +403,18 @@ impl Page<'_> {
             x = self.left(part, x, mid, right - x);
         }
         self.y += self.row_h;
+    }
+
+    /// A line with a mark before its name.
+    fn marked(&mut self, mark: char, name: &str, left: &[Left], ctls: &[Ctl]) {
+        self.rule();
+        self.ruled = false;
+        let s = self.px(18.0);
+        self.icon(mark, Rect { x: self.x, y: self.y + (self.row_h - s) / 2, w: s, h: s }, s, self.c.dim);
+        let x = self.x;
+        self.x += s + self.px(12.0);
+        self.line(name, false, left, ctls, None);
+        self.x = x;
     }
 
     fn left(&mut self, part: &Left, x: i32, mid: i32, room: i32) -> i32 {
@@ -672,6 +704,8 @@ impl App {
             out.push(Line { page: MACHINES, group, name: "Let devices in", also: "remote phone android reach gate network", left: vec![Left::Text(if on { "On this network without a sign-in, elsewhere with Google".into() } else { "Off".into() })], ctls: vec![Ctl::Button(if on { "Turn off" } else { "Turn on" }, Hit::ReachToggle)], ..Default::default() });
         }
 
+        out.push(Line { page: WORKSPACES, name: "Always open", also: "claude agy agent resume restore project keep persistent", hidden: true, ctls: vec![Ctl::Button("Edit", Hit::Section(WORKSPACES))], ..Default::default() });
+
         out.push(Line { page: QUAKE, name: "Quake height", also: "size", hidden: true, ctls: vec![Ctl::Step(Key::QuakeHeight, format!("{}%", c.quake_height))], reset: reset(Key::QuakeHeight), ..Default::default() });
         out.push(Line { page: QUAKE, name: "Quake width", also: "size", hidden: true, ctls: vec![Ctl::Step(Key::QuakeWidth, format!("{}%", self.quake_width()))], reset: reset(Key::QuakeWidth), ..Default::default() });
         out.push(Line { page: QUAKE, name: "Position", also: "quake top bottom", ctls: vec![Ctl::Seg(Key::QuakePosition, &["Top", "Bottom"], at(QUAKE_POSITIONS, &c.quake_position))], reset: reset(Key::QuakePosition), ..Default::default() });
@@ -705,10 +739,14 @@ impl App {
         if on_machines || finding {
             st.web_state = crate::webstate::read();
         }
+        if on_ws && !finding {
+            self.keep_look(&mut st);
+        }
+        let keeps = self.config.keep_open.clone();
         let lines = self.lines(&st);
         let ws_rows: Vec<WsRow> = if on_ws || finding {
             let given = self.ws_accents();
-            self.workspaces.iter().enumerate().map(|(i, w)| WsRow { name: w.name.clone(), mark: self.ws_mark(i).unwrap_or(icons::WORKSPACE[0]), color: given.get(i).map_or(self.accent, |g| g.0), accent: w.accent.clone(), theme: w.theme.clone() }).collect()
+            self.workspaces.iter().enumerate().map(|(i, w)| WsRow { name: w.name.clone(), mark: self.ws_mark(i).unwrap_or(icons::WORKSPACE[0]), color: given.get(i).map_or(self.accent, |g| g.0), accent: w.accent.clone(), theme: w.theme.clone(), dir: self.ws_dir(i) }).collect()
         } else {
             Vec::new()
         };
@@ -817,7 +855,8 @@ impl App {
             }
             match st.section {
                 WORKSPACES => {
-                    workspaces(&mut p, &st, &ws_rows);
+                    workspaces(&mut p, &st, &ws_rows, &keeps);
+                    sessions(&mut p, &st, &keeps);
                     project_list(&mut p, &st, &projects);
                 }
                 MACHINES => machine_list(&mut p, &st, &machines, &tests, &ssh_free),
@@ -875,7 +914,9 @@ impl App {
             let h = head + rows as i32 * row + px(5.0);
             let below = d.anchor.y + d.anchor.h + px(4.0);
             let top = if below + h <= canvas_h { below } else { (d.anchor.y - h - px(4.0)).max(0) };
-            let list = Rect { x: (d.anchor.x + d.anchor.w - w).max(0), y: top, w, h };
+            // Under its button's right edge; Add project's is at the left.
+            let x = if d.key == Key::KeepAdd { d.anchor.x } else { d.anchor.x + d.anchor.w - w };
+            let list = Rect { x: x.max(0), y: top, w, h };
             self.canvas.panel(list, px(8.0), c.panel, c.edge);
             if !d.plain {
                 let filter = Rect { x: list.x + px(8.0), y: list.y + px(8.0), w: list.w - px(16.0), h: field_h };
@@ -910,7 +951,7 @@ impl App {
                 hits.push((rr, Hit::Item(*i)));
             }
             if shown.is_empty() {
-                self.canvas.text(&mut self.fonts.ui, "No matches", (list.x + px(16.0)) as f32, list.y + head + px(6.0), c.faint, list);
+                self.canvas.text(&mut self.fonts.ui, if d.key == Key::KeepAdd && d.filter.string().trim().starts_with(['~', '/']) { "Enter adds this folder" } else { "No matches" }, (list.x + px(16.0)) as f32, list.y + head + px(6.0), c.faint, list);
             }
         }
 
@@ -1031,6 +1072,8 @@ struct WsRow {
     color: u32,
     accent: Option<String>,
     theme: Option<String>,
+    /// Its folder, on this machine.
+    dir: Option<std::path::PathBuf>,
 }
 
 /// What is looked for, from every page, each under its page's name and
@@ -1126,12 +1169,12 @@ fn sample(p: &mut Page, t: &crate::theme::Theme) {
 
 /// The workspaces: a row each, its mark and name and only what was changed;
 /// one opened where it is, to change.
-fn workspaces(p: &mut Page, st: &Settings, rows: &[WsRow]) {
+fn workspaces(p: &mut Page, st: &Settings, rows: &[WsRow], keeps: &[crate::keep::Keep]) {
     p.group("Workspaces");
     for (i, w) in rows.iter().enumerate() {
         let open = st.ws == Some(i);
         if open {
-            p.opened(4);
+            p.opened(4 + w.dir.is_some() as i32);
         }
         p.entry(w.mark, w.color, &w.name, if open { "" } else { w.theme.as_deref().unwrap_or("") }, open, Hit::Ws(i));
         if !open {
@@ -1161,6 +1204,19 @@ fn workspaces(p: &mut Page, st: &Settings, rows: &[WsRow]) {
         let own = w.accent.as_deref().filter(|a| a.starts_with('#')).unwrap_or("");
         let ok = st.hex.as_ref().is_none_or(|f| f.text.is_empty() || hex_color(&f.string()).is_some());
         p.field(Rect { x: p.right - hex_w, y: mid - p.ctl_h / 2, w: hex_w, h: p.ctl_h }, own, st.hex.as_ref(), "Hex", ok, Hit::WsHex(i));
+        if let Some(dir) = &w.dir {
+            let (x, mid) = p.inner("Always open");
+            let keep = keeps.iter().find(|k| k.dir() == *dir).cloned().unwrap_or_default();
+            let mut at = x;
+            for (n, (name, on)) in keep.choices().into_iter().enumerate() {
+                let w = p.agent_w(&name);
+                p.ctl(&Ctl::Agent(icons::program_mark(&name).unwrap_or(icons::TERMINAL), name, on.is_some(), Hit::WsAgent(i, n)), at + w, mid);
+                at += w + p.px(4.0);
+            }
+            let (pad, y, dim, view) = (p.px(8.0), mid - p.sh / 2, p.c.dim, p.view);
+            let room = p.right - at - pad;
+            p.cv.text_fit(&mut p.f.small, &persist::shorten(dir), at + pad, y, room, dim, view);
+        }
         let (x, mid) = p.inner("Theme");
         let name = w.theme.clone().unwrap_or_else(|| "Default".into());
         let w = p.f.ui.width(&name) + p.px(34.0);
@@ -1169,6 +1225,50 @@ fn workspaces(p: &mut Page, st: &Settings, rows: &[WsRow]) {
             p.ctl(&Ctl::Button("Close workspace", Hit::WsClose(i)), p.right, mid);
         }
         p.y += p.px(8.0);
+    }
+}
+
+/// The projects always open, then the agents running.
+fn sessions(p: &mut Page, st: &Settings, keeps: &[crate::keep::Keep]) {
+    let mark = |program: &str| icons::program_mark(program).unwrap_or(icons::TERMINAL);
+    p.group("Always open");
+    for (i, k) in keeps.iter().enumerate() {
+        let dir = k.dir();
+        let state: Vec<(&str, Option<bool>)> = k.agents.iter().map(|a| (crate::keep::name_of(a), crate::keep::running(&dir, a, &st.live))).collect();
+        let named = |what: Option<bool>| state.iter().filter(|s| s.1 == what).map(|s| s.0).collect::<Vec<_>>();
+        // One thing said for all, or of which.
+        let says: Vec<String> = [(Some(true), "Running", "running"), (Some(false), "Running outside jot", "outside jot"), (None, "Not running", "not running")]
+            .into_iter()
+            .filter_map(|(what, all, some)| match named(what) {
+                n if n.is_empty() => None,
+                n if n.len() == state.len() => Some(all.to_string()),
+                n => Some(format!("{} {some}", n.join(", "))),
+            })
+            .collect();
+        let says = if state.is_empty() { vec!["Shell".to_string()] } else { says };
+        let mut ctls = Vec::new();
+        if !named(None).is_empty() && !crate::quake_mode() {
+            ctls.push(Ctl::Button("Open", Hit::KeepOpen(i)));
+        }
+        for (n, (name, on)) in k.choices().into_iter().enumerate() {
+            ctls.push(Ctl::Agent(mark(&name), name, on.is_some(), Hit::KeepAgent(i, n)));
+        }
+        ctls.push(Ctl::Icon(icons::CLOSE, Hit::KeepRemove(i)));
+        p.marked(icons::FOLDER, &k.folder, &[Left::Text(says.join(" · "))], &ctls);
+    }
+    p.add("Add workspace", "", None, Hit::KeepAdd);
+    if st.live.is_empty() {
+        return;
+    }
+    p.group("Running now");
+    for (i, l) in st.live.iter().enumerate() {
+        let kept = keeps.iter().any(|k| k.dir() == l.dir && k.agents.iter().any(|a| crate::keep::name_of(a) == l.program));
+        let mut ctls = Vec::new();
+        if !l.in_jot {
+            ctls.push(Ctl::Text("Outside jot".into()));
+        }
+        ctls.push(if kept { Ctl::Text("Always open".into()) } else { Ctl::Button("Keep open", Hit::KeepLive(i)) });
+        p.marked(mark(&l.program), &persist::shorten(&l.dir), &[Left::Text(l.name.clone())], &ctls);
     }
 }
 

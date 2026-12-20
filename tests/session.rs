@@ -1105,3 +1105,99 @@ fn a_session_started_afresh_keeps_the_last_one_apart() {
     s.saved_with("w-new").expect("saved");
     assert!(std::fs::read_to_string(&kept).unwrap().contains("w-before"), "the kept one was saved over");
 }
+
+/// `jot serve --boot`, as jot.service runs it: its socket's folder gone with
+/// the restart.
+fn booted(dir: &Path, config: &str, last: Option<&str>) -> (Session, PathBuf) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir.join("state/jot")).unwrap();
+    std::fs::create_dir_all(dir.join("config/jot")).unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("flick")).unwrap();
+    // A claude that has no conversation to go on with, and says what it ran as.
+    let claude = dir.join("bin/claude");
+    std::fs::write(&claude, format!("#!/bin/sh\necho \"$PWD $*\" >> {}/ran\n[ $# = 0 ] || exit 1\nexec sleep 60\n", dir.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let agy = dir.join("bin/agy");
+    std::fs::write(&agy, format!("#!/bin/sh\necho \"agy $*\" >> {}/ran\nexec sleep 60\n", dir.display())).unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("config/jot/config.toml"), config.replace("DIR", &dir.display().to_string())).unwrap();
+    if let Some(last) = last {
+        std::fs::write(dir.join("state/jot/session.toml"), last.replace("DIR", &dir.display().to_string())).unwrap();
+    }
+    let sock = dir.join("gone/session.sock");
+    let path = format!("{}:/usr/bin:/bin", dir.join("bin").display());
+    let serve = Command::new(env!("CARGO_BIN_EXE_jot"))
+        .args(["serve"])
+        .arg(&sock)
+        .arg("--boot")
+        .envs(env(dir))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("HOME", dir)
+        .env("PATH", path)
+        .stderr(std::fs::File::create(dir.join("serve.log")).unwrap())
+        .spawn()
+        .unwrap();
+    (Session { dir: dir.to_path_buf(), serve }, sock)
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// woodwind, 2026-12-19: /run emptied by the restart, jot.service ended with
+// "No such file or directory" and nothing came back.
+#[test]
+fn started_at_boot_it_makes_its_socket_s_folder_and_opens_what_is_always_open() {
+    let dir = std::env::temp_dir().join(format!("jot-tb{}", std::process::id()));
+    let (_s, sock) = booted(&dir, "web = false\n[[workspace]]\ncwd = \"DIR/flick\"\nagents = [\"claude\"]\n", None);
+    wait_for("no session at boot", || UnixStream::connect(&sock).is_ok());
+    let ran = dir.join("ran");
+    let want = format!("{0}/flick --continue\n{0}/flick \n", dir.display());
+    wait_for("its agent not started anew", || std::fs::read_to_string(&ran).is_ok_and(|t| t == want));
+}
+
+#[test]
+fn what_is_always_open_is_resumed_where_it_was_and_not_twice() {
+    let dir = std::env::temp_dir().join(format!("jot-tr{}", std::process::id()));
+    let last = "[resume]\naaaaaaaaaaaaaaaa = \"claude --resume x\"\n[[workspace]]\nname = \"flick\"\nid = 5\nlayout = { key = \"aaaaaaaaaaaaaaaa\", cwd = \"DIR/flick\" }\n";
+    let (_s, sock) = booted(&dir, "web = false\n[[workspace]]\ncwd = \"DIR/flick\"\nagents = [\"claude\"]\n", Some(last));
+    wait_for("no session at boot", || UnixStream::connect(&sock).is_ok());
+    let ran = dir.join("ran");
+    let want = format!("{0}/flick --resume x\n{0}/flick --continue\n{0}/flick \n", dir.display());
+    wait_for("not its own, then the latest, then a new one", || std::fs::read_to_string(&ran).is_ok_and(|t| t == want));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), want, "started once");
+}
+
+// Asked for: a workspace added to config.toml (a synced dotfiles repository)
+// opens by itself, with no window, its folder there or made later; once.
+#[test]
+fn one_added_to_the_config_while_it_runs_opens_by_itself() {
+    let dir = std::env::temp_dir().join(format!("jot-ta{}", std::process::id()));
+    let first = "web = false\n[[workspace]]\ncwd = \"DIR/flick\"\nagents = [\"claude\"]\n";
+    let (_s, sock) = booted(&dir, first, None);
+    wait_for("no session at boot", || UnixStream::connect(&sock).is_ok());
+    let ran = || std::fs::read_to_string(dir.join("ran")).unwrap_or_default();
+    wait_for("the first not started", || ran().lines().count() == 2);
+    // The config a link, as from a dotfiles repository.
+    let at = dir.display().to_string();
+    let more = format!("{first}[[workspace]]\ncwd = \"DIR/later\"\nagents = [\"claude\", \"agy\"]\n").replace("DIR", &at);
+    std::fs::write(dir.join("synced.toml"), more).unwrap();
+    std::fs::remove_file(dir.join("config/jot/config.toml")).unwrap();
+    std::os::unix::fs::symlink(dir.join("synced.toml"), dir.join("config/jot/config.toml")).unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(ran().lines().count(), 2, "nothing to open yet, nothing twice");
+    std::fs::create_dir_all(dir.join("later")).unwrap();
+    wait_for("the new one not started", || ran().contains(&format!("{at}/later --continue\n")) && ran().contains(&format!("{at}/later \n")) && ran().contains("agy --continue"));
+    wait_for("not saved", || std::fs::read_to_string(dir.join("state/jot/session.toml")).is_ok_and(|t| t.contains("name = \"later\"") && t.contains("name = \"flick\"")));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(ran().lines().count(), 5, "opened once");
+    let saved = std::fs::read_to_string(dir.join("state/jot/session.toml")).unwrap();
+    assert_eq!(saved.matches("name = \"later\"").count(), 1, "both agents in one workspace: {saved}");
+}

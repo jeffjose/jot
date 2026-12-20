@@ -23,6 +23,7 @@ mod emoji;
 mod font;
 #[cfg_attr(target_arch = "wasm32", path = "web_gpu.rs")]
 mod gpu;
+mod keep;
 mod keys;
 mod debuglog;
 mod layout;
@@ -140,6 +141,7 @@ jot: a terminal with splits and workspaces
   jot reach [on | off]   whether devices elsewhere may reach this machine, and how
   jot devices [remove NAME]   the devices let in from elsewhere; one put out
   jot status      which jot runs, and how many terminals and windows (-v: all of it)
+  jot sessions    the agents running (claude, agy), and the workspaces always open
   jot resume-as CMD  run in a pane (by a program's hook): what it is resumed with after a restart
   jot restart     after an update: the session, every window and the quake window started again as this jot,
                    each as it was, every pane kept running (Ctrl K, Restart jot)
@@ -235,6 +237,10 @@ fn main() {
     if args.first().is_some_and(|a| a == "restore") {
         std::process::exit(restore_last());
     }
+    // `jot sessions`: the agents running, and the workspaces always open.
+    if args.first().is_some_and(|a| a == "sessions") {
+        std::process::exit(keep::command());
+    }
     // `jot resume-as COMMAND`: what this pane's program is resumed with
     // after a restart (see resume.rs); `--clear`, no longer.
     if args.first().is_some_and(|a| a == "resume-as") {
@@ -329,7 +335,8 @@ fn main() {
             toml::from_str::<persist::Session>(&text).ok()
         }
         None if fresh || quake_mode() || restored() => None,
-        None => persist::load_session(),
+        // With the workspaces always open among it (keep.rs).
+        None => keep::with_kept(persist::load_session(), &config),
     };
     RESTORING.store(restore_from.is_some(), std::sync::atomic::Ordering::Relaxed);
     vt::set_up();

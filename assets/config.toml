@@ -140,6 +140,17 @@
 # on-open = "git fetch -q"
 # on-focus = "notify-send jog here"
 
+# One that says its agents is always open: whenever the last session is
+# brought back, each agent runs in its folder, in the conversation it was
+# in, else the folder's latest, else a new one. None, [], is a shell. One
+# added here while jot runs opens at once, a folder not there yet as soon
+# as it is. (Settings > Workspaces writes these.)
+#
+# [[workspace]]
+# name = "flick"
+# cwd = "~/scripts/flick"
+# agents = ["claude", "agy"]     # flags can follow: "claude --model opus"
+
 # ---- Resume ---------------------------------------------------------
 #
 # After a restart, Restore brings back each pane, and what ran in it if

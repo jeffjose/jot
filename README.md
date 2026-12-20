@@ -42,7 +42,11 @@ and the shells, builds and logs carry on; run `jot` and they are back where
 you left them. After a reboot, jot brings your layout and scrollback back, and resumes
 Claude Code, agy and Codex where they were. With Settings › General › Start
 at boot, the machine does this itself as it starts, before anyone logs in, with
-no window: a `jot` opened later shows the terminals already running. Open at
+no window: a `jot` opened later shows the terminals already running. Settings ›
+Workspaces lists the agents running, and the workspaces always open: each has its
+agents (Claude Code, agy or both) back after a reboot, in their last conversation,
+or a new one. They are in `config.toml`, so adding one there, or syncing it from
+your dotfiles, opens it. Open at
 login opens a window as you log in.
 
 <p align="center"><img src="docs/restore.png" width="520" alt="jot offering to restore the last session"></p>
