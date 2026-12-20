@@ -94,7 +94,14 @@ fn env(dir: &Path) -> Vec<(&'static str, PathBuf)> {
     if !link.exists() {
         let _ = std::os::unix::fs::symlink(dir.join("jot-sock"), &link);
     }
-    vec![("XDG_RUNTIME_DIR", run), ("XDG_STATE_HOME", dir.join("state")), ("SHELL", PathBuf::from("/bin/sh"))]
+    // Nor the config, nor the home, of who runs the tests: its workspaces
+    // always open would be opened, their agents started (2026-12-20).
+    let _ = std::fs::create_dir_all(dir.join("config/jot"));
+    let config = dir.join("config/jot/config.toml");
+    if !config.exists() {
+        let _ = std::fs::write(config, "web = false\n");
+    }
+    vec![("XDG_RUNTIME_DIR", run), ("XDG_STATE_HOME", dir.join("state")), ("XDG_CONFIG_HOME", dir.join("config")), ("HOME", dir.to_path_buf()), ("SHELL", PathBuf::from("/bin/sh"))]
 }
 
 extern "C" {
@@ -1200,4 +1207,31 @@ fn one_added_to_the_config_while_it_runs_opens_by_itself() {
     assert_eq!(ran().lines().count(), 5, "opened once");
     let saved = std::fs::read_to_string(dir.join("state/jot/session.toml")).unwrap();
     assert_eq!(saved.matches("name = \"later\"").count(), 1, "both agents in one workspace: {saved}");
+}
+
+// Asked for: over ssh, something started in jot and left running, with no
+// window, the last session there as well.
+#[test]
+fn jot_start_runs_a_command_in_the_session_with_no_window() {
+    let last = format!("current = 0\n{}", ws("w-before", 77, 0, "cmd = \"\"\ncwd = \"/usr\""));
+    let s = Session::start_with(move |dir| {
+        std::fs::create_dir_all(dir.join("state/jot")).unwrap();
+        std::fs::write(dir.join("state/jot/session.toml"), &last).unwrap();
+    });
+    let dir = s.dir.join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = dir.display().to_string();
+    let out = s.jot(&["start", "--in", &at, "sh", "-c", "echo \"it's on\" > ran; exec sleep 60"]);
+    assert!(out.contains("runs in"), "{out}");
+    wait_for("not run in its folder", || std::fs::read_to_string(dir.join("ran")).is_ok_and(|t| t == "it's on\n"));
+    // Again: beside it, in the same workspace; named, in one of its own.
+    s.jot(&["start", "--in", &at, "sleep 61"]);
+    s.jot(&["start", "--in", &at, "--name", "apart", "sleep 62"]);
+    let saved = s.saved_with("apart").expect("not saved");
+    assert_eq!(saved.matches("name = \"proj\"").count(), 1, "{saved}");
+    assert!(saved.contains("w-before"), "the last session lost: {saved}");
+    assert!(s.jot(&["start", "--in", "/not/there", "x"]).contains("not there"));
+    // A window coming has them.
+    let w = s.window(1, true);
+    assert_eq!(w.given.len(), 4, "{}", w.layout);
 }

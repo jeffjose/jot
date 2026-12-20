@@ -142,6 +142,9 @@ jot: a terminal with splits and workspaces
   jot reach [on | off]   whether devices elsewhere may reach this machine, and how
   jot devices [remove NAME]   the devices let in from elsewhere; one put out
   jot status      which jot runs, and how many terminals and windows (-v: all of it)
+  jot start [--in DIR] [--name WORKSPACE] CMD
+                   CMD in a terminal of jot's, with no window needed: over ssh,
+                   it runs on once you are gone (jot start agy)
   jot sessions    the agents running (claude, agy), and the workspaces always open
   jot resume-as CMD  run in a pane (by a program's hook): what it is resumed with after a restart
   jot restart     after an update: the session, every window and the quake window started again as this jot,
@@ -238,6 +241,10 @@ fn main() {
     // opened in a window of its own.
     if args.first().is_some_and(|a| a == "restore") {
         std::process::exit(restore_last());
+    }
+    // `jot start COMMAND`: run in the session, not in this shell.
+    if args.first().is_some_and(|a| a == "start") {
+        std::process::exit(mux::start_command(&args));
     }
     // `jot sessions`: the agents running, and the workspaces always open.
     if args.first().is_some_and(|a| a == "sessions") {

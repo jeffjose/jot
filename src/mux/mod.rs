@@ -110,6 +110,10 @@ pub enum ToServer {
     /// as this machine's windows keep the names given in them, and told to
     /// every window. Empty: its name taken back.
     Name { pane: u64, name: String },
+    /// `jot start`: a command in a terminal of its own in `cwd`, in no window,
+    /// beside what its folder has open, else in a workspace (`name`, else its
+    /// folder's). Said by the jot command; answered with Spawned.
+    Start { cmd: String, cwd: String, name: String },
 }
 
 /// A pane the session has, as it says on attaching.
@@ -426,6 +430,7 @@ impl ToServer {
             ToServer::Restart { exe } => o.u8(14).str(exe),
             ToServer::Reopen { exe } => o.u8(16).str(exe),
             ToServer::Name { pane, name } => o.u8(17).u64(*pane).str(name),
+            ToServer::Start { cmd, cwd, name } => o.u8(18).str(cmd).str(cwd).str(name),
             ToServer::Renumber { numbers } => {
                 o.u8(15).u32(numbers.len() as u32);
                 for (pane, n) in numbers {
@@ -468,6 +473,7 @@ impl ToServer {
             13 => ToServer::Release { pane: i.u64()? },
             14 => ToServer::Restart { exe: i.str()? },
             16 => ToServer::Reopen { exe: i.str()? },
+            18 => ToServer::Start { cmd: i.str()?, cwd: i.str()?, name: i.str()? },
             17 => ToServer::Name { pane: i.u64()?, name: i.str()? },
             15 => {
                 let n = i.u32()?;
@@ -1316,6 +1322,66 @@ fn reopen_windows(exe: &str) {
 /// `jot status`: the session, what it holds and whether a window shows
 /// it. `jot kill`: it ended, every pane with it, and any left by older
 /// versions of jot.
+/// `jot start [--in DIR] [--name NAME] COMMAND`: run in this machine's
+/// session, started if it is not running: not the shell's (nor the ssh's)
+/// this is typed in, which can end.
+pub fn start_command(args: &[String]) -> i32 {
+    let usage = || {
+        eprintln!("jot start [--in DIR] [--name WORKSPACE] COMMAND    (jot start agy)");
+        2
+    };
+    let (mut dir, mut name, mut i) = (None, String::new(), 1);
+    while let Some(a) = args.get(i) {
+        match (a.as_str(), args.get(i + 1)) {
+            ("--", _) => {
+                i += 1;
+                break;
+            }
+            ("--in", Some(d)) => dir = Some(crate::persist::expand(d)),
+            ("--name", Some(n)) => name = n.clone(),
+            (a, _) if a.starts_with('-') => return usage(),
+            _ => break,
+        }
+        i += 2;
+    }
+    // One word is a line as typed ("make && ./run"); several, as the shell
+    // here took them apart.
+    let cmd = match args.get(i..).unwrap_or(&[]) {
+        [] => return usage(),
+        [line] => line.clone(),
+        words => words.iter().map(|w| crate::resume::quote(w)).collect::<Vec<_>>().join(" "),
+    };
+    let here = std::env::current_dir().unwrap_or_else(|_| crate::pty::home());
+    let cwd = dir.map_or(here.clone(), |d| here.join(d));
+    let Ok(cwd) = std::fs::canonicalize(&cwd) else {
+        eprintln!("jot start: {} is not there", cwd.display());
+        return 1;
+    };
+    let asked = session_stream().and_then(|mut s| {
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        s.write_all(&ToServer::Start { cmd: cmd.clone(), cwd: cwd.display().to_string(), name }.encode())?;
+        read_frame(&mut s)
+    });
+    match asked.and_then(|f| ToClient::decode(&f)) {
+        Ok(ToClient::Spawned { pid, .. }) if pid > 0 => {
+            println!("{cmd} runs in {}", crate::persist::shorten(&cwd));
+            0
+        }
+        Ok(_) => {
+            eprintln!("jot start: could not start a terminal");
+            1
+        }
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            eprintln!("jot start: the session running is older; jot restart first");
+            1
+        }
+        Err(e) => {
+            eprintln!("jot start: {e}");
+            1
+        }
+    }
+}
+
 pub fn command(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("status") => match peek() {

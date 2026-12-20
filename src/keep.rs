@@ -276,7 +276,7 @@ pub struct Live {
 }
 
 /// The agents running: those the session saved to be resumed, and every
-/// other Claude Code, by the file it keeps while it runs.
+/// other, Claude Code by the file it keeps while it runs.
 pub fn live() -> Vec<Live> {
     let saved = persist::load_session().unwrap_or_default();
     let mut claudes: BTreeMap<String, (PathBuf, String, bool)> = BTreeMap::new();
@@ -312,6 +312,7 @@ pub fn live() -> Vec<Live> {
             out.push(Live { program: PROGRAMS[0].into(), dir: dir.clone(), name: name.clone(), in_jot: true });
         }
     }
+    out.extend(others());
     out.extend(claudes.into_iter().filter(|(id, _)| !said.contains(id)).map(|(_, (dir, name, in_jot))| Live { program: PROGRAMS[0].into(), dir, name, in_jot }));
     out.sort_by(|a, b| (&a.dir, &a.program, &a.name).cmp(&(&b.dir, &b.program, &b.name)));
     out
@@ -322,6 +323,34 @@ pub fn live() -> Vec<Live> {
 pub fn read() -> Option<Vec<Keep>> {
     let text = std::fs::read_to_string(persist::config_path()).ok()?;
     toml::from_str::<persist::Config>(&text).ok().map(|c| of(&c.workspaces))
+}
+
+/// The agents but claude running outside jot, by their processes: they keep
+/// no file of those.
+fn others() -> Vec<Live> {
+    use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::getuid() };
+    let mut out = Vec::new();
+    for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        if !p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) || !p.metadata().is_ok_and(|m| m.uid() == me) {
+            continue;
+        }
+        let argv = std::fs::read(p.path().join("cmdline")).unwrap_or_default();
+        let mut words = argv.split(|b| *b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).filter(|w| !w.is_empty());
+        let Some(program) = words.next().map(|w| name_of(&w).to_string()).filter(|n| n != PROGRAMS[0] && PROGRAMS.contains(&n.as_str())) else { continue };
+        // (A command of it, `agy server`, is no session.)
+        if words.next().is_some_and(|w| !w.starts_with('-')) {
+            continue;
+        }
+        let env = std::fs::read(p.path().join("environ")).unwrap_or_default();
+        if env.split(|b| *b == 0).any(|v| v.starts_with(b"JOT_PANE_KEY=")) {
+            continue;
+        }
+        if let Ok(dir) = std::fs::read_link(p.path().join("cwd")) {
+            out.push(Live { program, dir: clean(&dir), name: String::new(), in_jot: false });
+        }
+    }
+    out
 }
 
 /// Whether `agent` runs in a folder: None, or whether it is in jot.

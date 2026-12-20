@@ -51,6 +51,9 @@ login opens a window as you log in.
 
 <p align="center"><img src="docs/restore.png" width="520" alt="jot offering to restore the last session"></p>
 
+Over ssh, `jot start agy` runs a command in jot's session instead of your login, with no
+window needed: log out and it runs on, and the next window shows it.
+
 ### Other machines
 
 Add a machine and its terminals sit in the sidebar beside this one's, as

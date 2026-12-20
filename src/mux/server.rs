@@ -1414,6 +1414,31 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                     let _ = tx.send(Ev::Left(c));
                 });
             }
+            // `jot start`: in no window. The last session first, when nothing
+            // has brought it back yet, as at boot.
+            Ev::Said(c, ToServer::Start { cmd, cwd, name }) => {
+                if !s.main_seen {
+                    let config = crate::persist::load_config();
+                    let last = (config.restore != "never" && s.panes.is_empty()).then(|| std::fs::read_to_string(crate::persist::last_session_path()).ok()).flatten().and_then(|t| toml::from_str(&t).ok());
+                    if let Some(last) = crate::keep::with_kept(last, &config) {
+                        s.bring_back(&tx, last);
+                    }
+                    s.main_seen = true;
+                }
+                let dir = crate::keep::clean(Path::new(&cwd));
+                let w = crate::keep::Keep { name: name.clone(), ..crate::keep::Keep::new(&cwd, "") };
+                // Named: a workspace of its own, not beside the folder's.
+                let here = if name.is_empty() { s.terminals_in(&dir) } else { Vec::new() };
+                let run = format!("{cmd}; exec env JOT_RESUMED=1 \"$SHELL\"");
+                let pane = s.open_beside(&tx, &w, &dir, &run, &here);
+                let pid = pane.and_then(|p| s.panes.get(&p)).map_or(0, |p| p.pty.pid);
+                crate::debuglog::log(format!("session: jot start in {cwd}: {cmd}"));
+                for w in s.sharing.clone() {
+                    s.share_to(w);
+                }
+                s.save();
+                s.send(c, ToClient::Spawned { pane: pane.unwrap_or(0), pid });
+            }
             Ev::Said(c, ToServer::Peek) => {
                 let info = s.info();
                 s.send(c, info);
@@ -1622,7 +1647,7 @@ pub fn run(path: &Path, handover: Option<&Path>, boot: bool, stay: bool) {
                     crate::persist::save_term_names(&names);
                     s.projects_due = true;
                 }
-                ToServer::Hello { .. } | ToServer::Peek | ToServer::Restart { .. } | ToServer::Reopen { .. } => {}
+                ToServer::Hello { .. } | ToServer::Peek | ToServer::Restart { .. } | ToServer::Reopen { .. } | ToServer::Start { .. } => {}
             },
             Ev::Said(..) => {}
             Ev::Left(c) => {
@@ -2684,7 +2709,7 @@ impl Server {
                 continue;
             }
             // Its terminals in a workspace, by what each has now.
-            let mut here: Vec<u64> = self.panes.iter().filter(|(_, p)| crate::keep::clean(Path::new(&p.pty.proc().cwd)) == dir).map(|(id, _)| *id).collect();
+            let mut here = self.terminals_in(&dir);
             here.extend(started.iter().filter(|(d, _)| *d == dir).map(|(_, id)| *id));
             let name = crate::keep::name_of(&agent);
             let runs = here.iter().any(|id| self.panes[id].key.as_ref().and_then(|k| resumes.get(k)).is_some_and(|c| crate::keep::name_of(c) == name));
@@ -2705,23 +2730,35 @@ impl Server {
         }
     }
 
-    /// One of them opened: beside the folder's terminals, else in a
-    /// workspace of its own. Its terminal, if one was started.
+    /// The terminals whose shell is in `dir`.
+    fn terminals_in(&self, dir: &Path) -> Vec<u64> {
+        self.panes.iter().filter(|(_, p)| crate::keep::clean(Path::new(&p.pty.proc().cwd)) == dir).map(|(id, _)| *id).collect()
+    }
+
+    /// One of them opened. Its terminal, if one was started.
     fn keep_open(&mut self, tx: &Sender<Ev>, w: &crate::keep::Keep, dir: &Path, agent: &str, here: &[u64]) -> Option<u64> {
+        let run = if agent.is_empty() { String::new() } else { format!("{}; exec env JOT_RESUMED=1 \"$SHELL\"", crate::keep::start(agent)) };
+        let id = self.open_beside(tx, w, dir, &run, here)?;
+        crate::debuglog::log(format!("session: {} always open: {} started", w.folder, if agent.is_empty() { "a shell" } else { agent }));
+        Some(id)
+    }
+
+    /// A terminal running `run` opened with no window's doing: beside the
+    /// folder's (`here`), else in a workspace of its own. A shell only
+    /// (nothing to run) is not opened beside another.
+    fn open_beside(&mut self, tx: &Sender<Ev>, w: &crate::keep::Keep, dir: &Path, run: &str, here: &[u64]) -> Option<u64> {
         use crate::persist::{ids_in_order, Session, Spec, WorkspaceSpec};
         let holds = |w: &WorkspaceSpec| w.roamer.is_none() && w.name != "quake" && w.layout.as_ref().is_some_and(|l| ids_in_order(l).iter().any(|id| here.contains(id)));
         let shared = self.shared.iter().position(holds);
         // Those no window has taken up (brought back at boot).
         let mut left: Vec<(usize, Session)> = self.left.iter().enumerate().filter(|(_, (w, _))| !super::is_quake(*w)).filter_map(|(i, (_, l))| Some((i, toml::from_str(l).ok()?))).collect();
         let waits = left.iter().position(|(_, s)| s.workspaces.iter().any(holds));
-        if agent.is_empty() && (shared.is_some() || waits.is_some()) {
+        if run.is_empty() && (shared.is_some() || waits.is_some()) {
             return None;
         }
         let key = new_key();
         let desktop = self.desktop.clone().or_else(find_desktop).unwrap_or_default();
-        let run = if agent.is_empty() { String::new() } else { format!("{}; exec env JOT_RESUMED=1 \"$SHELL\"", crate::keep::start(agent)) };
-        let id = self.start(tx, &run, dir, String::new(), &key, &desktop)?;
-        crate::debuglog::log(format!("session: {} always open: {} started", w.folder, if agent.is_empty() { "a shell" } else { agent }));
+        let id = self.start(tx, run, dir, String::new(), &key, &desktop)?;
         let pane = Spec::Pane { cmd: String::new(), cwd: Some(w.folder.clone()), empty: false, id: Some(id), host: None, key: Some(key.clone()) };
         let add = |w: &mut WorkspaceSpec| {
             for l in [w.layout.as_mut(), w.saved.as_mut()].into_iter().flatten() {

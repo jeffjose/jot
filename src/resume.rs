@@ -236,7 +236,7 @@ fn fill(template: &str, args: &[String], id: &str) -> String {
 }
 
 /// A word as any shell (sh, bash, zsh, tcsh, fish) reads it back.
-fn quote(a: &str) -> String {
+pub fn quote(a: &str) -> String {
     if !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./=:,@+%-".contains(&b)) {
         return a.to_string();
     }
